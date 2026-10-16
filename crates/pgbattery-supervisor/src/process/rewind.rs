@@ -52,14 +52,15 @@ enum RewindPlan {
 
 /// Read a [`RewindPlan`] from `pg_rewind --dry-run` output under `LC_ALL=C`.
 /// `None` when the output names neither, which the gate refuses on.
+///
+/// "no rewind required" wins: an ancestor of the source prints the fork too.
 fn parse_rewind_plan(output: &str) -> Option<RewindPlan> {
-    if let Some(rest) = output.split("servers diverged at WAL location ").nth(1) {
-        let lsn = rest.split_whitespace().next()?;
-        return parse_lsn_local(lsn).map(|fork| RewindPlan::Diverged { fork });
+    if output.contains("no rewind required") {
+        return Some(RewindPlan::NothingToDiscard);
     }
-    output
-        .contains("no rewind required")
-        .then_some(RewindPlan::NothingToDiscard)
+    let rest = output.split("servers diverged at WAL location ").nth(1)?;
+    let lsn = rest.split_whitespace().next()?;
+    parse_lsn_local(lsn).map(|fork| RewindPlan::Diverged { fork })
 }
 
 /// The error a failed `pg_rewind` run stands for, decided where its stderr is
@@ -221,6 +222,10 @@ fn rewind_compromised(detail: impl Into<String>) -> Error {
 pub(super) enum RewindOutcome {
     /// The directory is rewound; the caller configures and starts it.
     Rewound,
+    /// `pg_rewind` found the directory already on the leader's history and
+    /// left it as it was: whatever stopped it following, it was not
+    /// divergence. The caller configures and starts it.
+    OnLeaderHistory,
     /// The directory was replaced from the leader and is already configured,
     /// started, and following.
     Reprovisioned,
@@ -388,58 +393,62 @@ impl Supervisor {
         pre_stop_lsn: Option<u64>,
         terms: FollowTerms,
     ) -> Result<RewindOutcome> {
-        if let Err(e) = self
+        let outcome = match self
             .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.rewind_budget)
             .await
         {
-            tracing::error!(error = %e, "pg_rewind failed while following new leader");
-            match rewind_recovery(&e) {
-                RewindRecovery::RestartInPlace => {
-                    // The failure preceded any modification, so the standby
-                    // state on disk is intact — bring PG back up and let the
-                    // reconcile loop retry.
-                    self.ensure_standby_signal().await?;
-                    self.configure_standby(new_leader_addr).await?;
-                    match self.start().await {
-                        Ok(()) => {}
-                        // A directory `PostgreSQL` refuses is not something a
-                        // later tick fixes, and the repair for it is the rewind
-                        // that just failed — so leaving it here leaves the node
-                        // with no postmaster at all, still a voter and possibly
-                        // still the leader. Take the rebuild instead.
-                        Err(Error::PostgresRefusedToOpen(refusal)) => {
-                            metrics::counter!("pgbattery_unopenable_standby_rebuilt").increment(1);
-                            tracing::error!(
-                                error = %refusal,
-                                new_leader = %new_leader_addr,
-                                "PostgreSQL will not open after a failed pg_rewind — rebuilding \
-                                 from the leader"
-                            );
-                            self.reprovision_from(new_leader_addr, terms.lineage)
-                                .await?;
-                            return Ok(RewindOutcome::Reprovisioned);
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::error!(error = %e, "pg_rewind failed while following new leader");
+                match rewind_recovery(&e) {
+                    RewindRecovery::RestartInPlace => {
+                        // The failure preceded any modification, so the standby
+                        // state on disk is intact — bring PG back up and let the
+                        // reconcile loop retry.
+                        self.ensure_standby_signal().await?;
+                        self.configure_standby(new_leader_addr).await?;
+                        match self.start().await {
+                            Ok(()) => {}
+                            // A directory `PostgreSQL` refuses is not something a
+                            // later tick fixes, and the repair for it is the rewind
+                            // that just failed — so leaving it here leaves the node
+                            // with no postmaster at all, still a voter and possibly
+                            // still the leader. Take the rebuild instead.
+                            Err(Error::PostgresRefusedToOpen(refusal)) => {
+                                metrics::counter!("pgbattery_unopenable_standby_rebuilt")
+                                    .increment(1);
+                                tracing::error!(
+                                    error = %refusal,
+                                    new_leader = %new_leader_addr,
+                                    "PostgreSQL will not open after a failed pg_rewind — rebuilding \
+                                     from the leader"
+                                );
+                                self.reprovision_from(new_leader_addr, terms.lineage)
+                                    .await?;
+                                return Ok(RewindOutcome::Reprovisioned);
+                            }
+                            Err(restart) => tracing::warn!(
+                                error = %restart,
+                                "PostgreSQL did not come back after a failed pg_rewind"
+                            ),
                         }
-                        Err(restart) => tracing::warn!(
-                            error = %restart,
-                            "PostgreSQL did not come back after a failed pg_rewind"
-                        ),
+                        return Err(e);
                     }
-                    return Err(e);
-                }
-                RewindRecovery::Reprovision => {
-                    metrics::counter!("pgbattery_pg_rewind_target_compromised").increment(1);
-                    tracing::error!(
-                        "pg_rewind left a data directory that cannot follow this leader; rebuilding from it"
-                    );
-                    self.reprovision_from(new_leader_addr, terms.lineage)
-                        .await?;
-                    return Ok(RewindOutcome::Reprovisioned);
+                    RewindRecovery::Reprovision => {
+                        metrics::counter!("pgbattery_pg_rewind_target_compromised").increment(1);
+                        tracing::error!(
+                            "pg_rewind left a data directory that cannot follow this leader; rebuilding from it"
+                        );
+                        self.reprovision_from(new_leader_addr, terms.lineage)
+                            .await?;
+                        return Ok(RewindOutcome::Reprovisioned);
+                    }
                 }
             }
-        }
+        };
         // pg_rewind syncs from a source primary which has no standby.signal.
         self.ensure_standby_signal().await?;
-        Ok(RewindOutcome::Rewound)
+        Ok(outcome)
     }
 
     /// One `pg_rewind` invocation: spawn it, drain its stderr while waiting,
@@ -522,12 +531,14 @@ impl Supervisor {
         }
     }
 
+    /// `Rewound` or `OnLeaderHistory`, which skips the real run: it would
+    /// change nothing.
     pub(super) async fn run_pg_rewind(
         &self,
         source_addr: SocketAddr,
         pre_stop_local_lsn: Option<u64>,
         budget: RewindBudget,
-    ) -> Result<()> {
+    ) -> Result<RewindOutcome> {
         let budget_deadline = Instant::now() + PG_REWIND_BUDGET;
 
         let inner = async {
@@ -551,8 +562,13 @@ impl Supervisor {
             if !status.success() {
                 return Err(rewind_failure_error(&output, source_addr, true));
             }
-            self.check_rewind_discard(pre_stop_local_lsn, parse_rewind_plan(&output), budget)
+            let plan = parse_rewind_plan(&output);
+            self.check_rewind_discard(pre_stop_local_lsn, plan, budget)
                 .await?;
+            if plan == Some(RewindPlan::NothingToDiscard) {
+                self.ensure_standby_signal().await?;
+                return Ok(RewindOutcome::OnLeaderHistory);
+            }
 
             // Retry up to PG_REWIND_MAX_RETRIES times with delay (new leader needs time to start)
             for attempt in 1..=PG_REWIND_MAX_RETRIES {
@@ -573,7 +589,7 @@ impl Supervisor {
                     // — ensures the only success path also marks the dir as
                     // a standby.
                     self.ensure_standby_signal().await?;
-                    return Ok(());
+                    return Ok(RewindOutcome::Rewound);
                 }
 
                 let stderr = String::from_utf8_lossy(&stderr_buf);
@@ -723,13 +739,17 @@ mod tests {
         );
     }
 
+    /// An ancestor of the source prints where the timelines split and then
+    /// that it will not rewind. The verdict is the second line: measuring a
+    /// standby's WAL against the first counts what it replayed on the newer
+    /// timeline as divergence.
     #[test]
     fn a_target_already_on_the_source_history_discards_nothing() {
         let output = "pg_rewind: servers diverged at WAL location 0/3000060 on timeline 1\n\
                       pg_rewind: no rewind required\n";
         assert_eq!(
             parse_rewind_plan(output),
-            Some(RewindPlan::Diverged { fork: 0x0300_0060 })
+            Some(RewindPlan::NothingToDiscard)
         );
         assert_eq!(
             parse_rewind_plan("pg_rewind: no rewind required\n"),

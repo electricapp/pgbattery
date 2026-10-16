@@ -127,6 +127,7 @@
         "leadership-orientation-soak",
         "pg-upgrade-hold-chaos-mid-unfreeze",
         "wal-hole-resync",
+        "wal-hole-resync-across-timeline",
         "rogue-pg-promote",
         "correctness-lite-invariants",
         "linearizability-register",
@@ -3324,7 +3325,7 @@
       "contracts": [
         "V2"
       ],
-      "description": "Stops node3, removes what protects the WAL it still needs — its replication slot and wal_keep_size — and recycles the segment it stopped in, then restarts it. Replay can no longer cross the hole, so pgbattery must rebuild node3 from the leader. Verifies all 80,000 rows are present on node3 after convergence.",
+      "description": "Stops node3, removes what protects the WAL it still needs — its replication slot and wal_keep_size — and recycles the segment it stopped in, then restarts it. Replay can no longer cross the hole, so pgbattery must rebuild node3 from the leader. node3 stops on the leader's timeline; wal-hole-resync-across-timeline covers one behind it. Verifies all 80,000 rows are present on node3 after convergence.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -3340,6 +3341,11 @@
           "type": "sql",
           "file": "wal-hole-resync-setup.sql",
           "node": 1
+        },
+        {
+          "type": "cmd",
+          "comment": "node3's local timeline is that of the last checkpoint it replayed. Without one on the leader's timeline, a leadership change just before this case leaves node3 on the older one or not, depending on whether the leader's first checkpoint after promoting lands before node3 stops.",
+          "cmd": "LSN=$(docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -v ON_ERROR_STOP=1 -tA -c 'CHECKPOINT' -c 'SELECT checkpoint_lsn FROM pg_control_checkpoint()' | tail -1 | tr -d '[:space:]'); for i in $(seq 1 60); do [ \"$(docker compose exec -T node3 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -tAc \"SELECT pg_last_wal_replay_lsn() > '$LSN'\" | tr -d '[:space:]')\" = t ] && exit 0; sleep 0.5; done; echo \"node3 never replayed the checkpoint at $LSN\"; exit 1"
         },
         {
           "type": "cmd",
@@ -3403,6 +3409,111 @@
           "type": "cmd",
           "comment": "restore the retention the fault removed, so later cases in a reused cluster run against the managed configuration",
           "cmd": "docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \"ALTER SYSTEM RESET wal_keep_size\" -c \"SELECT pg_reload_conf()\""
+        },
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "timeout_sec": 180
+        }
+      ]
+    },
+    {
+      "id": "wal-hole-resync-across-timeline",
+      "contracts": [
+        "V2"
+      ],
+      "description": "wal-hole-resync with a timeline node3 never saw between it and the hole: node3 stops, leadership moves to node2, and node2 recycles the segment node3 stopped in. node3 comes back on an older timeline than the leader's and cannot stream, while pg_rewind finds nothing to discard because all its WAL is on the leader's history. A rewind changes nothing there, so pgbattery must rebuild node3 rather than rewind it again. Verifies all 80,000 rows are present on node3 after convergence.",
+      "actions": [
+        {
+          "type": "transfer_leadership",
+          "target_node_id": 1
+        },
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "timeout_sec": 60
+        },
+        {
+          "type": "sql",
+          "file": "wal-hole-resync-setup.sql",
+          "node": 1
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker compose stop node3"
+        },
+        {
+          "type": "transfer_leadership",
+          "target_node_id": 2
+        },
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "live_nodes": 2,
+          "leaders": 1,
+          "leader_equals": 2,
+          "timeout_sec": 60
+        },
+        {
+          "type": "cmd",
+          "comment": "As in wal-hole-resync, on the new leader.",
+          "cmd": "docker compose exec -T node2 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -v ON_ERROR_STOP=1 -c \"SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'replica_3'\" -c \"ALTER SYSTEM SET wal_keep_size = 0\" -c \"SELECT pg_reload_conf()\""
+        },
+        {
+          "type": "sql",
+          "comment": "generate ~20MB of WAL then force segment recycling",
+          "file": "wal-hole-resync-advance.sql",
+          "node": 2
+        },
+        {
+          "type": "cmd",
+          "comment": "The leader must no longer hold the segment containing the mark node3 stopped at. Matched by segment number: node2 names that segment by the older timeline it was written on.",
+          "cmd": "docker compose exec -T node2 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -v ON_ERROR_STOP=1 -tAc \"SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_ls_waldir() WHERE length(name) = 24 AND right(name, 16) = (SELECT right(pg_walfile_name(lsn), 16) FROM ci_wal_hole_mark)) THEN 'still-retained' ELSE 'recycled' END\" | grep -qx recycled"
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker compose start node3"
+        },
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "timeout_sec": 180
+        },
+        {
+          "type": "wait_sync",
+          "nodes": [
+            3
+          ],
+          "timeout_sec": 300,
+          "comment": "node3 has to be seen stalled before it is rebuilt, and the rebuild is a full pg_basebackup"
+        }
+      ],
+      "assertions": [
+        {
+          "type": "sql",
+          "file": "wal-hole-resync-assert.sql",
+          "comment": "read directly from node3 to confirm it has all rows",
+          "node": 3,
+          "direct": true
+        },
+        {
+          "type": "cluster_topology",
+          "nodes": 3,
+          "leaders": 1
+        }
+      ],
+      "cleanup": [
+        {
+          "type": "cmd",
+          "cmd": "docker compose start node3"
+        },
+        {
+          "type": "cmd",
+          "comment": "restore the retention the fault removed, so later cases in a reused cluster run against the managed configuration",
+          "cmd": "docker compose exec -T node2 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \"ALTER SYSTEM RESET wal_keep_size\" -c \"SELECT pg_reload_conf()\""
         },
         {
           "type": "wait_cluster",

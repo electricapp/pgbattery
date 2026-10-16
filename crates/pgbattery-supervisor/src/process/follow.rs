@@ -145,6 +145,15 @@ const fn streaming_gap_action(
     }
 }
 
+fn report_wal_hole(new_leader_addr: SocketAddr) {
+    metrics::counter!("pgbattery_wal_hole_reprovisions").increment(1);
+    tracing::error!(
+        new_leader = %new_leader_addr,
+        "The leader no longer holds the WAL segment this standby stopped in — \
+         replay cannot cross the hole, so rebuilding from the leader"
+    );
+}
+
 impl Supervisor {
     /// Configure standby replication settings (idempotent).
     ///
@@ -530,9 +539,12 @@ impl Supervisor {
     /// in. `None` when either side could not answer.
     ///
     /// The leader names the segment, because `pg_walfile_name` cannot run in
-    /// recovery and would use the leader's own timeline anyway. That makes
-    /// this correct only on a matching timeline, which is the one branch that
-    /// calls it — a diverged standby is a `pg_rewind`, decided before here.
+    /// recovery. It names it on its own timeline, while a standby behind the
+    /// leader's last switch reads it from the leader's file of an older one,
+    /// so the leader's half matches by segment number, which is also all
+    /// recycling goes by. Meaningful only for a standby on the leader's
+    /// history: a matching timeline, or a directory `pg_rewind` found nothing
+    /// to discard in. A diverged standby is a rewind.
     /// `pg_walfile_name` names the segment an LSN falls in, and a replay
     /// position sits inside a record rather than on a segment boundary (every
     /// segment opens with a page header), so that is the segment whose
@@ -556,8 +568,8 @@ impl Supervisor {
                 leader_addr,
                 &format!(
                     "SELECT pg_walfile_name('{replay}'::pg_lsn), \
-                     EXISTS (SELECT 1 FROM pg_ls_waldir() \
-                     WHERE name = pg_walfile_name('{replay}'::pg_lsn));"
+                     EXISTS (SELECT 1 FROM pg_ls_waldir() WHERE length(name) = 24 \
+                     AND right(name, 16) = right(pg_walfile_name('{replay}'::pg_lsn), 16));"
                 ),
             )
             .await?;
@@ -605,12 +617,7 @@ impl Supervisor {
                 StandbyAction::Rewind
             }
             StandbyAction::Reprovision => {
-                metrics::counter!("pgbattery_wal_hole_reprovisions").increment(1);
-                tracing::error!(
-                    new_leader = %new_leader_addr,
-                    "The leader no longer holds the WAL segment this standby stopped in — \
-                     replay cannot cross the hole, so rebuilding from the leader"
-                );
+                report_wal_hole(new_leader_addr);
                 StandbyAction::Reprovision
             }
             _ => {
@@ -674,20 +681,32 @@ impl Supervisor {
                 self.reload_config().await?;
             }
             StandbyAction::Rewind => {
-                // The divergence gate's local-LSN input must be read while PG
-                // is still up.
+                // Both read while PG is still up: the divergence gate's local
+                // LSN, and where replay goes next, which decides what to do
+                // with a directory pg_rewind finds nothing to discard in.
                 let pre_stop_lsn = self.capture_lsn_for_rewind_gate().await;
+                let can_continue = self.replay_can_continue(new_leader_addr).await;
                 self.stop().await?;
                 tracing::warn!(
                     new_leader = %new_leader_addr,
                     "Timeline mismatch detected while already in recovery - running pg_rewind"
                 );
-                if self
+                match self
                     .rewind_onto_leader(new_leader_addr, pre_stop_lsn, terms)
                     .await?
-                    == RewindOutcome::Reprovisioned
                 {
-                    return Ok(());
+                    RewindOutcome::Reprovisioned => return Ok(()),
+                    // Not diverged, so not ahead of the leader: the gap on a
+                    // matching timeline. Restarting it unchanged would only
+                    // bring it back here.
+                    RewindOutcome::OnLeaderHistory
+                        if streaming_gap_action(Some(false), can_continue)
+                            == StandbyAction::Reprovision =>
+                    {
+                        report_wal_hole(new_leader_addr);
+                        return self.reprovision_from(new_leader_addr, terms.lineage).await;
+                    }
+                    RewindOutcome::Rewound | RewindOutcome::OnLeaderHistory => {}
                 }
                 self.configure_standby(new_leader_addr).await?;
                 self.start().await?;
