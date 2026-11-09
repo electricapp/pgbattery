@@ -1318,8 +1318,9 @@ async fn await_donor_quorum(
 }
 
 /// What must hold on this recipient before its fence lifts, checked here so
-/// no caller can skip it: the reverse slot exists (U5), and every local
-/// sequence is past what the donor issued (U3).
+/// no caller can skip it: the reverse slot exists (U5), nothing applies from
+/// the donor any longer, and every local sequence is past what the donor
+/// issued (U3).
 async fn ready_to_accept_writes(
     state: &ManagementApiState,
     body: &CutoverReceiveAuthorityRequest,
@@ -1334,6 +1335,7 @@ async fn ready_to_accept_writes(
         &body.reverse_slot,
     )
     .await?;
+    crate::commands::upgrade::seed_green::retire_forward_subscriptions(&guard).await?;
     let raw = guard.execute_sql(DONOR_SEQUENCE_VALUES_SQL).await?;
     drop(guard);
     let mut local = Vec::new();

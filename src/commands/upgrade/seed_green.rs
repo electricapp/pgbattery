@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
-use tracing::info;
+use tracing::{info, warn};
 
 /// `srsubstate` values that mean a table's initial copy is done.
 ///
@@ -450,7 +450,77 @@ pub(crate) async fn seed_from_donor(
         .execute_sql(&sql)
         .await
         .context("creating the subscription on the recipient")?;
+    supervisor
+        .execute_sql(&mark_forward_sql(&quote_ident(subscription)?))
+        .await
+        .context("marking the subscription as the donor's forward stream")?;
     info!(%subscription, %publication, "Recipient subscribed to the donor");
+    Ok(())
+}
+
+/// The comment on a subscription that carries a donor to this recipient, so
+/// the recipient can find it when it takes write authority. The seed sets it;
+/// an operator wiring a reverse stream sets it on that subscription too.
+pub(crate) const FORWARD_MARKER: &str = "pgbattery: forward stream from the cutover donor";
+
+fn mark_forward_sql(subscription: &str) -> String {
+    format!("COMMENT ON SUBSCRIPTION {subscription} IS '{FORWARD_MARKER}';")
+}
+
+/// A subscription belongs to one database and its comment lives there, in
+/// `pg_description`, though `pg_subscription` itself is shared.
+fn marked_forward_sql() -> String {
+    format!(
+        "SELECT subname FROM pg_subscription \
+         WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+         AND obj_description(oid, 'pg_subscription') = '{FORWARD_MARKER}';"
+    )
+}
+
+/// Stop applying from the donor before this recipient takes writes: drop every
+/// subscription marked as its forward stream.
+///
+/// The drain gate has proven the stream carried everything. Left running, it
+/// is half of a loop once a reverse stream is wired back to the donor: the
+/// donor republishes this cluster's own writes, applying them here collides
+/// with the rows already present, and the stream wedges while the donor's slot
+/// holds WAL. A donor that does not answer cannot drop its slot, so the
+/// subscription is detached from it and dropped, and the slot left is logged.
+///
+/// # Errors
+/// The catalog read failed, or a marked subscription could not be dropped.
+pub(crate) async fn retire_forward_subscriptions(
+    supervisor: &crate::supervisor::Supervisor,
+) -> Result<()> {
+    let marked = supervisor
+        .execute_sql(&marked_forward_sql())
+        .await
+        .context("listing the donor's forward subscriptions")?;
+    for name in marked.lines().map(str::trim).filter(|n| !n.is_empty()) {
+        let name = quote_ident(name)?;
+        if let Err(e) = supervisor
+            .execute_sql(&format!("DROP SUBSCRIPTION {name};"))
+            .await
+        {
+            for sql in [
+                format!("ALTER SUBSCRIPTION {name} DISABLE;"),
+                format!("ALTER SUBSCRIPTION {name} SET (slot_name = NONE);"),
+                format!("DROP SUBSCRIPTION {name};"),
+            ] {
+                supervisor
+                    .execute_sql(&sql)
+                    .await
+                    .with_context(|| format!("retiring the forward subscription {name}"))?;
+            }
+            warn!(
+                subscription = %name,
+                error = %e,
+                "Retired the forward subscription without reaching the donor; its slot there is left for the operator"
+            );
+            continue;
+        }
+        info!(subscription = %name, "Retired the donor's forward subscription");
+    }
     Ok(())
 }
 

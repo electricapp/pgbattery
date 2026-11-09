@@ -508,6 +508,24 @@ class RelayLocalGrowthTest(unittest.TestCase):
         self.assertIn("post-2", str(caught.exception))
 
 
+class ForwardLoopTest(unittest.TestCase):
+    """A forward stream left running after the handoff wedges on the new
+    primary's own writes, looped back through the reverse stream; every
+    arrival check still passes, so the apply errors themselves are read."""
+
+    def test_a_wedged_stream_fails_the_run(self) -> None:
+        with (
+            mock.patch.object(bg, "_psql", return_value="bg_sub=3"),
+            self.assertRaises(bg.ContractFailure) as caught,
+        ):
+            bg._assert_no_apply_errors(_node("green1", "10.0.0.4"))
+        self.assertIn("bg_sub=3", str(caught.exception))
+
+    def test_clean_streams_pass(self) -> None:
+        with mock.patch.object(bg, "_psql", return_value=""):
+            bg._assert_no_apply_errors(_node("blue1"), _node("green1", "10.0.0.4"))
+
+
 class ReverseDrainTest(unittest.TestCase):
     """U5: while rollback is reported available, green's acks are on blue."""
 
@@ -576,7 +594,11 @@ class ReverseDrainTest(unittest.TestCase):
             mock.patch.object(bg, "_await_slot_confirms", return_value=9),
             mock.patch.object(bg, "_advance_sequences", side_effect=fake_advance),
             mock.patch.object(bg, "_receive_authority", side_effect=fake_receive),
-            mock.patch.object(bg, "_psql", return_value="rb-0"),
+            # The arrived row for the ledger query; no apply errors and no
+            # subscription left for the rest.
+            mock.patch.object(
+                bg, "_psql", side_effect=lambda _n, sql: "rb-0" if "bg_kv" in sql else ""
+            ),
             mock.patch.object(bg, "_write_burst", return_value={"rb-0"}),
         ):
             bg._rollback_drill(

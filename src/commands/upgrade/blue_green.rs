@@ -887,8 +887,8 @@ async fn audit_green_extensions(
     }
     report.extensions_ok = extensions.len();
     report.notes.push(
-        "DDL is not replicated: cutover orchestration will install a schema-freeze \
-         event trigger on blue before seeding (not installed by --check)."
+        "DDL is not replicated: blue refuses DDL from SEAL through the drain, so \
+         apply any DDL made between seeding and SEAL to both clusters yourself."
             .into(),
     );
     report.notes.push(

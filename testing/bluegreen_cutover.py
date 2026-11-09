@@ -457,7 +457,31 @@ def _seed_logical(blue_leader: Node, green_leader: Node) -> None:
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         """,
     )
+    _psql(green_leader, f"COMMENT ON SUBSCRIPTION bg_sub IS '{FORWARD_MARKER}';")
     _await_slot_confirms(blue_leader, _blue_flush_lsn(blue_leader), timeout=120.0)
+
+
+# The product's mark on a subscription that carries the cutover donor to a
+# recipient (seed_green::FORWARD_MARKER): taking write authority retires it.
+FORWARD_MARKER: Final[str] = "pgbattery: forward stream from the cutover donor"
+
+
+def _assert_no_apply_errors(*nodes: Node) -> None:
+    """No subscription on these nodes has hit an apply error.
+
+    A forward stream left running after the handoff loops the new primary's
+    writes back to it through the reverse stream; applying them collides with
+    the rows already there, and the stream wedges while its donor's slot holds
+    WAL. Every check of what arrived still passes, so the errors are read.
+    """
+    for node in nodes:
+        errors = _psql(
+            node,
+            "SELECT coalesce(string_agg(subname || '=' || apply_error_count, ','), '') "
+            "FROM pg_stat_subscription_stats WHERE apply_error_count > 0;",
+        )
+        if errors:
+            raise ContractFailure(f"{node.service}: subscriptions hit apply errors: {errors}")
 
 
 SEED_PUBLICATION: Final[str] = "bg_seed_pub"
@@ -981,6 +1005,8 @@ def _wire_reverse(
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         """,
     )
+    # Blue's forward stream if it takes authority back: retired when it does.
+    _psql(blue_leader, f"COMMENT ON SUBSCRIPTION bg_reverse_sub IS '{FORWARD_MARKER}';")
 
 
 def _rollback_available(blue_leader: Node) -> bool:
@@ -1293,8 +1319,16 @@ def _rollback_drill(
         },
     ).raise_for_status()
     epoch = int(_cutover_status(green_leader)["epoch"])
-    # Blue's reverse is the original forward stream green still consumes.
+    # Green retired the original forward stream when it took authority, so
+    # blue names a fresh slot on its publication for any later cutover.
     _receive_authority(blue_leader, epoch, GREEN_CLUSTER, green, green_leader, "bg_pub", "bg_sub")
+    _assert_no_apply_errors(blue_leader, green_leader)
+    leftover = _psql(
+        blue_leader,
+        "SELECT coalesce(string_agg(subname, ','), '') FROM pg_subscription;",
+    )
+    if leftover:
+        raise ContractFailure(f"blue took authority back still applying from green: {leftover}")
 
     present = set(
         _psql(
@@ -1453,7 +1487,8 @@ def main(
     if not _rollback_available(blue_leader):
         raise ContractFailure("reverse subscription not active — rollback unavailable")
     _await_reverse_arrival(blue_leader, relayed)
-    console.print("reverse stream OK: green's rows reach blue")
+    _assert_no_apply_errors(blue_leader, green_leader)
+    console.print("reverse stream OK: green's rows reach blue, and nothing loops back")
 
     if rollback_drill:
         _rollback_drill(blue_leader, green_leader, blue, green)
