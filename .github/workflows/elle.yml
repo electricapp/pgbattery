@@ -141,13 +141,28 @@ jobs:
             testing/third_party/elle/.build-stamp
           key: ${{ steps.cache-key.outputs.value }}
 
-      # Always install lein (not just on cache miss): it's a cheap curl, and it
-      # guarantees build_elle.sh can rebuild if it ever decides the jar is stale,
-      # rather than failing with "leiningen not found".
+      # Leiningen and the uberjar's Maven dependencies, so a warm run fetches
+      # nothing from GitHub or Clojars.
+      - name: Cache Leiningen and Maven
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.lein
+            ~/.m2/repository
+          key: lein-2.11.2-${{ hashFiles('testing/elle_shim/project.clj') }}
+
+      # Always install lein (not just on cache miss), so build_elle.sh can
+      # rebuild if it ever decides the jar is stale. `lein` fetches its own
+      # standalone jar without retrying, so that is fetched here first.
       - name: Install Leiningen
         run: |
-          curl -sSfL https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o /usr/local/bin/lein
-          chmod +x /usr/local/bin/lein
+          LEIN=2.11.2
+          fetch() { curl -sSfL --retry 5 --retry-all-errors --retry-delay 10 "$1" -o "$2"; }
+          mkdir -p ~/.lein/bin ~/.lein/self-installs
+          [ -s ~/.lein/bin/lein ] || fetch "https://raw.githubusercontent.com/technomancy/leiningen/${LEIN}/bin/lein" ~/.lein/bin/lein
+          jar=~/.lein/self-installs/leiningen-${LEIN}-standalone.jar
+          [ -s "$jar" ] || fetch "https://github.com/technomancy/leiningen/releases/download/${LEIN}/leiningen-${LEIN}-standalone.jar" "$jar"
+          install -m 0755 ~/.lein/bin/lein /usr/local/bin/lein
           lein --version
 
       - name: Build uberjar

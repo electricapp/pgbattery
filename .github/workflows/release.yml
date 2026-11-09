@@ -113,7 +113,7 @@ jobs:
             macOS-ARM64) ASSET="cosign-darwin-arm64"; SHA="13343856b69f70388c4fe0b986a31dde5958e444b41be22d785d3dc5e1a9cc62" ;;
             *) echo "::error::unsupported runner ${{ runner.os }}-${{ runner.arch }} for cosign"; exit 1 ;;
           esac
-          curl -fsSL "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/${ASSET}" -o /tmp/cosign
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/${ASSET}" -o /tmp/cosign
           echo "${SHA}  /tmp/cosign" | shasum -a 256 -c -
           chmod +x /tmp/cosign
           sudo mv /tmp/cosign /usr/local/bin/cosign

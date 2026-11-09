@@ -165,11 +165,21 @@ RUN apt-get update && apt-get install -y \
         g++ cmake make git ca-certificates libfuse3-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN git clone https://github.com/dsrhaslab/lazyfs.git /build/lazyfs \
+# The clone and libpcache's build (CMake fetches spdlog) reach GitHub, whose
+# transient 5xx failed a nightly build outright; each retries from a clean tree.
+RUN for attempt in 1 2 3 4 5; do \
+        rm -rf /build/lazyfs; \
+        git clone https://github.com/dsrhaslab/lazyfs.git /build/lazyfs && break; \
+        [ "$attempt" -lt 5 ] || exit 1; sleep $((attempt * 15)); \
+    done \
     && git -C /build/lazyfs checkout --detach "${LAZYFS_COMMIT}" \
     && test "$(git -C /build/lazyfs rev-parse HEAD)" = "${LAZYFS_COMMIT}"
 
-RUN cd /build/lazyfs/libs/libpcache && ./build.sh
+RUN cd /build/lazyfs/libs/libpcache && for attempt in 1 2 3 4 5; do \
+        rm -rf build; \
+        ./build.sh && break; \
+        [ "$attempt" -lt 5 ] || exit 1; sleep $((attempt * 15)); \
+    done
 RUN cd /build/lazyfs/lazyfs && ./build.sh
 
 # The build scripts emit into build/ without an install step, so the binary

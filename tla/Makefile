@@ -176,7 +176,7 @@ tools: $(JAR)
 $(JAR):
 	@mkdir -p $(TOOLS_DIR)
 	@echo "Fetching tla2tools.jar v$(TLA_VERSION) ..."
-	@curl -fsSL -o $(JAR) "$(TLA_JAR_URL)"
+	@curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o $(JAR) "$(TLA_JAR_URL)"
 	@printf '%s  %s\n' "$(TLA_JAR_SHA256)" "$(JAR)" > $(JAR).sha256
 	@if command -v sha256sum >/dev/null 2>&1; then sha256sum -c $(JAR).sha256; \
 	 elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -c $(JAR).sha256; \

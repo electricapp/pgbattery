@@ -428,6 +428,7 @@ def main() -> int:
     )
     lines.append("")
 
+    SUMMARY_OUT.parent.mkdir(parents=True, exist_ok=True)
     SUMMARY_OUT.write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))
     print(f"\nWrote {SUMMARY_OUT}")
