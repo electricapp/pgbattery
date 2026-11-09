@@ -19,7 +19,7 @@
 
 **Patroni + etcd + HAProxy = 847 config lines. pgbattery = 1 binary (~14 MB).**
 
-MongoDB-style failover for PostgreSQL. Idle connections migrate to the new leader in <100 ms with no client reconnect. A request caught mid-failover, COMMIT included, gets SQLSTATE 08006 with its outcome unknown, exactly as PostgreSQL reports a lost connection.
+MongoDB-style failover for PostgreSQL. Idle connections stay open across a failover and resume on the new leader, with no client reconnect. A request caught mid-failover, COMMIT included, gets SQLSTATE 08006 with its outcome unknown, exactly as PostgreSQL reports a lost connection.
 
 ![pgbattery failover demo: SIGKILL the leader, the session keeps writing on the new leader without reconnecting](docs/assets/failover-demo.gif)
 
@@ -90,7 +90,7 @@ cargo run --release -- doctor --discover localhost:9081   # pre-deploy health ga
 
 pgbattery is a single binary for PostgreSQL HA: leader election, fencing, backups, metrics, and TLS, without etcd or a separate load balancer.
 
-Idle connections migrate transparently to the new leader (<100 ms blip in the local 3-node cluster) with no client reconnect. A request caught mid-failover, COMMIT included, gets SQLSTATE 08006 with its outcome unknown, and the client resolves it as it would any in-doubt transaction. It also includes a CLI, REST API, Prometheus metrics, `pg_basebackup`/`pg_dump` automation, and a built-in upgrade workflow. Safety work includes a TLA+ election spec, chaos tooling, LSN-aware promotions, and lease-based fencing for stale primaries.
+Idle connections migrate transparently to the new leader with no client reconnect: in the local 3-node benchmark, an idle connection kept through a leader SIGKILL was served again 7.5 s after the kill. A request caught mid-failover, COMMIT included, gets SQLSTATE 08006 with its outcome unknown, and the client resolves it as it would any in-doubt transaction. It also includes a CLI, REST API, Prometheus metrics, `pg_basebackup`/`pg_dump` automation, and a built-in upgrade workflow. Safety work includes a TLA+ election spec, chaos tooling, LSN-aware promotions, and lease-based fencing for stale primaries.
 
 ## Architecture
 
@@ -108,15 +108,15 @@ See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the deep dive.
 
 ## Comparison
 
-| Feature                       | pgbattery                  | Patroni             | CloudNativePG      | AWS RDS Multi-AZ     |
-| ----------------------------- | -------------------------- | ------------------- | ------------------ | -------------------- |
-| **Client errors on failover** | In-flight only (08006)     | Reconnect required  | Reconnect required | Reconnect required   |
-| **Failover time**             | <100 ms idle / ~5 s writes | 15-30s              | 20-40s             | 60-120s (DNS)        |
-| **Connection migration**      | Yes                        | No                  | No                 | No                   |
-| **Dependencies**              | None                       | etcd/Consul/ZK      | Kubernetes         | AWS infrastructure   |
-| **Deployment**                | Single binary              | Multiple components | K8s operator       | Managed service      |
-| **LSN-aware elections**       | Yes                        | Partial             | No                 | N/A (managed)        |
-| **Cost**                      | Self-hosted                | Self-hosted         | Self-hosted        | $$$ + vendor lock-in |
+| Feature                       | pgbattery               | Patroni             | CloudNativePG      | AWS RDS Multi-AZ     |
+| ----------------------------- | ----------------------- | ------------------- | ------------------ | -------------------- |
+| **Client errors on failover** | In-flight only (08006)  | Reconnect required  | Reconnect required | Reconnect required   |
+| **Failover time**             | ~7.5 s (leader SIGKILL) | 15-30s              | 20-40s             | 60-120s (DNS)        |
+| **Connection migration**      | Yes                     | No                  | No                 | No                   |
+| **Dependencies**              | None                    | etcd/Consul/ZK      | Kubernetes         | AWS infrastructure   |
+| **Deployment**                | Single binary           | Multiple components | K8s operator       | Managed service      |
+| **LSN-aware elections**       | Yes                     | Partial             | No                 | N/A (managed)        |
+| **Cost**                      | Self-hosted             | Self-hosted         | Self-hosted        | $$$ + vendor lock-in |
 
 ## Benchmarks
 
@@ -132,31 +132,35 @@ ceiling.
 
 | Workload                                  | Result    |
 | ----------------------------------------- | --------- |
-| `pgbench` TPC-B-like, 4 clients × 30 s    | 1,085 TPS |
-| Average write latency through the gateway | 3.7 ms    |
+| `pgbench` TPC-B-like, 4 clients × 30 s    | 1,467 TPS |
+| Average write latency through the gateway | 2.7 ms    |
 
 ### Failover (SIGKILL of the leader)
 
-| Observation                              | Value           |
-| ---------------------------------------- | --------------- |
-| Idle / read-only connection blip         | 68 ms (max gap) |
-| Active writing connection unavailability | ~5 s            |
-| Cluster reconvergence (Raft re-election) | 2.7 s           |
-| Leader before → after                    | node3 → node1   |
+An idle connection runs `SELECT 1` every 50 ms through a surviving node's
+gateway while the leader is killed; the killed node stays down until another
+node leads.
 
-Idle and read-only connections migrate transparently — the heartbeat loop
-in `bench.py` saw a 68 ms worst-case gap. Connections in the middle of a
-write transaction see a brief `ReadOnlySqlTransaction` window (visible in
-the demo above) until the new leader is fully promoted; the gateway then
-routes new statements to it without the client reconnecting.
+| Observation                                  | Value         |
+| -------------------------------------------- | ------------- |
+| New leader elected                           | 3.3 s         |
+| Idle connection served again                 | 7.5 s         |
+| Idle connection reconnects                   | 0             |
+| Idle connection p99 gap outside the failover | 57 ms         |
+| Leader before → after                        | node1 → node3 |
+
+The connection stays open throughout and resumes on the new leader without the
+client reconnecting. The time between election and service is the promotion
+hold-down, which waits out the deposed leader's lease, then promotion and the
+first synchronous standby.
 
 ### Footprint (per node, steady state)
 
-| Container | CPU   | Memory  |
-| --------- | ----- | ------- |
-| node1     | 4.1 % | 145 MiB |
-| node2     | 3.2 % | 116 MiB |
-| node3     | 5.2 % | 159 MiB |
+| Container | CPU   | Memory |
+| --------- | ----- | ------ |
+| node1     | 5.8 % | 74 MiB |
+| node2     | 3.5 % | 69 MiB |
+| node3     | 4.3 % | 69 MiB |
 
 ## Monitoring
 
@@ -218,7 +222,7 @@ brew install uv                                       # or: pipx install uv
 
 ### What Works
 
-- Leader failure: idle connections see a <100 ms blip and keep their connection; a request in flight, COMMIT included, gets SQLSTATE 08006 with its outcome unknown
+- Leader failure: idle connections keep their connection and resume on the new leader once it opens; a request in flight, COMMIT included, gets SQLSTATE 08006 with its outcome unknown
 - Network partition: layered fencing (Raft CheckQuorum, lease expiry, gateway routing, PG read-only + backend termination) keeps writes on one node
 - Connection migration: idle transactions survive failover; sessions carrying backend-local state are severed with SQLSTATE 08006 rather than silently migrated
 - Data integrity: synchronous replication, LSN-aware elections, and timeline verification

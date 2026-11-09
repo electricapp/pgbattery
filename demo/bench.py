@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import json
 import re
-import statistics
 import subprocess
 import sys
 import threading
@@ -62,14 +61,25 @@ class BenchResults:
     heartbeat_recovery_ms: float = 0.0
     leader_before: int = 0
     leader_after: int = 0
-    cluster_recovery_s: float = 0.0
+    election_s: float = 0.0
+    heartbeat_reconnects: int = 0
     docker_stats: list[dict[str, str]] = field(default_factory=list)
 
 
-def get_leader() -> dict[str, object]:
-    r = httpx.get(f"{MGMT_BASE}/api/v1/cluster/leader", timeout=5)
+def get_leader(mgmt_base: str = MGMT_BASE) -> dict[str, object]:
+    r = httpx.get(f"{mgmt_base}/api/v1/cluster/leader", timeout=5)
     r.raise_for_status()
     return r.json()
+
+
+def gateway_port(node_id: int) -> int:
+    """Host port of `node_id`'s gateway (node1 5432, node2 5433, node3 5434)."""
+    return GATEWAY_PORT + node_id - 1
+
+
+def mgmt_base(node_id: int) -> str:
+    """Host URL of `node_id`'s management API (node1 9081, ...)."""
+    return f"http://127.0.0.1:{9080 + node_id}"
 
 
 def container_for_leader(leader_id: int) -> str:
@@ -99,7 +109,9 @@ def run_pgbench_init() -> None:
 
 
 def run_pgbench_baseline(duration_s: int) -> tuple[float, float]:
-    console.print(f"[bold]Baseline pgbench[/]: {PGBENCH_CLIENTS} clients × {duration_s}s")
+    console.print(
+        f"[bold]Baseline pgbench[/]: {PGBENCH_CLIENTS} clients × {duration_s}s"
+    )
     result = subprocess.run(
         [
             "pgbench",
@@ -131,101 +143,142 @@ def run_pgbench_baseline(duration_s: int) -> tuple[float, float]:
     return float(tps_match.group(1)), float(lat_match.group(1))
 
 
-def heartbeat_worker(stop_event: threading.Event, gaps_ms: list[float], errors: list[float]) -> None:
-    """Open one persistent connection and SELECT every 50 ms; record per-tick gap."""
-    prev = time.monotonic()
+@dataclass
+class Heartbeat:
+    """What one heartbeat connection saw.
+
+    A gap is the time between consecutive *successful* SELECTs, so an outage
+    shows up as one long gap; counting ticks that only failed would hide it.
+    """
+
+    gaps_ms: list[float] = field(default_factory=list)
+    oks: list[float] = field(default_factory=list)
+    errors: int = 0
+    connects: int = 0
+
+
+def heartbeat_worker(stop_event: threading.Event, port: int, beat: Heartbeat) -> None:
+    """SELECT every 50 ms on one connection through the gateway on `port`,
+    reconnecting only when the connection itself is lost."""
+    last_ok = time.monotonic()
+    dsn = f"postgresql://postgres@{GATEWAY_HOST}:{port}/postgres"
     while not stop_event.is_set():
         try:
-            with psycopg.connect(DSN, connect_timeout=2, autocommit=True) as conn:
+            with psycopg.connect(dsn, connect_timeout=2, autocommit=True) as conn:
+                beat.connects += 1
                 with conn.cursor() as cur:
                     while not stop_event.is_set():
-                        now = time.monotonic()
-                        gap_ms = (now - prev) * 1000.0
-                        gaps_ms.append(gap_ms)
-                        prev = now
                         try:
                             cur.execute("SELECT 1")
                             cur.fetchone()
                         except Exception:
-                            errors.append(now)
+                            beat.errors += 1
                             break
+                        now = time.monotonic()
+                        beat.gaps_ms.append((now - last_ok) * 1000.0)
+                        beat.oks.append(now)
+                        last_ok = now
                         time.sleep(HEARTBEAT_INTERVAL_S)
         except Exception:
-            errors.append(time.monotonic())
+            beat.errors += 1
             time.sleep(0.1)
 
 
-def measure_failover() -> tuple[float, float, float, float, float]:
-    """Run heartbeat loop, kill the leader at KILL_AT_S, measure observed gap.
+def measure_failover() -> tuple[float, float, float, float, float, int]:
+    """Kill the leader under an idle heartbeat held through a surviving node's
+    gateway, and measure what that connection saw until a new leader serves it.
+
+    The killed node is restarted only after another node leads, so the run is
+    a failover rather than a restart; a run in which leadership did not move
+    is refused.
 
     Returns:
-      (max_gap_ms, p99_gap_ms, recovery_ms, cluster_recovery_s, leader_after)
+      (max_gap_ms, p99_gap_ms, recovery_ms, election_s, leader_after, reconnects)
     """
-    leader = get_leader()
-    leader_id_before = int(leader["leader_id"])  # type: ignore[arg-type]
+    leader_id_before = int(get_leader()["leader_id"])  # type: ignore[arg-type]
     container = container_for_leader(leader_id_before)
+    survivor = next(n for n in (1, 2, 3) if n != leader_id_before)
 
-    console.print(f"[bold]Failover heartbeat[/]: kill {container} at T={KILL_AT_S}s")
+    console.print(
+        f"[bold]Failover heartbeat[/] through node{survivor}'s gateway: "
+        f"kill {container} at T={KILL_AT_S}s"
+    )
 
     stop = threading.Event()
-    gaps: list[float] = []
-    errors: list[float] = []
-    t = threading.Thread(target=heartbeat_worker, args=(stop, gaps, errors), daemon=True)
+    beat = Heartbeat()
+    t = threading.Thread(
+        target=heartbeat_worker, args=(stop, gateway_port(survivor), beat), daemon=True
+    )
     t.start()
 
-    t0 = time.monotonic()
-    # Quiesce for KILL_AT_S, then kill the leader.
     time.sleep(KILL_AT_S)
     kill_t = time.monotonic()
-    subprocess.run(["docker", "kill", "-s", "SIGKILL", container], check=True, capture_output=True)
+    subprocess.run(
+        ["docker", "kill", "-s", "SIGKILL", container], check=True, capture_output=True
+    )
     console.print(f"  [yellow]→ SIGKILL sent to {container}[/]")
 
-    # Watch heartbeat until first long gap (the failover window).
-    deadline = t0 + HEARTBEAT_DURATION_S
-    recovery_t: float | None = None
+    # A new leader, read from a survivor: the killed node stays down until then.
+    new_leader_id: int | None = None
+    deadline = kill_t + 60
     while time.monotonic() < deadline:
-        time.sleep(0.5)
-        # consider recovered once we've had ≥ 2s of clean ticks past the kill
-        recent_gaps = [g for g in gaps[-40:] if g > 200]
-        if not recent_gaps and time.monotonic() - kill_t > 2.0:
-            recovery_t = time.monotonic()
-            break
+        try:
+            seen = get_leader(mgmt_base(survivor)).get("leader_id")
+            if isinstance(seen, int) and seen != leader_id_before:
+                new_leader_id = seen
+                break
+        except Exception:
+            pass
+        time.sleep(0.1)
+    election_s = time.monotonic() - kill_t
 
+    # Served again: the first successful heartbeat after the new leader.
+    recovered_t: float | None = None
+    while new_leader_id is not None and time.monotonic() < deadline:
+        after = [ok for ok in beat.oks if ok > kill_t + election_s]
+        if after:
+            recovered_t = after[0]
+            break
+        time.sleep(0.05)
+    time.sleep(2)
     stop.set()
     t.join(timeout=2)
 
-    # Bring node back so subsequent runs work.
     subprocess.run(["docker", "start", container], check=True, capture_output=True)
     console.print(f"  [green]→ restarted {container}[/]")
 
-    if not gaps:
-        return 0.0, 0.0, 0.0, 0.0, 0.0
+    if new_leader_id is None:
+        raise RuntimeError(
+            "no other node took leadership within 60 s; no failover to measure"
+        )
+    if recovered_t is None:
+        raise RuntimeError("the heartbeat was never served after the failover")
+    if not beat.gaps_ms:
+        raise RuntimeError("the heartbeat recorded nothing")
 
-    sorted_gaps = sorted(gaps)
+    sorted_gaps = sorted(beat.gaps_ms)
     p99 = sorted_gaps[int(len(sorted_gaps) * 0.99)]
-    max_gap = max(gaps)
-
-    # Wait for cluster to fully reconverge to a 3-node leader-quorum, then read new leader.
-    converge_start = time.monotonic()
-    new_leader_id = leader_id_before
-    while time.monotonic() - converge_start < 60:
-        try:
-            new_leader = get_leader()
-            new_leader_id = int(new_leader["leader_id"])  # type: ignore[arg-type]
-            break
-        except Exception:
-            time.sleep(0.5)
-    cluster_recovery_s = time.monotonic() - kill_t
-
-    recovery_ms = (recovery_t - kill_t) * 1000.0 if recovery_t else max_gap
-
-    return max_gap, p99, recovery_ms, cluster_recovery_s, float(new_leader_id)
+    recovery_ms = (recovered_t - kill_t) * 1000.0
+    return (
+        max(beat.gaps_ms),
+        p99,
+        recovery_ms,
+        election_s,
+        float(new_leader_id),
+        beat.connects - 1,
+    )
 
 
 def docker_stats_snapshot() -> list[dict[str, str]]:
     """One-shot `docker stats` for the three demo nodes."""
     out = subprocess.run(
-        ["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}"],
+        [
+            "docker",
+            "stats",
+            "--no-stream",
+            "--format",
+            "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}",
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -262,7 +315,9 @@ def main() -> int:
     results.leader_before = int(leader["leader_id"])  # type: ignore[arg-type]
 
     run_pgbench_init()
-    results.baseline_tps, results.baseline_latency_ms = run_pgbench_baseline(BASELINE_DURATION_S)
+    results.baseline_tps, results.baseline_latency_ms = run_pgbench_baseline(
+        BASELINE_DURATION_S
+    )
 
     results.docker_stats = docker_stats_snapshot()
 
@@ -270,8 +325,9 @@ def main() -> int:
         results.heartbeat_max_gap_ms,
         results.heartbeat_p99_gap_ms,
         results.heartbeat_recovery_ms,
-        results.cluster_recovery_s,
+        results.election_s,
         new_leader,
+        results.heartbeat_reconnects,
     ) = measure_failover()
     results.leader_after = int(new_leader)
 
@@ -285,11 +341,18 @@ def main() -> int:
     t.add_column("Value", justify="right")
     t.add_row("Baseline TPS (4 clients, 30s)", f"{results.baseline_tps:,.0f}")
     t.add_row("Baseline latency (avg)", f"{results.baseline_latency_ms:.2f} ms")
-    t.add_row("Failover recovery (client-observed)", f"{results.heartbeat_recovery_ms:.0f} ms")
-    t.add_row("Heartbeat max gap during kill", f"{results.heartbeat_max_gap_ms:.0f} ms")
+    t.add_row("Election after the kill", f"{results.election_s:.1f} s")
+    t.add_row(
+        "Heartbeat served again after the kill",
+        f"{results.heartbeat_recovery_ms:.0f} ms",
+    )
+    t.add_row("Heartbeat max gap", f"{results.heartbeat_max_gap_ms:.0f} ms")
     t.add_row("Heartbeat p99 gap", f"{results.heartbeat_p99_gap_ms:.0f} ms")
-    t.add_row("Cluster reconvergence", f"{results.cluster_recovery_s:.1f} s")
-    t.add_row("Leader before → after", f"node{results.leader_before} → node{results.leader_after}")
+    t.add_row("Heartbeat reconnects", f"{results.heartbeat_reconnects}")
+    t.add_row(
+        "Leader before → after",
+        f"node{results.leader_before} → node{results.leader_after}",
+    )
     console.print(t)
 
     console.print("\n[bold]Resource snapshot (steady-state):[/]")
