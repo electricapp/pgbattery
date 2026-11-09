@@ -106,6 +106,72 @@ pub struct ClusterState {
     /// leader still waiting out the old lease runs a standby.
     #[serde(default)]
     pub primary_term: Option<u64>,
+
+    /// The newest timeline a promotion claimed (`ClaimTimeline`). A primary
+    /// opens only on it, so every acknowledged write is on the newest
+    /// timeline, which is what lets the vote gate order timelines first.
+    /// `None` until the first claim, and again once Track B swaps in a
+    /// directory whose history restarts.
+    #[serde(default)]
+    pub timeline_claim: Option<TimelineClaim>,
+}
+
+/// A committed promotion's timeline and the term whose leader made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineClaim {
+    pub term: u64,
+    pub timeline: u32,
+}
+
+/// What the committed record lets a leader do with timelines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelineTerms {
+    /// Whether the cluster's feature level admits `ClaimTimeline`. Below it a
+    /// promotion goes ahead unclaimed, as before.
+    pub claimed: bool,
+    /// The newest claim, if any.
+    pub newest: Option<TimelineClaim>,
+}
+
+/// [`ClusterState`] as store schema 1 serialized it — before
+/// `timeline_claim`. Postcard is positional, so a schema-1 snapshot decodes
+/// only with exactly this field set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ClusterStateV1 {
+    pub nodes: HashMap<NodeId, NodeInfo>,
+    pub voter_ids: std::collections::HashSet<NodeId>,
+    pub learner_ids: std::collections::HashSet<NodeId>,
+    pub node_lsns: HashMap<NodeId, (u64, u64)>,
+    pub max_cluster_lsn: u64,
+    pub sync_replication_active: Option<bool>,
+    pub cutover: CutoverAuthorityState,
+    pub pg_upgrade: PgUpgradeState,
+    pub applied_index: Option<u64>,
+    pub feature_level: u32,
+    pub voter_intent: Vec<NodeId>,
+    pub lineage: Option<u64>,
+    pub primary_term: Option<u64>,
+}
+
+impl From<ClusterStateV1> for ClusterState {
+    fn from(v1: ClusterStateV1) -> Self {
+        Self {
+            nodes: v1.nodes,
+            voter_ids: v1.voter_ids,
+            learner_ids: v1.learner_ids,
+            node_lsns: v1.node_lsns,
+            max_cluster_lsn: v1.max_cluster_lsn,
+            sync_replication_active: v1.sync_replication_active,
+            cutover: v1.cutover,
+            pg_upgrade: v1.pg_upgrade,
+            applied_index: v1.applied_index,
+            feature_level: v1.feature_level,
+            voter_intent: v1.voter_intent,
+            lineage: v1.lineage,
+            primary_term: v1.primary_term,
+            timeline_claim: None,
+        }
+    }
 }
 
 /// [`ClusterState`] as store schema 0 serialized it — before `cutover` and
@@ -137,24 +203,26 @@ impl From<ClusterStateV0> for ClusterState {
             voter_intent: Vec::new(),
             lineage: None,
             primary_term: None,
+            timeline_claim: None,
         }
     }
 }
 
 impl ClusterState {
-    /// Decode snapshot bytes in the current layout or the schema-0 one.
+    /// Decode snapshot bytes in the current layout or an older one.
     ///
-    /// The current layout extends schema 0 with trailing fields, so schema-0
-    /// bytes fail as current and are read as v0; current bytes never reach the
-    /// fallback. Snapshots arrive in either: on disk from an older binary, or
+    /// Each layout extends the one before with trailing fields, so older
+    /// bytes fail as newer and fall through; current bytes never reach a
+    /// fallback. Snapshots arrive in any: on disk from an older binary, or
     /// over the wire from a leader still running one.
     ///
     /// # Errors
-    /// The current layout's decode error when neither layout fits.
+    /// The current layout's decode error when no layout fits.
     pub(crate) fn decode_snapshot(data: &[u8]) -> Result<Self, postcard::Error> {
         postcard::from_bytes::<Self>(data).or_else(|current| {
-            postcard::from_bytes::<ClusterStateV0>(data)
+            postcard::from_bytes::<ClusterStateV1>(data)
                 .map(Self::from)
+                .or_else(|_| postcard::from_bytes::<ClusterStateV0>(data).map(Self::from))
                 .map_err(|_| current)
         })
     }
@@ -548,15 +616,21 @@ pub enum ClusterCommand {
     /// The leader of `term` has a primary out of recovery with writes open.
     /// Only that leader can commit it, so the term names the node.
     PrimaryOpened { term: u64 },
+
+    /// The leader of `term` will promote its standby onto `timeline`.
+    /// Committed before the promotion, so no later one can reuse the number
+    /// and a later timeline is always a newer one; applies only above the
+    /// newest claim.
+    ClaimTimeline { term: u64, timeline: u32 },
 }
 
 /// Highest cluster feature level this binary decodes.
 ///
 /// Level 0 is the original command set; level 1 adds cutover, the upgrade
-/// freeze, and `SetFeatureLevel` itself. A command is proposed and applied
-/// only once the cluster has committed a level that admits it, so no member
-/// is sent an entry it cannot decode.
-pub const FEATURE_LEVEL: u32 = 1;
+/// freeze, and `SetFeatureLevel` itself; level 2 adds `ClaimTimeline`. A
+/// command is proposed and applied only once the cluster has committed a
+/// level that admits it, so no member is sent an entry it cannot decode.
+pub const FEATURE_LEVEL: u32 = 2;
 
 impl ClusterCommand {
     /// The feature level whose decoders know this command.
@@ -584,6 +658,7 @@ impl ClusterCommand {
             | Self::CutoverAbortUnseal { .. }
             | Self::CutoverAuthorityReceived { .. }
             | Self::SetFeatureLevel { .. } => 1,
+            Self::ClaimTimeline { .. } => 2,
         }
     }
 }
@@ -673,6 +748,15 @@ impl ClusterState {
                 }
                 self.primary_term = Some(term);
             }
+            ClusterCommand::ClaimTimeline { term, timeline } => {
+                if self
+                    .timeline_claim
+                    .is_some_and(|newest| newest.timeline >= timeline)
+                {
+                    return CommandOutcome::OutOfOrder;
+                }
+                self.timeline_claim = Some(TimelineClaim { term, timeline });
+            }
             ClusterCommand::SetLineage { system_identifier } => match self.lineage {
                 Some(current) if current != system_identifier => {
                     return CommandOutcome::OutOfOrder;
@@ -687,6 +771,8 @@ impl ClusterState {
                 lineage: Some(swapped),
             } if self.pg_upgrade.frozen => {
                 self.lineage = Some(swapped);
+                // The swapped directory starts its own history at timeline 1.
+                self.timeline_claim = None;
                 return self
                     .pg_upgrade
                     .apply(ClusterCommand::PgUpgradeServe { lineage: None });
@@ -863,6 +949,20 @@ impl ClusterState {
             return true;
         }
         matches!(self.primary_term, Some(term) if term == current_term)
+    }
+
+    /// What the committed record lets a leader do with timelines.
+    #[must_use]
+    pub const fn timeline_terms(&self) -> TimelineTerms {
+        let level = ClusterCommand::ClaimTimeline {
+            term: 0,
+            timeline: 0,
+        }
+        .required_feature_level();
+        TimelineTerms {
+            claimed: self.feature_level >= level,
+            newest: self.timeline_claim,
+        }
     }
 
     /// What the committed record lets a standby do to follow a leader.
@@ -1422,6 +1522,46 @@ mod tests {
             ClusterState::default().routes_to_leader(9),
             "below the feature level the leader is routed to on election"
         );
+    }
+
+    /// A claimed timeline number is never claimed again, so no two
+    /// promotions create the same timeline and a later number is a newer one.
+    #[test]
+    fn a_timeline_is_claimed_once_and_only_above_the_newest() {
+        let mut state = at_current_level();
+        let claim = |term, timeline| ClusterCommand::ClaimTimeline { term, timeline };
+        assert_eq!(state.apply(claim(4, 2)), CommandOutcome::Applied);
+        assert_eq!(state.apply(claim(5, 2)), CommandOutcome::OutOfOrder);
+        assert_eq!(state.apply(claim(5, 1)), CommandOutcome::OutOfOrder);
+        assert_eq!(state.apply(claim(5, 3)), CommandOutcome::Applied);
+        assert_eq!(
+            state.timeline_terms().newest,
+            Some(TimelineClaim {
+                term: 5,
+                timeline: 3
+            })
+        );
+
+        let mut old = ClusterState {
+            feature_level: 1,
+            ..ClusterState::default()
+        };
+        assert_eq!(old.apply(claim(4, 2)), CommandOutcome::OutOfOrder);
+        assert!(!old.timeline_terms().claimed);
+    }
+
+    /// `pg_upgrade` gives the swapped directory a history of its own,
+    /// starting again at timeline 1.
+    #[test]
+    fn a_swapped_lineage_starts_its_claims_over() {
+        let mut state = at_current_level();
+        state.apply(ClusterCommand::ClaimTimeline {
+            term: 4,
+            timeline: 6,
+        });
+        state.apply(ClusterCommand::PgUpgradeFreeze { standbys: vec![] });
+        state.apply(ClusterCommand::PgUpgradeServe { lineage: Some(9) });
+        assert_eq!(state.timeline_claim, None);
     }
 
     /// The boot fence lands only before any cutover entry: once authority has

@@ -256,6 +256,16 @@ impl SqlSession {
         self.run(&script).await
     }
 
+    /// Where the server's WAL ends, on a replication connection of its own.
+    pub(crate) async fn identify_system(&self) -> Result<WalEnd> {
+        crate::identify::identify_system(
+            self.target.pg_port,
+            &self.target.pg_user,
+            &self.target.application_name,
+        )
+        .await
+    }
+
     /// Send `sql` as one simple query and render its rows.
     ///
     /// The connection is taken out for the query and put back only after a
@@ -521,13 +531,7 @@ impl FenceSession {
             .session
             .execute_sql("SELECT pg_last_wal_receive_lsn()::text")
             .await?;
-        let target = &self.session.target;
-        let end = crate::identify::identify_system(
-            target.pg_port,
-            &target.pg_user,
-            &target.application_name,
-        )
-        .await?;
+        let end = self.session.identify_system().await?;
         Ok(match crate::process::parse_lsn_local(&received) {
             Some(received) if received > end.lsn => RunningWal::Unplaced,
             _ => RunningWal::At(end),

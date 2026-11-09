@@ -63,6 +63,20 @@ pub trait PgControl: Send + Sync {
     /// to empty would make the node acknowledge commits no standby holds.
     fn promote(&mut self, sync_standby_names: &str) -> impl Future<Output = Result<()>> + Send;
 
+    /// The newest timeline a history file in this data directory names.
+    fn newest_timeline_history(&self) -> impl Future<Output = Result<u32>> + Send;
+
+    /// Make the next promotion create `claimed`, the timeline the cluster
+    /// committed for it.
+    fn prepare_promotion_onto(&self, claimed: u32) -> impl Future<Output = Result<()>> + Send;
+
+    /// The timeline the running server writes on, or replays.
+    fn timeline(&self) -> impl Future<Output = Result<u32>> + Send;
+
+    /// Put this primary back into recovery with no upstream, so its next
+    /// promotion opens a claimed timeline.
+    fn restart_in_recovery(&mut self) -> impl Future<Output = Result<()>> + Send;
+
     /// Reconfigure as a standby of `leader_addr` on the committed `terms`:
     /// rewind no further than their budget, and stop for nothing that does
     /// not serve their lineage.
@@ -191,6 +205,22 @@ impl PgControl for crate::supervisor::Supervisor {
         Self::promote(self, sync_standby_names).await
     }
 
+    async fn newest_timeline_history(&self) -> Result<u32> {
+        Self::newest_timeline_history(self).await
+    }
+
+    async fn prepare_promotion_onto(&self, claimed: u32) -> Result<()> {
+        Self::prepare_promotion_onto(self, claimed).await
+    }
+
+    async fn timeline(&self) -> Result<u32> {
+        Self::running_wal_end(self).await.map(|end| end.timeline)
+    }
+
+    async fn restart_in_recovery(&mut self) -> Result<()> {
+        Self::restart_in_recovery(self).await
+    }
+
     async fn demote(
         &mut self,
         leader_addr: SocketAddr,
@@ -308,6 +338,11 @@ pub struct ModelPg {
     pub(crate) sync_names: std::sync::Mutex<Option<String>>,
     pub(crate) slots: std::sync::Mutex<std::collections::HashSet<String>>,
     pub(crate) calls: std::sync::Mutex<Vec<String>>,
+    /// The timeline the server is on, and the newest history file its data
+    /// directory holds: a promotion lands one past the latter, as in
+    /// `PostgreSQL`.
+    pub(crate) timeline: std::sync::Mutex<u32>,
+    pub(crate) newest_history: std::sync::Mutex<u32>,
 }
 
 /// Hand-written rather than derived for one field: `sync_list_empty` must
@@ -330,6 +365,8 @@ impl Default for ModelPg {
             sync_names: std::sync::Mutex::new(None),
             slots: std::sync::Mutex::new(std::collections::HashSet::new()),
             calls: std::sync::Mutex::new(Vec::new()),
+            timeline: std::sync::Mutex::new(1),
+            newest_history: std::sync::Mutex::new(1),
         }
     }
 }
@@ -386,6 +423,29 @@ impl ModelPg {
     #[must_use]
     pub fn current_slots(&self) -> std::collections::HashSet<String> {
         self.slots.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Start on `timeline`, with its history file the newest here.
+    #[must_use]
+    pub fn on_timeline(self, timeline: u32) -> Self {
+        *self
+            .timeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeline;
+        *self
+            .newest_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeline;
+        self
+    }
+
+    /// The timeline the server is on now.
+    #[must_use]
+    pub fn current_timeline(&self) -> u32 {
+        *self
+            .timeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -459,7 +519,48 @@ impl PgControl for ModelPg {
                 "model: promote failed".to_string(),
             ));
         }
+        if self.in_recovery {
+            let mut newest = self
+                .newest_history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *newest += 1;
+            *self
+                .timeline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = *newest;
+        }
         self.in_recovery = false;
+        Ok(())
+    }
+
+    async fn newest_timeline_history(&self) -> Result<u32> {
+        self.note("newest_timeline_history");
+        Ok(*self
+            .newest_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    async fn prepare_promotion_onto(&self, claimed: u32) -> Result<()> {
+        self.note(&format!("prepare_promotion_onto({claimed})"));
+        let mut newest = self
+            .newest_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *newest = (*newest).max(claimed.saturating_sub(1));
+        drop(newest);
+        Ok(())
+    }
+
+    async fn timeline(&self) -> Result<u32> {
+        self.note("timeline");
+        Ok(self.current_timeline())
+    }
+
+    async fn restart_in_recovery(&mut self) -> Result<()> {
+        self.note("restart_in_recovery");
+        self.in_recovery = true;
         Ok(())
     }
 

@@ -17,6 +17,7 @@ mod follow;
 mod postmaster;
 mod replication;
 mod rewind;
+mod timelines;
 
 pub(crate) use controldata::read_stopped_wal_end;
 pub use controldata::read_system_identifier;

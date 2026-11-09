@@ -14,7 +14,63 @@ use super::replication::{peer_voter_names, sync_standby_list};
 use crate::governor::SharedLeaseState;
 use crate::governor::fence::{TICK_SQL_BUDGET, log_termination};
 use crate::governor::pg_control::PgControl;
-use crate::governor::state_machine::{ClusterState, NodeId};
+use crate::governor::state_machine::{ClusterState, NodeId, TimelineClaim, TimelineTerms};
+
+/// What a leader whose standby must promote does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromotionStep {
+    /// Commit a claim on this timeline; promote on a later pass.
+    Claim(u32),
+    /// This term's claim is committed and the directory can still land on it.
+    Promote(u32),
+}
+
+/// A term promotes onto its own committed claim. Anything else needs a new
+/// one, past every timeline the cluster claimed and every one this directory
+/// holds a history file for, since `PostgreSQL` lands one past the latter.
+pub(super) fn promotion_step(
+    newest: Option<TimelineClaim>,
+    term: u64,
+    newest_history: u32,
+) -> PromotionStep {
+    match newest {
+        Some(claim) if claim.term == term && newest_history < claim.timeline => {
+            PromotionStep::Promote(claim.timeline)
+        }
+        _ => PromotionStep::Claim(
+            newest
+                .map_or(0, |claim| claim.timeline)
+                .max(newest_history)
+                .saturating_add(1),
+        ),
+    }
+}
+
+/// Whether a primary on `timeline` may take writes: only on the newest claim.
+///
+/// The vote gate orders timelines first, which is sound only while every
+/// acknowledged write is on the newest one. A leader re-elected over a
+/// primary it never demoted would otherwise write on an older timeline than
+/// one another promotion has since claimed.
+pub(super) const fn on_claimed_timeline(terms: TimelineTerms, timeline: u32) -> bool {
+    match terms {
+        TimelineTerms {
+            claimed: true,
+            newest: Some(claim),
+        } => claim.timeline == timeline,
+        _ => true,
+    }
+}
+
+/// What a promotion pass did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Promotion {
+    /// Whether `PostgreSQL` is primary after the pass (`None` when
+    /// unprobeable). The promotion watchdog reads it.
+    pub primary: Option<bool>,
+    /// A timeline to claim before the next pass promotes.
+    pub claim: Option<u32>,
+}
 
 /// One `pg_is_in_recovery()` probe: `Some(true)` primary, `Some(false)`
 /// standby, `None` unprobeable. A `PostgreSQL` that has not reached a
@@ -43,8 +99,7 @@ pub(crate) fn promotion_lease_holddown(
     (elapsed < lease).then_some(elapsed)
 }
 
-/// Promote, if every gate allows; return whether `PostgreSQL` is primary
-/// after this pass (`None` when unprobeable). The promotion watchdog reads it.
+/// Promote, if every gate allows, onto the timeline this term claimed.
 ///
 /// Holding enough WAL is not checked here: the voters that elected this node
 /// each compared its position with their own (`network::vote_lsn_gate`), and
@@ -54,17 +109,23 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
     cluster_state: &Arc<RwLock<ClusterState>>,
     lease: &SharedLeaseState,
     node_id: NodeId,
-) -> Option<bool> {
+    timelines: TimelineTerms,
+    term: u64,
+) -> Promotion {
     let observed = observe_pg_primary(&*pg).await;
+    let stay = Promotion {
+        primary: observed,
+        claim: None,
+    };
     // Already primary: skip the `pg_controldata` shell-out on every pass.
     if observed == Some(true) {
-        return observed;
+        return stay;
     }
     // Not knowing our own role is a reason not to promote.
     if observed.is_none() {
         error!("Could not read local recovery state — refusing promotion (fail-closed)");
         metrics::counter!("pgbattery_promotion_role_probe_failures").increment(1);
-        return observed;
+        return stay;
     }
     info!("This node is now the leader");
     match pg.verify_promotion_safe().await {
@@ -72,12 +133,13 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
         Err(e) => {
             error!(error = %e, "Promotion safety check failed - potential split-brain");
             error!("Manual intervention required. Check pg_controldata on all nodes.");
-            return observed;
+            return stay;
         }
     }
     // Winning the election does not prove the deposed leader's lease expired:
     // the election timeout is shorter than the lease. Hold until one lease
-    // after the term advance; the next pass re-checks.
+    // after the term advance; the next pass re-checks. The claim waits too:
+    // the deposed primary writes on its timeline until then.
     let (anchor, now) = {
         let mut lease = lease.write();
         (lease.promotion_anchor(), lease.now())
@@ -90,8 +152,39 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
             "Holding promotion until the deposed leader's lease has expired"
         );
         metrics::counter!("pgbattery_promotion_lease_holddowns").increment(1);
-        return observed;
+        return stay;
     }
+
+    let claimed = if timelines.claimed {
+        let newest_history = match pg.newest_timeline_history().await {
+            Ok(newest) => newest,
+            Err(e) => {
+                error!(error = %e, "Could not read this directory's timeline history; not promoting");
+                return stay;
+            }
+        };
+        match promotion_step(timelines.newest, term, newest_history) {
+            PromotionStep::Claim(timeline) => {
+                info!(
+                    timeline,
+                    term, "Claiming the timeline this promotion will create"
+                );
+                return Promotion {
+                    primary: observed,
+                    claim: Some(timeline),
+                };
+            }
+            PromotionStep::Promote(timeline) => {
+                if let Err(e) = pg.prepare_promotion_onto(timeline).await {
+                    error!(error = %e, timeline, "Could not prepare the claimed timeline; not promoting");
+                    return stay;
+                }
+                Some(timeline)
+            }
+        }
+    } else {
+        None
+    };
 
     // Promotion installs the list steady state would choose for this voter
     // set, so the node is never writable under the previous term's list.
@@ -103,13 +196,48 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
         Ok(()) => {
             let total_secs = now.duration_since(anchor).as_secs_f64();
             metrics::histogram!("pgbattery_failover_total_seconds").record(total_secs);
-            info!(total_secs, "Failover total duration recorded");
+            info!(total_secs, timeline = ?claimed, "Failover total duration recorded");
             // The anchor stays for the open, which re-checks it and spends it.
-            Some(true)
+            Promotion {
+                primary: Some(true),
+                claim: None,
+            }
         }
         Err(e) => {
             error!(error = %e, "Failed to promote");
-            observed
+            stay
+        }
+    }
+}
+
+/// Keep a leading primary off any timeline but the newest claim: put it
+/// back into recovery, so its next promotion claims a new one. Returns
+/// whether it is still a primary that may open.
+pub(super) async fn hold_to_claimed_timeline<P: PgControl>(
+    pg: &mut P,
+    timelines: TimelineTerms,
+) -> Option<bool> {
+    let timeline = match pg.timeline().await {
+        Ok(timeline) => timeline,
+        Err(e) => {
+            error!(error = %e, "Could not read this primary's timeline; not opening it");
+            return None;
+        }
+    };
+    if on_claimed_timeline(timelines, timeline) {
+        return Some(true);
+    }
+    error!(
+        timeline,
+        claimed = ?timelines.newest,
+        "This primary is not on the newest claimed timeline; restarting it in recovery"
+    );
+    metrics::counter!("pgbattery_primary_off_claimed_timeline").increment(1);
+    match pg.restart_in_recovery().await {
+        Ok(()) => Some(false),
+        Err(e) => {
+            error!(error = %e, "Restart in recovery failed");
+            None
         }
     }
 }
@@ -208,16 +336,111 @@ mod tests {
         }
     }
 
+    const TERM: u64 = 3;
+
+    /// A promotion below the feature level that claims timelines.
+    async fn unclaimed(
+        pg: &mut ModelPg,
+        cluster: &Arc<RwLock<ClusterState>>,
+        lease: &SharedLeaseState,
+    ) -> Option<bool> {
+        let terms = TimelineTerms {
+            claimed: false,
+            newest: None,
+        };
+        promote_local_postgres(pg, cluster, lease, 1, terms, TERM)
+            .await
+            .primary
+    }
+
+    async fn claiming(pg: &mut ModelPg, newest: Option<TimelineClaim>) -> Promotion {
+        let (_, cluster, lease) = fixtures(ModelPg::default());
+        let terms = TimelineTerms {
+            claimed: true,
+            newest,
+        };
+        promote_local_postgres(pg, &cluster, &lease, 1, terms, TERM).await
+    }
+
+    const fn claim(term: u64, timeline: u32) -> TimelineClaim {
+        TimelineClaim { term, timeline }
+    }
+
+    /// No promotion creates a timeline the log has not claimed for it.
+    #[tokio::test]
+    async fn a_standby_claims_its_timeline_before_promoting() {
+        let mut pg = standby();
+        let promotion = claiming(&mut pg, None).await;
+        assert_eq!(
+            promotion,
+            Promotion {
+                primary: Some(false),
+                claim: Some(2)
+            }
+        );
+        assert!(!pg.calls().iter().any(|c| c.starts_with("promote(")));
+    }
+
+    #[tokio::test]
+    async fn this_terms_claim_is_promoted_onto() {
+        let mut pg = standby();
+        let promotion = claiming(&mut pg, Some(claim(TERM, 6))).await;
+        assert_eq!(promotion.primary, Some(true));
+        assert_eq!(pg.current_timeline(), 6, "{:?}", pg.calls());
+    }
+
+    /// An older term's claim may have been promoted onto by a node now gone:
+    /// reusing its number would make two branches one timeline.
+    #[tokio::test]
+    async fn an_older_terms_claim_is_never_reused() {
+        let mut pg = standby();
+        assert_eq!(
+            claiming(&mut pg, Some(claim(TERM - 1, 4))).await.claim,
+            Some(5)
+        );
+        let mut ahead = standby().on_timeline(7);
+        assert_eq!(
+            claiming(&mut ahead, Some(claim(TERM, 6))).await.claim,
+            Some(8)
+        );
+    }
+
+    /// A leader re-elected over a primary it never demoted, after another
+    /// term claimed a later timeline: it must not take writes on the older
+    /// one, which the vote gate would rank below the later one's leftovers.
+    #[tokio::test]
+    async fn a_primary_behind_the_newest_claim_goes_back_into_recovery() {
+        let behind = TimelineTerms {
+            claimed: true,
+            newest: Some(claim(TERM - 1, 4)),
+        };
+        let mut pg = ModelPg::default().on_timeline(3);
+        assert_eq!(hold_to_claimed_timeline(&mut pg, behind).await, Some(false));
+        assert!(pg.calls().contains(&"restart_in_recovery".to_string()));
+
+        let mut on_it = ModelPg::default().on_timeline(4);
+        assert_eq!(
+            hold_to_claimed_timeline(&mut on_it, behind).await,
+            Some(true)
+        );
+        let unclaimed = TimelineTerms {
+            claimed: true,
+            newest: None,
+        };
+        let mut fresh = ModelPg::default();
+        assert_eq!(
+            hold_to_claimed_timeline(&mut fresh, unclaimed).await,
+            Some(true)
+        );
+    }
+
     /// M1: an anchor nobody stamped (a snapshot install wiped it, or a path
     /// that never anchored) must hold for a lease, not read as long expired.
     #[tokio::test]
     async fn a_promotion_with_no_anchor_holds_for_a_lease() {
         let (mut pg, cluster, lease) = fixtures(standby());
         lease.write().set_failover_anchor(None);
-        assert_eq!(
-            promote_local_postgres(&mut pg, &cluster, &lease, 1).await,
-            Some(false)
-        );
+        assert_eq!(unclaimed(&mut pg, &cluster, &lease).await, Some(false));
         assert!(
             !pg.calls().iter().any(|c| c.starts_with("promote(")),
             "promoted on an unknown anchor: {:?}",
@@ -228,20 +451,14 @@ mod tests {
     #[tokio::test]
     async fn a_primary_is_left_alone() {
         let (mut pg, cluster, lease) = fixtures(ModelPg::default());
-        assert_eq!(
-            promote_local_postgres(&mut pg, &cluster, &lease, 1).await,
-            Some(true)
-        );
+        assert_eq!(unclaimed(&mut pg, &cluster, &lease).await, Some(true));
         assert_eq!(pg.calls(), vec!["is_in_recovery"], "did more than probe");
     }
 
     #[tokio::test]
     async fn a_standby_is_promoted_after_its_safety_check() {
         let (mut pg, cluster, lease) = fixtures(standby());
-        assert_eq!(
-            promote_local_postgres(&mut pg, &cluster, &lease, 1).await,
-            Some(true)
-        );
+        assert_eq!(unclaimed(&mut pg, &cluster, &lease).await, Some(true));
         let calls = pg.calls();
         let verify = calls.iter().position(|c| c == "verify_promotion_safe");
         let promote = calls.iter().position(|c| c.starts_with("promote("));
@@ -257,7 +474,7 @@ mod tests {
         // standby held until the next replication pass.
         let (mut pg, cluster, lease) = fixtures(standby());
         cluster.write().voter_ids = [1, 2, 3].into_iter().collect();
-        promote_local_postgres(&mut pg, &cluster, &lease, 1).await;
+        unclaimed(&mut pg, &cluster, &lease).await;
         assert!(
             pg.calls()
                 .contains(&"promote(FIRST 1 (pgbattery_node_2, pgbattery_node_3))".to_string()),
@@ -270,7 +487,7 @@ mod tests {
     async fn a_lone_voter_promotes_without_a_sync_list() {
         let (mut pg, cluster, lease) = fixtures(standby());
         cluster.write().voter_ids = std::collections::HashSet::from([1]);
-        promote_local_postgres(&mut pg, &cluster, &lease, 1).await;
+        unclaimed(&mut pg, &cluster, &lease).await;
         assert!(
             pg.calls().contains(&"promote()".to_string()),
             "{:?}",
@@ -284,10 +501,7 @@ mod tests {
             fails: Some(ModelOp::VerifyPromotionSafe),
             ..standby()
         });
-        assert_eq!(
-            promote_local_postgres(&mut pg, &cluster, &lease, 1).await,
-            Some(false)
-        );
+        assert_eq!(unclaimed(&mut pg, &cluster, &lease).await, Some(false));
         assert!(!pg.calls().iter().any(|c| c.starts_with("promote(")));
     }
 
@@ -297,10 +511,7 @@ mod tests {
             fails: Some(ModelOp::Promote),
             ..standby()
         });
-        assert_eq!(
-            promote_local_postgres(&mut pg, &cluster, &lease, 1).await,
-            Some(false)
-        );
+        assert_eq!(unclaimed(&mut pg, &cluster, &lease).await, Some(false));
     }
 
     #[tokio::test]
@@ -309,10 +520,7 @@ mod tests {
             fails: Some(ModelOp::IsInRecovery),
             ..standby()
         });
-        assert_eq!(
-            promote_local_postgres(&mut pg, &cluster, &lease, 1).await,
-            None
-        );
+        assert_eq!(unclaimed(&mut pg, &cluster, &lease).await, None);
     }
 
     #[test]

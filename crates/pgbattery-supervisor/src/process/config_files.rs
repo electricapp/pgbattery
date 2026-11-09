@@ -136,8 +136,13 @@ pub(super) async fn clear_dir_contents(dir: &Path) -> Result<()> {
 ///   nothing is written and no fsync is paid — callers such as
 ///   `configure_postgresql` regenerate identical config on every `start()`.
 ///
-/// `parent` is the directory whose entry must be durable (PGDATA).
-async fn write_file_durably_in(parent: &Path, path: &Path, bytes: &[u8]) -> Result<bool> {
+/// `parent` is the directory whose entry must be durable (PGDATA, or
+/// `pg_wal` for a history file).
+pub(super) async fn write_file_durably_in(
+    parent: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<bool> {
     if let Ok(existing) = fs::read(path).await
         && existing == bytes
     {
@@ -181,10 +186,14 @@ async fn write_file_durably_in(parent: &Path, path: &Path, bytes: &[u8]) -> Resu
 
     let parent = parent.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let dir = std::fs::File::open(&parent)
-            .map_err(|e| Error::Postgres(format!("Failed to open pg_data_dir for fsync: {e}")))?;
+        let dir = std::fs::File::open(&parent).map_err(|e| {
+            Error::Postgres(format!(
+                "Failed to open {} for fsync: {e}",
+                parent.display()
+            ))
+        })?;
         dir.sync_all()
-            .map_err(|e| Error::Postgres(format!("Failed to fsync pg_data_dir: {e}")))
+            .map_err(|e| Error::Postgres(format!("Failed to fsync {}: {e}", parent.display())))
     })
     .await
     .map_err(|e| Error::Postgres(format!("fsync task panicked: {e}")))??;

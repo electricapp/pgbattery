@@ -32,8 +32,8 @@ use super::network::{
     RAFT_RPC_FRAME_VERSION, RpcType, decode_rpc_frame_for_fuzz, encode_rpc_frame_for_fuzz,
 };
 use super::state_machine::{
-    ClusterCommand, ClusterState, ClusterStateV0, CutoverAuthorityState, CutoverPhase, NodeId,
-    NodeInfo, NodeRole, PgUpgradeState,
+    ClusterCommand, ClusterState, ClusterStateV0, ClusterStateV1, CutoverAuthorityState,
+    CutoverPhase, NodeId, NodeInfo, NodeRole, PgUpgradeState, TimelineClaim,
 };
 use super::storage::{
     LastAppliedState, LocalStoredMembership, LogEntry, LogEntryPayload, RedbLogStorage,
@@ -72,8 +72,15 @@ fn sample_state_v0() -> ClusterStateV0 {
     }
 }
 
-fn sample_state_current() -> ClusterState {
-    ClusterState {
+fn sample_state_v1() -> ClusterStateV1 {
+    let v0 = sample_state_v0();
+    ClusterStateV1 {
+        nodes: v0.nodes,
+        voter_ids: v0.voter_ids,
+        learner_ids: v0.learner_ids,
+        node_lsns: v0.node_lsns,
+        max_cluster_lsn: v0.max_cluster_lsn,
+        sync_replication_active: v0.sync_replication_active,
         cutover: CutoverAuthorityState {
             epoch: 2,
             authority_cluster_id: Some("green".to_string()),
@@ -92,15 +99,53 @@ fn sample_state_current() -> ClusterState {
         applied_index: Some(42),
         feature_level: 1,
         voter_intent: vec![2],
+        lineage: None,
         primary_term: Some(3),
-        ..ClusterState::from(sample_state_v0())
     }
+}
+
+fn sample_state_current() -> ClusterState {
+    ClusterState {
+        feature_level: 2,
+        timeline_claim: Some(TimelineClaim {
+            term: 3,
+            timeline: 4,
+        }),
+        ..ClusterState::from(sample_state_v1())
+    }
+}
+
+fn entries(commands: Vec<LogEntryPayload>) -> Vec<LogEntry> {
+    commands
+        .into_iter()
+        .enumerate()
+        .map(|(i, payload)| LogEntry {
+            index: i as u64 + 1,
+            term: 1,
+            leader_node_id: 1,
+            payload,
+        })
+        .collect()
 }
 
 /// One entry per `ClusterCommand` variant, plus `Blank` and `Membership`
 /// payloads — the full postcard surface a `raft.db` log can contain.
 fn sample_log_entries() -> Vec<LogEntry> {
-    let commands = vec![
+    let mut commands = sample_commands_v1();
+    commands.push(LogEntryPayload::Normal(ClusterCommand::ClaimTimeline {
+        term: 3,
+        timeline: 4,
+    }));
+    entries(commands)
+}
+
+/// What a schema-1 binary could write: every variant before `ClaimTimeline`.
+fn sample_log_entries_v1() -> Vec<LogEntry> {
+    entries(sample_commands_v1())
+}
+
+fn sample_commands_v1() -> Vec<LogEntryPayload> {
+    vec![
         LogEntryPayload::Blank,
         LogEntryPayload::Membership(sample_membership()),
         LogEntryPayload::Normal(ClusterCommand::AddNode(sample_node(2))),
@@ -153,17 +198,7 @@ fn sample_log_entries() -> Vec<LogEntry> {
             awaits_authority_from: Some("blue".to_string()),
         }),
         LogEntryPayload::Normal(ClusterCommand::PrimaryOpened { term: 3 }),
-    ];
-    commands
-        .into_iter()
-        .enumerate()
-        .map(|(i, payload)| LogEntry {
-            index: i as u64 + 1,
-            term: 1,
-            leader_node_id: 1,
-            payload,
-        })
-        .collect()
+    ]
 }
 
 fn sample_membership() -> LocalStoredMembership {
@@ -229,6 +264,73 @@ fn write_schema0_store(path: &Path) {
     txn.commit().unwrap();
 }
 
+/// Write a `raft.db` exactly as a schema-1 binary left it: stamped 1, a
+/// v1-layout snapshot, and every command variant that binary had. This is
+/// the store the 1→2 rewrite must open.
+fn write_schema1_store(path: &Path) {
+    drop(fs::remove_file(path));
+    let db = redb::Database::create(path).unwrap();
+    let txn = db.begin_write().unwrap();
+    {
+        let mut logs = txn.open_table(LOGS_TABLE).unwrap();
+        for entry in sample_log_entries_v1() {
+            let bytes = postcard::to_allocvec(&entry).unwrap();
+            logs.insert(entry.index, bytes.as_slice()).unwrap();
+        }
+
+        let mut meta = txn.open_table(META_TABLE).unwrap();
+        meta.insert(SCHEMA_VERSION_KEY, 1u32.to_le_bytes().as_slice())
+            .unwrap();
+        let vote = Vote {
+            term: 3,
+            voted_for: Some(1),
+            committed: true,
+        };
+        let vote_bytes = postcard::to_allocvec(&vote).unwrap();
+        meta.insert("vote", vote_bytes.as_slice()).unwrap();
+
+        let mut snap = txn.open_table(SNAPSHOT_TABLE).unwrap();
+        let data = postcard::to_allocvec(&sample_state_v1()).unwrap();
+        let digest = Sha256::digest(&data);
+        snap.insert("data", data.as_slice()).unwrap();
+        snap.insert("data_sha256", digest.as_slice()).unwrap();
+        let meta_bytes = postcard::to_allocvec(&sample_snapshot_meta()).unwrap();
+        snap.insert("meta", meta_bytes.as_slice()).unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+/// A frame one version past this binary's, and a store stamped one schema
+/// past it: HEAD must refuse both.
+fn write_unsupported_newer(root: &Path) {
+    let mut newer_frame = BytesMut::new();
+    encode_rpc_frame_for_fuzz(
+        &mut newer_frame,
+        RpcType::Vote as u8,
+        0xc0ff_ee00,
+        b"too-new",
+    )
+    .expect("encode base");
+    newer_frame[4] = RAFT_RPC_FRAME_VERSION.saturating_add(1);
+    fs::write(
+        root.join("unsupported_newer/frame_v_next.bin"),
+        &newer_frame,
+    )
+    .unwrap();
+
+    let newer_store = root.join("unsupported_newer/store_schema_next.raft.db");
+    drop(fs::remove_file(&newer_store));
+    let storage = RedbLogStorage::new(&newer_store).expect("create store for schema bump");
+    let write = storage.database().begin_write().expect("begin write");
+    {
+        let mut meta = write.open_table(META_TABLE).expect("meta");
+        let bytes = (STORE_SCHEMA_VERSION + 1).to_le_bytes();
+        meta.insert(SCHEMA_VERSION_KEY, bytes.as_slice())
+            .expect("insert newer schema");
+    }
+    write.commit().expect("commit");
+}
+
 fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/raft_compat")
 }
@@ -288,13 +390,17 @@ fn regenerate_raft_compat_fixtures() {
     // snapshot). HEAD must open it, run the 0→1 migration, and decode
     // every record.
     write_schema0_store(&root.join("supported/store_schema0.raft.db"));
+    // Supported: a populated schema-1 store, which HEAD must rewrite.
+    write_schema1_store(&root.join("supported/store_schema1.raft.db"));
 
     // Supported: a populated current-schema store written through the real
     // storage API. HEAD must open it and decode every record.
-    let store1_path = root.join("supported/store_schema1.raft.db");
-    drop(fs::remove_file(&store1_path));
+    let current_path = root.join(format!(
+        "supported/store_schema{STORE_SCHEMA_VERSION}.raft.db"
+    ));
+    drop(fs::remove_file(&current_path));
     {
-        let storage = RedbLogStorage::new(&store1_path).expect("create current-schema store");
+        let storage = RedbLogStorage::new(&current_path).expect("create current-schema store");
         storage
             .save_vote(&Vote {
                 term: 3,
@@ -316,48 +422,31 @@ fn regenerate_raft_compat_fixtures() {
     // bytes. Any field addition/removal/reorder in `ClusterState`,
     // `ClusterCommand`, or `LogEntry` turns these red — which is a store
     // schema change and needs a bump plus a migration.
-    fs::write(
-        root.join("supported/snapshot_state_schema1.bin"),
-        postcard::to_allocvec(&sample_state_current()).unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        root.join("supported/log_entries_schema1.bin"),
-        postcard::to_allocvec(&sample_log_entries()).unwrap(),
-    )
-    .unwrap();
-
-    // Unsupported newer: frame version N+1 (same shape, wrong version byte).
-    let mut newer_frame = BytesMut::new();
-    encode_rpc_frame_for_fuzz(
-        &mut newer_frame,
-        RpcType::Vote as u8,
-        0xc0ff_ee00,
-        b"too-new",
-    )
-    .expect("encode base");
-    newer_frame[4] = RAFT_RPC_FRAME_VERSION.saturating_add(1);
-    fs::write(
-        root.join("unsupported_newer/frame_v_next.bin"),
-        &newer_frame,
-    )
-    .unwrap();
-
-    // Unsupported newer: valid redb with schema_version = STORE+1.
-    let newer_store = root.join("unsupported_newer/store_schema_next.raft.db");
-    drop(fs::remove_file(&newer_store));
-    {
-        let storage = RedbLogStorage::new(&newer_store).expect("create store for schema bump");
-        let write = storage.database().begin_write().expect("begin write");
-        {
-            let mut meta = write.open_table(META_TABLE).expect("meta");
-            let bytes = (STORE_SCHEMA_VERSION + 1).to_le_bytes();
-            meta.insert(SCHEMA_VERSION_KEY, bytes.as_slice())
-                .expect("insert newer schema");
-        }
-        write.commit().expect("commit");
-        drop(storage);
+    for (schema, state, log) in [
+        (
+            1,
+            postcard::to_allocvec(&sample_state_v1()).unwrap(),
+            postcard::to_allocvec(&sample_log_entries_v1()).unwrap(),
+        ),
+        (
+            STORE_SCHEMA_VERSION,
+            postcard::to_allocvec(&sample_state_current()).unwrap(),
+            postcard::to_allocvec(&sample_log_entries()).unwrap(),
+        ),
+    ] {
+        fs::write(
+            root.join(format!("supported/snapshot_state_schema{schema}.bin")),
+            state,
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("supported/log_entries_schema{schema}.bin")),
+            log,
+        )
+        .unwrap();
     }
+
+    write_unsupported_newer(&root);
 
     let manifest = format!(
         "# Raft frame + redb store compatibility pin.\n\
@@ -491,11 +580,38 @@ fn supported_schema0_store_migrates_and_decodes() {
     ));
 }
 
+/// The schema-1 golden: opening it must rewrite its snapshot in the current
+/// layout, keep what it held, start with no timeline claimed, and leave every
+/// log entry it could contain decodable.
+#[test]
+fn supported_schema1_store_migrates_and_decodes() {
+    let (_dir, storage) = open_golden_copy("supported/store_schema1.raft.db");
+    assert_stamped_current(&storage);
+
+    let expected = sample_log_entries_v1();
+    let entries = storage
+        .get_entries(1, expected.len() as u64 + 1)
+        .expect("schema-1 log entries must decode");
+    assert_eq!(entries.len(), expected.len());
+
+    let data = storage
+        .load_snapshot_verified()
+        .expect("digest must verify after migration")
+        .expect("snapshot must survive migration");
+    let state: ClusterState =
+        postcard::from_bytes(&data).expect("migrated snapshot must decode as current ClusterState");
+    assert_eq!(state.cutover.epoch, 2);
+    assert_eq!(state.primary_term, Some(3));
+    assert_eq!(state.timeline_claim, None);
+}
+
 /// The current-schema golden must open with no migration and every record —
 /// vote, all command variants, snapshot — must decode.
 #[test]
-fn supported_schema1_store_opens_and_decodes() {
-    let (_dir, storage) = open_golden_copy("supported/store_schema1.raft.db");
+fn supported_current_store_opens_and_decodes() {
+    let (_dir, storage) = open_golden_copy(&format!(
+        "supported/store_schema{STORE_SCHEMA_VERSION}.raft.db"
+    ));
     assert_stamped_current(&storage);
 
     let vote = storage.load_vote().expect("vote must decode");
@@ -516,6 +632,33 @@ fn supported_schema1_store_opens_and_decodes() {
     assert_eq!(state.cutover.epoch, 2);
     assert_eq!(state.cutover.phase, CutoverPhase::Transferred);
     assert_eq!(state.pg_upgrade.awaiting_rejoin, vec![2]);
+    assert_eq!(state.timeline_claim.map(|c| c.timeline), Some(4));
+}
+
+/// A schema-1 snapshot, from disk or from a leader still running that
+/// binary, decodes into the current state.
+#[test]
+fn schema1_snapshot_golden_decodes_into_the_current_state() {
+    let bytes = fs::read(fixture_root().join("supported/snapshot_state_schema1.bin"))
+        .expect("schema-1 snapshot golden missing");
+    assert_eq!(
+        postcard::to_allocvec(&sample_state_v1()).unwrap(),
+        bytes,
+        "the schema-1 golden is frozen: it is what that binary wrote"
+    );
+    let state = ClusterState::decode_snapshot(&bytes).expect("schema-1 snapshot must decode");
+    assert_eq!(state.primary_term, Some(3));
+    assert_eq!(state.timeline_claim, None);
+}
+
+/// Commands only ever append, so a schema-1 log decodes as it was written.
+#[test]
+fn schema1_log_entries_golden_still_decodes() {
+    let bytes = fs::read(fixture_root().join("supported/log_entries_schema1.bin"))
+        .expect("schema-1 log golden missing");
+    let decoded: Vec<LogEntry> =
+        postcard::from_bytes(&bytes).expect("schema-1 log entries must decode");
+    assert_eq!(decoded.len(), sample_log_entries_v1().len());
 }
 
 /// The committed snapshot bytes ARE the store schema: any field change in
@@ -523,8 +666,10 @@ fn supported_schema1_store_opens_and_decodes() {
 /// come with a `STORE_SCHEMA_VERSION` bump plus a migration.
 #[test]
 fn snapshot_state_golden_pins_current_encoding() {
-    let bytes = fs::read(fixture_root().join("supported/snapshot_state_schema1.bin"))
-        .expect("snapshot golden missing — run regenerate_raft_compat_fixtures --ignored");
+    let bytes = fs::read(fixture_root().join(format!(
+        "supported/snapshot_state_schema{STORE_SCHEMA_VERSION}.bin"
+    )))
+    .expect("snapshot golden missing — run regenerate_raft_compat_fixtures --ignored");
     let decoded: ClusterState =
         postcard::from_bytes(&bytes).expect("golden must decode as current ClusterState");
     assert_eq!(decoded.cutover.epoch, 2);
@@ -541,8 +686,10 @@ fn snapshot_state_golden_pins_current_encoding() {
 /// `LogEntryPayload` shape.
 #[test]
 fn log_entries_golden_pins_current_encoding() {
-    let bytes = fs::read(fixture_root().join("supported/log_entries_schema1.bin"))
-        .expect("log entries golden missing — run regenerate_raft_compat_fixtures --ignored");
+    let bytes = fs::read(fixture_root().join(format!(
+        "supported/log_entries_schema{STORE_SCHEMA_VERSION}.bin"
+    )))
+    .expect("log entries golden missing — run regenerate_raft_compat_fixtures --ignored");
     let decoded: Vec<LogEntry> =
         postcard::from_bytes(&bytes).expect("golden must decode as current LogEntry list");
     assert_eq!(decoded.len(), sample_log_entries().len());

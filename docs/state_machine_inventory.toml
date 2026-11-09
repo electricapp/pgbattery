@@ -30,6 +30,7 @@ enums.ClusterCommand = [
   "NameCluster",
   "PrimaryOpened",
   "SetFeatureLevel",
+  "ClaimTimeline",
 ]
 enums.CutoverPhase = ["Idle", "Armed", "Sealing", "Sealed", "Draining", "Transferred", "Aborted"]
 enums.CommandOutcome = ["Applied", "OutOfOrder"]
@@ -93,6 +94,11 @@ types = [
   "OwnWal",
   "LocalWal",
   "VoteFrame",
+  "WalEnd",
+  "RunningWal",
+  "TimelineClaim",
+  "TimelineTerms",
+  "PromotionStep",
   "WalPositions",
   "PromotionWatchdog",
   "ReplicaHealth",

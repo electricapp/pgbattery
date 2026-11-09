@@ -36,7 +36,9 @@ use super::promotion_watchdog::{
     LeadershipObservation, PromotionWatchdog, WedgeVerdict, YieldCandidate, choose_yield_target,
 };
 use super::raft::{FenceState, Governor, TypeConfig};
-use super::state_machine::{ClusterCommand, ClusterState, CutoverPhase, NodeId, PgUpgradeState};
+use super::state_machine::{
+    ClusterCommand, ClusterState, CutoverPhase, NodeId, PgUpgradeState, TimelineTerms,
+};
 use super::wal_positions::SharedWalPositions;
 use crate::observability::spec_trace::{self, SpecEvent};
 use crate::supervisor::{FollowTerms, LineageTerm, PostmasterState, Supervisor};
@@ -221,6 +223,7 @@ struct View {
     primary_opened: bool,
     committed_sync: Option<bool>,
     client_fence: WantedClientFence,
+    timelines: TimelineTerms,
 }
 
 impl View {
@@ -267,6 +270,7 @@ impl View {
             pg_upgrade: state.pg_upgrade.clone(),
             committed_sync: state.sync_replication_active,
             client_fence: WantedClientFence::derive(&state, client_fence),
+            timelines: state.timeline_terms(),
         }
     }
 
@@ -297,6 +301,8 @@ enum Effect {
     NameCluster,
     /// Commit that this leader's primary is open in `term`.
     PrimaryOpened(u64),
+    /// Commit the timeline this leader's promotion will create.
+    ClaimTimeline { term: u64, timeline: u32 },
     /// Report this node's WAL position to its leader's book.
     ReportLsn { lsn: u64, to: SocketAddr },
     /// Hand leadership to `target` through this node's own transfer endpoint.
@@ -437,36 +443,7 @@ impl NodeReconciler {
                 debug!("No leader; nothing to follow");
                 None
             }
-            Role::Leader => {
-                // A leader whose PostgreSQL is not running brings it up, born
-                // fenced; while an upgrade is frozen its orchestrator owns it.
-                if !pg.has_postmaster()
-                    && !view.pg_upgrade.frozen
-                    && let Err(e) = pg.start().await
-                {
-                    warn!(error = %e, "Leader could not start its PostgreSQL");
-                }
-                if view.naming == Naming::Due {
-                    out.propose(view, Effect::NameCluster);
-                }
-                let primary = follow::promote_local_postgres(
-                    pg,
-                    &self.cluster_state,
-                    &self.lease,
-                    self.node_id,
-                )
-                .await;
-                if primary == Some(true) && view.lineage_unrecorded {
-                    match pg.system_identifier().await {
-                        Ok(Some(id)) => out.propose(view, Effect::CommitLineage(id)),
-                        Ok(None) => {}
-                        Err(e) => {
-                            warn!(error = %e, "Could not read this primary's lineage to commit it");
-                        }
-                    }
-                }
-                primary
-            }
+            Role::Leader => self.bring_up_primary(pg, view, &mut out).await,
             Role::Follower {
                 leader, pg_addr, ..
             } => {
@@ -513,6 +490,61 @@ impl NodeReconciler {
         }
         self.report_lsn(&*pg, view, now, &mut out).await;
         out
+    }
+
+    /// A leader's side of the pass: start its `PostgreSQL`, promote it onto a
+    /// claimed timeline, and keep it off any other. Returns whether it is a
+    /// primary that may open (`None` when unprobeable).
+    async fn bring_up_primary<P: PgControl>(
+        &self,
+        pg: &mut P,
+        view: &View,
+        out: &mut Outcome,
+    ) -> Option<bool> {
+        // A leader whose PostgreSQL is not running brings it up, born fenced;
+        // while an upgrade is frozen its orchestrator owns it.
+        if !pg.has_postmaster()
+            && !view.pg_upgrade.frozen
+            && let Err(e) = pg.start().await
+        {
+            warn!(error = %e, "Leader could not start its PostgreSQL");
+        }
+        if view.naming == Naming::Due {
+            out.propose(view, Effect::NameCluster);
+        }
+        let promotion = follow::promote_local_postgres(
+            pg,
+            &self.cluster_state,
+            &self.lease,
+            self.node_id,
+            view.timelines,
+            view.term,
+        )
+        .await;
+        if let Some(timeline) = promotion.claim {
+            out.propose(
+                view,
+                Effect::ClaimTimeline {
+                    term: view.term,
+                    timeline,
+                },
+            );
+        }
+        let primary = if promotion.primary == Some(true) && !view.pg_upgrade.frozen {
+            follow::hold_to_claimed_timeline(pg, view.timelines).await
+        } else {
+            promotion.primary
+        };
+        if primary == Some(true) && view.lineage_unrecorded {
+            match pg.system_identifier().await {
+                Ok(Some(id)) => out.propose(view, Effect::CommitLineage(id)),
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(error = %e, "Could not read this primary's lineage to commit it");
+                }
+            }
+        }
+        primary
     }
 
     /// Fold the pass into the promotion watchdog and ask for a yield when a
@@ -878,6 +910,9 @@ impl Driver {
                 Some(ClusterCommand::SetLineage { system_identifier })
             }
             Effect::PrimaryOpened(term) => Some(ClusterCommand::PrimaryOpened { term }),
+            Effect::ClaimTimeline { term, timeline } => {
+                Some(ClusterCommand::ClaimTimeline { term, timeline })
+            }
             Effect::NameCluster => {
                 let fence = &self.reconciler.client_fence;
                 Some(ClusterCommand::NameCluster {
@@ -935,6 +970,7 @@ impl Driver {
             Effect::CommitSyncMode(_)
             | Effect::CommitLineage(_)
             | Effect::PrimaryOpened(_)
+            | Effect::ClaimTimeline { .. }
             | Effect::NameCluster => {}
             Effect::ReportLsn { lsn, to } => {
                 if self.report_lsn_to_leader(to, lsn).await {
@@ -1130,6 +1166,10 @@ mod tests {
                 fenced: false,
                 phase: CutoverPhase::Idle,
                 roles: Vec::new(),
+            },
+            timelines: TimelineTerms {
+                claimed: true,
+                newest: None,
             },
         }
     }
@@ -1370,6 +1410,27 @@ mod tests {
         view.primary_opened = true;
         let out = node.pass(&mut open, &view).await;
         assert!(!out.effects.contains(&Effect::PrimaryOpened(3)));
+    }
+
+    /// A leader re-elected over a primary it never demoted, after another
+    /// term claimed a later timeline, must not open writes on the older one:
+    /// the vote gate would rank them below the later timeline's leftovers.
+    /// It goes back into recovery instead, and its next promotion claims anew.
+    #[tokio::test]
+    async fn a_primary_behind_the_newest_claimed_timeline_never_opens() {
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.primary_opened = false;
+        view.timelines.newest = Some(crate::governor::state_machine::TimelineClaim {
+            term: view.term - 1,
+            timeline: 4,
+        });
+        let mut pg = ModelPg::default().on_timeline(3).starting_readonly();
+
+        let out = node.pass(&mut pg, &view).await;
+        assert!(pg.is_readonly(), "opened on a superseded timeline");
+        assert!(!out.effects.contains(&Effect::PrimaryOpened(view.term)));
+        assert!(pg.calls().contains(&"restart_in_recovery".to_string()));
     }
 
     #[tokio::test]

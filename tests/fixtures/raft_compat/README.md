@@ -9,10 +9,13 @@ relies on: a node on release N must talk to and open the state of release N-1.
 | -------------------------------------- | --------------------------------------------------------------------------------- |
 | `manifest`                             | Pins `frame_version` and `store_schema_version` to the binary constants           |
 | `supported/frame_v0_vote.bin`          | Current frame bytes; HEAD must decode and re-emit them byte-identically           |
-| `supported/store_schema0.raft.db`      | Populated pre-versioning store; HEAD must open it and run the 0→1 migration       |
-| `supported/store_schema1.raft.db`      | Populated current-schema store; HEAD must open it and decode every record         |
-| `supported/snapshot_state_schema1.bin` | Postcard bytes of a populated `ClusterState`; HEAD must re-encode identically     |
-| `supported/log_entries_schema1.bin`    | Postcard bytes of every `ClusterCommand` variant; HEAD must re-encode identically |
+| `supported/store_schema0.raft.db`      | Populated pre-versioning store; HEAD must open it and rewrite its snapshot        |
+| `supported/store_schema1.raft.db`      | Populated schema-1 store, as that binary wrote it; HEAD must open and rewrite it  |
+| `supported/store_schema2.raft.db`      | Populated current-schema store; HEAD must open it and decode every record         |
+| `supported/snapshot_state_schema1.bin` | Schema-1 `ClusterState` bytes, frozen; HEAD must decode them                      |
+| `supported/log_entries_schema1.bin`    | Every schema-1 `ClusterCommand` variant, frozen; HEAD must decode them            |
+| `supported/snapshot_state_schema2.bin` | Postcard bytes of a populated `ClusterState`; HEAD must re-encode identically     |
+| `supported/log_entries_schema2.bin`    | Postcard bytes of every `ClusterCommand` variant; HEAD must re-encode identically |
 | `unsupported_newer/`                   | Inversion artifacts HEAD **must** refuse                                          |
 
 ## Policy

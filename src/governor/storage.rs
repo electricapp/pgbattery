@@ -29,12 +29,12 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// Older → forward migrate before Raft join; newer → refuse (no downgrade).
 /// Pinned by `governor::compat_fixtures`.
 ///
-/// Schema 1: snapshots serialize the current `ClusterState` (with `cutover`
-/// and `pg_upgrade`); schema 0 snapshots carry the shorter v0 layout and
-/// are rewritten on open. The schema covers postcard-encoded record layouts,
+/// Schema 1 added `cutover` and `pg_upgrade` to the snapshot's `ClusterState`;
+/// schema 2 added `timeline_claim`. An older snapshot is rewritten in the
+/// current layout on open. The schema covers postcard-encoded record layouts,
 /// not just table shapes — postcard is positional, so any field change in a
 /// stored type is a schema change.
-pub const STORE_SCHEMA_VERSION: u32 = 1;
+pub const STORE_SCHEMA_VERSION: u32 = 2;
 
 /// Entry payload type for storage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,8 +325,8 @@ impl RedbLogStorage {
         // Forward migrations, one step per version, inside the open write
         // transaction — the rewrite and the stamp commit together or not at
         // all, and everything runs before Raft joins.
-        if on_disk < 1 {
-            Self::migrate_snapshot_v0_to_v1(write_txn)?;
+        if on_disk < STORE_SCHEMA_VERSION {
+            Self::rewrite_snapshot_in_current_layout(write_txn, on_disk)?;
         }
 
         if !key_present || on_disk != STORE_SCHEMA_VERSION {
@@ -340,15 +340,19 @@ impl RedbLogStorage {
         Ok(())
     }
 
-    /// 0→1: `ClusterState` gained trailing fields, and postcard is positional,
-    /// so a schema-0 snapshot no longer decodes. Rewrite it in the current
-    /// layout (new fields at their defaults) with a fresh digest.
+    /// Every schema step grew `ClusterState` by trailing fields, and postcard
+    /// is positional, so an older snapshot no longer decodes as current.
+    /// Rewrite it in the current layout (new fields at their defaults) with a
+    /// fresh digest.
     ///
     /// Tries the current layout first, so re-running after a crash mid-open is
     /// a no-op — and so a brand-new store (no snapshot at all) passes through
     /// untouched. Log entries need no rewrite: `ClusterCommand` only appended
     /// enum variants, and postcard discriminants are stable.
-    fn migrate_snapshot_v0_to_v1(write_txn: &redb::WriteTransaction) -> Result<()> {
+    fn rewrite_snapshot_in_current_layout(
+        write_txn: &redb::WriteTransaction,
+        on_disk: u32,
+    ) -> Result<()> {
         use super::state_machine::ClusterState;
 
         let mut table = write_txn
@@ -369,8 +373,8 @@ impl RedbLogStorage {
 
         let state = ClusterState::decode_snapshot(&data).map_err(|e| {
             Error::Storage(format!(
-                "schema 0→1 migration: snapshot decodes as neither the current \
-                 nor the v0 ClusterState layout (corrupt store?): {e}"
+                "schema {on_disk}→{STORE_SCHEMA_VERSION} migration: snapshot decodes as no \
+                 ClusterState layout this binary knows (corrupt store?): {e}"
             ))
         })?;
         let migrated = postcard::to_allocvec(&state)?;
@@ -381,7 +385,11 @@ impl RedbLogStorage {
         table
             .insert("data_sha256", digest.as_slice())
             .map_err(|e| Error::Storage(format!("Failed to rewrite snapshot digest: {e}")))?;
-        tracing::info!("Migrated raft.db snapshot from store schema 0 to 1");
+        tracing::info!(
+            from = on_disk,
+            to = STORE_SCHEMA_VERSION,
+            "Migrated raft.db snapshot to the current store schema"
+        );
         Ok(())
     }
 
