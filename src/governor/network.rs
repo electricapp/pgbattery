@@ -49,6 +49,8 @@ use super::state_machine::{ClusterState, NodeId};
 use super::tls::RaftTlsConfig;
 use crate::error::{Error, Result};
 use crate::observability::spec_trace::{self, SpecEvent, VoterWal};
+use crate::supervisor::RunningWal;
+use pgbattery_core::WalEnd;
 
 /// Maximum RPC frame size. 4 MB is generous for Raft messages —
 /// the state machine snapshot is just node IDs/LSNs.
@@ -574,46 +576,59 @@ where
     }
 }
 
-/// A vote as it travels: openraft's request plus the candidate's WAL position.
+/// A vote as it travels: openraft's request plus where the candidate's WAL ends.
 #[derive(Debug, Serialize, Deserialize)]
 struct VoteFrame {
     request: VoteRequest<NodeId>,
-    /// The candidate's WAL position when it asked ([`LocalWal::read`]);
+    /// Where the candidate's WAL ended when it asked ([`LocalWal::read`]);
     /// `None` when it could not say.
-    candidate_lsn: Option<u64>,
+    candidate_wal: Option<WalEnd>,
 }
 
 /// What a node knows of its own WAL when a vote is sent or answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnWal {
-    /// Its running server's reportable position, or where a cleanly stopped
-    /// data directory's WAL ends.
-    At(u64),
+    /// Where its running server's WAL ends, or a cleanly stopped data
+    /// directory's.
+    At(WalEnd),
     /// It has no data directory, so it holds nothing an election could lose.
     Empty,
-    /// Its `PostgreSQL` did not answer and did not stop cleanly.
+    /// Its `PostgreSQL` did not answer and did not stop cleanly, or it holds
+    /// received WAL on a timeline its replay has not reached.
     Unknown,
 }
 
 /// Raft's up-to-date rule applied to `PostgreSQL`: grant only a candidate that
-/// holds this voter's WAL, within `threshold`.
+/// holds this voter's WAL.
+///
+/// Positions compare timeline first, as Raft compares a log's last term
+/// before its length. A later timeline was begun by a leader this gate
+/// elected, holding every acknowledged write to its fork; what an earlier
+/// timeline holds past that fork was never acknowledged, however far its LSN
+/// runs (a deposed primary's unreplicated tail, or a shutdown checkpoint in a
+/// fresh segment). On one timeline the candidate must reach the voter's
+/// position, within `threshold`.
 ///
 /// Under sync replication the sync set intersects every majority, so some
 /// voter in any electing majority holds every acknowledged write, and the
-/// winner is within the threshold of it. Both positions are read at vote time,
-/// so a leader's last report frozen at its death plays no part. A voter that
-/// cannot read its own position refuses: it may be the one holding the writes.
+/// winner holds it too. Both positions are read at vote time, so a leader's
+/// last report frozen at its death plays no part. A voter that cannot place
+/// its own WAL refuses: it may be the one holding the writes.
 pub(crate) const fn vote_lsn_gate(
-    candidate: Option<u64>,
+    candidate: Option<WalEnd>,
     voter: OwnWal,
     threshold: u64,
 ) -> std::result::Result<(), &'static str> {
     match (voter, candidate) {
         (OwnWal::Empty, _) => Ok(()),
-        (OwnWal::Unknown, _) => Err("this voter's own WAL position is unreadable"),
+        (OwnWal::Unknown, _) => Err("this voter cannot place its own WAL"),
         (OwnWal::At(_), None) => Err("the candidate sent no WAL position"),
-        (OwnWal::At(own), Some(lsn)) => {
-            if lsn.saturating_add(threshold) >= own {
+        (OwnWal::At(own), Some(theirs)) => {
+            if theirs.timeline > own.timeline {
+                Ok(())
+            } else if theirs.timeline < own.timeline {
+                Err("the candidate's WAL ends on an earlier timeline than this voter's")
+            } else if theirs.lsn.saturating_add(threshold) >= own.lsn {
                 Ok(())
             } else {
                 Err("the candidate is behind this voter's WAL beyond the threshold")
@@ -625,16 +640,16 @@ pub(crate) const fn vote_lsn_gate(
 impl OwnWal {
     /// The position a vote this node sends carries.
     #[must_use]
-    pub const fn position(self) -> Option<u64> {
+    pub const fn position(self) -> Option<WalEnd> {
         match self {
-            Self::At(lsn) => Some(lsn),
+            Self::At(end) => Some(end),
             Self::Empty | Self::Unknown => None,
         }
     }
 
     const fn traced(self) -> VoterWal {
         match self {
-            Self::At(lsn) => VoterWal::At(lsn),
+            Self::At(end) => VoterWal::At(end),
             Self::Empty => VoterWal::Empty,
             Self::Unknown => VoterWal::Unknown,
         }
@@ -642,7 +657,7 @@ impl OwnWal {
 }
 
 /// This node's own WAL, read live when it asks for a vote and when it answers
-/// one: a session of its own, never the supervisor lock a demote holds for
+/// one: sessions of its own, never the supervisor lock a demote holds for
 /// minutes.
 #[derive(Debug)]
 pub struct LocalWal {
@@ -660,7 +675,7 @@ impl LocalWal {
         Self { session }
     }
 
-    /// This node's reportable WAL position, or why there is none.
+    /// Where this node's WAL ends, or why that cannot be said.
     ///
     /// A server that does not answer may be stopped, and a cleanly stopped
     /// data directory says where its WAL ends: a Track B freeze stops every
@@ -668,16 +683,19 @@ impl LocalWal {
     /// moves the record on.
     pub async fn read(&self) -> OwnWal {
         let read = async {
-            if let Ok(Ok(text)) =
-                tokio::time::timeout(Self::SQL_BUDGET, self.session.reportable_lsn()).await
+            if let Ok(Ok(running)) =
+                tokio::time::timeout(Self::SQL_BUDGET, self.session.wal_end()).await
             {
-                return super::parse_lsn(&text).map_or(OwnWal::Unknown, OwnWal::At);
+                return match running {
+                    RunningWal::At(end) => OwnWal::At(end),
+                    RunningWal::Unplaced => OwnWal::Unknown,
+                };
             }
             if !self.session.has_data_directory() {
                 return OwnWal::Empty;
             }
             match self.session.stopped_wal_end().await {
-                Ok(Some(lsn)) => OwnWal::At(lsn),
+                Ok(Some(end)) => OwnWal::At(end),
                 Ok(None) | Err(_) => OwnWal::Unknown,
             }
         };
@@ -716,27 +734,27 @@ async fn process_request(
         RpcType::Vote => {
             let VoteFrame {
                 request: req,
-                candidate_lsn,
+                candidate_wal,
             } = postcard::from_bytes(body)?;
             let candidate_id = req.vote.leader_id().node_id;
             let term = req.vote.leader_id().get_term();
 
             let own = local_wal.read().await;
             let threshold = cluster_state.read().vote_lsn_threshold_bytes();
-            let gate = vote_lsn_gate(candidate_lsn, own, threshold);
+            let gate = vote_lsn_gate(candidate_wal, own, threshold);
             let traced = |granted| {
                 spec_trace::record(SpecEvent::Vote {
                     term,
                     candidate: candidate_id,
                     granted,
-                    candidate_lsn,
+                    candidate_wal,
                     voter_wal: own.traced(),
                     threshold,
                 });
             };
 
             if gate.is_ok() {
-                tracing::trace!(%peer_addr, candidate_id, ?candidate_lsn, ?own, "Vote request LSN check passed");
+                tracing::trace!(%peer_addr, candidate_id, ?candidate_wal, ?own, "Vote request LSN check passed");
                 let resp = raft
                     .vote(req)
                     .await
@@ -748,7 +766,7 @@ async fn process_request(
                 tracing::warn!(
                     candidate_id,
                     %peer_addr,
-                    ?candidate_lsn,
+                    ?candidate_wal,
                     ?own,
                     threshold,
                     reason = gate.err().unwrap_or_default(),
@@ -1085,11 +1103,11 @@ impl RaftRpcClient {
         conn: &mut Option<PeerConnection>,
         addr: SocketAddr,
         req: VoteRequest<NodeId>,
-        candidate_lsn: Option<u64>,
+        candidate_wal: Option<WalEnd>,
     ) -> Result<VoteResponse<NodeId>> {
         let frame = VoteFrame {
             request: req,
-            candidate_lsn,
+            candidate_wal,
         };
         let response = self.request(conn, addr, RpcType::Vote, &frame).await?;
         let resp: VoteResponse<NodeId> = postcard::from_bytes(&response)?;
@@ -1229,28 +1247,67 @@ impl Default for RaftRpcClient {
 mod tests {
     use super::*;
 
+    const fn at(timeline: u32, lsn: u64) -> WalEnd {
+        WalEnd { timeline, lsn }
+    }
+
     /// H15: the leader died mid bulk-load having written to 10 MB; the sync
     /// standby holds 9 MB, the other 8 MB. Live positions elect the sync
     /// standby at once, and never the one missing its WAL.
     #[test]
     fn the_standby_holding_the_most_wal_wins_once_the_leader_is_gone() {
-        let sync_standby = OwnWal::At(9_000_000);
-        let lagging = OwnWal::At(8_000_000);
-        assert_eq!(vote_lsn_gate(Some(9_000_000), lagging, 0), Ok(()));
-        assert!(vote_lsn_gate(Some(8_000_000), sync_standby, 0).is_err());
+        let sync_standby = OwnWal::At(at(1, 9_000_000));
+        let lagging = OwnWal::At(at(1, 8_000_000));
+        assert_eq!(vote_lsn_gate(Some(at(1, 9_000_000)), lagging, 0), Ok(()));
+        assert!(vote_lsn_gate(Some(at(1, 8_000_000)), sync_standby, 0).is_err());
     }
 
     #[test]
     fn under_sync_a_candidate_one_byte_behind_is_refused() {
         // That byte may be an acknowledged commit only this voter holds.
-        assert!(vote_lsn_gate(Some(99), OwnWal::At(100), 0).is_err());
-        assert_eq!(vote_lsn_gate(Some(100), OwnWal::At(100), 0), Ok(()));
+        assert!(vote_lsn_gate(Some(at(1, 99)), OwnWal::At(at(1, 100)), 0).is_err());
+        assert_eq!(
+            vote_lsn_gate(Some(at(1, 100)), OwnWal::At(at(1, 100)), 0),
+            Ok(())
+        );
+    }
+
+    /// Elle `asymmetric_partition`, term 4: node1, deposed on timeline 1 and
+    /// stopped for `pg_rewind`, carried its shutdown checkpoint, which
+    /// archiving had put at the start of a fresh segment; node2 held node3's
+    /// acknowledged timeline-2 writes to a lower LSN. Granting it discarded
+    /// them.
+    #[test]
+    fn a_candidate_on_an_earlier_timeline_is_refused_however_far_its_lsn_runs() {
+        let holding_acked_writes = OwnWal::At(at(2, 0x596_0088));
+        let deposed_and_stopped = Some(at(1, 0x600_0028));
+        assert!(vote_lsn_gate(deposed_and_stopped, holding_acked_writes, 0).is_err());
+        assert!(
+            vote_lsn_gate(
+                deposed_and_stopped,
+                holding_acked_writes,
+                crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC
+            )
+            .is_err()
+        );
+    }
+
+    /// The other side of that vote: what a deposed primary holds past the
+    /// fork was never acknowledged, so it does not stand in a later
+    /// timeline's way.
+    #[test]
+    fn a_candidate_on_a_later_timeline_wins_whatever_an_earlier_one_holds() {
+        let deposed_and_stopped = OwnWal::At(at(1, 0x600_0028));
+        assert_eq!(
+            vote_lsn_gate(Some(at(2, 0x596_0088)), deposed_and_stopped, 0),
+            Ok(())
+        );
     }
 
     #[test]
     fn a_committed_async_fallback_allows_its_rpo_bound() {
         assert_eq!(
-            vote_lsn_gate(Some(0), OwnWal::At(1_000), 16_000_000),
+            vote_lsn_gate(Some(at(1, 0)), OwnWal::At(at(1, 1_000)), 16_000_000),
             Ok(())
         );
     }
@@ -1258,13 +1315,13 @@ mod tests {
     #[test]
     fn an_unreadable_voter_refuses_and_an_empty_one_grants() {
         // An unreadable voter may hold the writes; an empty one holds nothing.
-        assert!(vote_lsn_gate(Some(u64::MAX), OwnWal::Unknown, 0).is_err());
+        assert!(vote_lsn_gate(Some(at(u32::MAX, u64::MAX)), OwnWal::Unknown, 0).is_err());
         assert_eq!(vote_lsn_gate(None, OwnWal::Empty, 0), Ok(()));
     }
 
     #[test]
     fn a_candidate_with_no_position_is_refused_by_a_voter_with_data() {
-        assert!(vote_lsn_gate(None, OwnWal::At(1), 16_000_000).is_err());
+        assert!(vote_lsn_gate(None, OwnWal::At(at(1, 1)), 16_000_000).is_err());
     }
 
     mod props {
@@ -1278,19 +1335,23 @@ mod tests {
             ]
         }
 
+        fn wal_end() -> impl Strategy<Value = WalEnd> {
+            (1u32..6, any::<u64>()).prop_map(|(timeline, lsn)| at(timeline, lsn))
+        }
+
         proptest! {
             /// More WAL never loses a vote, and a candidate holding exactly
             /// the voter's WAL always wins it: whoever holds the most WAL in
             /// a majority can be elected by it, so the gate cannot livelock.
             #[test]
             fn more_wal_never_loses_a_vote(
-                voter in any::<u64>(),
-                lower in any::<u64>(),
-                more in any::<u64>(),
+                voter in wal_end(),
+                lower in wal_end(),
+                higher in wal_end(),
                 threshold in threshold(),
             ) {
+                let (lower, higher) = (lower.min(higher), lower.max(higher));
                 let own = OwnWal::At(voter);
-                let higher = lower.saturating_add(more);
                 prop_assert!(
                     vote_lsn_gate(Some(lower), own, threshold).is_err()
                         || vote_lsn_gate(Some(higher), own, threshold).is_ok()
@@ -1298,16 +1359,35 @@ mod tests {
                 prop_assert!(vote_lsn_gate(Some(voter), own, threshold).is_ok());
             }
 
+            /// No threshold reaches across a timeline: a candidate on an
+            /// earlier one is refused at any LSN.
+            #[test]
+            fn an_earlier_timeline_never_wins(
+                voter in wal_end(),
+                behind in 1u32..6,
+                lsn in any::<u64>(),
+                threshold in threshold(),
+            ) {
+                prop_assume!(behind < voter.timeline);
+                let own = OwnWal::At(voter);
+                prop_assert!(vote_lsn_gate(Some(at(behind, lsn)), own, threshold).is_err());
+            }
+
             /// The boundary is inclusive: exactly `threshold` behind wins, one
             /// byte further loses.
             #[test]
             fn the_threshold_boundary_is_inclusive(
+                timeline in 1u32..6,
                 voter in 20_000_000u64..u64::MAX,
                 threshold in threshold(),
             ) {
-                let own = OwnWal::At(voter);
-                prop_assert!(vote_lsn_gate(Some(voter - threshold), own, threshold).is_ok());
-                prop_assert!(vote_lsn_gate(Some(voter - threshold - 1), own, threshold).is_err());
+                let own = OwnWal::At(at(timeline, voter));
+                prop_assert!(
+                    vote_lsn_gate(Some(at(timeline, voter - threshold)), own, threshold).is_ok()
+                );
+                prop_assert!(
+                    vote_lsn_gate(Some(at(timeline, voter - threshold - 1)), own, threshold).is_err()
+                );
             }
         }
     }

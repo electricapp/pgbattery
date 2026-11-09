@@ -159,7 +159,7 @@ impl std::fmt::Debug for Supervisor {
 /// Same algorithm as `pgbattery::governor::state_machine::parse_lsn`; duplicated
 /// here because the supervisor crate is deliberately isolated from `governor`.
 /// Returns `None` on malformed input.
-fn parse_lsn_local(lsn_str: &str) -> Option<u64> {
+pub(crate) fn parse_lsn_local(lsn_str: &str) -> Option<u64> {
     let (upper_hex, lower_hex) = lsn_str.trim().split_once('/')?;
     let upper = u64::from_str_radix(upper_hex, 16).ok()?;
     let lower = u64::from_str_radix(lower_hex, 16).ok()?;

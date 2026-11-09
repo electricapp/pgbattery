@@ -36,8 +36,13 @@ OPEN_END_MS: Final[int] = sys.maxsize
 # ---------------------------------------------------------------------------
 
 
+class _WalEnd(BaseModel):
+    timeline: int
+    lsn: int
+
+
 class _VoterWalAt(BaseModel):
-    at: int
+    at: _WalEnd
 
 
 class _Raft(BaseModel):
@@ -67,7 +72,7 @@ class _Vote(BaseModel):
     term: int
     candidate: int
     granted: bool
-    candidate_lsn: int | None
+    candidate_wal: _WalEnd | None
     voter_wal: Literal["empty", "unknown"] | _VoterWalAt
     threshold: int
 
@@ -121,6 +126,14 @@ class WriteStep:
         return self.writable if self.lease_valid else False
 
 
+@dataclass(frozen=True, order=True)
+class WalPos:
+    """Where a node's WAL ends; ordered timeline first, as the gate orders it."""
+
+    timeline: int
+    lsn: int
+
+
 @dataclass(frozen=True)
 class VoteStep:
     node: int
@@ -129,8 +142,8 @@ class VoteStep:
     term: int
     candidate: int
     granted: bool
-    candidate_lsn: int | None
-    voter_lsn: int | None
+    candidate_wal: WalPos | None
+    voter_wal: WalPos | None
     voter_empty: bool
     threshold: int
 
@@ -166,15 +179,19 @@ class Trace:
             yield from trace.raft
 
 
-def _voter_wal(wal: Literal["empty", "unknown"] | _VoterWalAt) -> tuple[int | None, bool]:
-    """`(lsn, empty)` from the serialized `VoterWal`."""
+def _pos(end: _WalEnd) -> WalPos:
+    return WalPos(end.timeline, end.lsn)
+
+
+def _voter_wal(wal: Literal["empty", "unknown"] | _VoterWalAt) -> tuple[WalPos | None, bool]:
+    """`(position, empty)` from the serialized `VoterWal`."""
     match wal:
         case "empty":
             return None, True
         case "unknown":
             return None, False
-        case _VoterWalAt(at=lsn):
-            return lsn, False
+        case _VoterWalAt(at=end):
+            return _pos(end), False
 
 
 def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: int) -> NodeTrace:
@@ -209,15 +226,15 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
             case _Writes(writable=writable, lease_valid=valid, lease_leader=leader):
                 writes.append(WriteStep(*at, writable, valid, leader))
             case _Vote() as vote:
-                lsn, empty = _voter_wal(vote.voter_wal)
+                own, empty = _voter_wal(vote.voter_wal)
                 votes.append(
                     VoteStep(
                         *at,
                         term=vote.term,
                         candidate=vote.candidate,
                         granted=vote.granted,
-                        candidate_lsn=vote.candidate_lsn,
-                        voter_lsn=lsn,
+                        candidate_wal=None if vote.candidate_wal is None else _pos(vote.candidate_wal),
+                        voter_wal=own,
                         voter_empty=empty,
                         threshold=vote.threshold,
                     )
@@ -313,7 +330,8 @@ ONE_WRITE_AUTHORITY: Final[Rule] = Rule(
 VOTE_LSN_ACCEPTABLE: Final[Rule] = Rule(
     "vote-lsn-acceptable",
     ("raft_lsn.IsLSNAcceptable",),
-    "a granted vote's candidate is within the threshold of the voter's WAL",
+    "a granted vote's candidate ends on a later timeline than the voter's WAL, or on the same "
+    "one within the threshold of it",
 )
 ONE_VOTE_PER_TERM: Final[Rule] = Rule(
     "one-vote-per-term",
@@ -640,14 +658,20 @@ def _check_votes(trace: Trace, report: Report) -> None:
 def _lsn_problem(vote: VoteStep) -> str | None:
     if vote.voter_empty:
         return None
-    if vote.voter_lsn is None:
+    own, theirs = vote.voter_wal, vote.candidate_wal
+    if own is None:
         return "granted with its own WAL unread"
-    if vote.candidate_lsn is None:
+    if theirs is None:
         return "granted a candidate that sent no WAL position"
-    if vote.candidate_lsn + vote.threshold < vote.voter_lsn:
+    if theirs.timeline < own.timeline:
         return (
-            f"granted candidate {vote.candidate} at {vote.candidate_lsn} + {vote.threshold} "
-            f"below its own {vote.voter_lsn}"
+            f"granted candidate {vote.candidate} on timeline {theirs.timeline}, "
+            f"earlier than its own {own.timeline}"
+        )
+    if theirs.timeline == own.timeline and theirs.lsn + vote.threshold < own.lsn:
+        return (
+            f"granted candidate {vote.candidate} at {theirs.lsn} + {vote.threshold} "
+            f"below its own {own.lsn}"
         )
     return None
 
@@ -784,14 +808,30 @@ def drift_double_vote(trace: Trace, bounds: Bounds) -> Trace:
 def drift_vote_past_wal_gate(trace: Trace, bounds: Bounds) -> Trace:
     """A voter grants a candidate further behind than the threshold allows."""
     node, vote = _granted(trace)
-    candidate = vote.candidate_lsn or 0
+    candidate = vote.candidate_wal or WalPos(1, 0)
     behind = replace(
         vote,
-        candidate_lsn=candidate,
-        voter_lsn=candidate + vote.threshold + 1,
+        candidate_wal=candidate,
+        voter_wal=WalPos(candidate.timeline, candidate.lsn + vote.threshold + 1),
         voter_empty=False,
     )
     votes = tuple(behind if v == vote else v for v in node.votes)
+    return _with(trace, replace(node, votes=votes))
+
+
+def drift_vote_from_earlier_timeline(trace: Trace, bounds: Bounds) -> Trace:
+    """A voter grants a candidate whose WAL ends on an earlier timeline, past
+    the voter's LSN: the shape of a deposed primary elected over the writes a
+    later timeline acknowledged."""
+    node, vote = _granted(trace)
+    candidate = vote.candidate_wal or WalPos(1, 0)
+    stale = replace(
+        vote,
+        candidate_wal=candidate,
+        voter_wal=WalPos(candidate.timeline + 1, 0),
+        voter_empty=False,
+    )
+    votes = tuple(stale if v == vote else v for v in node.votes)
     return _with(trace, replace(node, votes=votes))
 
 
@@ -876,6 +916,11 @@ DRIFTS: Final[tuple[Drift, ...]] = (
     Drift("deposed leader never fenced", ONE_WRITE_AUTHORITY, drift_deposed_never_fenced),
     Drift("a voter backs two candidates", ONE_VOTE_PER_TERM, drift_double_vote),
     Drift("a vote past the WAL gate", VOTE_LSN_ACCEPTABLE, drift_vote_past_wal_gate),
+    Drift(
+        "a vote for an earlier timeline",
+        VOTE_LSN_ACCEPTABLE,
+        drift_vote_from_earlier_timeline,
+    ),
     Drift("two leaders in one term", ONE_LEADER_PER_TERM, drift_two_leaders),
     Drift("a term goes backwards", TERM_MONOTONIC, drift_term_regresses),
     Drift(

@@ -1,0 +1,146 @@
+//! `IDENTIFY_SYSTEM` on a physical replication connection to the local server.
+//!
+//! The one place `PostgreSQL` names the timeline its WAL ends on: a primary
+//! answers its flush position on the timeline it writes; a standby its replay
+//! position on the timeline it replays, or its receive position when that is
+//! on the same timeline. SQL exposes no replay timeline, and the control
+//! file's lags until a restartpoint.
+
+use bytes::BytesMut;
+use fallible_iterator::FallibleIterator;
+use pgbattery_core::{Error, Result, WalEnd};
+use postgres_protocol::message::{backend, frontend};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// Connect as `user` to the server on `port` and ask where its WAL ends.
+///
+/// # Errors
+/// `PostgresNotReady` when nothing accepts the connection or the server
+/// refuses it (still starting, shutting down); `Postgres` for any other
+/// answer that is not a timeline and a position.
+pub(crate) async fn identify_system(
+    port: u16,
+    user: &str,
+    application_name: &str,
+) -> Result<WalEnd> {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| Error::PostgresNotReady(format!("replication connection: {e}")))?;
+    let mut conn = Connection {
+        stream,
+        inbound: BytesMut::new(),
+    };
+    let mut out = BytesMut::new();
+    frontend::startup_message(
+        [
+            ("user", user),
+            ("database", "postgres"),
+            ("replication", "true"),
+            ("application_name", application_name),
+        ],
+        &mut out,
+    )?;
+    conn.send(&mut out).await?;
+    loop {
+        match conn.next().await? {
+            backend::Message::ReadyForQuery(_) => break,
+            backend::Message::AuthenticationOk
+            | backend::Message::ParameterStatus(_)
+            | backend::Message::BackendKeyData(_)
+            | backend::Message::NoticeResponse(_) => {}
+            backend::Message::ErrorResponse(body) => {
+                return Err(Error::PostgresNotReady(error_text(&body)));
+            }
+            _ => {
+                return Err(Error::Postgres(
+                    "the replication connection asked for authentication pgbattery does not \
+                     provide"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    frontend::query("IDENTIFY_SYSTEM", &mut out)?;
+    conn.send(&mut out).await?;
+    let mut end = None;
+    loop {
+        match conn.next().await? {
+            backend::Message::DataRow(row) => end = Some(parse_row(&row)?),
+            backend::Message::ReadyForQuery(_) => break,
+            backend::Message::ErrorResponse(body) => {
+                return Err(Error::Postgres(error_text(&body)));
+            }
+            _ => {}
+        }
+    }
+    frontend::terminate(&mut out);
+    if let Err(e) = conn.send(&mut out).await {
+        // The answer is in hand; a failed goodbye changes nothing.
+        tracing::debug!(error = %e, "Replication connection did not take its Terminate");
+    }
+    end.ok_or_else(|| Error::Postgres("IDENTIFY_SYSTEM returned no row".to_string()))
+}
+
+struct Connection {
+    stream: TcpStream,
+    inbound: BytesMut,
+}
+
+impl Connection {
+    async fn send(&mut self, out: &mut BytesMut) -> Result<()> {
+        self.stream.write_all(out).await?;
+        out.clear();
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Result<backend::Message> {
+        loop {
+            if let Some(message) = backend::Message::parse(&mut self.inbound)? {
+                return Ok(message);
+            }
+            if self.stream.read_buf(&mut self.inbound).await? == 0 {
+                return Err(Error::PostgresNotReady(
+                    "the server closed the replication connection".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+/// `systemid | timeline | xlogpos | dbname`, all text.
+fn parse_row(row: &backend::DataRowBody) -> Result<WalEnd> {
+    let fields: Vec<Option<&[u8]>> = row
+        .ranges()
+        .map(|range| Ok(range.and_then(|r| row.buffer().get(r))))
+        .collect()?;
+    let text = |index: usize| {
+        fields
+            .get(index)
+            .copied()
+            .flatten()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+    };
+    let timeline = text(1).and_then(|t| t.parse().ok());
+    let lsn = text(2).and_then(crate::process::parse_lsn_local);
+    match (timeline, lsn) {
+        (Some(timeline), Some(lsn)) => Ok(WalEnd { timeline, lsn }),
+        _ => Err(Error::Postgres(format!(
+            "IDENTIFY_SYSTEM answered no timeline and position: {:?} {:?}",
+            text(1),
+            text(2)
+        ))),
+    }
+}
+
+fn error_text(body: &backend::ErrorResponseBody) -> String {
+    let mut fields = body.fields();
+    let mut message = String::new();
+    while let Ok(Some(field)) = fields.next() {
+        if field.type_() == b'M' {
+            message = String::from_utf8_lossy(field.value_bytes()).into_owned();
+        }
+    }
+    message
+}

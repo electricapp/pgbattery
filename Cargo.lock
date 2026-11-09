@@ -3114,11 +3114,14 @@ dependencies = [
 name = "pgbattery-supervisor"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "chrono",
+ "fallible-iterator",
  "flate2",
  "metrics",
  "pg_query",
  "pgbattery-core",
+ "postgres-protocol",
  "proptest",
  "tar",
  "tempfile",

@@ -8,6 +8,7 @@
 //! out whether the call is a no-op, so callers can stay stateless.
 
 pub mod backup;
+mod identify;
 mod process;
 mod session;
 
@@ -23,4 +24,6 @@ pub use process::{
     FollowTerms, LineageTerm, PostmasterState, ReplicationStat, ReplicationState, RewindBudget,
     Supervisor, SupervisorConfig, SyncState, TimelineInfo, read_system_identifier,
 };
-pub use session::{FenceSession, LivenessProbe, PgWriteState, ReadOnlyGuc, one_statement};
+pub use session::{
+    FenceSession, LivenessProbe, PgWriteState, ReadOnlyGuc, RunningWal, one_statement,
+};

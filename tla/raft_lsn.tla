@@ -31,6 +31,14 @@
  *    Reality: PostgreSQL moves them; nothing samples or reports them for an
  *      election, so there is no staleness to model.
  *
+ * 1a. ONE LINE OF HISTORY:
+ *    Spec: lsn[n] is one number on one history.
+ *    Reality: a position is a WalEnd (timeline, LSN), and histories branch
+ *      at every promotion. The gate orders timeline first, which is the
+ *      order this spec's single number stands for; the threshold applies
+ *      only within one timeline. Branching itself, and which branch holds
+ *      acknowledged writes, is not modeled.
+ *
  * 2. LSN LAG THRESHOLD (single, abstracted):
  *    Spec: one LSNLagThreshold constant.
  *    Reality: state_machine.rs vote_lsn_threshold_bytes() is zero unless the

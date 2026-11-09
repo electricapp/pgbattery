@@ -14,6 +14,16 @@ use serde::{Deserialize, Serialize};
 /// Node identifier type.
 pub type NodeId = u64;
 
+/// Where a node's WAL ends: its last record's timeline, then its position.
+///
+/// An LSN alone names no branch of history, so two positions compare
+/// timeline first; the derived order is exactly that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WalEnd {
+    pub timeline: u32,
+    pub lsn: u64,
+}
+
 /// A physical replication slot this cluster owns, identified by the node it
 /// serves.
 ///

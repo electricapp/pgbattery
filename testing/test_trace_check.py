@@ -68,6 +68,7 @@ class Run:
         candidate_lsn: int | None = 500,
         voter_wal: object = None,
         threshold: int = 0,
+        candidate_timeline: int = 1,
     ) -> int:
         return self.add(
             node,
@@ -76,8 +77,10 @@ class Run:
             term=term,
             candidate=candidate,
             granted=granted,
-            candidate_lsn=candidate_lsn,
-            voter_wal={"at": 500} if voter_wal is None else voter_wal,
+            candidate_wal=None
+            if candidate_lsn is None
+            else {"timeline": candidate_timeline, "lsn": candidate_lsn},
+            voter_wal={"at": {"timeline": 1, "lsn": 500}} if voter_wal is None else voter_wal,
             threshold=threshold,
         )
 
@@ -278,6 +281,19 @@ class VoteTest(unittest.TestCase):
         self.assertEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
         run.vote(3, 20, term=3, candidate=2, candidate_lsn=399, threshold=100)
         self.assertNotEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
+
+    def test_timelines_order_before_positions(self) -> None:
+        # The Elle asymmetric_partition term-4 grant, and its converse.
+        on_two = {"at": {"timeline": 2, "lsn": 0x5960088}}
+        run = Run()
+        run.vote(3, 10, term=2, candidate=2, candidate_lsn=0x6000028, voter_wal=on_two)
+        self.assertNotEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
+        on_one = {"at": {"timeline": 1, "lsn": 0x6000028}}
+        run = Run()
+        run.vote(
+            3, 10, term=2, candidate=2, candidate_lsn=0x5960088, candidate_timeline=2, voter_wal=on_one
+        )
+        self.assertEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
 
     def test_a_grant_below_the_voters_own_term_is_caught(self) -> None:
         run = Run()

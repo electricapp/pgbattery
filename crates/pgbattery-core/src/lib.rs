@@ -22,5 +22,5 @@ pub use clock::{Clock, SystemClock};
 pub use error::{Error, Result};
 pub use types::{
     BackupConfig, BackupType, ForeignSlot, NodeId, PgAuthMode, PgVersionSupport, RedactedSecret,
-    ReplicationSlot, WalLevel, classify_pg_version,
+    ReplicationSlot, WalEnd, WalLevel, classify_pg_version,
 };

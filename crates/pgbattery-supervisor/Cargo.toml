@@ -13,6 +13,11 @@ tokio = { version = "1", features = ["full"] }
 # pgbattery's own sessions to the local server: one protocol round trip per
 # query, SQLSTATE on every error, nothing to tear when a caller times out.
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+# `IDENTIFY_SYSTEM` needs a replication connection, which tokio-postgres
+# cannot open: see `identify.rs`.
+postgres-protocol = "0.6"
+bytes = "1"
+fallible-iterator = "0.2"
 # Counts the statements in a query before it is sent: see `session::one_statement`.
 pg_query = "6"
 tracing = "0.1"

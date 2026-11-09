@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use pgbattery_core::constants::PG_CONTROLDATA_TIMEOUT_MS;
-use pgbattery_core::{Error, Result};
+use pgbattery_core::{Error, Result, WalEnd};
 use tokio::process::Command;
 
 use super::{Supervisor, TimelineInfo, parse_lsn_local};
@@ -47,16 +47,16 @@ pub async fn read_system_identifier(pg_bin_dir: &Path, pg_data_dir: &Path) -> Re
 /// control file; `None` unless the file says the last server shut down
 /// cleanly, since after a crash the WAL past the last checkpoint is unknown.
 ///
-/// Exact for a primary, whose last record is its shutdown checkpoint. A
-/// standby's is its replay position: WAL it received and had not replayed
-/// lies past it.
+/// Exact for a primary, whose last record is its shutdown checkpoint, on the
+/// timeline it was writing. A standby's is its replay position: WAL it
+/// received and had not replayed lies past it.
 ///
 /// # Errors
 /// `pg_controldata` failed or timed out.
 pub(crate) async fn read_stopped_wal_end(
     pg_bin_dir: &Path,
     pg_data_dir: &Path,
-) -> Result<Option<u64>> {
+) -> Result<Option<WalEnd>> {
     if !pg_data_dir.join("global/pg_control").exists() {
         return Ok(None);
     }
@@ -64,19 +64,30 @@ pub(crate) async fn read_stopped_wal_end(
     Ok(stopped_wal_end(&parse_controldata_fields(&stdout)))
 }
 
-fn stopped_wal_end(fields: &HashMap<&str, &str>) -> Option<u64> {
+/// The later of the last checkpoint and the replay position, each with the
+/// timeline the control file records for it.
+fn stopped_wal_end(fields: &HashMap<&str, &str>) -> Option<WalEnd> {
     if !matches!(
         fields.get("Database cluster state"),
         Some(&("shut down" | "shut down in recovery"))
     ) {
         return None;
     }
-    let checkpoint = parse_lsn_local(fields.get("Latest checkpoint location")?)?;
-    let replayed = fields
-        .get("Minimum recovery ending location")
-        .and_then(|raw| parse_lsn_local(raw))
-        .unwrap_or(0);
-    Some(checkpoint.max(replayed))
+    let at = |timeline: &str, lsn: &str| {
+        Some(WalEnd {
+            timeline: fields.get(timeline)?.parse().ok()?,
+            lsn: parse_lsn_local(fields.get(lsn)?)?,
+        })
+    };
+    let checkpoint = at(
+        "Latest checkpoint's TimeLineID",
+        "Latest checkpoint location",
+    )?;
+    let replayed = at(
+        "Min recovery ending loc's timeline",
+        "Minimum recovery ending location",
+    );
+    Some(replayed.map_or(checkpoint, |replayed| checkpoint.max(replayed)))
 }
 
 /// `pg_controldata`'s report on `pg_data_dir`, bounded: a pure read of the
@@ -275,23 +286,41 @@ mod tests {
             format!(
                 "Database cluster state:               {state}\n\
                  Latest checkpoint location:           0/3000060\n\
-                 Minimum recovery ending location:     0/5000148\n"
+                 Latest checkpoint's TimeLineID:       1\n\
+                 Minimum recovery ending location:     0/5000148\n\
+                 Min recovery ending loc's timeline:   2\n"
             )
         };
         let end = |state: &str| stopped_wal_end(&parse_controldata_fields(&report(state)));
-        assert_eq!(end("shut down in recovery"), Some(0x500_0148));
-        assert_eq!(end("shut down"), Some(0x500_0148));
+        let replayed = WalEnd {
+            timeline: 2,
+            lsn: 0x500_0148,
+        };
+        assert_eq!(end("shut down in recovery"), Some(replayed));
+        assert_eq!(end("shut down"), Some(replayed));
         assert_eq!(end("in production"), None);
         assert_eq!(end("in archive recovery"), None);
-        let unreadable = "Database cluster state: shut down\nLatest checkpoint location: bogus\n";
+        let unreadable = "Database cluster state: shut down\nLatest checkpoint location: bogus\n\
+                          Latest checkpoint's TimeLineID: 1\n";
         assert_eq!(stopped_wal_end(&parse_controldata_fields(unreadable)), None);
+    }
 
+    /// A primary's shutdown checkpoint is the last record it wrote, on its
+    /// own timeline. With archiving on it lands in a fresh segment, so its
+    /// LSN can pass a newer timeline's data; the timeline is what orders it.
+    #[test]
+    fn a_stopped_primary_ends_at_its_shutdown_checkpoint_on_its_timeline() {
         let primary = "Database cluster state: shut down\n\
-                       Latest checkpoint location: 0/3000060\n\
-                       Minimum recovery ending location: 0/0\n";
+                       Latest checkpoint location: 0/6000028\n\
+                       Latest checkpoint's TimeLineID: 1\n\
+                       Minimum recovery ending location: 0/0\n\
+                       Min recovery ending loc's timeline: 0\n";
         assert_eq!(
             stopped_wal_end(&parse_controldata_fields(primary)),
-            Some(0x300_0060)
+            Some(WalEnd {
+                timeline: 1,
+                lsn: 0x600_0028
+            })
         );
     }
 

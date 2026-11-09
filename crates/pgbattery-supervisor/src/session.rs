@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use pgbattery_core::{Error, Result};
+use pgbattery_core::{Error, Result, WalEnd};
 use tokio::time::sleep;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
@@ -449,6 +449,15 @@ impl SqlSession {
     }
 }
 
+/// Where a running server's WAL ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningWal {
+    /// Every record it holds is at or before this, on this timeline's history.
+    At(WalEnd),
+    /// It received WAL on a timeline its replay has not reached yet.
+    Unplaced,
+}
+
 /// The local server's write path, read and closed on a session of its own.
 ///
 /// The lease loop fences through this, never through the supervisor's lock:
@@ -497,14 +506,32 @@ impl FenceSession {
         self.session.terminate_client_backends().await
     }
 
-    /// The running server's reportable WAL position, as
-    /// `Supervisor::get_reportable_lsn` reads it.
+    /// Where the running server's WAL ends, as `IDENTIFY_SYSTEM` names it.
+    ///
+    /// A standby that received WAL on a timeline its replay has not reached
+    /// holds records `IDENTIFY_SYSTEM` leaves out, and nothing names their
+    /// timeline: that reads as [`RunningWal::Unplaced`]. The receive position
+    /// is read first, so one that only grew in between is never mistaken for
+    /// it.
     ///
     /// # Errors
     /// The server did not answer.
-    pub async fn reportable_lsn(&self) -> Result<String> {
-        let raw = self.session.execute_sql(REPORTABLE_LSN_SQL).await?;
-        Ok(raw.trim().to_string())
+    pub async fn wal_end(&self) -> Result<RunningWal> {
+        let received = self
+            .session
+            .execute_sql("SELECT pg_last_wal_receive_lsn()::text")
+            .await?;
+        let target = &self.session.target;
+        let end = crate::identify::identify_system(
+            target.pg_port,
+            &target.pg_user,
+            &target.application_name,
+        )
+        .await?;
+        Ok(match crate::process::parse_lsn_local(&received) {
+            Some(received) if received > end.lsn => RunningWal::Unplaced,
+            _ => RunningWal::At(end),
+        })
     }
 
     /// Whether there is a data directory at all.
@@ -519,7 +546,7 @@ impl FenceSession {
     ///
     /// # Errors
     /// `pg_controldata` failed or timed out.
-    pub async fn stopped_wal_end(&self) -> Result<Option<u64>> {
+    pub async fn stopped_wal_end(&self) -> Result<Option<WalEnd>> {
         let target = &self.session.target;
         crate::process::read_stopped_wal_end(&target.bin_dir(), &target.data_dir()).await
     }

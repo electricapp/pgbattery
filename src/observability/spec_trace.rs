@@ -10,6 +10,7 @@
 
 use std::sync::OnceLock;
 
+use pgbattery_core::WalEnd;
 use serde::Serialize;
 
 use super::debug_events::DebugEventBuffer;
@@ -40,7 +41,7 @@ pub enum SpecEvent {
         term: u64,
         candidate: u64,
         granted: bool,
-        candidate_lsn: Option<u64>,
+        candidate_wal: Option<WalEnd>,
         voter_wal: VoterWal,
         threshold: u64,
     },
@@ -50,7 +51,7 @@ pub enum SpecEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoterWal {
-    At(u64),
+    At(WalEnd),
     Empty,
     Unknown,
 }
@@ -87,8 +88,14 @@ mod tests {
             term: 4,
             candidate: 2,
             granted: true,
-            candidate_lsn: Some(100),
-            voter_wal: VoterWal::At(90),
+            candidate_wal: Some(WalEnd {
+                timeline: 2,
+                lsn: 100,
+            }),
+            voter_wal: VoterWal::At(WalEnd {
+                timeline: 1,
+                lsn: 90,
+            }),
             threshold: 0,
         })
         .unwrap();
@@ -96,7 +103,8 @@ mod tests {
             vote,
             serde_json::json!({
                 "kind": "vote", "term": 4, "candidate": 2, "granted": true,
-                "candidate_lsn": 100, "voter_wal": {"at": 90}, "threshold": 0,
+                "candidate_wal": {"timeline": 2, "lsn": 100},
+                "voter_wal": {"at": {"timeline": 1, "lsn": 90}}, "threshold": 0,
             })
         );
         let writes = serde_json::to_value(SpecEvent::Writes {
