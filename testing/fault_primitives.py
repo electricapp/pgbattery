@@ -34,6 +34,7 @@ three.
 from __future__ import annotations
 
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -425,13 +426,20 @@ def parse_container_networks(text: str) -> dict[str, str]:
     """Parse `container_networks_cmd` output into network name → IP.
 
     A network attached with no address yet maps to the empty string, which is
-    deliberately distinct from being absent.
+    deliberately distinct from being absent. Docker 29 renders that unset
+    address as ``invalid IP``: anything that is not an address reads as unset,
+    so it is never taken for one to detach from and reattach at.
     """
     out: dict[str, str] = {}
     for token in text.split():
-        name, _, ip = token.partition("=")
-        if name:
-            out[name] = ip
+        name, sep, ip = token.partition("=")
+        if not (name and sep):
+            continue
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            ip = ""
+        out[name] = ip
     return out
 
 
@@ -3983,6 +3991,7 @@ def scrub(containers: Sequence[str] = NODES, *, verify: bool = True) -> ScrubRep
         if container not in NODE_IPS:
             report.residue.append(f"unknown container {container!r}")
             continue
+        _reattach_if_detached(container)
         exec_in(container, netem_del_cmd())
         exec_in(container, ingress_qdisc_del_cmd())
         exec_in(container, faketime_write_cmd(0), as_root=False)
@@ -4006,9 +4015,23 @@ def scrub(containers: Sequence[str] = NODES, *, verify: bool = True) -> ScrubRep
     return report
 
 
+def _reattach_if_detached(container: str) -> None:
+    """Put a node a crashed fault left off the cluster network back at its
+    compose address. A detached node poisons every later case in the run."""
+    net = cluster_network()
+    with suppress(FaultError):
+        if net in read_container_networks(container):
+            return
+        run(f"docker network connect --ip {NODE_IPS[container]} {net} {container_id(container)}")
+
+
 def _residue_for(container: str) -> list[str]:
     """Anything fault-shaped still present on `container`."""
     residue: list[str] = []
+    with suppress(FaultError):
+        net = cluster_network()
+        if net not in read_container_networks(container):
+            residue.append(f"{container}: not attached to {net}")
     qdiscs = read_qdiscs(container)
     if parse_netem(qdiscs) is not None:
         residue.append(f"{container}: netem qdisc still installed")

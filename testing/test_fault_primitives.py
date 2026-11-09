@@ -1337,6 +1337,12 @@ class ParseContainerNetworksTests(unittest.TestCase):
     def test_attached_without_an_address_is_not_absent(self) -> None:
         self.assertEqual(parse_container_networks("net="), {"net": ""})
 
+    def test_docker_29_renders_an_unset_address_as_invalid_ip(self) -> None:
+        # Docker 29 prints a restarting container's address this way. Read as
+        # an address, it was detached and could never be reattached.
+        parsed = parse_container_networks("pgbattery_raft_net=invalid IP ")
+        self.assertEqual(parsed, {"pgbattery_raft_net": ""})
+
     def test_detached_container_reports_nothing(self) -> None:
         self.assertEqual(parse_container_networks("   "), {})
 

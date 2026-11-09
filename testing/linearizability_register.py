@@ -32,6 +32,7 @@ from linreg.attacks import (
     ATTACK_DISPATCH,
     SCAFFOLD_ATTACKS,
     SEEDED_ATTACKS,
+    STORM_JOIN_TIMEOUT_S,
     InjectorOutcome,
     run_injector,
     scrub_chaos_residue,
@@ -260,7 +261,8 @@ def run(
     stop_event.set()
     for t in worker_threads:
         t.join(timeout=10)
-    killer.join(timeout=10)
+    # A storm waits for each of its faults to settle, up to its own bound.
+    killer.join(timeout=STORM_JOIN_TIMEOUT_S + 10)
 
     start_killed_nodes()
     residue = scrub_chaos_residue()

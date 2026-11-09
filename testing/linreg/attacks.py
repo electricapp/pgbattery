@@ -467,18 +467,51 @@ def chaos_storm_after(
     fault_times = sorted(rng.uniform(0, duration) for _ in range(num_faults))
     fault_kinds = [rng.choice(storm_kinds) for _ in range(num_faults)]
     start = time.monotonic()
+    faults: list[tuple[str, InjectorOutcome, threading.Thread]] = []
     for ft, kind in zip(fault_times, fault_kinds, strict=True):
         elapsed = time.monotonic() - start
         if ft > elapsed:
             time.sleep(ft - elapsed)
-        # Spawn the fault in a background thread so a slow one (partition heal)
-        # doesn't block the next.
+        # Each fault runs in its own thread so a slow one (partition heal)
+        # does not hold up the next, and records how it ended: a bare thread
+        # drops its exception, and the storm then passed with nothing landed.
+        outcome = InjectorOutcome()
         worker_thread = threading.Thread(
-            target=ATTACK_DISPATCH[kind],
-            args=(0.0,),  # immediate
+            target=run_injector,
+            args=(ATTACK_DISPATCH[kind], (0.0,), outcome),
             daemon=True,
+            name=f"storm-{kind}",
         )
         worker_thread.start()
+        faults.append((kind, outcome, worker_thread))
+    _settle_storm(faults)
+
+
+# Long enough for the slowest fault to heal (a flap partition's cycles).
+STORM_JOIN_TIMEOUT_S: Final[float] = 120.0
+
+
+def _settle_storm(faults: list[tuple[str, InjectorOutcome, threading.Thread]]) -> None:
+    """Wait for every storm fault and report each one that did not land.
+
+    Faults aimed at the leader collide when an earlier one has killed it, so a
+    single miss is the storm's nature; a storm in which nothing landed tested
+    nothing and fails.
+    """
+    deadline = time.monotonic() + STORM_JOIN_TIMEOUT_S
+    for _, _, thread in faults:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    landed = [kind for kind, outcome, _ in faults if outcome.finished and outcome.error is None]
+    for kind, outcome, _ in faults:
+        if outcome.error is not None:
+            print(f"chaos_storm: {kind} did not land: {type(outcome.error).__name__}: {outcome.error}")
+        elif not outcome.finished:
+            print(f"chaos_storm: {kind} was still running after {STORM_JOIN_TIMEOUT_S:.0f}s")
+    if not landed:
+        raise fp.FaultInjectionError(
+            f"chaos_storm landed none of its {len(faults)} faults "
+            f"({', '.join(kind for kind, _, _ in faults)})"
+        )
 
 
 def start_killed_nodes() -> None:

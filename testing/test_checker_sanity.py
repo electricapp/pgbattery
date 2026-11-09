@@ -25,7 +25,10 @@ from collections.abc import Callable
 from inspect import signature
 from typing import Final
 
-from linreg.attacks import ATTACK_DISPATCH, SEEDED_ATTACKS
+from threading import Thread
+
+from fault_primitives import FaultInjectionError
+from linreg.attacks import ATTACK_DISPATCH, SEEDED_ATTACKS, InjectorOutcome, _settle_storm
 from linreg.checkers import _is_linearizable, _is_weakly_consistent
 from linreg.cluster import GATEWAY_PORTS
 from linreg.records import History, Op
@@ -374,6 +377,30 @@ class SeededAttackTests(unittest.TestCase):
         for attack, fn in ATTACK_DISPATCH.items():
             if attack not in SEEDED_ATTACKS:
                 signature(fn).bind(2.0)
+
+
+class StormSettleTests(unittest.TestCase):
+    """chaos_storm ran its faults in bare threads, so a fault that crashed
+    (one left a node off the network) vanished and the storm passed."""
+
+    @staticmethod
+    def _storm(*kinds: tuple[str, BaseException | None]) -> list[tuple[str, InjectorOutcome, Thread]]:
+        faults = []
+        for kind, error in kinds:
+            outcome = InjectorOutcome(error=error, finished=True)
+            thread = Thread(target=lambda: None)
+            thread.start()
+            faults.append((kind, outcome, thread))
+        return faults
+
+    def test_a_storm_in_which_nothing_landed_fails(self) -> None:
+        missed = RuntimeError("service node1 is not running")
+        with self.assertRaises(FaultInjectionError):
+            _settle_storm(self._storm(("kill", missed), ("partition", missed)))
+
+    def test_one_landed_fault_is_a_storm(self) -> None:
+        missed = RuntimeError("service node1 is not running")
+        _settle_storm(self._storm(("kill", None), ("partition", missed)))
 
 
 class StateBudgetTests(unittest.TestCase):
