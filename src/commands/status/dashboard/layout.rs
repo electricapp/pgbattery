@@ -61,12 +61,13 @@ pub(super) mod head {
     /// Metadata, which is right-aligned to the box edge. `term_digits` is the
     /// only part that varies.
     pub(in super::super) const fn right(term_digits: usize) -> usize {
-        char_width(TERM)
-            + term_digits
-            + char_width(super::col::GROUP)
-            + STAMP
-            + char_width(super::col::GROUP)
-            + char_width(TIER)
+        right_without_tier(term_digits) + char_width(super::col::GROUP) + char_width(TIER)
+    }
+
+    /// The metadata a box too narrow for the tier label keeps: a pre-release
+    /// version leaves an 80-column terminal no room for it.
+    pub(in super::super) const fn right_without_tier(term_digits: usize) -> usize {
+        char_width(TERM) + term_digits + char_width(super::col::GROUP) + STAMP
     }
 }
 

@@ -47,7 +47,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --profile "$BUILD_PROFILE" --locked && \
     cp "target/$out/pgbattery" /pgbattery && \
     cur=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1) && \
-    next=$(echo "$cur" | awk -F. '{print $1"."$2"."$3+1}') && \
+    next=$(echo "${cur%%-*}" | awk -F. '{print $1"."$2"."$3+1}') && \
     touch src/version.rs && \
     PGBATTERY_VERSION_OVERRIDE="$next" cargo build --profile "$BUILD_PROFILE" --locked && \
     cp "target/$out/pgbattery" /pgbattery-next && \

@@ -2,8 +2,9 @@
 """Track A: prove a real package-version rolling upgrade (not same-binary restart).
 
 Requires the `runtime` image that ships:
-  - running binary at workspace version (e.g. 0.1.0)
-  - `/usr/local/share/pgbattery-releases/pgbattery-next` at workspace+patch (e.g. 0.1.1)
+  - running binary at workspace version (e.g. 0.1.0-alpha.1)
+  - `/usr/local/share/pgbattery-releases/pgbattery-next` at the next patch
+    release (e.g. 0.1.1)
 
 Serves a miniature release layout from the entry node, then runs
 `pgbattery upgrade --cluster --yes` against it under a continuous keyed
@@ -299,9 +300,10 @@ def main(
         .splitlines()[0]
     )
 
-    # clap --version is typically "pgbattery 0.1.0" or similar
+    # clap --version prints "pgbattery <semver>", pre-release included: the
+    # management API reports the whole string, so the parse keeps it whole.
     def parse_ver(line: str) -> str:
-        m = re.search(r"(\d+\.\d+\.\d+)", line)
+        m = re.search(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)", line)
         if not m:
             raise SystemExit(f"cannot parse version from: {line!r}")
         return m.group(1)

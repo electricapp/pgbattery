@@ -39,13 +39,30 @@ jobs:
         with:
           persist-credentials: false
 
+      # The binary reports the workspace version, and self-upgrade compares
+      # that with the release it fetched: a tag naming another version ships a
+      # binary that lies about what it is.
+      - name: Refuse a tag that is not the workspace version
+        run: |
+          tagged="${GITHUB_REF_NAME#v}"
+          built=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$tagged" != "$built" ]; then
+            echo "::error::tag $GITHUB_REF_NAME names $tagged, but Cargo.toml's workspace version is $built"
+            exit 1
+          fi
+
       - name: Create or reuse the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          # A pre-release version (0.1.0-alpha.1) is never GitHub's latest.
+          case "$VERSION" in *-*) prerelease=--prerelease ;; *) prerelease= ;; esac
+          # The committed notes for this version, when there are any.
+          notes_file="docs/releases/$VERSION.md"
+          if [ -f "$notes_file" ]; then notes="--notes-file $notes_file"; else notes=--generate-notes; fi
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
+            || gh release create "$GITHUB_REF_NAME" $notes --title "$GITHUB_REF_NAME" $prerelease
           # `latest` marker consumed by `pgbattery upgrade` (GET <base>/latest).
           printf '%s\n' "$VERSION" > latest
           gh release upload "$GITHUB_REF_NAME" latest --clobber

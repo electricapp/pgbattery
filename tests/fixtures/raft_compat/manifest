@@ -3,4 +3,4 @@
 # requires updating supported/ fixtures and keeping accept window N-1..=N.
 frame_version=0
 store_schema_version=2
-package_version=0.1.0
+package_version=0.1.0-alpha.1

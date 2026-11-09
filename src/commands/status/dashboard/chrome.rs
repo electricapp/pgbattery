@@ -36,8 +36,15 @@ pub(super) fn header(
     // fields go straight into the frame instead.
     let now = chrono::Utc::now();
     let (date, time) = (now.date_naive(), now.time());
-    // Justify the metadata to the box's right edge.
-    let gap = box_width.saturating_sub(head::LEFT + head::right(term_digits));
+    // Justify the metadata to the box's right edge, dropping the tier label
+    // rather than overflowing a box too narrow for it.
+    let with_tier = box_width >= head::LEFT + char_width(col::GROUP) + head::right(term_digits);
+    let right = if with_tier {
+        head::right(term_digits)
+    } else {
+        head::right_without_tier(term_digits)
+    };
+    let gap = box_width.saturating_sub(head::LEFT + right);
 
     frame.endl();
     write!(
@@ -63,15 +70,19 @@ pub(super) fn header(
     )
     .ok();
     write_timestamp(frame, date, time);
-    write!(
-        frame,
-        "{r}{gr}{d}{tier}{r}",
-        r = p.reset,
-        gr = col::GROUP,
-        d = p.dim,
-        tier = head::TIER,
-    )
-    .ok();
+    if with_tier {
+        write!(
+            frame,
+            "{r}{gr}{d}{tier}{r}",
+            r = p.reset,
+            gr = col::GROUP,
+            d = p.dim,
+            tier = head::TIER,
+        )
+        .ok();
+    } else {
+        write!(frame, "{r}", r = p.reset).ok();
+    }
     frame.endl();
 }
 

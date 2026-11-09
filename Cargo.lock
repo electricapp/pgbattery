@@ -3051,7 +3051,7 @@ dependencies = [
 
 [[package]]
 name = "pgbattery"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3101,7 +3101,7 @@ dependencies = [
 
 [[package]]
 name = "pgbattery-core"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "figment",
@@ -3112,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "pgbattery-supervisor"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "chrono",

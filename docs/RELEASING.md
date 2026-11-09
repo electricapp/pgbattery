@@ -139,6 +139,63 @@ key:
 2. The issuer (`https://token.actions.githubusercontent.com`) is fixed by GitHub
    Actions and should not need to change.
 
+## Cutting a release
+
+`release.yml` refuses a tag that is not the workspace version in `Cargo.toml`,
+marks a pre-release version (`0.1.0-alpha.1`) as a GitHub pre-release, and
+publishes `docs/releases/<version>.md` as the release notes when that file
+exists.
+
+Before tagging:
+
+1. The workspace version in `Cargo.toml` is the version being released, and
+   `docs/releases/<version>.md` holds its notes.
+2. Every workflow is green on the commit to be tagged, nightly ones included:
+   `ha-ci.yml` (with `ha-controlplane-nightly` and `five-node-nightly`),
+   `elle.yml`'s full matrix, `durability.yml`, and `tla.yml`'s large models.
+   Run the scheduled ones by hand if the commit is newer than the last night:
+   `gh workflow run <workflow> --ref main`, with
+   `-f run_controlplane_nightly=true` for `ha-ci.yml`.
+3. Signing and self-upgrade verification have run for real on a throwaway
+   pre-release (below), once per change to `release.yml` or the trust anchor.
+
+### Throwaway pre-release
+
+A tag no client will ever be pointed at, built and signed by the real
+workflow, then deleted:
+
+```bash
+git switch -c release-dry-run
+# set the workspace version in Cargo.toml to 0.0.0-dryrun.1, then:
+cargo update --workspace && git commit -am "Dry-run release 0.0.0-dryrun.1"
+git tag v0.0.0-dryrun.1 && git push origin v0.0.0-dryrun.1
+gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId -q '.[0].databaseId')"
+```
+
+Then, on a scratch machine, download one platform's assets, run both
+`cosign verify-blob` commands under [Verifying manually](#verifying-manually),
+and let the client do the whole path:
+
+```bash
+pgbattery upgrade --url https://github.com/electricapp/pgbattery/releases/download \
+  --version 0.0.0-dryrun.1 --allow-downgrade
+```
+
+It must verify the bundle (Rekor inclusion included) and replace the binary;
+`pgbattery --version` then reports `0.0.0-dryrun.1`. Clean up:
+
+```bash
+gh release delete v0.0.0-dryrun.1 --cleanup-tag --yes
+git push origin --delete release-dry-run 2>/dev/null; git switch main
+git branch -D release-dry-run
+```
+
+### Tag
+
+```bash
+git tag v0.1.0-alpha.1 && git push origin v0.1.0-alpha.1
+```
+
 ## After the first tagged release
 
 The rolling-upgrade proof (`cluster-binary-upgrade-proof`) rolls two package
