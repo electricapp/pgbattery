@@ -177,14 +177,14 @@ itself stops existing.
 
 | #     | Window                                                                                                                                                                 | Contract | Watched by                                                                                                                                                                                                                                                                                             |
 | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| RW-1  | Deposed leader retains a quorum excluding the election winner, so its last ack can be later than the winner's first sight of leaderlessness                            | L1       | `lease_fencing.tla` with explicit quorum sets, and its counterexample model; live in `five_node_suite.py` Phase 2d with the prober running                                                                                                                                                             |
+| RW-1  | Deposed leader retains a quorum excluding the election winner, so its last ack can be later than the winner's first sight of leaderlessness                            | L1       | `lease_fencing.tla` with explicit quorum sets, and its counterexample model; live in `five_node_suite.py` Phase 2d with the prober running, nightly in `ha-ci.yml` (`five-node-nightly`)                                                                                                               |
 | RW-2  | Post-promotion window: a freshly promoted primary acknowledging commits with zero standby acks                                                                         | W1, R2   | `post_promotion_sync_gap.py`, which enters the window on protocol state rather than a sleep; the commit is refused                                                                                                                                                                                     |
 | RW-3  | Async fallback then `pg_rewind` discarding genuinely acked WAL                                                                                                         | W1       | `rewind_loss.py` forces the fallback and counts the survivors. The loss is real and accepted — see Accepted risks                                                                                                                                                                                      |
 | RW-4  | Fencing failure tail: wedged postmaster, exhausted connection slots, or a backend in uninterruptible I/O surviving `pg_terminate_backend`                              | L1, L2   | `fencing_tail.py` wedges PostgreSQL, costs the node quorum, and races the prober across the whole window                                                                                                                                                                                               |
 | RW-5  | Direct writers on the internal PostgreSQL port bypassing the gateway's lease check entirely                                                                            | L1       | `dual_writability_prober.py` writes every internal port at 50 ms resolution. The `trust` perimeter itself is an accepted risk                                                                                                                                                                          |
 | RW-6  | Follower gateway routing writes to a deposed primary during the Raft detection interval, stopped only by the old leader's own lease                                    | W1       | `follower_gateway_routing.py` (`follower-gateway-deposed-primary`) cuts the leader's Raft port both ways with its PostgreSQL reachable, writes through every follower gateway, and asserts from each row's accepting server and commit time that no deposed-side write follows the new primary's first |
 | RW-7  | A node restored from an old backup, Raft directory intact, standing for election after a long leaderless window                                                        | L3       | Every voter compares the candidate's WAL with its own, both read at vote time (`network::vote_lsn_gate`); nothing ages. Unit and property tests in `network.rs`                                                                                                                                        |
-| RW-8  | Failover-anchor lifecycle under coalesced watch transitions: a missed clear or missed re-stamp makes the hold-down read an ancient anchor                              | L1       | `failover_anchor.py` drives the live lifecycle and asserts on the anchor's age from `/debug/state`; `trace-validation` checks every write-gate open against its anchor and against the instant its node first saw the term                                                                             |
+| RW-8  | Failover-anchor lifecycle under coalesced watch transitions: a missed clear or missed re-stamp makes the hold-down read an ancient anchor                              | L1       | `failover_anchor.py` (`failover-anchor-lifecycle`, nightly) drives the live lifecycle and asserts on the anchor's age from `/debug/state`; `trace-validation` checks every write-gate open against its anchor and against the instant its node first saw the term                                      |
 | RW-9  | `demote()` holding the supervisor mutex across stop, rewind and recovery, stalling the lease tick, health watchdog and LSN reporting behind it                         | L1       | The lease fence runs on its own PostgreSQL session; `governor::fence::spawn` is handed that session and the lease, never the supervisor mutex                                                                                                                                                          |
 | RW-10 | Join and rejoin edges: a clone source deposed mid-copy, orphan slots pinning WAL, a learner dying mid-join, a wiped bootstrap node impersonating the cluster           | R1, V2   | `join_edges.py`, five cases, run in CI                                                                                                                                                                                                                                                                 |
 | RW-11 | `SetSyncMode` replicated state disagreeing with the live GUC across a leader change, so the election gate uses the loose async threshold while sync is actually active | W1, L3   | `sync_mode_agreement.py` measures how long the replicated flag runs looser than the leader's live GUC, against a budget derived from the reconcile that closes it                                                                                                                                      |
@@ -349,3 +349,40 @@ multi-week.
       **Done when** a real Jepsen run reproduces our existing L1 and W1 results
       independently.
       _Effort_ XL
+
+- [ ] **Make a red nightly impossible to miss.** Elle's nightly matrix failed
+      on most nights for three weeks, finding lost acknowledged writes, and
+      nothing outside the Actions tab said so. A scheduled run that fails
+      should open or update one issue naming the workflow, the failing jobs
+      and the replay command, and close it on the next green.
+      **Done when** a deliberately failed scheduled run opens the issue and
+      the following green run closes it.
+      _Effort_ S
+
+- [ ] **Derive the older suites' fault timing from the lease and election
+      constants** instead of hand-tuned sleeps (Class B), and sweep the
+      boundary regime where openraft-without-pre-vote pathologies live.
+      **Done when** no fault offset in `ci_matrix.yaml` or the harnesses is a
+      literal, and a sweep case places faults at each boundary.
+      _Effort_ M
+
+- [ ] **Record `timeline_verification` and `cutover_authority` transitions**
+      in the binary's trace and hold a run to them in `trace-validation`, as
+      `lease_fencing` and `raft_lsn` already are (Tier 5).
+      **Done when** both specs have rules in `trace_check.py` that decide
+      instances in a live run, each with a drift that trips it.
+      _Effort_ M
+
+- [ ] **Finish the five-node suite**: membership chaos, 2-sync/2-async
+      replication, and Elle at five nodes, which `five_node_suite.py` reports
+      as not implemented.
+      **Done when** the nightly `five-node-nightly` job runs all three and each
+      has an inversion that goes red.
+      _Effort_ L
+
+- [ ] **Implement the `fsync_drop` and `bit_flip` attacks** in
+      `linearizability_register.py` on the LazyFS or dm-flakey image, and add
+      them to `ALL_ATTACKS`.
+      **Done when** both run in the Elle matrix and each fault verifies its own
+      effect before the history is checked.
+      _Effort_ M

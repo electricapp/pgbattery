@@ -24,7 +24,8 @@ host ports, so it coexists with the 3-node cluster and neither one's fault
 injection can reach the other. Quorum is 3.
 
 Run with:
-    ./testing/five_node_suite.py run
+    ./testing/five_node_suite.py run-suite
+    ./testing/five_node_suite.py down
 """
 
 from __future__ import annotations

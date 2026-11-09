@@ -128,6 +128,7 @@
         "pg-upgrade-hold-chaos-mid-unfreeze",
         "wal-hole-resync",
         "wal-hole-resync-across-timeline",
+        "failover-anchor-lifecycle",
         "rogue-pg-promote",
         "correctness-lite-invariants",
         "linearizability-register",
@@ -4444,7 +4445,7 @@
     {
       "id": "trace-validation",
       "contracts": ["L1", "L3"],
-      "description": "A real failover's trace held to tla/lease_fencing.tla and tla/raft_lsn.tla. Every node records the transitions the specs model (term and leader, anchor stamps and spends, write-gate opens, the write state each fence tick leaves, each vote answered with its WAL gate inputs) and the case reads them from /debug/events for the whole run while the leader's Raft port is cut both ways. The checker (testing/trace_check.py) holds the merged trace to: at most one write authority at a time, opens only on a believed leader past the hold-down from its term's first sighting, writability only through the gate, fences that land, one leader per term with a quorum of grants, at most one grant per voter and term, and every grant within the WAL threshold. Fails on any violation, on any rule that decided no instance, and on any drift in trace_check.DRIFTS that, written into a copy of this run's trace, does not trip the rule it targets. Evicted events make an instance unverifiable, never violated.",
+      "description": "A real failover's trace held to tla/lease_fencing.tla and tla/raft_lsn.tla. Every node records the transitions the specs model (term and leader, anchor stamps and spends, write-gate opens, the write state each fence tick leaves, each vote answered with its WAL gate inputs) and the case reads them from /debug/events for the whole run while the leader's Raft port is cut both ways. The checker (testing/trace_check.py) holds the merged trace to: at most one write authority at a time, opens only on a believed leader past the hold-down from its term's first sighting, writability only through the gate, fences that land, one leader per term with a quorum of grants, at most one grant per voter and term, and every grant to a candidate on a later timeline than the voter's WAL, or on the same one within the WAL threshold. Fails on any violation, on any rule that decided no instance, and on any drift in trace_check.DRIFTS that, written into a copy of this run's trace, does not trip the rule it targets. Evicted events make an instance unverifiable, never violated.",
       "actions": [
         {
           "type": "wait_cluster",
@@ -4457,6 +4458,46 @@
           "type": "cmd",
           "cmd": "testing/trace_validation.py",
           "timeout_sec": 600
+        }
+      ]
+    },
+    {
+      "id": "failover-anchor-lifecycle",
+      "contracts": ["L1"],
+      "description": "RW-8: the promotion hold-down measures from the lease's failover anchor, so a missed clear reads as an ancient anchor and lets a promotion through while the deposed leader may still hold write authority. Drives leadership churn and samples every node's anchor age from /debug/state: no anchor may survive a settled cluster, and one seen mid-failover must be younger than that failover. Then strands a follower so its elections keep failing and requires it to re-stamp on every new term. Refuses a run that never observed an anchor, since a settled cluster with nothing to clear proves nothing.",
+      "actions": [
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "timeout_sec": 90,
+          "min_healthy_replicas": 2
+        },
+        {
+          "type": "cmd",
+          "cmd": "testing/failover_anchor.py run",
+          "timeout_sec": 900
+        },
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "timeout_sec": 180,
+          "min_healthy_replicas": 2
+        },
+        {
+          "type": "cmd",
+          "cmd": "testing/failover_anchor.py restamp",
+          "timeout_sec": 600
+        }
+      ],
+      "cleanup": [
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "timeout_sec": 180,
+          "min_healthy_replicas": 2
         }
       ]
     },

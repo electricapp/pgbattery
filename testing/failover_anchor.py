@@ -327,7 +327,9 @@ def run_round(index: int, token: str, timings: fp.SystemTimings) -> Round:
 @app.command()
 def run(
     rounds: int = typer.Option(2, "--rounds", help="Churn rounds to drive."),
-    token: str = typer.Option("local-ci-token", "--token", help="Management API token."),
+    token: str = typer.Option(
+        ..., "--token", envvar="PGBATTERY_MANAGEMENT_API_TOKEN", help="Management API token."
+    ),
 ) -> None:
     """Force leadership churn and assert the anchor lifecycle, not its arithmetic."""
     timings = fp.read_system_timings()
@@ -359,12 +361,15 @@ def run(
     console.print(table)
 
     observed = sum(1 for r in results for s in r.samples if s.anchor_age_ms is not None)
-    if observed == 0:
-        console.print(
-            "[yellow]no anchor was ever observed — the failovers completed between "
-            "samples, so the lifecycle was not exercised[/]"
-        )
     if [r for r in results if not r.ok]:
+        raise typer.Exit(code=1)
+    if observed == 0:
+        # A settled cluster with no anchor proves nothing unless an anchor was
+        # there to clear: the failovers completed between samples.
+        console.print(
+            "[red]no anchor was ever observed: the lifecycle was not exercised, "
+            "so this run cannot say whether it is cleared[/]"
+        )
         raise typer.Exit(code=1)
     console.print(f"[green]anchor cleared on every settled cluster across {len(results)} rounds[/]")
 
@@ -372,7 +377,9 @@ def run(
 @app.command()
 def restamp(
     window_s: float = typer.Option(45.0, "--window", help="Seconds to keep the follower stranded."),
-    token: str = typer.Option("local-ci-token", "--token", help="Management API token."),
+    token: str = typer.Option(
+        ..., "--token", envvar="PGBATTERY_MANAGEMENT_API_TOKEN", help="Management API token."
+    ),
 ) -> None:
     """An election that keeps failing must re-anchor on every new term."""
     timings = fp.read_system_timings()
