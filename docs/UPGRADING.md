@@ -284,10 +284,12 @@ gateway while the primary is upgraded.
 - WAL archiving is on (`wal_archive_dir` under `[backup]`), or
   `--accept-write-loss` accepts that an abort restores only to the last full
   backup.
-- The filesystem holding PGDATA's parent directory has room for a full
-  `pg_basebackup` of the primary plus a scratch restore of the fresh backup,
-  which the preflight writes there and removes afterwards, and for the transfer
-  mode's headroom (below).
+- The filesystem holding PGDATA's parent directory has room for a full copy of
+  PGDATA plus a tenth: the preflight writes a scratch restore of the fresh
+  backup there, then a `pg_basebackup` of the primary, one at a time, and
+  removes each. The apply then needs the transfer mode's headroom (below). The
+  preflight refuses before writing anything when the larger of the two is not
+  free, since the primary writes to the same filesystem.
 - Each node's config file is writable. When a node moves between majors,
   pgbattery rewrites `pg_bin_dir` and `pg_data_dir` in it. Configuration
   management that rewrites those files must follow, or the next restart boots
@@ -326,7 +328,8 @@ The preflight freezes and stops nothing. It refuses unless:
   - The target is one major above `PG_VERSION`, and the active `pg_bin_dir`
     runs the current major.
   - WAL archiving is on, or `--accept-write-loss` is given.
-  - The transfer mode resolves, and the filesystem has its headroom.
+  - The transfer mode resolves, and the filesystem has room for the
+    preflight's own copy of PGDATA and for the transfer.
   - Every installed extension other than `plpgsql` has a control file in the
     target major's share directory (`pg_config --sharedir`). Missing ones are
     named.

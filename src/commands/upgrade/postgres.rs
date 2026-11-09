@@ -1337,6 +1337,19 @@ pub fn transfer_mode_headroom_hint(mode: TransferMode, data_dir_bytes: u64) -> u
     }
 }
 
+/// Free space the preflight needs before it starts.
+///
+/// It copies the whole data directory beside the live primary, one copy at a
+/// time (the restore proof's, then `pg_upgrade --check`'s), on the filesystem
+/// the primary writes to: filling it would stop the primary the preflight is
+/// meant to leave untouched. The apply's transfer needs its own headroom
+/// later; the gate asks for the larger of the two, with a tenth to spare.
+#[must_use]
+pub fn preflight_headroom(mode: TransferMode, data_dir_bytes: u64) -> u64 {
+    transfer_mode_headroom_hint(mode, data_dir_bytes)
+        .max(data_dir_bytes.saturating_add(data_dir_bytes / 10))
+}
+
 /// Free bytes on the filesystem containing `path` (`df -Pk`).
 ///
 /// # Errors
@@ -1494,7 +1507,7 @@ pub async fn run_local_preflight(
     // pass the disk-headroom gate on a full disk.
     let data_bytes = dir_size_approx(data_dir)
         .with_context(|| format!("sizing {} for the disk-headroom gate", data_dir.display()))?;
-    let need = transfer_mode_headroom_hint(transfer_mode, data_bytes);
+    let need = preflight_headroom(transfer_mode, data_bytes);
     let free = filesystem_free_bytes(parent)?;
     if free < need {
         bail!(
@@ -1688,6 +1701,19 @@ async fn prove_backup_restore_and_start(
     old_bindir: &Path,
     work: &Path,
 ) -> Result<()> {
+    let scratch = work.join("backup_proof");
+    let proven = prove_backup_restore_in(backup, old_bindir, &scratch).await;
+    // One copy of the data at a time beside the live primary: the check's
+    // basebackup comes next, and the disk gate sized for one.
+    drop(fs::remove_dir_all(&scratch));
+    proven
+}
+
+async fn prove_backup_restore_in(
+    backup: &crate::supervisor::BackupManager,
+    old_bindir: &Path,
+    scratch: &Path,
+) -> Result<()> {
     // Prefer creating a fresh dump/full backup, then restore into scratch and
     // start a throwaway postmaster long enough to accept a write.
     info!("Creating preflight backup for restore-and-start proof");
@@ -1695,15 +1721,14 @@ async fn prove_backup_restore_and_start(
         .create_backup()
         .await
         .map_err(|e| anyhow::anyhow!("create preflight backup: {e}"))?;
-    let scratch = work.join("backup_proof");
-    fs::create_dir_all(&scratch)?;
+    fs::create_dir_all(scratch)?;
 
     // Dump backups restore via psql into a running server — for proof we
     // initdb a scratch cluster, start it, restore dump, write, stop.
     // Full backups restore by replacing a datadir — init empty, extract, start.
     match created.backup_type {
         pgbattery_core::BackupType::Dump => {
-            prove_dump_restore(old_bindir, &scratch, &created.path).await?;
+            prove_dump_restore(old_bindir, scratch, &created.path).await?;
         }
         pgbattery_core::BackupType::Full => {
             if !created.path.exists() {
@@ -1720,7 +1745,7 @@ async fn prove_backup_restore_and_start(
                     bail!("pg_verifybackup failed for {}", created.path.display());
                 }
             }
-            match prove_full_backup_start(old_bindir, &scratch, &created.path).await? {
+            match prove_full_backup_start(old_bindir, scratch, &created.path).await? {
                 BackupProof::RestoredAndStarted => {}
                 BackupProof::ExistenceOnly => {
                     tracing::warn!(
@@ -3059,6 +3084,22 @@ pub async fn run_standby_rebasebackup(
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 mod tests {
     use super::*;
+
+    /// The preflight copies the whole data directory beside the live primary
+    /// (the restore proof, then `pg_upgrade --check`'s basebackup). A gate
+    /// sized for a clone or link transfer passed with a twentieth of that
+    /// free, and the copy could fill the filesystem the primary writes to.
+    #[test]
+    fn the_preflight_gate_covers_its_own_copy_of_the_data() {
+        let data: u64 = 100 << 30;
+        for mode in [TransferMode::Clone, TransferMode::Link, TransferMode::Copy] {
+            assert!(
+                preflight_headroom(mode, data) > data,
+                "{mode:?} asked for {} bytes to copy {data}",
+                preflight_headroom(mode, data)
+            );
+        }
+    }
 
     /// Every start comes up fenced, so a write probe that leans on the
     /// session default reports a healthy rolled-back primary as dead. The
