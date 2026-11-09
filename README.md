@@ -110,7 +110,7 @@ See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the deep dive.
 
 | Feature                       | pgbattery                  | Patroni             | CloudNativePG      | AWS RDS Multi-AZ     |
 | ----------------------------- | -------------------------- | ------------------- | ------------------ | -------------------- |
-| **Client errors on failover** | None (migration)           | Reconnect required  | Reconnect required | Reconnect required   |
+| **Client errors on failover** | In-flight only (08006)     | Reconnect required  | Reconnect required | Reconnect required   |
 | **Failover time**             | <100 ms idle / ~5 s writes | 15-30s              | 20-40s             | 60-120s (DNS)        |
 | **Connection migration**      | Yes                        | No                  | No                 | No                   |
 | **Dependencies**              | None                       | etcd/Consul/ZK      | Kubernetes         | AWS infrastructure   |
@@ -229,9 +229,9 @@ Stated explicitly because they bound what the contracts above guarantee:
 
 - **Fencing is SQL-level.** A deposed primary is fenced by `default_transaction_read_only` plus termination of client backends, which requires PostgreSQL to still answer its supervisor. A wedged postmaster escalates to process exit and container restart; the container runtime is the backstop, not pgbattery.
 - **The internal PostgreSQL port trusts the cluster network.** Managed `pg_hba` uses `trust`, so the fencing perimeter assumes only the gateway and cluster peers reach port 5434. Firewall it in production.
-- **A deposed leader that retains a quorum excluding the election winner** is the one split-brain window the promotion hold-down does not close; safety there rests on the quorum-loss self-fence and synchronous replication refusing un-acked commits. See `docs/STATE_MACHINE.md` §2 and `tla/lease_fencing.tla`, which documents that it does not model partial-quorum dynamics.
+- **A deposed leader that retains a quorum excluding the election winner** is the one split-brain window the promotion hold-down does not close; safety there rests on the quorum-loss self-fence and synchronous replication refusing un-acked commits. `tla/lease_fencing.tla` models it with explicit quorum sets, so it is a reachable state the checker explores; see also `docs/STATE_MACHINE.md` §2.
 - **Async fallback trades RPO for availability.** With no healthy standby for 30 s the leader drops to asynchronous replication and the published RPO becomes non-zero (up to the 16 MB election/rewind threshold).
-- **Durability under power loss is asserted, not yet demonstrated.** Every fault the harness injects is a clean fault; nothing proves `fsync` is honored. See `HARDENING.md`.
+- **Power-loss durability is tested on LazyFS, not on real disks.** The dirty-crash and torn-write suites (`durability_crash.py`, `torn_write.py`, `torn_raft.py`, `wal_enospc.py`) drop un-fsynced writes and tear pages through a FUSE filesystem; they prove the software honours `fsync`, not that your storage does. See `HARDENING.md`.
 
 ### Manual Recovery Required
 
@@ -243,7 +243,7 @@ This is intentional: fully automatic recovery in this scenario risks silent data
 
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — system design and component details
 - [STATE_MACHINE.md](docs/STATE_MACHINE.md) — canonical state-machine truth sources (Raft, lease, replication, gateway routing)
-- [CONTRACTS.md](docs/CONTRACTS.md) — correctness contracts (W1–W3, L1–L3, S1, R1–R2)
+- [CONTRACTS.md](docs/CONTRACTS.md) — correctness contracts (W1–W3, L1–L3, V1–V2, S1–S2, R1–R2)
 - [HARDENING.md](HARDENING.md) — what the verification layers cannot catch, and the roadmap to close it
 - [DEPLOYMENT.md](docs/DEPLOYMENT.md) — bootstrap, join, TLS, Prometheus alerts
 - [RUNBOOK.md](docs/RUNBOOK.md) — incident response checklists
