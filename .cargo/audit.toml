@@ -12,4 +12,8 @@ ignore = [
     # rsa: transitive via sigstore; Marvin timing attack on RSA private-key ops,
     # not reachable from verify-only ECDSA cosign verification; no fix released.
     "RUSTSEC-2023-0071",
+    # crypto-bigint 0.5: transitive via sigstore -> elliptic-curve 0.13, which
+    # the fix (0.7.6) does not fit, sigstore 0.15 included. Timing variability
+    # leaks only secret operands; cosign verification has none.
+    "RUSTSEC-2026-0387",
 ]

@@ -23,9 +23,8 @@ from __future__ import annotations
 import unittest
 from collections.abc import Callable
 from inspect import signature
-from typing import Final
-
 from threading import Thread
+from typing import Final
 
 from fault_primitives import FaultInjectionError
 from linreg.attacks import ATTACK_DISPATCH, SEEDED_ATTACKS, InjectorOutcome, _settle_storm
@@ -384,7 +383,9 @@ class StormSettleTests(unittest.TestCase):
     (one left a node off the network) vanished and the storm passed."""
 
     @staticmethod
-    def _storm(*kinds: tuple[str, BaseException | None]) -> list[tuple[str, InjectorOutcome, Thread]]:
+    def _storm(
+        *kinds: tuple[str, BaseException | None],
+    ) -> list[tuple[str, InjectorOutcome, Thread]]:
         faults = []
         for kind, error in kinds:
             outcome = InjectorOutcome(error=error, finished=True)

@@ -291,7 +291,13 @@ class VoteTest(unittest.TestCase):
         on_one = {"at": {"timeline": 1, "lsn": 0x6000028}}
         run = Run()
         run.vote(
-            3, 10, term=2, candidate=2, candidate_lsn=0x5960088, candidate_timeline=2, voter_wal=on_one
+            3,
+            10,
+            term=2,
+            candidate=2,
+            candidate_lsn=0x5960088,
+            candidate_timeline=2,
+            voter_wal=on_one,
         )
         self.assertEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
 

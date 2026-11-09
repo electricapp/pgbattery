@@ -504,7 +504,9 @@ def _settle_storm(faults: list[tuple[str, InjectorOutcome, threading.Thread]]) -
     landed = [kind for kind, outcome, _ in faults if outcome.finished and outcome.error is None]
     for kind, outcome, _ in faults:
         if outcome.error is not None:
-            print(f"chaos_storm: {kind} did not land: {type(outcome.error).__name__}: {outcome.error}")
+            print(
+                f"chaos_storm: {kind} did not land: {type(outcome.error).__name__}: {outcome.error}"
+            )
         elif not outcome.finished:
             print(f"chaos_storm: {kind} was still running after {STORM_JOIN_TIMEOUT_S:.0f}s")
     if not landed:

@@ -233,7 +233,9 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
                         term=vote.term,
                         candidate=vote.candidate,
                         granted=vote.granted,
-                        candidate_wal=None if vote.candidate_wal is None else _pos(vote.candidate_wal),
+                        candidate_wal=None
+                        if vote.candidate_wal is None
+                        else _pos(vote.candidate_wal),
                         voter_wal=own,
                         voter_empty=empty,
                         threshold=vote.threshold,

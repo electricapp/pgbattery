@@ -11,6 +11,11 @@ ignore = [
     # verifies ECDSA cosign signatures and performs no RSA private-key ops, so
     # it is not reachable here. No patched rsa release exists.
     "RUSTSEC-2023-0071",
+    # crypto-bigint 0.5: transitive via sigstore -> elliptic-curve 0.13. The
+    # fix is in 0.7.6, which elliptic-curve 0.13 does not accept, and sigstore
+    # 0.15 still pins it. Its timing variability leaks secret operands only;
+    # pgbattery verifies public signatures and holds no key.
+    "RUSTSEC-2026-0387",
 ]
 
 [licenses]
