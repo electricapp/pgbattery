@@ -247,4 +247,5 @@ This is intentional: fully automatic recovery in this scenario risks silent data
 - [HARDENING.md](HARDENING.md) — what the verification layers cannot catch, and the roadmap to close it
 - [DEPLOYMENT.md](docs/DEPLOYMENT.md) — bootstrap, join, TLS, Prometheus alerts
 - [RUNBOOK.md](docs/RUNBOOK.md) — incident response checklists
+- [UPGRADING.md](docs/UPGRADING.md) — rolling a new binary, and the experimental PostgreSQL major upgrades
 - [MEMBERSHIP.md](docs/MEMBERSHIP.md) — voter/learner topology operations
