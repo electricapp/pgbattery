@@ -98,7 +98,9 @@ redb = "4"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-postcard = { version = "1.1", features = ["alloc"] }
+# No default features: the default `heapless-cas` pulls heapless 0.7 and
+# atomic-polyfill, which only the fixed-capacity API uses.
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 
 # TLS (for SSL termination mode)
 tokio-rustls = "0.26"

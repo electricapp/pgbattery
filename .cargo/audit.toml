@@ -1,12 +1,8 @@
 # Mirrors deny.toml's [advisories].ignore so `cargo audit` and the CI
-# rustsec/audit-check action agree. All are transitive-dependency advisories
-# with no fix available. RUSTSEC-2023-0071 (rsa) is a timing-sidechannel
-# vulnerability on RSA private-key ops, which pgbattery's verify-only ECDSA
-# cosign usage does not exercise.
+# rustsec/audit-check action agree. Each has no fix pgbattery can take, and the
+# reason it is not reachable is next to its ID.
 [advisories]
 ignore = [
-    # atomic-polyfill: transitive via postcard -> heapless, no upgrade available.
-    "RUSTSEC-2023-0089",
     # rustls-pemfile: unmaintained wrapper; migration to rustls-pki-types planned.
     "RUSTSEC-2025-0134",
     # rsa: transitive via sigstore; Marvin timing attack on RSA private-key ops,
@@ -16,4 +12,12 @@ ignore = [
     # the fix (0.7.6) does not fit, sigstore 0.15 included. Timing variability
     # leaks only secret operands; cosign verification has none.
     "RUSTSEC-2026-0387",
+    # curve25519-dalek 4.1.3: transitive via sigstore -> openidconnect ->
+    # ed25519-dalek 2, which does not accept the fixed 5.1. The bug is in the
+    # AVX-512 backend, which 4.1.3 selects only on a nightly compiler; every
+    # shipped build is stable.
+    "RUSTSEC-2026-0620",
+    # chrono: unmaintained, no fix. openraft and sigstore depend on it, and
+    # pgbattery's own timestamps are serialized in its formats.
+    "RUSTSEC-2026-0543",
 ]

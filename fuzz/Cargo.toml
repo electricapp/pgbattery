@@ -16,7 +16,7 @@ bytes = "1"
 # the snapshot-install path do. Both must stay on the version the root crate
 # uses, or the fuzz target would be exercising a different codec than
 # production.
-postcard = { version = "1.1", features = ["alloc"] }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 serde = "1"
 
 [dependencies.pgbattery]
