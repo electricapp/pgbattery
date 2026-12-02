@@ -1439,8 +1439,7 @@ mod tests {
 
         let msg = RedbLogStorage::new(&path)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
 
         assert!(
             msg.contains("corrupted"),
@@ -1466,8 +1465,7 @@ mod tests {
 
         let msg = RedbLogStorage::new(&path)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
 
         assert!(
             msg.contains("corrupted"),
@@ -1490,7 +1488,7 @@ mod tests {
         std::fs::write(&path, b"definitely not a redb file").unwrap();
 
         let result = RedbLogStorage::new(&path);
-        let msg = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let msg = result.err().map_or_default(|e| e.to_string());
         assert!(
             msg.contains("corrupted"),
             "expected corruption error: {msg}"
@@ -2005,8 +2003,7 @@ mod tests {
         let err = reopened
             .load_snapshot_verified()
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.contains("integrity check failed"),
             "digest mismatch must be refused, got: {err}"

@@ -205,8 +205,7 @@ pub(super) mod tests {
             .as_str()
             .lines()
             .find(|l| l.contains('─'))
-            .map(|l| l.chars().count())
-            .unwrap_or_default();
+            .map_or_default(|l| l.chars().count());
         assert!(rule > 0, "no rule rendered");
 
         for marker in ["Leader ", legend::LABEL] {

@@ -649,7 +649,7 @@ fn subcommand_names(cmd: &clap::Command) -> Vec<String> {
 /// subcommand. `path` is the full invocation path (e.g. "pgbattery cluster
 /// promote") shown on the NAME line.
 fn stylize(mut cmd: clap::Command, path: &str) -> clap::Command {
-    let about = cmd.get_about().map(ToString::to_string).unwrap_or_default();
+    let about = cmd.get_about().map_or_default(ToString::to_string);
     let mut template = format!("NAME:\n   {path} - {about}\n\nUSAGE:\n   {{usage}}\n\n");
     if let Some(long_about) = cmd.get_long_about() {
         let long_about = long_about.to_string();

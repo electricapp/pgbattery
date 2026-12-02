@@ -395,7 +395,7 @@ impl ModelPg {
     /// Calls received, in order.
     #[must_use]
     pub fn calls(&self) -> Vec<String> {
-        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+        self.calls.lock().map_or_default(|c| c.clone())
     }
 
     /// Start read-only, as a node that has already been fenced.
@@ -422,7 +422,7 @@ impl ModelPg {
     /// Slots as the model currently holds them, after every create and drop.
     #[must_use]
     pub fn current_slots(&self) -> std::collections::HashSet<String> {
-        self.slots.lock().map(|s| s.clone()).unwrap_or_default()
+        self.slots.lock().map_or_default(|s| s.clone())
     }
 
     /// Start on `timeline`, with its history file the newest here.

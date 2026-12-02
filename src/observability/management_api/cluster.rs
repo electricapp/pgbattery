@@ -158,8 +158,7 @@ fn classify_join(
     // so it is the node's identity anchor.
     let registered = membership
         .get_node(&node_id)
-        .map(|n| n.addr.clone())
-        .unwrap_or_default();
+        .map_or_default(|n| n.addr.clone());
     if registered == raft_addr {
         JoinDisposition::ResumeLearner
     } else {
@@ -178,8 +177,7 @@ fn get_current_members(state: &ManagementApiState) -> Vec<MemberInfo> {
     for voter_id in membership.voter_ids() {
         let addr = membership
             .get_node(&voter_id)
-            .map(|n| n.addr.clone())
-            .unwrap_or_default();
+            .map_or_default(|n| n.addr.clone());
         members.push(MemberInfo {
             node_id: voter_id,
             addr,
@@ -190,8 +188,7 @@ fn get_current_members(state: &ManagementApiState) -> Vec<MemberInfo> {
     for learner_id in membership.learner_ids() {
         let addr = membership
             .get_node(&learner_id)
-            .map(|n| n.addr.clone())
-            .unwrap_or_default();
+            .map_or_default(|n| n.addr.clone());
         members.push(MemberInfo {
             node_id: learner_id,
             addr,

@@ -1132,8 +1132,7 @@ pub(super) async fn postgres_upgrade_rollback(
         .pg_paths
         .lock()
         .as_ref()
-        .map(|p| p.bin_dirs.clone())
-        .unwrap_or_default();
+        .map_or_default(|p| p.bin_dirs.clone());
     let mut guard = pg.lock().await;
     match crate::commands::upgrade::postgres::rollback_local(
         &mut guard,

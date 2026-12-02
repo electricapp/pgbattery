@@ -1056,7 +1056,7 @@ mod tests {
         file.write_all(toml.as_bytes()).unwrap();
         let result = Config::load_from(file.path().to_str().unwrap());
         assert!(result.is_err(), "peer id 0 must be rejected");
-        let msg = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let msg = result.err().map_or_default(|e| e.to_string());
         assert!(msg.contains("reserved"), "unexpected error: {msg}");
     }
 
@@ -1081,7 +1081,7 @@ mod tests {
             result.is_err(),
             "sub-check-interval disconnect must be rejected"
         );
-        let msg = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let msg = result.err().map_or_default(|e| e.to_string());
         assert!(
             msg.contains("replica check interval"),
             "unexpected error: {msg}"
@@ -1143,7 +1143,7 @@ mod tests {
             file.write_all(toml.as_bytes()).unwrap();
             let result = Config::load_from(file.path().to_str().unwrap());
             assert!(result.is_err(), "config with `{mode_line}` must be refused");
-            let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+            let message = result.err().map_or_default(|e| e.to_string());
             assert!(
                 message.contains("not yet supported"),
                 "refusal must explain itself: {message}"
@@ -1194,7 +1194,7 @@ mod tests {
         file.write_all(toml.as_bytes()).unwrap();
         let result = Config::load_from(file.path().to_str().unwrap());
         assert!(result.is_err());
-        let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let message = result.err().map_or_default(|e| e.to_string());
         assert!(message.contains("pg_auth_mode 'peer' is not supported"));
     }
 
@@ -1213,7 +1213,7 @@ mod tests {
         file.write_all(toml.as_bytes()).unwrap();
         let result = Config::load_from(file.path().to_str().unwrap());
         assert!(result.is_err());
-        let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let message = result.err().map_or_default(|e| e.to_string());
         assert!(message.contains("port overflow"));
     }
 
@@ -1238,7 +1238,7 @@ mod tests {
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(toml.as_bytes()).unwrap();
         let result = Config::load_from(file.path().to_str().unwrap());
-        let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let message = result.err().map_or_default(|e| e.to_string());
         assert!(message.contains("watchdog"), "got: {message}");
     }
 
@@ -1262,7 +1262,7 @@ mod tests {
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(toml.as_bytes()).unwrap();
         let result = Config::load_from(file.path().to_str().unwrap());
-        let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let message = result.err().map_or_default(|e| e.to_string());
         assert!(message.contains("stays silent"), "got: {message}");
     }
 
@@ -1304,7 +1304,7 @@ mod tests {
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(toml.as_bytes()).unwrap();
         let result = Config::load_from(file.path().to_str().unwrap());
-        let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let message = result.err().map_or_default(|e| e.to_string());
         assert!(message.contains("pg_internal_port"), "got: {message}");
     }
 
@@ -1325,7 +1325,7 @@ mod tests {
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(toml.as_bytes()).unwrap();
         let result = Config::load_from(file.path().to_str().unwrap());
-        let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let message = result.err().map_or_default(|e| e.to_string());
         assert!(message.contains("collides"), "got: {message}");
     }
 
@@ -1368,8 +1368,7 @@ mod tests {
         let message = config
             .validate_node_id_for_run()
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(message.contains("node_id"), "got: {message}");
     }
 
