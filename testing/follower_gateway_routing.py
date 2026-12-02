@@ -274,14 +274,9 @@ def main() -> None:
     try:
         for service, writer in writers.items():
             await_writer(writer, leader.ip, 20, 30.0, f"through {service} before the partition")
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(
-                fp.partition_channel(leader.service, [p.service for p in peers], fp.Channel.RAFT)
-            )
-            for p in peers:
-                stack.enter_context(
-                    fp.partition_channel(p.service, [leader.service], fp.Channel.RAFT)
-                )
+        with fp.partition_channel_both_ways(
+            leader.service, [p.service for p in peers], fp.Channel.RAFT
+        ):
             console.print(f"Raft cut both ways around {leader.service}; its PostgreSQL stays up")
             deadline = time.monotonic() + PARTITION_BUDGET_S
             while new_leader is None:

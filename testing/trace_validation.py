@@ -17,7 +17,6 @@ violated. The raw events land in `testing/artifacts/trace-validation/`.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import threading
 import time
@@ -165,12 +164,9 @@ def failover(reader: EventReader, nodes: list[Node]) -> Node:
         raise TraceValidationError(f"no events read from {unread} before the fault")
     marks = {p.node_id: reader.seq(p) for p in peers}
     console.print(f"leader {leader.service}; cutting its Raft port both ways")
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(
-            fp.partition_channel(leader.service, [p.service for p in peers], fp.Channel.RAFT)
-        )
-        for p in peers:
-            stack.enter_context(fp.partition_channel(p.service, [leader.service], fp.Channel.RAFT))
+    with fp.partition_channel_both_ways(
+        leader.service, [p.service for p in peers], fp.Channel.RAFT
+    ):
         deadline = time.monotonic() + PARTITION_BUDGET_S
         new_leader: Node | None = None
         while new_leader is None:

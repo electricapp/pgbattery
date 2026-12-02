@@ -47,7 +47,7 @@ import time
 import tomllib
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -2324,6 +2324,46 @@ def partition_channel(
             raise FaultEffectNotObserved(
                 f"{container}: {channel} partition did not heal — " + "; ".join(heal_failures)
             )
+
+
+@contextmanager
+def partition_channel_both_ways(
+    center: str,
+    peers: Sequence[str],
+    channel: Channel,
+    *,
+    settle_s: float = 2.0,
+) -> Iterator[None]:
+    """Cut `channel` between `center` and each of `peers`, on both sides.
+
+    The effect is checked per pair once every rule is in: a pair is cut when
+    either side dropped its traffic. Checking each side alone cannot work,
+    because the first side's drops make the other end back off its
+    retransmits and reconnects, so a later rule can see nothing in a window
+    of its own while its pair is already cut.
+    """
+    with ExitStack() as stack:
+        stack.enter_context(partition_channel(center, peers, channel, require_traffic=False))
+        for peer in peers:
+            stack.enter_context(partition_channel(peer, [center], channel, require_traffic=False))
+        time.sleep(settle_s)
+        at_center = exec_in(center, iptables_rules_cmd()).output
+        uncut = [
+            peer
+            for peer in peers
+            if parse_port_drop_packets(at_center, _resolve_ip(peer), channel.port)
+            + parse_port_drop_packets(
+                exec_in(peer, iptables_rules_cmd()).output, _resolve_ip(center), channel.port
+            )
+            == 0
+        ]
+        if uncut:
+            raise FaultEffectNotObserved(
+                f"{channel} DROP rules between {center} and {uncut} matched no packets on "
+                f"either side in {settle_s}s; nothing was partitioned. "
+                f"{_CHANNEL_SIDE_HINT.get(channel, '')}".strip()
+            )
+        yield
 
 
 @contextmanager

@@ -79,6 +79,7 @@ from fault_primitives import (
     parse_size_literal,
     parse_tc_filters,
     partition_channel,
+    partition_channel_both_ways,
     partition_lossy,
     ps_cmd,
     read_system_timings,
@@ -1683,9 +1684,10 @@ class PortDropRunner:
     exactly what the heal verification checks.
     """
 
-    def __init__(self, *, packets: int = 17) -> None:
+    def __init__(self, *, packets: int = 17, quiet_ips: frozenset[str] = frozenset()) -> None:
         self.rules: set[tuple[str, int, bool]] = set()
         self.packets = packets
+        self.quiet_ips = quiet_ips
         self.calls: list[str] = []
         self.insert_result: CommandResult | None = None
         self.refuse_delete = False
@@ -1706,8 +1708,8 @@ class PortDropRunner:
         lines += ["--- counters ---", "Chain INPUT (policy ACCEPT 0 packets, 0 bytes)"]
         lines += [" pkts bytes target prot opt in out source destination"]
         lines += [
-            f"   {self.packets}  1020 DROP tcp -- * * {ip} 0.0.0.0/0 tcp "
-            f"{'spt' if from_listener else 'dpt'}:{port}"
+            f"   {0 if ip in self.quiet_ips else self.packets}  1020 DROP tcp -- * * {ip} "
+            f"0.0.0.0/0 tcp {'spt' if from_listener else 'dpt'}:{port}"
             for ip, port, from_listener in sorted(self.rules)
         ]
         return "\n".join(lines) + "\n"
@@ -1801,6 +1803,69 @@ class PartitionChannelTests(unittest.TestCase):
         kinds = [(e.get("event"), e.get("primitive")) for e in self.events]
         self.assertIn(("inject", "partition_channel"), kinds)
         self.assertIn(("heal", "partition_channel"), kinds)
+
+
+class PerNodePortDropRunner:
+    """One :class:`PortDropRunner` per container, chosen by the exec target."""
+
+    def __init__(self, nodes: dict[str, PortDropRunner]) -> None:
+        self.nodes = nodes
+
+    def __call__(self, cmd: str, timeout_s: float) -> CommandResult:
+        match = re.search(r"exec -T (?:--user root )?(\S+) sh -c", cmd)
+        assert match is not None, cmd
+        return self.nodes[match.group(1)](cmd, timeout_s)
+
+
+class PartitionChannelBothWaysTests(unittest.TestCase):
+    def install(self, nodes: dict[str, PortDropRunner]) -> PerNodePortDropRunner:
+        runner = PerNodePortDropRunner(nodes)
+        previous = set_command_runner(runner)
+        self.addCleanup(set_command_runner, previous)
+        previous_sink = set_event_sink(lambda _event: None)
+        self.addCleanup(set_event_sink, previous_sink)
+        return runner
+
+    def test_a_cut_seen_only_from_the_center_cuts_each_pair(self) -> None:
+        """The leader's own drops stop its traffic before the peers' rules go in,
+        so the peers' rules can match nothing while every pair is cut."""
+        runner = self.install(
+            {
+                "node1": PortDropRunner(packets=17),
+                "node2": PortDropRunner(packets=0),
+                "node3": PortDropRunner(packets=0),
+            }
+        )
+        with partition_channel_both_ways("node1", ["node2", "node3"], Channel.RAFT, settle_s=0.0):
+            self.assertEqual(len(runner.nodes["node1"].rules), 4)
+            self.assertEqual(len(runner.nodes["node2"].rules), 2)
+            self.assertEqual(len(runner.nodes["node3"].rules), 2)
+        self.assertTrue(all(not node.rules for node in runner.nodes.values()))
+
+    def test_a_pair_that_dropped_nothing_on_either_side_is_a_failure(self) -> None:
+        runner = self.install(
+            {
+                "node1": PortDropRunner(packets=17, quiet_ips=frozenset({"172.28.0.13"})),
+                "node2": PortDropRunner(packets=0),
+                "node3": PortDropRunner(packets=0),
+            }
+        )
+        with (
+            self.assertRaisesRegex(FaultEffectNotObserved, r"\['node3'\]"),
+            partition_channel_both_ways("node1", ["node2", "node3"], Channel.RAFT, settle_s=0.0),
+        ):
+            pass
+        self.assertTrue(all(not node.rules for node in runner.nodes.values()))
+
+    def test_drops_counted_only_at_the_peer_also_cut_the_pair(self) -> None:
+        self.install(
+            {
+                "node1": PortDropRunner(packets=0),
+                "node2": PortDropRunner(packets=5),
+            }
+        )
+        with partition_channel_both_ways("node1", ["node2"], Channel.RAFT, settle_s=0.0):
+            pass
 
 
 class ContainerNetworksCmdTests(unittest.TestCase):
