@@ -256,12 +256,14 @@ impl SqlSession {
         self.run(&script).await
     }
 
-    /// Where the server's WAL ends, on a replication connection of its own.
+    /// Where the server's WAL ends, on a replication connection of its own,
+    /// bounded like any other connection this session opens.
     pub(crate) async fn identify_system(&self) -> Result<WalEnd> {
         crate::identify::identify_system(
             self.target.pg_port,
             &self.target.pg_user,
             &self.target.application_name,
+            CONNECT_TIMEOUT,
         )
         .await
     }

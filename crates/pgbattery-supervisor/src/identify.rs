@@ -6,6 +6,8 @@
 //! on the same timeline. SQL exposes no replay timeline, and the control
 //! file's lags until a restartpoint.
 
+use std::time::Duration;
+
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 use pgbattery_core::{Error, Result, WalEnd};
@@ -13,17 +15,33 @@ use postgres_protocol::message::{backend, frontend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Connect as `user` to the server on `port` and ask where its WAL ends.
+/// Connect as `user` to the server on `port` and ask where its WAL ends,
+/// all within `budget`: a hung postmaster takes the connection into its
+/// listen backlog and never answers, and an unbounded wait would stall the
+/// caller's pass along with the liveness probe that runs after it.
 ///
 /// # Errors
-/// `PostgresNotReady` when nothing accepts the connection or the server
-/// refuses it (still starting, shutting down); `Postgres` for any other
-/// answer that is not a timeline and a position.
+/// `PostgresNotReady` when nothing accepts the connection, the server
+/// refuses it (still starting, shutting down), or the exchange outlasts
+/// `budget`; `Postgres` for any other answer that is not a timeline and a
+/// position.
 pub(crate) async fn identify_system(
     port: u16,
     user: &str,
     application_name: &str,
+    budget: Duration,
 ) -> Result<WalEnd> {
+    tokio::time::timeout(budget, exchange(port, user, application_name))
+        .await
+        .map_err(|_| {
+            Error::PostgresNotReady(format!(
+                "IDENTIFY_SYSTEM was not answered within {} ms",
+                budget.as_millis()
+            ))
+        })?
+}
+
+async fn exchange(port: u16, user: &str, application_name: &str) -> Result<WalEnd> {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .map_err(|e| Error::PostgresNotReady(format!("replication connection: {e}")))?;
@@ -143,4 +161,36 @@ fn error_text(body: &backend::ErrorResponseBody) -> String {
         }
     }
     message
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
+mod tests {
+    use super::*;
+
+    /// A postmaster stopped by `SIGSTOP`: the kernel completes the handshake
+    /// into the listen backlog, and nothing ever answers the startup message.
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_not_ready_rather_than_awaited_forever() {
+        let frozen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = frozen.local_addr().unwrap().port();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            identify_system(
+                port,
+                "postgres",
+                "pgbattery-test",
+                Duration::from_millis(200),
+            ),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Ok(Err(Error::PostgresNotReady(_)))),
+            "{outcome:?}"
+        );
+        drop(frozen);
+    }
 }
