@@ -39,8 +39,10 @@ on:
     - cron: "0 5 * * *"
   workflow_dispatch:
 
+# A nightly or manual run gets a group of its own: GitHub replaces a group's
+# pending run with any newer one, so a push would otherwise drop it.
 concurrency:
-  group: durability-${{ github.workflow }}-${{ github.ref }}
+  group: durability-${{ github.ref }}-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.run_id || 'push' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions: {}

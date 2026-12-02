@@ -25,8 +25,10 @@ on:
 # Deny-all by default; each job re-grants only the scopes it needs.
 permissions: {}
 
+# A nightly or manual run gets a group of its own: GitHub replaces a group's
+# pending run with any newer one, so a push would otherwise drop it.
 concurrency:
-  group: tla-${{ github.workflow }}-${{ github.ref }}
+  group: tla-${{ github.ref }}-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.run_id || 'push' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:

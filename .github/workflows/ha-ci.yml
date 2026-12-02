@@ -20,10 +20,11 @@ on:
     - cron: "15 4 * * *"
 
 # A new push to a PR/branch cancels the in-progress run so reviewers wait
-# only on the latest commit. main + scheduled runs are exempt so we don't
-# lose nightly signal or post-merge confirmation.
+# only on the latest commit; main runs to completion. A nightly or manual run
+# gets a group of its own, because GitHub replaces a group's pending run with
+# any newer one whatever cancel-in-progress says, so a push would drop it.
 concurrency:
-  group: ha-ci-${{ github.workflow }}-${{ github.ref }}
+  group: ha-ci-${{ github.ref }}-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.run_id || 'push' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'schedule' }}
 
 # Deny-all by default; each job re-grants only the scopes it needs.
