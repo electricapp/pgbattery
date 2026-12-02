@@ -68,6 +68,8 @@ gate "clippy (fuzz)" bash -c 'cd fuzz && cargo clippy --all-targets --locked -- 
 gate "cargo machete" cargo machete
 # mirrors: ci.yml:typos
 gate "typos" typos
+# mirrors: ci.yml:actionlint
+gate "actionlint" actionlint
 # mirrors: prettier.yml:prettier
 gate "prettier (markdown)" npx --yes prettier@3.8.4 --check "**/*.md"
 # Both fetch the advisory database, which is the point: a new advisory or a

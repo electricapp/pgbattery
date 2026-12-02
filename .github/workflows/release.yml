@@ -57,12 +57,13 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           # A pre-release version (0.1.0-alpha.1) is never GitHub's latest.
-          case "$VERSION" in *-*) prerelease=--prerelease ;; *) prerelease= ;; esac
+          flags=(--title "$GITHUB_REF_NAME")
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
           # The committed notes for this version, when there are any.
           notes_file="docs/releases/$VERSION.md"
-          if [ -f "$notes_file" ]; then notes="--notes-file $notes_file"; else notes=--generate-notes; fi
+          if [ -f "$notes_file" ]; then flags+=(--notes-file "$notes_file"); else flags+=(--generate-notes); fi
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" $notes --title "$GITHUB_REF_NAME" $prerelease
+            || gh release create "$GITHUB_REF_NAME" "${flags[@]}"
           # `latest` marker consumed by `pgbattery upgrade` (GET <base>/latest).
           printf '%s\n' "$VERSION" > latest
           gh release upload "$GITHUB_REF_NAME" latest --clobber

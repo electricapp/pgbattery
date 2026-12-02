@@ -147,7 +147,7 @@ def run_pgbench_baseline(duration_s: int) -> tuple[float, float]:
 class Heartbeat:
     """What one heartbeat connection saw.
 
-    A gap is the time between consecutive *successful* SELECTs, so an outage
+    A gap is the time between consecutive *successful* queries, so an outage
     shows up as one long gap; counting ticks that only failed would hide it.
     """
 
