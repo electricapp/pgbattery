@@ -17,11 +17,11 @@ tokio-postgres = { version = "0.7", default-features = false, features = ["runti
 # cannot open: see `identify.rs`.
 postgres-protocol = "0.6"
 bytes = "1"
-fallible-iterator = "0.2"
+fallible-iterator = "0.3"
 # Counts the statements in a query before it is sent: see `session::one_statement`.
-pg_query = "6"
+pg_query = "18"
 tracing = "0.1"
-metrics = "0.24"
+metrics = "0.25"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 flate2 = "1"
 tar = "0.4"
