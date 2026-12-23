@@ -33,7 +33,7 @@ use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{
     LeaderResponse, ManagementApiState, MemberInfo, start_management_api,
 };
-use crate::supervisor::{BackupManager, FenceSession, Supervisor};
+use crate::supervisor::{BackupManager, FenceSession, Supervisor, data_dir};
 
 use openraft::BasicNode;
 
@@ -55,15 +55,6 @@ enum Start {
     Resume,
     /// The leader has just taken this node in with an empty log.
     Joined,
-}
-
-#[derive(Debug)]
-struct JoinLeaderInfo {
-    addr: String,
-    pg_addr: String,
-    mgmt_addr: String,
-    host: String,
-    pg_port: u16,
 }
 
 /// Why we exited the main shutdown wait.  The caller uses this to decide
@@ -190,8 +181,12 @@ impl App {
         self.warn_if_storage_contends(&storage_path)?;
         self.validate_management_api_security()?;
 
+        let is_member = storage
+            .has_membership()
+            .map_err(|e| anyhow::anyhow!("Failed to read Raft membership from storage: {e}"))?;
+
         let mut supervisor = Supervisor::new(self.config.supervisor_config());
-        self.start_supervisor_for_mode(&mut supervisor, bootstrap)
+        self.start_supervisor(&mut supervisor, start, is_member)
             .await?;
 
         let raft_tls_config = self.setup_raft_tls()?;
@@ -207,7 +202,7 @@ impl App {
                 raft_tls_config.as_ref(),
             )
             .await?;
-        self.initialize_membership(&storage, &governor, start)
+        self.initialize_membership(&governor, start, is_member)
             .await?;
 
         let raft = Arc::new(governor.raft().clone());
@@ -408,10 +403,11 @@ impl App {
         }
     }
 
-    async fn start_supervisor_for_mode(
+    async fn start_supervisor(
         &self,
         supervisor: &mut Supervisor,
-        bootstrap: bool,
+        start: Start,
+        is_member: bool,
     ) -> Result<()> {
         // A full restore interrupted by process death leaves a partial tree at
         // the canonical PGDATA with the intact pre-restore copy staged beside
@@ -419,54 +415,35 @@ impl App {
         // detection below reads real data rather than a partial extract.
         crate::supervisor::recover_interrupted_restore(&self.config.pg_data_dir)?;
 
-        let has_existing_data = self.config.pg_data_dir.join("PG_VERSION").exists();
-        let is_standby = self.config.pg_data_dir.join("standby.signal").exists();
-
-        // standby.signal takes precedence: if this node was demoted to standby,
-        // honor that on restart even if --bootstrap was passed.
-        if has_existing_data && is_standby {
-            info!("Starting as replica (standby.signal present)");
-            Self::start_standby_or_defer_repair(supervisor).await;
-            return Ok(());
-        }
-
-        if bootstrap {
-            if has_existing_data {
-                // Existing data + no standby.signal means this node was last a
-                // primary — but `--bootstrap` is a standing flag in deployment
-                // configs, so this path also runs when a deposed primary
-                // restarts. Its data may be on a stale timeline; it comes up
-                // fenced, as every start does, until the lease loop unfences.
-                info!(
-                    "Existing PostgreSQL data found, starting as bootstrap primary (fenced until Raft confirms leadership)"
-                );
-                supervisor.start().await?;
-                return Ok(());
-            }
-            // A wiped node a live cluster still lists clones from its leader;
-            // an initdb here would mint a lineage no peer follows.
-            if let Some((peer, _)) = self.peer_listing_this_node().await {
-                info!(
-                    %peer,
-                    "No PostgreSQL data, and a peer's cluster lists this node — leaving \
-                     PostgreSQL down for the reconciler to clone from its leader"
-                );
-                return Ok(());
-            }
-            info!("No existing data, will run initdb for new cluster...");
-            supervisor.initialize().await?;
-            supervisor.start().await?;
-            return Ok(());
-        }
-
-        if has_existing_data {
-            if is_standby {
+        if data_dir::holds_database(&self.config.pg_data_dir)? {
+            // standby.signal takes precedence: a node demoted to standby stays
+            // one, even if --bootstrap was passed.
+            if self.config.pg_data_dir.join("standby.signal").exists() {
                 info!("Starting as replica (standby.signal present)");
                 Self::start_standby_or_defer_repair(supervisor).await;
                 return Ok(());
             }
+            // Last a primary, so its data may be on a stale timeline by now; it
+            // comes up fenced, as every start does, until the lease loop
+            // unfences.
+            info!("Starting as primary (fenced until Raft confirms leadership)");
+            supervisor.start().await?;
+            return Ok(());
+        }
 
-            info!("Starting with existing data as primary (fenced until Raft confirms leadership)");
+        // The cluster has the database this node is missing, and an initdb here
+        // would mint a lineage no peer follows.
+        if is_member || start == Start::Joined || self.peer_listing_this_node().await.is_some() {
+            info!(
+                data_dir = %self.config.pg_data_dir.display(),
+                "No database here; leaving PostgreSQL down for the reconciler to clone \
+                 the leader's"
+            );
+            return Ok(());
+        }
+        if start == Start::Bootstrap {
+            info!("No existing data, will run initdb for new cluster...");
+            supervisor.initialize().await?;
             supervisor.start().await?;
             return Ok(());
         }
@@ -529,15 +506,11 @@ impl App {
 
     async fn initialize_membership(
         &self,
-        storage: &RedbLogStorage,
         governor: &Governor,
         start: Start,
+        is_member: bool,
     ) -> Result<()> {
-        let has_membership = storage
-            .has_membership()
-            .map_err(|e| anyhow::anyhow!("Failed to read Raft membership from storage: {e}"))?;
-
-        if has_membership || start == Start::Joined {
+        if is_member || start == Start::Joined {
             return Ok(());
         }
         // Its Raft store is gone while a live cluster still counts on it.
@@ -597,10 +570,9 @@ impl App {
     async fn start_over(&self, peer: SocketAddr, voters: usize) -> Result<()> {
         let client = self.join_client()?;
         let peer = peer.to_string();
-        let joined = retry_join_step(JOIN_CLONE_ATTEMPTS, JOIN_CLONE_RETRY, |_| async {
+        let joined = retry_join_step(JOIN_ATTEMPTS, JOIN_RETRY, || async {
             let leader = self.discover_join_leader(&client, &peer).await?;
-            self.register_with_leader(&client, &leader.mgmt_addr, false)
-                .await
+            self.register_with_leader(&client, &leader, false).await
         })
         .await;
         match joined {
@@ -1100,54 +1072,11 @@ impl App {
             .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))
     }
 
-    /// Best-effort rollback when join fails after learner registration.
-    async fn rollback_join_registration(
-        client: &reqwest::Client,
-        leader_mgmt_addr: &str,
-        node_id: u64,
-    ) {
-        let remove_url = format!("http://{leader_mgmt_addr}/api/v1/cluster/remove/{node_id}");
-        match client.post(&remove_url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                warn!(
-                    node_id = node_id,
-                    leader = %leader_mgmt_addr,
-                    "Rolled back failed join registration"
-                );
-            }
-            Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                warn!(
-                    node_id = node_id,
-                    leader = %leader_mgmt_addr,
-                    status = %status,
-                    body = %body,
-                    "Failed to roll back join registration"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    node_id = node_id,
-                    leader = %leader_mgmt_addr,
-                    error = %e,
-                    "Failed to roll back join registration"
-                );
-            }
-        }
-    }
-
     /// Whether this node's own log says what cluster it is in. A store without
     /// a membership is as good as none.
     fn has_raft_membership(&self) -> Result<bool> {
         let path = self.config.get_raft_data_dir().join("raft.db");
         Ok(path.exists() && RedbLogStorage::new(&path)?.has_membership()?)
-    }
-
-    /// Whether a `PostgreSQL` data directory exists here. Same marker
-    /// `ensure_data_dir_ready` uses, so the two cannot disagree.
-    fn has_existing_pg_data(&self) -> bool {
-        self.config.pg_data_dir.join("PG_VERSION").exists()
     }
 
     /// The `PostgreSQL` lineage of this node's data directory, if it has one.
@@ -1265,11 +1194,12 @@ impl App {
         Ok(())
     }
 
+    /// The leader's management address, as `peer_addr` knows it.
     async fn discover_join_leader(
         &self,
         client: &reqwest::Client,
         peer_addr: &str,
-    ) -> Result<JoinLeaderInfo> {
+    ) -> Result<String> {
         info!("Discovering cluster leader...");
         let leader_url = format!("http://{peer_addr}/api/v1/cluster/leader");
         let leader_resp = client
@@ -1280,97 +1210,43 @@ impl App {
             .json::<LeaderResponse>()
             .await?;
 
-        let leader_addr = leader_resp
-            .leader_addr
-            .ok_or_else(|| anyhow::anyhow!("No leader found in cluster"))?;
-        let leader_pg_addr = leader_resp
-            .leader_pg_addr
-            .ok_or_else(|| anyhow::anyhow!("Leader PostgreSQL address not available"))?;
-        let leader_mgmt_addr = leader_resp
+        let leader = leader_resp
             .leader_mgmt_addr
-            .ok_or_else(|| anyhow::anyhow!("Leader management API address not available"))?;
-
-        let leader_pg_socket: SocketAddr = leader_pg_addr.parse().map_err(|e| {
-            anyhow::anyhow!("Invalid leader PostgreSQL address '{leader_pg_addr}': {e}")
-        })?;
-        let leader = JoinLeaderInfo {
-            addr: leader_addr,
-            pg_addr: leader_pg_addr,
-            mgmt_addr: leader_mgmt_addr,
-            host: leader_pg_socket.ip().to_string(),
-            pg_port: leader_pg_socket.port(),
-        };
-        info!(
-            leader = %leader.addr,
-            leader_pg = %leader.pg_addr,
-            leader_mgmt = %leader.mgmt_addr,
-            "Found cluster leader"
-        );
+            .ok_or_else(|| anyhow::anyhow!("No leader found in cluster"))?;
+        info!(%leader, "Found cluster leader");
         Ok(leader)
     }
 
-    async fn ensure_join_data_dir_ready(&self, leader_lineage: Option<u64>) -> Result<()> {
-        let data_dir = &self.config.pg_data_dir;
-        let holds_pg_data = self.has_existing_pg_data();
-        // Only read when a decision can turn on it: a complete data directory
-        // is the one case that needs the local lineage, and reading it spawns
-        // pg_controldata.
-        let local_lineage = if holds_pg_data {
-            self.local_cluster_lineage().await
-        } else {
-            None
-        };
-
-        match join_data_dir_disposition(
-            dir_is_empty(data_dir)?,
-            holds_pg_data,
-            local_lineage,
-            leader_lineage,
-        ) {
-            // Nothing to clear either way: an empty directory is ready as it
-            // is, and a refusal is `ensure_data_dir_ready`'s to report below —
-            // keeping the data is the whole point of that outcome.
-            JoinDataDir::Usable | JoinDataDir::Refuse => {}
-            JoinDataDir::ClearInterruptedClone => {
-                warn!(
-                    data_dir = %data_dir.display(),
-                    "Data directory holds no PG_VERSION — discarding the remains of an \
-                     interrupted join before retrying"
-                );
-                clear_dir_contents(data_dir)?;
-            }
-            JoinDataDir::ClearSupersededData => {
-                warn!(
-                    data_dir = %data_dir.display(),
-                    lineage = local_lineage,
-                    "Discarding a data directory consensus no longer accounts for; the leader \
-                     of the same lineage holds every acked write and will be cloned fresh"
-                );
-                clear_dir_contents(data_dir)?;
-            }
-        }
-        ensure_data_dir_ready(data_dir)
-    }
-
-    /// Discard a partial basebackup so the next start can retry the join.
+    /// Let go of a database consensus no longer accounts for.
     ///
-    /// Safe to remove without inspection: [`ensure_data_dir_ready`] has already
-    /// established the directory was empty, so everything in it now was written
-    /// by the attempt that just failed.
-    fn discard_partial_join_data(&self) {
+    /// Reaching a join at all means the node is not resuming: it holds no Raft
+    /// state, or the cluster has said it is not a member. Keeping its database
+    /// would strand a node that lost its Raft store. Discarding it is safe only
+    /// against a leader of the same lineage, which by W1 and V1 holds every
+    /// acked write: synchronous replication puts each ack on a standby, and a
+    /// leader opens only with all of them. What this node holds beyond that
+    /// was never promised to anyone.
+    async fn release_data_dir(&self, leader_lineage: Option<u64>) -> Result<()> {
         let data_dir = &self.config.pg_data_dir;
-        match clear_dir_contents(data_dir) {
-            Ok(()) => info!(
-                data_dir = %data_dir.display(),
-                "Discarded partial join data so the next start can retry"
-            ),
-            Err(e) => error!(
-                data_dir = %data_dir.display(),
-                error = %e,
-                "Could not discard partial join data; this node will refuse to start until \
-                 the directory is emptied by hand"
-            ),
+        if !data_dir::holds_database(data_dir)? {
+            return Ok(());
         }
+        let lineage = self.local_cluster_lineage().await;
+        if !clone_supersedes_local_data(lineage, leader_lineage) {
+            anyhow::bail!(
+                "Data directory {} is not empty: it holds a database of lineage {lineage:?}, \
+                 and nothing proves that the leader's ({leader_lineage:?}) replaces it. Remove \
+                 it first or use an empty directory.",
+                data_dir.display()
+            );
+        }
+        warn!(
+            data_dir = %data_dir.display(),
+            lineage,
+            "Discarding a database consensus no longer accounts for; the leader of the same \
+             lineage holds every acked write"
+        );
+        Ok(data_dir::give_up(data_dir)?)
     }
 
     /// Ask the leader to take this node in with an empty Raft log.
@@ -1417,117 +1293,6 @@ impl App {
         anyhow::bail!("Leader rejected join request ({status}): {why}");
     }
 
-    /// Clone the leader's data directory, asking again when the copy dies.
-    ///
-    /// The registration stands across attempts: taking it back in between would
-    /// put a membership change through Raft for every one.
-    async fn clone_from_leader(&self, leader: &JoinLeaderInfo) -> Result<()> {
-        retry_join_step(
-            JOIN_CLONE_ATTEMPTS,
-            JOIN_CLONE_RETRY,
-            |attempt| async move {
-                let outcome = self.prepare_join_data(leader).await;
-                if let Err(ref e) = outcome {
-                    warn!(
-                        node_id = self.config.node_id,
-                        attempt,
-                        of = JOIN_CLONE_ATTEMPTS,
-                        error = %e,
-                        "Clone from the leader failed; discarding what it left and retrying"
-                    );
-                    // A basebackup that dies mid-stream leaves PGDATA populated, and
-                    // the emptiness check on the next attempt would then refuse
-                    // forever: a transient replication error would cost the node
-                    // permanently.
-                    self.discard_partial_join_data();
-                }
-                outcome
-            },
-        )
-        .await
-    }
-
-    async fn prepare_join_data(&self, leader: &JoinLeaderInfo) -> Result<()> {
-        self.run_pg_basebackup(leader).await?;
-        self.ensure_standby_signal()?;
-        self.update_primary_conninfo(leader)?;
-        Ok(())
-    }
-
-    async fn run_pg_basebackup(&self, leader: &JoinLeaderInfo) -> Result<()> {
-        use tokio::process::Command;
-
-        info!(leader_pg = %leader.pg_addr, "Running pg_basebackup from leader");
-        let pg_basebackup = self.config.pg_bin_dir.join("pg_basebackup");
-        let slot_name = pgbattery_core::ReplicationSlot::for_node(self.config.node_id).to_string();
-        let status = Command::new(&pg_basebackup)
-            .arg("-w")
-            .arg("-h")
-            .arg(&leader.host)
-            .arg("-p")
-            .arg(leader.pg_port.to_string())
-            .arg("-U")
-            .arg(&self.config.pg_user)
-            .arg("-D")
-            .arg(&self.config.pg_data_dir)
-            .arg("-Fp")
-            // At once, not over the leader's next checkpoint interval.
-            .arg("--checkpoint=fast")
-            .arg("-Xs")
-            .arg("-P")
-            .arg("-R")
-            .arg("-S")
-            .arg(&slot_name)
-            .status()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to run pg_basebackup: {e}"))?;
-
-        if !status.success() {
-            anyhow::bail!("pg_basebackup failed with exit code: {:?}", status.code());
-        }
-        info!("pg_basebackup completed successfully");
-        Ok(())
-    }
-
-    fn ensure_standby_signal(&self) -> Result<()> {
-        let standby_signal = self.config.pg_data_dir.join("standby.signal");
-        if standby_signal.exists() {
-            return Ok(());
-        }
-        std::fs::write(&standby_signal, "")?;
-        info!("Created standby.signal");
-        Ok(())
-    }
-
-    fn update_primary_conninfo(&self, leader: &JoinLeaderInfo) -> Result<()> {
-        let auto_conf_path = self.config.pg_data_dir.join("postgresql.auto.conf");
-        let primary_conninfo = format!(
-            "primary_conninfo = 'host={} port={} user={} application_name=pgbattery_node_{}'",
-            leader.host, leader.pg_port, self.config.pg_user, self.config.node_id
-        );
-
-        let auto_conf = if auto_conf_path.exists() {
-            std::fs::read_to_string(&auto_conf_path)?
-        } else {
-            String::new()
-        };
-        let filtered: Vec<&str> = auto_conf
-            .lines()
-            .filter(|line| !line.starts_with("primary_conninfo"))
-            .collect();
-        let mut new_conf = filtered.join("\n");
-        {
-            use std::fmt::Write;
-            let _ = write!(new_conf, "\n{primary_conninfo}\n");
-        }
-        std::fs::write(&auto_conf_path, new_conf)?;
-        info!(
-            "Updated postgresql.auto.conf with primary_conninfo (application_name=pgbattery_node_{})",
-            self.config.node_id
-        );
-        Ok(())
-    }
-
     /// Join an existing cluster as a new node.
     ///
     /// This is the main entry point for adding nodes to a running cluster.
@@ -1537,10 +1302,9 @@ impl App {
     /// 1. Check for existing state (rejoin detection)
     /// 2. Discover leader from peer
     /// 3. Register as Raft learner with leader
-    /// 4. Run `pg_basebackup` from leader to get `PostgreSQL` data
-    /// 5. Setup standby.signal for recovery mode
-    /// 6. Start the node and begin replicating
-    /// 7. With `auto_promote`, the leader promotes it to voter once caught up
+    /// 4. Start the node, whose reconciler clones the leader's database as it
+    ///    would for any member without one
+    /// 5. With `auto_promote`, the leader promotes it to voter once caught up
     ///    (committed voter intent, recorded at registration)
     ///
     /// For WITNESS nodes:
@@ -1548,8 +1312,8 @@ impl App {
     /// 2. Register as Raft learner (optionally auto-promote to voter)
     ///
     /// # Errors
-    /// Returns an error if the peer is unreachable, the basebackup or node
-    /// startup fails, or learner registration / promotion fails.
+    /// Returns an error if the peer is unreachable, the local database cannot
+    /// be given up, or registration or node startup fails.
     pub async fn run_join_flow(self, peer_addr: String, auto_promote: bool) -> Result<()> {
         let client = self.join_client()?;
 
@@ -1565,37 +1329,11 @@ impl App {
                 .await
                 .map(|members| members.iter().any(|m| m.node_id == self.config.node_id));
             match listed {
-                Ok(true) if self.has_existing_pg_data() => {
+                Ok(true) => {
                     info!(
                         node_id = self.config.node_id,
                         "Existing Raft state matches committed membership - resuming"
                     );
-                    return self.run(false).await;
-                }
-                Ok(true) => {
-                    // Still a member, but the data directory is gone. Provision
-                    // it from the leader and resume under the same identity —
-                    // no learner registration, this node is already in the
-                    // membership. Without this the node exited on every start,
-                    // advising `pgbattery join --peer`, which is what it was
-                    // already running.
-                    warn!(
-                        node_id = self.config.node_id,
-                        data_dir = %self.config.pg_data_dir.display(),
-                        "Raft state matches membership but the data directory is empty - \
-                         re-provisioning from the leader"
-                    );
-                    let leader = self.discover_join_leader(&client, &peer_addr).await?;
-                    // No lineage to compare: this branch is reached precisely
-                    // because the data directory holds no PostgreSQL data.
-                    self.ensure_join_data_dir_ready(None).await?;
-                    if let Err(e) = self.prepare_join_data(&leader).await {
-                        // A basebackup that dies mid-stream leaves PGDATA
-                        // populated, and the emptiness check would then fail
-                        // forever.
-                        self.discard_partial_join_data();
-                        return Err(e);
-                    }
                     return self.run(false).await;
                 }
                 Ok(false) if !self.peer_speaks_for_our_cluster(&client, &peer_addr).await => {
@@ -1639,67 +1377,13 @@ impl App {
 
         let leader = self.discover_join_leader(&client, &peer_addr).await?;
 
-        let leader_lineage = self.peer_cluster_lineage(&client, &leader.mgmt_addr).await;
-        self.ensure_join_data_dir_ready(leader_lineage).await?;
-        self.register_with_leader(&client, &leader.mgmt_addr, auto_promote)
+        let leader_lineage = self.peer_cluster_lineage(&client, &leader).await;
+        self.release_data_dir(leader_lineage).await?;
+        self.register_with_leader(&client, &leader, auto_promote)
             .await?;
-
-        if let Err(e) = self.clone_from_leader(&leader).await {
-            warn!(
-                node_id = self.config.node_id,
-                error = %e,
-                "Join failed after learner registration, rolling back membership"
-            );
-            Self::rollback_join_registration(&client, &leader.mgmt_addr, self.config.node_id).await;
-            return Err(e);
-        }
-
-        info!(
-            node_id = self.config.node_id,
-            data_dir = %self.config.pg_data_dir.display(),
-            "Join preparation complete, starting node"
-        );
 
         self.run_data_node(Start::Joined).await
     }
-}
-
-/// Pure decision for the promotion lease hold-down: returns
-/// `Some(elapsed_ms)` while promotion must wait because the deposed leader's
-/// lease may still be valid, `None` once it has provably expired (or no
-/// failover is being tracked, e.g. bootstrap promotion of a fresh cluster).
-///
-/// `Some(elapsed)` while promotion must wait, `None` once it may proceed.
-///
-/// Both inputs must come from the same monotonic clock as the lease they guard;
-/// a wall-clock source would let a forward time adjustment satisfy the gate
-/// while the deposed leader's lease is still valid. An anchor in the future
-/// clamps to zero elapsed, which only defers promotion.
-/// Require `data_dir` to exist and be empty, creating it when absent.
-///
-/// A join clones the leader's whole cluster into this directory, so anything
-/// already there would be silently mixed with it.
-/// Whether `data_dir` holds nothing. A missing directory counts as empty.
-fn dir_is_empty(data_dir: &std::path::Path) -> Result<bool> {
-    if !data_dir.exists() {
-        return Ok(true);
-    }
-    Ok(std::fs::read_dir(data_dir)?.next().is_none())
-}
-
-fn ensure_data_dir_ready(data_dir: &std::path::Path) -> Result<()> {
-    if data_dir.exists() {
-        if std::fs::read_dir(data_dir)?.count() > 0 {
-            anyhow::bail!(
-                "Data directory {} is not empty. Remove it first or use an empty directory.",
-                data_dir.display()
-            );
-        }
-        return Ok(());
-    }
-
-    std::fs::create_dir_all(data_dir)?;
-    Ok(())
 }
 
 /// Whether a peer's answer is about the cluster this node's data belongs to.
@@ -1731,96 +1415,25 @@ const fn clone_supersedes_local_data(local: Option<u64>, leader: Option<u64>) ->
     matches!((local, leader), (Some(local), Some(leader)) if local == leader)
 }
 
-/// What a join should do with what it finds in the data directory.
-#[derive(Debug, PartialEq, Eq)]
-enum JoinDataDir {
-    /// Empty. Clone into it.
-    Usable,
-    /// Files but no `PG_VERSION`: not a data directory `PostgreSQL` would open,
-    /// so it can only be the remains of an interrupted clone.
-    ClearInterruptedClone,
-    /// A complete data directory the leader provably supersedes.
-    ClearSupersededData,
-    /// A complete data directory of unproven provenance. Keep it, and let the
-    /// emptiness check refuse the join.
-    Refuse,
-}
-
-/// Decide from what the directory holds and whose lineage it carries.
-///
-/// Reaching a join at all means the node is not resuming: it holds no Raft
-/// state, or the cluster has said it is not a member. A complete data directory
-/// here is one consensus no longer accounts for, and refusing it outright is
-/// what left a node whose Raft store was lost meeting "Data directory is not
-/// empty" on every start, for good.
-///
-/// Discarding it is safe only against a leader of the same lineage, which by W1
-/// and V1 holds every acked write: synchronous replication puts each ack on a
-/// standby, and a leader opens only with all of them. What this node
-/// holds beyond that was never promised to anyone.
-const fn join_data_dir_disposition(
-    is_empty: bool,
-    holds_pg_data: bool,
-    local_lineage: Option<u64>,
-    leader_lineage: Option<u64>,
-) -> JoinDataDir {
-    if is_empty {
-        return JoinDataDir::Usable;
-    }
-    if !holds_pg_data {
-        return JoinDataDir::ClearInterruptedClone;
-    }
-    if clone_supersedes_local_data(local_lineage, leader_lineage) {
-        return JoinDataDir::ClearSupersededData;
-    }
-    JoinDataDir::Refuse
-}
-
-/// Remove everything inside `data_dir`, leaving the directory itself.
-///
-/// The directory is kept because compose mounts a volume at that path; removing
-/// and recreating it would detach the mount.
-fn clear_dir_contents(data_dir: &std::path::Path) -> Result<()> {
-    if !data_dir.exists() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(data_dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            std::fs::remove_file(&path)?;
-        }
-    }
-    Ok(())
-}
-
-/// Attempts the clone gets before the join gives up, and the pause between them.
-///
-/// A `pg_basebackup` that dies mid-stream is the leader having a bad moment far
-/// more often than it is this node being unable to join, and the cheapest way
-/// through it is to ask again. Ending the process instead hands the retry to
-/// the container runtime, which pays for a fresh `initdb` and a fresh
-/// filesystem mount every time and spaces its restarts further apart at each
-/// one.
 /// How long a bootstrap node waits to lead its own one-member cluster before
 /// leaving the genesis feature level to an explicit finalize.
 const GENESIS_LEADERSHIP_WAIT: Duration = Duration::from_secs(30);
 
-const JOIN_CLONE_ATTEMPTS: u32 = 12;
-const JOIN_CLONE_RETRY: Duration = Duration::from_secs(2);
+/// Attempts a node gets to be taken in anew before its start fails.
+const JOIN_ATTEMPTS: u32 = 12;
+const JOIN_RETRY: Duration = Duration::from_secs(2);
 
 /// Run `attempt` until it succeeds, up to `attempts` times, pausing `delay`
 /// between tries. The caller sees the last failure.
 async fn retry_join_step<F, Fut>(attempts: u32, delay: Duration, mut attempt: F) -> Result<()>
 where
-    F: FnMut(u32) -> Fut,
+    F: FnMut() -> Fut,
     Fut: Future<Output = Result<()>>,
 {
     let attempts = attempts.max(1);
     let mut last = None;
     for n in 1..=attempts {
-        match attempt(n).await {
+        match attempt().await {
             Ok(()) => return Ok(()),
             Err(e) => last = Some(e),
         }
@@ -1877,28 +1490,25 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
-    use super::{
-        clear_dir_contents, clone_supersedes_local_data, ensure_data_dir_ready,
-        peer_speaks_for_lineage, retry_join_step,
-    };
+    use super::{clone_supersedes_local_data, peer_speaks_for_lineage, retry_join_step};
     use std::time::Duration;
 
-    /// The clone is the one join step that fails for reasons outside this node,
-    /// so it is the one that must not end the process on a first refusal.
-    mod clone_retry {
+    /// Being taken in anew fails for reasons outside this node, such as a
+    /// cluster between leaders, so a first refusal must not end the process.
+    mod join_retry {
         use super::{Duration, retry_join_step};
         use std::cell::Cell;
 
         const NONE: Duration = Duration::ZERO;
 
         #[tokio::test]
-        async fn a_clone_that_fails_once_is_asked_again() {
+        async fn a_step_that_fails_once_is_tried_again() {
             let attempts = Cell::new(0);
             let seen = &attempts;
-            let result = retry_join_step(12, NONE, |_| async move {
+            let result = retry_join_step(12, NONE, || async move {
                 seen.set(seen.get() + 1);
                 if seen.get() < 2 {
-                    anyhow::bail!("unexpected termination of replication stream");
+                    anyhow::bail!("No leader found in cluster");
                 }
                 Ok(())
             })
@@ -1913,12 +1523,12 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_clone_that_never_succeeds_spends_the_budget_and_reports_the_last_failure() {
+        async fn a_step_that_never_succeeds_spends_the_budget_and_reports_the_last_failure() {
             let attempts = Cell::new(0);
             let seen = &attempts;
-            let result = retry_join_step(4, NONE, |n| async move {
+            let result = retry_join_step(4, NONE, || async move {
                 seen.set(seen.get() + 1);
-                Err(anyhow::anyhow!("attempt {n} failed"))
+                Err(anyhow::anyhow!("attempt {} failed", seen.get()))
             })
             .await;
 
@@ -1927,10 +1537,10 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_clone_that_works_first_time_is_not_retried() {
+        async fn a_step_that_works_first_time_is_not_retried() {
             let attempts = Cell::new(0);
             let seen = &attempts;
-            retry_join_step(12, NONE, |_| async move {
+            retry_join_step(12, NONE, || async move {
                 seen.set(seen.get() + 1);
                 Ok(())
             })
@@ -1938,142 +1548,6 @@ mod tests {
             .unwrap();
 
             assert_eq!(attempts.get(), 1);
-        }
-    }
-
-    /// A join that dies partway leaves PGDATA populated, and the emptiness
-    /// check on the next start then fails forever. Observed in CI: a
-    /// `pg_basebackup` whose replication stream terminated left node3
-    /// restart-looping on "Data directory is not empty", so a transient error
-    /// during the clone cost the node permanently.
-    mod partial_join_cleanup {
-        use super::{clear_dir_contents, ensure_data_dir_ready};
-
-        fn scratch(name: &str) -> std::path::PathBuf {
-            let dir = std::env::temp_dir().join(format!("pgbattery-join-{name}"));
-            drop(std::fs::remove_dir_all(&dir));
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
-        }
-
-        #[test]
-        fn a_partial_clone_leaves_the_node_able_to_retry() {
-            let dir = scratch("retry");
-            std::fs::write(dir.join("PG_VERSION"), "16").unwrap();
-            std::fs::create_dir_all(dir.join("base/1")).unwrap();
-            std::fs::write(dir.join("base/1/2601"), [0u8; 64]).unwrap();
-            assert!(ensure_data_dir_ready(&dir).is_err());
-
-            clear_dir_contents(&dir).unwrap();
-
-            assert!(ensure_data_dir_ready(&dir).is_ok());
-            assert!(dir.exists(), "the mount point itself must survive");
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
-
-        #[test]
-        fn debris_is_told_apart_from_a_real_data_directory() {
-            // What `ensure_join_data_dir_ready` keys on. Files without
-            // PG_VERSION cannot be a data directory PostgreSQL would open, so
-            // they can only be the remains of an interrupted clone and are safe
-            // to clear; PG_VERSION present means real data and must not be.
-            let dir = scratch("debris");
-            std::fs::create_dir_all(dir.join("base/1")).unwrap();
-            std::fs::write(dir.join("base/1/2601"), [0u8; 64]).unwrap();
-            assert!(!super::super::dir_is_empty(&dir).unwrap());
-            assert!(!dir.join("PG_VERSION").exists(), "debris has no PG_VERSION");
-
-            std::fs::write(dir.join("PG_VERSION"), "16").unwrap();
-            assert!(
-                dir.join("PG_VERSION").exists(),
-                "a real data directory does"
-            );
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
-
-        #[test]
-        fn an_empty_directory_reads_as_empty() {
-            let dir = scratch("isempty");
-            assert!(super::super::dir_is_empty(&dir).unwrap());
-            std::fs::write(dir.join("stray"), b"x").unwrap();
-            assert!(!super::super::dir_is_empty(&dir).unwrap());
-            std::fs::remove_dir_all(&dir).unwrap();
-            assert!(
-                super::super::dir_is_empty(&dir).unwrap(),
-                "a missing directory holds nothing"
-            );
-        }
-
-        #[test]
-        fn clearing_an_absent_directory_is_not_an_error() {
-            let dir = scratch("absent");
-            std::fs::remove_dir_all(&dir).unwrap();
-            assert!(clear_dir_contents(&dir).is_ok());
-        }
-
-        #[test]
-        fn an_empty_directory_is_already_ready() {
-            let dir = scratch("empty");
-            assert!(ensure_data_dir_ready(&dir).is_ok());
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
-
-        #[test]
-        fn a_missing_directory_is_created() {
-            let dir = scratch("created").join("nested");
-            assert!(ensure_data_dir_ready(&dir).is_ok());
-            assert!(dir.is_dir());
-            std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
-        }
-    }
-
-    mod join_data_dir {
-        use super::super::{JoinDataDir, join_data_dir_disposition};
-
-        #[test]
-        fn an_empty_directory_is_usable() {
-            assert_eq!(
-                join_data_dir_disposition(true, false, None, Some(7)),
-                JoinDataDir::Usable
-            );
-        }
-
-        #[test]
-        fn files_without_pg_version_are_an_interrupted_clone() {
-            assert_eq!(
-                join_data_dir_disposition(false, false, None, Some(7)),
-                JoinDataDir::ClearInterruptedClone
-            );
-        }
-
-        #[test]
-        fn a_complete_clone_of_the_leaders_lineage_is_discarded() {
-            // The state a node lands in when its Raft store is lost while
-            // PGDATA survives — a torn redb, or a removal. Refusing here is
-            // what made that permanent.
-            assert_eq!(
-                join_data_dir_disposition(false, true, Some(7), Some(7)),
-                JoinDataDir::ClearSupersededData
-            );
-        }
-
-        #[test]
-        fn a_complete_clone_of_another_lineage_is_kept() {
-            assert_eq!(
-                join_data_dir_disposition(false, true, Some(7), Some(8)),
-                JoinDataDir::Refuse
-            );
-        }
-
-        #[test]
-        fn an_unprovable_lineage_is_kept() {
-            for (local, leader) in [(None, Some(7)), (Some(7), None), (None, None)] {
-                assert_eq!(
-                    join_data_dir_disposition(false, true, local, leader),
-                    JoinDataDir::Refuse,
-                    "local={local:?} leader={leader:?}"
-                );
-            }
         }
     }
 

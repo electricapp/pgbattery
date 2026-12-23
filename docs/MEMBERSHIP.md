@@ -33,7 +33,9 @@ pgbattery cluster promote 2 --leader <leader-id-or-address>
 Under the hood:
 
 1. The new node registers as a learner via `/api/v1/cluster/join`.
-2. It runs `pg_basebackup` and streams WAL until within the catch-up threshold.
+2. It starts, clones the leader with `pg_basebackup`, and streams WAL until
+   within the catch-up threshold. A clone that fails or is cut short, by a power
+   cut included, starts over on its own.
 3. With `--voter`, the join commits a voter intent for the node, and the
    leader promotes it once its WAL is within the catch-up threshold — whichever
    node leads by then, and across restarts of either side. Without it, the
@@ -97,7 +99,7 @@ cluster promised is lost. Anything beyond that was never acknowledged.
 An unproven lineage keeps the data and refuses the join:
 
 ```
-Error: Data directory /var/lib/postgresql/data is not empty.
+Error: Data directory /var/lib/postgresql/data is not empty: it holds a database of lineage Some(7577…), and nothing proves that the leader's (Some(7586…)) replaces it. Remove it first or use an empty directory.
 ```
 
 Both differing identifiers and an unreadable one on either side count as
