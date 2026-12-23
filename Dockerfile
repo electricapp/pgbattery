@@ -153,11 +153,10 @@ USER postgres
 # host page cache, so the data is all still there on restart. A durability
 # assertion built on libeatmydata would pass while proving nothing.
 #
-# Built from the same postgres:18 base as the runtime stage so libstdc++ and
-# glibc match exactly, and pinned to a release commit SHA rather than a tag —
-# tags move (see tla/Makefile for what that costs).
+# Built on the runtime's own base so libstdc++ and glibc match exactly, and
+# pinned to a release commit SHA: tags move.
 # ─────────────────────────────────────────────────────────────────────────────
-FROM postgres:18 AS lazyfs-builder
+FROM postgres:${PG_MAJOR} AS lazyfs-builder
 
 ARG LAZYFS_COMMIT=045a0b3a1126725e693934e29d3ba15e08cc39ec
 
@@ -180,7 +179,14 @@ RUN cd /build/lazyfs/libs/libpcache && for attempt in 1 2 3 4 5; do \
         ./build.sh && break; \
         [ "$attempt" -lt 5 ] || exit 1; sleep $((attempt * 15)); \
     done
-RUN cd /build/lazyfs/lazyfs && ./build.sh
+# LazyFS hands the kernel each listed file's inode and mode as if they were all
+# its attributes, so listing a directory sets every file in it to size 0 until
+# the next stat, and a read in between returns nothing. A base backup lists
+# pg_wal while the WAL senders read it. Listing without attributes is correct.
+RUN cd /build/lazyfs/lazyfs \
+    && sed -i 's/&st, 0, FUSE_FILL_DIR_PLUS)/\&st, 0, (enum fuse_fill_dir_flags)0)/' src/lazyfs.cpp \
+    && [ "$(git diff --numstat | cut -f1,2 | tr '\t' ' ')" = "1 1" ] \
+    && ./build.sh
 
 # The build scripts emit into build/ without an install step, so the binary
 # path is asserted here rather than assumed by a later COPY that would happily
@@ -193,7 +199,7 @@ USER root
 
 # `fuse3` brings fusermount3 and pulls the matching runtime libfuse3 as a
 # dependency. The library package is deliberately not named here: its soname
-# suffix tracks the Debian release under postgres:18 and pinning the wrong one
+# suffix tracks the base image's Debian release and pinning the wrong one
 # fails the build on a base image bump. The ldd check below is what actually
 # guarantees the right library arrived.
 RUN apt-get update && apt-get install -y fuse3 && rm -rf /var/lib/apt/lists/*
