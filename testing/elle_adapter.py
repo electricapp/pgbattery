@@ -16,9 +16,11 @@ decides what an op record looks like.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Final
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -30,6 +32,10 @@ JVM_HEAP_MAX: str = "4g"
 """A list-append read returns the whole list, so history size grows with the
 square of the committed count: the `full` profile's densest attacks produce
 histories in the hundreds of MB, and Elle holds the parsed graph in memory."""
+
+UNWRITTEN_VALUE: Final[re.Pattern[str]] = re.compile(r"No transaction wrote (\S+ \S+)")
+"""Elle's assertion on a read of a value nobody wrote. It gives up there, having
+found the worst a database can do: a violation, not a check that failed to run."""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -253,6 +259,13 @@ def check_with_elle(
         stderr_log.parent.mkdir(parents=True, exist_ok=True)
         stderr_log.write_text(proc.stderr or "", encoding="utf-8")
 
+    if proc.returncode == 2 and (unwritten := UNWRITTEN_VALUE.search(proc.stderr)):
+        return ElleResult(
+            valid=False,
+            anomalies=[ElleAnomaly("unwritten-value", [], {"read": unwritten[1]})],
+            elapsed_ms=0.0,
+            op_count=0,
+        )
     if proc.returncode == 2:
         raise ElleError(f"Elle subprocess failed (exit 2). stderr:\n{proc.stderr}")
     if proc.returncode not in (0, 1):

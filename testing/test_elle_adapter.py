@@ -15,13 +15,16 @@ Run with:
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from elle_adapter import (
     ElleError,
     ElleOutput,
+    ElleResult,
     check_with_elle,
 )
 
@@ -104,6 +107,26 @@ class SubprocessErrorTests(unittest.TestCase):
             fake_jar.write_bytes(b"not a real jar")
             with self.assertRaisesRegex(ElleError, "History file does not exist"):
                 check_with_elle(Path(td) / "absent.json", jar_path=fake_jar)
+
+    @staticmethod
+    def _check_a_crashed_elle(stderr: str) -> ElleResult:
+        """What the adapter makes of an Elle that exited 2 saying `stderr`."""
+        crashed = subprocess.CompletedProcess([], returncode=2, stdout="", stderr=stderr)
+        with (
+            tempfile.NamedTemporaryFile() as any_file,
+            mock.patch.object(subprocess, "run", return_value=crashed),
+        ):
+            return check_with_elle(Path(any_file.name), jar_path=Path(any_file.name))
+
+    def test_a_read_of_a_value_nobody_wrote_is_a_violation(self) -> None:
+        """Elle asserts instead of answering, which once read as a broken checker."""
+        result = self._check_a_crashed_elle("Assert failed: No transaction wrote 7 564\nt2\n")
+        self.assertIs(result.valid, False)
+        self.assertEqual(result.anomaly_summary, {"unwritten-value": 1})
+
+    def test_any_other_crash_is_no_verdict(self) -> None:
+        with self.assertRaisesRegex(ElleError, "exit 2"):
+            self._check_a_crashed_elle("java.lang.OutOfMemoryError: Java heap space")
 
 
 if __name__ == "__main__":
