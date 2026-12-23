@@ -126,3 +126,76 @@ async fn on_disk(
         .map_err(|e| Error::Postgres(format!("data directory task failed: {e}")))?
         .map_err(|e| Error::Postgres(format!("could not replace {}: {e}", dir.display())))
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn write_database(dir: &Path) {
+        fs::write(dir.join(VERSION), "18\n").unwrap();
+        fs::create_dir(dir.join("base")).unwrap();
+        fs::write(dir.join("base/1"), "rows").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replaced_directory_holds_the_new_database_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        write_database(dir.path());
+        fs::write(dir.path().join("old"), "").unwrap();
+        write_database(&begin(dir.path()).await.unwrap());
+        finish(dir.path()).await.unwrap();
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [VERSION, "base"]);
+    }
+
+    /// A move that stops at any file, here at one it cannot make, must not
+    /// leave what is there looking whole.
+    #[test]
+    fn a_move_into_place_cut_short_leaves_no_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let incoming = dir.path().join(INCOMING);
+        fs::create_dir(&incoming).unwrap();
+        write_database(&incoming);
+        fs::create_dir_all(dir.path().join("base/in-the-way")).unwrap();
+        publish(dir.path()).unwrap_err();
+        assert!(!holds_database(dir.path()).unwrap());
+        assert!(!is_empty(dir.path()));
+    }
+
+    /// Nor may it read as empty: a voter would grant every candidate, for
+    /// writes that it has just deleted.
+    #[test]
+    fn an_emptying_cut_short_leaves_no_database_and_no_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(is_empty(dir.path()));
+        write_database(dir.path());
+        let base = dir.path().join("base");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o500)).unwrap();
+        make_room(dir.path()).unwrap_err();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(base.join("1").exists());
+        assert!(!holds_database(dir.path()).unwrap());
+        assert!(!is_empty(dir.path()));
+
+        make_room(dir.path()).unwrap();
+        assert!(!is_empty(dir.path()));
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_is_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("file");
+        fs::write(&not_a_dir, "").unwrap();
+        holds_database(&not_a_dir).unwrap_err();
+    }
+}

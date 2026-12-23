@@ -1490,8 +1490,60 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
-    use super::{clone_supersedes_local_data, peer_speaks_for_lineage, retry_join_step};
+    use super::{
+        App, Start, Supervisor, clone_supersedes_local_data, data_dir, peer_speaks_for_lineage,
+        retry_join_step,
+    };
+    use std::path::Path;
     use std::time::Duration;
+
+    /// A node with its data in `dir` and no `PostgreSQL` programs to run there.
+    fn app_in(dir: &Path) -> App {
+        let file = dir.join("pgbattery.toml");
+        let toml = format!(
+            r#"
+            listen_addr = "127.0.0.1:5432"
+            raft_addr = "127.0.0.1:5433"
+            metrics_addr = "127.0.0.1:9090"
+            pg_data_dir = "{0}/data"
+            pg_bin_dir = "{0}"
+            pg_auth_mode = "trust"
+            "#,
+            dir.display()
+        );
+        std::fs::write(&file, toml).unwrap();
+        App::new(crate::config::Config::load_from(file.to_str().unwrap()).unwrap())
+    }
+
+    /// A member whose clone was cut short starts again, `--bootstrap` or not,
+    /// and mints no lineage of its own.
+    #[tokio::test]
+    async fn a_member_without_a_database_waits_for_the_leaders() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_in(dir.path());
+        for start in [Start::Resume, Start::Bootstrap] {
+            let mut supervisor = Supervisor::new(app.config.supervisor_config());
+            app.start_supervisor(&mut supervisor, start, true)
+                .await
+                .unwrap();
+            app.start_supervisor(&mut supervisor, start, false)
+                .await
+                .unwrap_err();
+        }
+    }
+
+    /// What this binary finds of a clone an older one left: it looks like a
+    /// database, and nothing proves whose.
+    #[tokio::test]
+    async fn a_database_of_unknown_lineage_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("PG_VERSION"), "18").unwrap();
+        let app = app_in(dir.path());
+        app.release_data_dir(Some(7)).await.unwrap_err();
+        assert!(data_dir::holds_database(&data).unwrap());
+    }
 
     /// Being taken in anew fails for reasons outside this node, such as a
     /// cluster between leaders, so a first refusal must not end the process.

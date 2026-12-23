@@ -1290,7 +1290,55 @@ mod tests {
     use super::super::config_files::{
         follows_another, with_writes_fenced, without_sync_name, without_upstream,
     };
+    use super::super::fakes::supervisor_running;
     use super::*;
+
+    /// Copies half of a database and hangs, unless `whole` exists.
+    const CLONE: &str = r#"while [ "$1" != -D ]; do shift; done
+echo 18 > "$2/PG_VERSION" && touch "$2/postgresql.conf" && mkdir "$2/global"
+bin=$(dirname "$0")
+[ -e "$bin/whole" ] || { touch "$bin/half"; exec sleep 60; }
+touch "$2/global/pg_control" "$2/standby.signal""#;
+
+    /// pgbattery dies while `pg_basebackup` runs, as in a power cut. What is
+    /// left must not read as a database: one that will not start and may not be
+    /// cloned over kept a node restarting for ever. Nor does the clone of a
+    /// crashed primary read as one.
+    #[tokio::test]
+    async fn a_clone_cut_short_is_no_database_and_the_next_one_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = supervisor_running(dir.path(), &[("pg_basebackup", CLONE)]);
+        let data = dir.path().join("data");
+        std::fs::write(data.join("standby.signal"), "crashed as a primary\n").unwrap();
+        assert!(supervisor.crashed_as_primary().await);
+        let leader: SocketAddr = "172.28.0.12:5434".parse().unwrap();
+        let terms = FollowTerms {
+            async_through: 0,
+            lineage: LineageTerm::Unenforced,
+        };
+        let copying = async {
+            while !dir.path().join("half").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            ended = supervisor.demote(leader, terms) => panic!("the copy ended: {ended:?}"),
+            () = copying => {}
+        }
+        let started = supervisor.start().await;
+        assert!(
+            matches!(started, Err(Error::PostgresRefusedToOpen(_))),
+            "{started:?}"
+        );
+
+        std::fs::write(dir.path().join("whole"), "").unwrap();
+        // There is no server here to start on it.
+        supervisor.demote(leader, terms).await.unwrap_err();
+        for file in ["PG_VERSION", "global/pg_control", "standby.signal"] {
+            assert!(data.join(file).exists(), "{file} is missing");
+        }
+        assert!(!supervisor.crashed_as_primary().await);
+    }
 
     fn config() -> SupervisorConfig {
         SupervisorConfig {

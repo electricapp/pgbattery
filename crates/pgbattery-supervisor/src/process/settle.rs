@@ -139,3 +139,30 @@ impl Supervisor {
         self.session.wal_end().await
     }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
+mod tests {
+    use super::super::fakes::supervisor_running;
+    use super::*;
+
+    /// The clone may be replacing the last copy of an acknowledged write.
+    #[tokio::test]
+    async fn a_node_whose_clone_is_unfinished_does_not_say_it_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = supervisor_running(dir.path(), &[]);
+        let leader = SocketAddr::from(([172, 28, 0, 12], 5_434));
+        let empty = supervisor.settled_wal(leader).await.unwrap();
+        assert_eq!(empty, SettledWal::Nothing);
+
+        let data = &supervisor.config.pg_data_dir;
+        std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
+        data_dir::give_up(data).unwrap();
+        supervisor.settled_wal(leader).await.unwrap_err();
+        data_dir::begin(data).await.unwrap();
+        supervisor.settled_wal(leader).await.unwrap_err();
+    }
+}
