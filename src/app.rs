@@ -681,6 +681,7 @@ impl App {
             self.config.raft_addr,
             raft.clone(),
             Arc::clone(&local_wal),
+            Arc::clone(&lease_state),
             raft_tls_config,
             shutdown_rx.clone(),
         )

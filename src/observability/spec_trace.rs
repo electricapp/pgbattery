@@ -60,6 +60,9 @@ pub enum SpecEvent {
     },
     /// The client-write fence went on, or is about to come off.
     ClientFence { fenced: bool },
+    /// This follower's gateway closed: what it could show of `leader`'s lease
+    /// had run out `ago_ms` before.
+    Unshown { leader: u64, ago_ms: u64 },
 }
 
 /// The committed cutover record, as `tla/cutover_authority.tla` sees it.

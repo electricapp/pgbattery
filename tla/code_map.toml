@@ -22,6 +22,12 @@
   "should_clear_stale_failover_anchor",
 ]
 
+[read_lease]
+"gateway/handlers/lease_gate.rs" = ["hold_for_lease", "sever_unshown_answer"]
+"governor/fence.rs" = ["terminate_client_backends"]
+"governor/leader_lease.rs" = ["Asker", "LeaseLeft"]
+"governor/lease.rs" = ["fence_free", "relays", "show_leader_lease"]
+
 [raft_lsn]
 "config/constants.rs" = ["LSN_CATCHUP_THRESHOLD_BYTES_ASYNC"]
 "governor/network.rs" = ["LocalWal", "VoteFrame", "vote_lsn_gate"]

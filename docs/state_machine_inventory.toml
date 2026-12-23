@@ -54,6 +54,7 @@ enums.SpecEvent = [
   "Follow",
   "Cutover",
   "ClientFence",
+  "Unshown",
 ]
 # Wire-compat labels on NodeInfo — not live Raft leadership (see STATE_MACHINE §5).
 enums.NodeRole = ["Leader", "Follower"]

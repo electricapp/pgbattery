@@ -25,7 +25,8 @@ pub(super) async fn test_handler_with_peer(
     test_handler_with_watches(state, leader_rx, fence_rx).await
 }
 
-/// As [`test_handler_with_peer`], on watches the test drives.
+/// As [`test_handler_with_peer`], on watches the test drives: a follower's
+/// gateway, whose leader's lease is shown to hold throughout.
 pub(super) async fn test_handler_with_watches(
     state: SharedConnectionState,
     leader_rx: watch::Receiver<Option<SocketAddr>>,
@@ -47,6 +48,9 @@ pub(super) async fn test_handler_with_watches(
         upgrade_hold_timeout_ms: 60_000,
         max_connections: 5_000,
     };
+    let lease = crate::governor::new_shared_lease();
+    let shown_until = lease.read().now() + std::time::Duration::from_secs(3_600);
+    lease.write().show_leader_lease(1, shown_until);
     let handler = ConnectionHandler::new(
         0,
         MaybeTlsStream::Plain(client),
@@ -55,7 +59,7 @@ pub(super) async fn test_handler_with_watches(
         fence_rx,
         Arc::new(config),
         Arc::new(ConnectionRegistry::new()),
-        crate::governor::new_shared_lease(),
+        lease,
         None,
     );
     (handler, peer)

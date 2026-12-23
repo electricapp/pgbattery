@@ -55,6 +55,15 @@ contracts:
       - test_emergency_fence_without_confirmation_flags_l3
       - testing/torn_raft.py
 
+  L4:
+    severity: FATAL
+    title: Reads Under the Leader's Lease
+    inversions:
+      - a_follower_stops_relaying_to_a_leader_without_a_quorum
+      - an_answer_that_outlived_the_leaders_lease_is_withheld
+      - tla/read_lease.inv-evidence-from-arrival.cfg
+      - tla/read_lease.inv-answer-runs-to-lease-end.cfg
+
   V1:
     severity: SLO
     title: Failover Availability Window

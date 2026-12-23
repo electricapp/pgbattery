@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::candidacy::Candidacy;
+use super::leader_lease::Asker;
 use super::network::{RaftRpcClient, RpcType, SnapshotFrame};
 use super::state_machine::{
     ClusterCommand, ClusterState, CommandOutcome, NodeId, NodeInfo, NodeRole,
@@ -164,6 +165,8 @@ pub struct Governor {
     fence_tx: watch::Sender<FenceState>,
     shutdown_rx: watch::Receiver<bool>,
     lease: super::SharedLeaseState,
+    /// Asks the leader this node follows for its lease.
+    rpc_client: RaftRpcClient,
     /// `Config::cluster_id`, compared against the committed cutover authority
     /// to decide whether this cluster may accept client writes.
     cluster_id: Arc<str>,
@@ -288,8 +291,12 @@ impl Governor {
 
         let candidacy = Candidacy::new(local_wal, Arc::clone(&state), storage.clone());
         let heartbeat = Duration::from_millis(heartbeat_interval_ms);
-        let network_factory =
-            NetworkFactory::new(peers.clone(), heartbeat, rpc_client, Arc::new(candidacy));
+        let network_factory = NetworkFactory::new(
+            peers.clone(),
+            heartbeat,
+            rpc_client.clone(),
+            Arc::new(candidacy),
+        );
 
         // Build the Raft node
         let raft =
@@ -307,6 +314,7 @@ impl Governor {
             fence_tx,
             shutdown_rx,
             lease,
+            rpc_client,
             cluster_id: Arc::from(cluster_id),
             awaits_authority_from: awaits_authority_from.map(Arc::from),
         })
@@ -326,6 +334,13 @@ impl Governor {
         // Silence publishes nothing: a leader losing its quorum, or a follower
         // its leader, is seen on this tick.
         let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let asker = Asker {
+            node_id: self.node_id,
+            raft: self.raft.clone(),
+            lease: Arc::clone(&self.lease),
+            client: self.rpc_client.clone(),
+        };
+        let mut asking = std::pin::pin!(asker.run());
 
         loop {
             tokio::select! {
@@ -353,6 +368,8 @@ impl Governor {
                 }
 
                 _ = tick.tick() => {}
+
+                () = &mut asking => {}
             }
 
             let metrics = MetricsView::from_metrics(&metrics_rx.borrow_watched());
@@ -370,6 +387,9 @@ impl Governor {
                 leader: leader_id,
             });
         }
+        // Before the gateway can learn of a new leader: what was shown of the
+        // last one says nothing of it.
+        self.lease.write().follow_leader(leader_id);
         let leader_addr =
             leader_id.and_then(|id| self.state.read().nodes.get(&id).map(|n| n.pg_addr));
         // Runs on every heartbeat; subscribers wake only on a change.
@@ -513,12 +533,9 @@ impl Governor {
 
     fn update_fencing_state(&self, leader_id: Option<NodeId>, has_quorum: bool, current_term: u64) {
         // A leader serves while its lease holds, a follower's gateway while
-        // there is a leader to route to.
-        let fenced = if leader_id == Some(self.node_id) {
-            !self.lease.read().is_valid()
-        } else {
-            !has_quorum
-        };
+        // there is a leader to route to and that leader's lease is shown to
+        // hold (`leader_lease`).
+        let fenced = !has_quorum || !self.lease.read().relays();
         if self.fence_tx.borrow().fenced != fenced {
             tracing::info!(
                 has_quorum,
@@ -526,6 +543,13 @@ impl Governor {
                 current_leader = ?leader_id,
                 "Fence state changed"
             );
+            let ran_out = self.lease.read().ran_out();
+            if let Some((leader, ago)) = ran_out.filter(|_| fenced) {
+                spec_trace::record(SpecEvent::Unshown {
+                    leader,
+                    ago_ms: u64::try_from(ago.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
         }
         // Read before the watch lock is taken, never under it.
         let (client_write_authority, authority_pg_addr, upgrade_frozen, primary_open) = {

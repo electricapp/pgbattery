@@ -1,12 +1,12 @@
 #!/usr/bin/env -S uv run --project testing python
-"""Hold a real failover's trace to `lease_fencing`, `raft_lsn` and
-`timeline_verification`.
+"""Hold a real failover's trace to `lease_fencing`, `raft_lsn`,
+`timeline_verification` and `read_lease`.
 
 Every node records the transitions the specs model (`SpecEvent`). This case
 reads them from each node's `/debug/events` for the whole run, cuts the
 leader's Raft port both ways so the cluster elects past a deposed leader that
 is still running, heals it so that leader follows the new one, and checks the
-merged trace with `trace_check` and `trace_timeline`:
+merged trace with `trace_check`, `trace_timeline` and `trace_lease`:
 
   - no rule is violated
   - every rule decided at least one instance, so none passed by looking away
@@ -31,6 +31,7 @@ import api_models
 import fault_primitives as fp
 import settle
 import trace_check as tc
+import trace_lease
 import trace_timeline
 from topology import Node, load
 from trace_run import EventReader, judge
@@ -97,6 +98,7 @@ def failover(reader: EventReader, nodes: list[Node]) -> Node:
 def check(trace: tc.Trace, bounds: tc.Bounds) -> tc.Report:
     report = tc.check(trace, bounds)
     trace_timeline.check(trace, report)
+    trace_lease.check(trace, bounds, report)
     return report
 
 
@@ -124,12 +126,12 @@ def main(
 
     if judge(
         console,
-        "Trace against lease_fencing, raft_lsn and timeline_verification",
+        "Trace against lease_fencing, raft_lsn, timeline_verification and read_lease",
         reader.trace(),
         bounds,
-        (*tc.RULES, *trace_timeline.RULES),
+        (*tc.RULES, *trace_timeline.RULES, *trace_lease.RULES),
         check,
-        (*tc.DRIFTS, *trace_timeline.DRIFTS),
+        (*tc.DRIFTS, *trace_timeline.DRIFTS, *trace_lease.DRIFTS),
     ):
         raise typer.Exit(code=1)
 

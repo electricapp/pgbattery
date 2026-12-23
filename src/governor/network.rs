@@ -27,6 +27,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 
+use super::SharedLeaseState;
+use super::leader_lease::LeaseLeft;
 use super::pg_control::VoteSession;
 use super::raft::{Raft, TypeConfig};
 use super::state_machine::NodeId;
@@ -273,6 +275,10 @@ pub enum RpcType {
     PreVoteResponse = 9,
     TransferLeader = 10,
     TransferLeaderResponse = 11,
+    /// A follower asks its leader how long its lease is sure to hold; see
+    /// `leader_lease`.
+    LeaseQuery = 12,
+    LeaseQueryResponse = 13,
 }
 
 impl RpcType {
@@ -284,12 +290,14 @@ impl RpcType {
             Self::InstallSnapshot => Ok(Self::InstallSnapshotResponse),
             Self::PreVote => Ok(Self::PreVoteResponse),
             Self::TransferLeader => Ok(Self::TransferLeaderResponse),
+            Self::LeaseQuery => Ok(Self::LeaseQueryResponse),
             Self::AppendEntriesResponse
             | Self::VoteResponse
             | Self::InstallSnapshotResponse
             | Self::VersionNotAccepted
             | Self::PreVoteResponse
-            | Self::TransferLeaderResponse => {
+            | Self::TransferLeaderResponse
+            | Self::LeaseQueryResponse => {
                 Err(Error::Protocol(format!("not a request RPC type: {self:?}")))
             }
         }
@@ -312,6 +320,8 @@ impl TryFrom<u8> for RpcType {
             9 => Ok(Self::PreVoteResponse),
             10 => Ok(Self::TransferLeader),
             11 => Ok(Self::TransferLeaderResponse),
+            12 => Ok(Self::LeaseQuery),
+            13 => Ok(Self::LeaseQueryResponse),
             _ => Err(Error::Protocol(format!("Invalid RPC type: {value}"))),
         }
     }
@@ -322,6 +332,8 @@ pub(super) struct RpcService {
     pub(super) raft: Arc<Raft>,
     /// This node's own WAL position, read live for each vote request.
     pub(super) local_wal: Arc<LocalWal>,
+    /// This node's own lease, for the followers that ask after it.
+    pub(super) lease: SharedLeaseState,
 }
 
 /// Raft RPC server that listens for incoming requests.
@@ -351,6 +363,7 @@ impl RaftRpcServer {
         addr: SocketAddr,
         raft: Arc<Raft>,
         local_wal: Arc<LocalWal>,
+        lease: SharedLeaseState,
         tls_config: Option<RaftTlsConfig>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Result<Self> {
@@ -373,7 +386,11 @@ impl RaftRpcServer {
 
         Ok(Self {
             listener,
-            service: Arc::new(RpcService { raft, local_wal }),
+            service: Arc::new(RpcService {
+                raft,
+                local_wal,
+                lease,
+            }),
             tls_config,
             shutdown_rx,
         })
@@ -791,6 +808,11 @@ impl RpcService {
                     .await
                     .map_err(raft_err)?;
                 append_frame_serialize(out, reply, corr_id, &resp)
+            }
+            RpcType::LeaseQuery => {
+                let left = self.lease.read().fence_free();
+                let millis = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+                append_frame_serialize(out, reply, corr_id, &LeaseLeft { millis })
             }
             _ => Err(Error::Protocol(format!("Unexpected request type: {rpc:?}"))),
         }

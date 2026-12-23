@@ -2,6 +2,7 @@
 
 mod analysis;
 mod failover;
+mod lease_gate;
 mod stream;
 #[cfg(test)]
 #[allow(
@@ -488,6 +489,9 @@ impl ConnectionHandler {
 
                 result = self.client.read_buf(&mut client_buf) => {
                     let n = result?;
+                    if n > 0 {
+                        self.hold_for_lease(backend, &mut backend_buf).await?;
+                    }
                     if self
                         .handle_client_read_result(n, backend, &mut client_buf, &mut last_activity)
                         .await?

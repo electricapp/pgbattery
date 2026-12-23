@@ -18,8 +18,10 @@ use super::{ConnectionHandler, MAX_PRE_AUTH_MESSAGE, write_all_within_deadline};
 
 /// See `ConnectionHandler::batch_fence_snapshot`.
 struct BatchFenceSnapshot {
-    is_leader: bool,
-    lease_valid_until: Instant,
+    /// When the lease this gateway relays under runs out: its own if it
+    /// leads, else its leader's as far as it is shown. `None` when no lease
+    /// bounds the relay.
+    lease_until: Option<Instant>,
     now: Instant,
     backend_stale: bool,
 }
@@ -76,10 +78,6 @@ impl ConnectionHandler {
     /// flight is caught by the post-send re-check against a fresh
     /// `Instant::now()`.
     fn batch_fence_snapshot(&self) -> BatchFenceSnapshot {
-        let (is_leader, lease_valid_until) = {
-            let lease = self.lease.read();
-            (lease.is_leader(), lease.valid_until())
-        };
         // Staleness: the unbiased `select!` may service a client write before
         // the loop brings the session to its route; if the route moved, or
         // there is none yet, `backend` may be a deposed primary. See
@@ -88,8 +86,7 @@ impl ConnectionHandler {
         let leader = *self.leader_rx.borrow();
         let backend_stale = backend_stale(&fence, leader, self.state.read().backend_addr);
         BatchFenceSnapshot {
-            is_leader,
-            lease_valid_until,
+            lease_until: self.lease_until(&fence),
             now: Instant::now(),
             backend_stale,
         }
@@ -164,14 +161,14 @@ impl ConnectionHandler {
             // potentially write-causing ('D' and 'C' are ambiguous between
             // frontend and backend meanings — better to over-fence than
             // under-fence). Every node severs a session whose backend is not
-            // its route rather than forward a write to a deposed primary; the
-            // leader also checks its own lease, which followers do not hold.
+            // its route rather than forward a write to a deposed primary, and
+            // forwards only under the leader's lease.
             if header.msg_type != MessageType::Terminate {
                 if fence.backend_stale {
                     self.sever_stale_backend().await?;
                 }
-                if fence.is_leader {
-                    if fence.now >= fence.lease_valid_until {
+                if let Some(lease_until) = fence.lease_until {
+                    if fence.now >= lease_until {
                         tracing::error!(
                             conn_id = self.id,
                             msg_type = ?header.msg_type,
@@ -184,7 +181,7 @@ impl ConnectionHandler {
                         .await;
                         return Err(Error::Fenced);
                     }
-                    lease_deadline = Some(fence.lease_valid_until);
+                    lease_deadline = Some(lease_until);
                 }
             }
 
@@ -452,6 +449,7 @@ impl ConnectionHandler {
         }
 
         if consumed > 0 {
+            self.sever_unshown_answer().await?;
             let span = buf.split_to(consumed);
             write_all_within_deadline(&mut self.client, &span, self.id).await?;
         }
@@ -470,6 +468,7 @@ impl ConnectionHandler {
     }
 
     async fn forward_passthrough_backend_data(&mut self, buf: &mut BytesMut) -> Result<()> {
+        self.sever_unshown_answer().await?;
         let len = buf.len();
         write_all_within_deadline(&mut self.client, buf, self.id).await?;
         buf.clear();

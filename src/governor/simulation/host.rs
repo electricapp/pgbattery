@@ -408,6 +408,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
             RpcService {
                 raft: Arc::clone(&raft),
                 local_wal: Arc::clone(&local_wal),
+                lease: Arc::clone(&lease),
             },
         ),
     };

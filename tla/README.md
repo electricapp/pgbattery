@@ -60,6 +60,8 @@ does not — a target that silently skipped one would read as coverage.
 | Spec                    | Mechanism disabled                                       | Invariant that must then break  |
 | ----------------------- | -------------------------------------------------------- | ------------------------------- |
 | `lease_fencing`         | hold-down anchored at the campaign it wins               | `AtMostOneWriteAuthority`       |
+| `read_lease`            | evidence counted from the asking, not the answer         | `RelaysOnlyUnderTheLease`       |
+| `read_lease`            | the answer runs to the leader's fence, not its lease     | `RelaysOnlyUnderTheLease`       |
 | `raft_lsn`              | one vote per term                                        | `ElectionSafety`                |
 | `sync_return`           | the candidate, not the voter, says async is in force     | `AckedSurvives`                 |
 | `timeline_verification` | pg_rewind's divergence gate                              | `TimelineMonotonic`             |
@@ -74,6 +76,7 @@ so the mechanism is disabled only where a counterexample is the expected result.
 | Spec                        | Verified property                                                        |
 | --------------------------- | ------------------------------------------------------------------------ |
 | `lease_fencing.tla`         | At most one node holds **write authority** across leadership transfer    |
+| `read_lease.tla`            | A follower relays reads only while its leader's lease holds              |
 | `raft_lsn.tla`              | Election safety + the LSN gate never deadlocks elections                 |
 | `sync_return.tla`           | A write acknowledged after async ends survives the leader's death        |
 | `timeline_verification.tla` | PostgreSQL timelines stay bounded and never decrease across promotions   |
@@ -121,6 +124,16 @@ the donor does not hold authority, so it still cannot arm.
   network bound the argument cannot escape — a vote slower than
   `LeaseDuration - QuorumTimeout` breaks the inequality, and no lease scheme
   bounds that without assuming it.
+
+**`read_lease.tla`**
+
+- `RelaysOnlyUnderTheLease` — whenever a follower's evidence of its leader's lease
+  still holds, the leader has not fenced itself and no successor has opened. The
+  question and its answer may each take any time, and either process may freeze.
+- Takes one thing from `lease_fencing.tla`: a successor opens no earlier than
+  `QuorumTimeout` after the deposed leader's last quorum ack.
+- Scope: a leader that regains its quorum serves again at once here. Whether the
+  commits its fence released have reached a standby by then is not modeled.
 
 **`raft_lsn.tla`** — passes (33,957 distinct states tight, 112,053 loose)
 
@@ -183,6 +196,7 @@ the lint fails if any spec is cited by no rule.
 | `lease_fencing`, `raft_lsn` | `testing/trace_check.py`    | `trace-validation`: a failover past a partitioned, running leader        |
 | `sync_return`               | `testing/trace_check.py`    | the vote in the same run                                                 |
 | `timeline_verification`     | `testing/trace_timeline.py` | the same run                                                             |
+| `read_lease`                | `testing/trace_lease.py`    | the same run                                                             |
 | `cutover_authority`         | `testing/trace_cutover.py`  | `bluegreen-cutover`, `bluegreen-cutover-cli`, `bluegreen-rollback-drill` |
 
 A run fails on a violation, on a rule that decided no instance, and on a drift

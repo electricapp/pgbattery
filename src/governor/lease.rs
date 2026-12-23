@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+use super::leader_lease::Shown;
 use super::raft::FenceState;
+use super::state_machine::NodeId;
 use crate::observability::spec_trace::{self, SpecEvent};
 
 /// Default lease duration - conservative value
@@ -59,6 +61,9 @@ pub struct LeaseState {
     /// could still hold quorum, stamped by the governor on this clock. Not
     /// replicated: a snapshot install would clear it.
     failover_anchor: Option<Instant>,
+
+    /// On a follower, what it can show of its leader's lease.
+    leader_lease: Option<Shown>,
 }
 
 impl std::fmt::Debug for LeaseState {
@@ -69,6 +74,7 @@ impl std::fmt::Debug for LeaseState {
             .field("is_leader", &self.is_leader)
             .field("handing_over", &self.handing_over)
             .field("failover_anchor", &self.failover_anchor)
+            .field("leader_lease", &self.leader_lease)
             .field("clock", &"<dyn Clock>")
             .finish()
     }
@@ -94,6 +100,7 @@ impl LeaseState {
             is_leader: false,
             handing_over: false,
             failover_anchor: None,
+            leader_lease: None,
         }
     }
 
@@ -235,6 +242,61 @@ impl LeaseState {
     #[must_use]
     pub const fn valid_until(&self) -> Instant {
         self.expires_at
+    }
+
+    /// How long this leader is sure not to fence itself: until its last quorum
+    /// ack is `QUORUM_TIMEOUT_MS` old, which comes before the lease runs out.
+    /// Zero without a valid lease.
+    ///
+    /// The fence ends every session, and a commit still waiting for its
+    /// standbys becomes visible as its session ends. A read past this point
+    /// may return a commit that no other node holds.
+    #[must_use]
+    pub fn fence_free(&self) -> Duration {
+        if !self.is_valid() {
+            return Duration::ZERO;
+        }
+        let quorum_timeout = Duration::from_millis(crate::config::constants::QUORUM_TIMEOUT_MS);
+        self.remaining()
+            .saturating_sub(self.duration.saturating_sub(quorum_timeout))
+    }
+
+    /// Until when this node's gateway may pass bytes between a client and the
+    /// leader's `PostgreSQL`: under its own lease if it leads, else as long as
+    /// it can show that the leader's holds.
+    #[must_use]
+    pub fn relays_until(&self) -> Instant {
+        if self.is_leader {
+            return self.expires_at;
+        }
+        self.leader_lease
+            .map_or_else(|| self.clock.now(), |shown| shown.until)
+    }
+
+    /// Whether [`Self::relays_until`] still lies ahead.
+    #[must_use]
+    pub fn relays(&self) -> bool {
+        self.clock.now() < self.relays_until()
+    }
+
+    /// The leader whose lease this follower could last show to hold, and how
+    /// long ago that ran out; `None` while it holds or nothing was shown.
+    pub(super) fn ran_out(&self) -> Option<(NodeId, Duration)> {
+        let shown = self.leader_lease?;
+        let ago = self.clock.now().checked_duration_since(shown.until)?;
+        Some((shown.leader, ago))
+    }
+
+    /// Forget what was shown of any leader but `leader`.
+    pub(super) fn follow_leader(&mut self, leader: Option<NodeId>) {
+        self.leader_lease = self
+            .leader_lease
+            .filter(|shown| leader == Some(shown.leader));
+    }
+
+    /// `leader` has shown that it holds its lease until `until`.
+    pub(crate) const fn show_leader_lease(&mut self, leader: NodeId, until: Instant) {
+        self.leader_lease = Some(Shown { leader, until });
     }
 
     /// The promotion hold-down anchor, if one is stamped.

@@ -4,8 +4,8 @@ The binary records the transitions the specs model (`SpecEvent`,
 `src/observability/spec_trace.rs`) into each node's debug-event buffer. This
 module parses those events once, at the boundary, and checks every rule in
 `RULES` against them. Each rule names the spec definitions it refines, and
-`lint_matrix` holds those names to the specs. `trace_timeline` and
-`trace_cutover` hold the same parsed trace to the other two specs.
+`lint_matrix` holds those names to the specs. `trace_timeline`, `trace_lease`
+and `trace_cutover` hold the same parsed trace to the other specs.
 
 Sequence numbers are contiguous per process, so an event the ring evicted
 before it was read is a known hole, never a silent one. A rule that would need
@@ -114,8 +114,23 @@ class _ClientFence(BaseModel):
     fenced: bool
 
 
+class _Unshown(BaseModel):
+    kind: Literal["unshown"]
+    leader: int
+    ago_ms: int
+
+
 _SpecData = (
-    _Raft | _Anchor | _Open | _Writes | _Vote | _Promotion | _Follow | _Cutover | _ClientFence
+    _Raft
+    | _Anchor
+    | _Open
+    | _Writes
+    | _Vote
+    | _Promotion
+    | _Follow
+    | _Cutover
+    | _ClientFence
+    | _Unshown
 )
 _SPEC_DATA: Final[TypeAdapter[_SpecData]] = TypeAdapter(
     Annotated[_SpecData, Field(discriminator="kind")]
@@ -228,6 +243,18 @@ class ClientFenceStep:
 
 
 @dataclass(frozen=True)
+class UnshownStep:
+    """A follower found its evidence of `leader`'s lease run out."""
+
+    node: int
+    seq: int
+    at_ms: int
+    leader: int
+    ran_out_ms: int
+    """When it ran out, which the governor's tick notices later."""
+
+
+@dataclass(frozen=True)
 class NodeTrace:
     """One process's spec events in sequence order, and the holes in them."""
 
@@ -243,6 +270,7 @@ class NodeTrace:
     follows: tuple[FollowStep, ...] = ()
     cutovers: tuple[CutoverStep, ...] = ()
     client_fences: tuple[ClientFenceStep, ...] = ()
+    unshown: tuple[UnshownStep, ...] = ()
 
     def gap_free(self, after: int, before: int) -> bool:
         """No event this process recorded with `after < seq < before` is missing."""
@@ -294,6 +322,7 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
     follows: list[FollowStep] = []
     cutovers: list[CutoverStep] = []
     client_fences: list[ClientFenceStep] = []
+    unshown: list[UnshownStep] = []
     for event in sorted(events, key=lambda e: e.seq):
         if event.node_id != node:
             raise TraceParseError(f"node {node} returned an event of node {event.node_id}")
@@ -336,6 +365,10 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
                 cutovers.append(CutoverStep(*at, index=index, before=before, after=after))
             case _ClientFence(fenced=fenced):
                 client_fences.append(ClientFenceStep(*at, fenced=fenced))
+            case _Unshown(leader=followed, ago_ms=ago):
+                unshown.append(
+                    UnshownStep(*at, leader=followed, ran_out_ms=event.timestamp_ms - ago)
+                )
     if seen and max(seen) > current_seq:
         raise TraceParseError(f"node {node} returned seq {max(seen)} past current {current_seq}")
     return NodeTrace(
@@ -351,6 +384,7 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
         follows=tuple(follows),
         cutovers=tuple(cutovers),
         client_fences=tuple(client_fences),
+        unshown=tuple(unshown),
     )
 
 

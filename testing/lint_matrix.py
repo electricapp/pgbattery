@@ -59,6 +59,7 @@ import scheduled_workflows
 import topology
 import trace_check
 import trace_cutover
+import trace_lease
 import trace_timeline
 from fault_timing import Span, SpanError
 
@@ -1895,7 +1896,12 @@ def check_trace_rules_name_spec_definitions() -> None:
     what it claims to refine. A spec no rule cites is one no run is held to.
     """
     definitions = {p.stem: tla_definitions(p.read_text(encoding="utf-8")) for p in tla_specs()}
-    rules = (*trace_check.RULES, *trace_timeline.RULES, *trace_cutover.RULES)
+    rules = (
+        *trace_check.RULES,
+        *trace_timeline.RULES,
+        *trace_lease.RULES,
+        *trace_cutover.RULES,
+    )
     if problems := trace_rule_problems(rules, definitions):
         raise AssertionError("trace rules and specs disagree — " + " | ".join(problems))
 

@@ -10,6 +10,7 @@
 pub mod candidacy;
 pub(crate) mod core;
 pub mod fence;
+mod leader_lease;
 pub mod lease;
 mod loaded_file;
 pub mod membership;

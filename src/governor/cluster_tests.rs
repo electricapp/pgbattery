@@ -12,6 +12,7 @@ use openraft::async_runtime::WatchReceiver as _;
 use parking_lot::RwLock;
 use tokio::sync::watch;
 
+use super::SharedLeaseState;
 use super::lease::LeaseState;
 use super::membership::{admit, promote};
 use super::network::{LocalWal, RaftRpcClient, RaftRpcServer};
@@ -28,6 +29,8 @@ struct Node {
     id: NodeId,
     addr: SocketAddr,
     raft: Arc<Raft>,
+    lease: SharedLeaseState,
+    fence: watch::Receiver<FenceState>,
     shutdown: watch::Sender<bool>,
     _dir: tempfile::TempDir,
 }
@@ -44,7 +47,9 @@ impl Node {
         })
         .await
         .unwrap();
-        let governor = Governor::new(
+        let lease = Arc::new(RwLock::new(LeaseState::new()));
+        let (fence_tx, fence) = watch::channel(FenceState::unfenced());
+        let mut governor = Governor::new(
             id,
             addr,
             addr,
@@ -53,11 +58,11 @@ impl Node {
             Vec::new(),
             RedbLogStorage::new(dir.path().join("raft.db")).unwrap(),
             watch::channel(None).0,
-            watch::channel(FenceState::unfenced()).0,
+            fence_tx,
             shutdown_rx.clone(),
             ELECTION_TIMEOUT_MS,
             HEARTBEAT_MS,
-            Arc::new(RwLock::new(LeaseState::new())),
+            Arc::clone(&lease),
             RaftRpcClient::new(None),
             Arc::clone(&local_wal),
             "blue",
@@ -66,15 +71,24 @@ impl Node {
         .await
         .unwrap();
         let raft = Arc::new(governor.raft().clone());
-        let server =
-            RaftRpcServer::new_with_tls(addr, Arc::clone(&raft), local_wal, None, shutdown_rx)
-                .await
-                .unwrap();
+        let server = RaftRpcServer::new_with_tls(
+            addr,
+            Arc::clone(&raft),
+            local_wal,
+            Arc::clone(&lease),
+            None,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
         tokio::spawn(server.run());
+        tokio::spawn(async move { governor.run().await });
         Self {
             id,
             addr,
             raft,
+            lease,
+            fence,
             shutdown,
             _dir: dir,
         }
@@ -154,6 +168,16 @@ fn stopped_postgres(dir: &Path, lsn: u32) -> LocalWal {
     LocalWal::new(supervisor.fence_session())
 }
 
+async fn eventually(holds: impl Fn() -> bool + Send) {
+    tokio::time::timeout(PATIENCE, async {
+        while !holds() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn free_addr() -> SocketAddr {
     tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -162,9 +186,9 @@ async fn free_addr() -> SocketAddr {
         .unwrap()
 }
 
-/// A formed cluster of nodes 1, 2 and 3, each with its WAL ending at the
+/// A formed cluster of nodes numbered from 1, each with its WAL ending at the
 /// given position.
-async fn cluster(wal_ends: [u32; 3]) -> Vec<Node> {
+async fn cluster<const N: usize>(wal_ends: [u32; N]) -> Vec<Node> {
     let mut nodes = Vec::new();
     let mut members = BTreeMap::new();
     for (id, wal_end) in (1..).zip(wal_ends) {
@@ -321,6 +345,35 @@ async fn learners_promoted_together_need_only_one_of_them() {
         .unwrap()
         .unwrap();
     assert_eq!(leader.voters(), [1, 2, 3]);
+}
+
+/// Of five nodes, a leader and one follower can be cut off together. The
+/// follower goes on hearing from the leader, whose lease is gone and whose
+/// `PostgreSQL` still answers reads: a new leader's writes would be missing
+/// from them. Killing the other three leaves the two as a partition would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_stops_relaying_to_a_leader_without_a_quorum() {
+    let (leader, mut followers) = led(cluster([0x200; 5]).await).await;
+    let mut kept = followers.pop().unwrap();
+    eventually(|| kept.lease.read().relays()).await;
+    tokio::time::timeout(PATIENCE, kept.fence.wait_for(|fence| !fence.fenced))
+        .await
+        .unwrap()
+        .unwrap();
+
+    for lost in &followers {
+        lost.kill().await;
+    }
+    eventually(|| !leader.lease.read().is_valid()).await;
+    assert!(
+        !kept.lease.read().relays(),
+        "the leader's fence is up and its follower still relays to it"
+    );
+    tokio::time::timeout(PATIENCE, kept.fence.wait_for(|fence| fence.fenced))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.known_leader(), Some(leader.id), "it hears from it yet");
 }
 
 /// An isolated follower never sees a new term, and openraft goes on naming the
