@@ -136,28 +136,6 @@ fn upsert_managed_block(
     out
 }
 
-/// Remove everything inside `dir`, leaving the directory itself.
-///
-/// The directory is kept because deployments mount a volume at that path, and
-/// removing it would detach the mount. Async because a PGDATA can hold
-/// gigabytes and unlinking it on the runtime thread would stall every other
-/// task, including the lease tick.
-pub(super) async fn clear_dir_contents(dir: &Path) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    let mut entries = fs::read_dir(dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        if entry.file_type().await?.is_dir() {
-            fs::remove_dir_all(&path).await?;
-        } else {
-            fs::remove_file(&path).await?;
-        }
-    }
-    Ok(())
-}
-
 /// Durably install `bytes` at `path`, atomically. Returns `true` when the
 /// file was (re)written, `false` when the on-disk content already matched
 /// and nothing was touched.

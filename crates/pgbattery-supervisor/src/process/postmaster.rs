@@ -12,7 +12,8 @@ use tokio::process::Command;
 use tokio::time::sleep;
 
 use super::Supervisor;
-use super::config_files::{clear_dir_contents, without_sync_name};
+use super::config_files::without_sync_name;
+use super::data_dir;
 use super::locks::release_if_stale;
 
 /// What a liveness poll found of the postmaster.
@@ -203,16 +204,16 @@ impl Supervisor {
         fault.filter(|fault| exit_was_a_refusal(code, Some(fault)))
     }
 
-    /// Run `initdb` into an empty data directory. Only a new cluster's
-    /// bootstrap does: anywhere else an empty directory is repaired by a
-    /// clone, and an `initdb` would mint a lineage no peer follows.
+    /// Create a new cluster's database. Only a bootstrap does: anywhere else a
+    /// directory without one is repaired by a clone, and an `initdb` would mint
+    /// a lineage no peer follows.
     ///
     /// # Errors
     /// The directory could not be cleared or `initdb` failed.
     pub async fn initialize(&mut self) -> Result<()> {
-        // Clear any stale files (e.g., raft.db created before initdb)
-        clear_dir_contents(&self.config.pg_data_dir).await?;
-        self.init_db().await
+        let incoming = data_dir::begin(&self.config.pg_data_dir).await?;
+        self.init_db(&incoming).await?;
+        data_dir::finish(&self.config.pg_data_dir).await
     }
 
     /// Start `PostgreSQL` on an existing data directory. A primary that did not
@@ -256,11 +257,9 @@ impl Supervisor {
         self.invalidate_sql_client().await;
         self.exited = None;
 
-        // postgresql.conf, not just the directory: a clone that failed partway
-        // leaves files without one.
-        if !self.config.pg_data_dir.join("postgresql.conf").exists() {
+        if !data_dir::holds_database(&self.config.pg_data_dir)? {
             return Err(Error::PostgresRefusedToOpen(format!(
-                "no PostgreSQL data directory at {}",
+                "no PostgreSQL database at {}",
                 self.config.pg_data_dir.display()
             )));
         }
@@ -388,8 +387,8 @@ impl Supervisor {
         locks
     }
 
-    /// Initialize a new `PostgreSQL` database cluster.
-    async fn init_db(&self) -> Result<()> {
+    /// Run `initdb` into `dir`.
+    async fn init_db(&self, dir: &Path) -> Result<()> {
         let initdb_path = self.config.pg_bin_dir.join("initdb");
 
         tracing::info!(
@@ -399,7 +398,7 @@ impl Supervisor {
 
         let status = Command::new(&initdb_path)
             .arg("-D")
-            .arg(&self.config.pg_data_dir)
+            .arg(dir)
             .arg("--encoding=UTF8")
             .arg("--locale=C")
             .arg("--data-checksums")
@@ -691,7 +690,7 @@ mod tests {
             dir.path(),
             &[("initdb", "echo \"$@\" > \"$(dirname \"$0\")/told\"")],
         );
-        supervisor.init_db().await.unwrap();
+        supervisor.init_db(dir.path()).await.unwrap();
         let told = std::fs::read_to_string(dir.path().join("told")).unwrap();
         assert!(told.contains("--data-checksums"), "initdb was told: {told}");
     }

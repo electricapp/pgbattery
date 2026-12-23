@@ -10,7 +10,7 @@ use pgbattery_core::constants::PG_CONTROLDATA_TIMEOUT_MS;
 use pgbattery_core::{Error, Result, WalEnd};
 use tokio::process::Command;
 
-use super::{Supervisor, TimelineInfo, parse_lsn_local};
+use super::{Supervisor, TimelineInfo, data_dir, parse_lsn_local};
 
 /// The `pg_controldata` field naming the lineage a data directory belongs to.
 const CONTROLDATA_SYSTEM_IDENTIFIER: &str = "Database system identifier";
@@ -45,7 +45,8 @@ pub async fn read_system_identifier(pg_bin_dir: &Path, pg_data_dir: &Path) -> Re
 
 /// Where the WAL of a data directory no server is running on ends, from its
 /// control file; `None` unless the file says the last server shut down
-/// cleanly, since after a crash the WAL past the last checkpoint is unknown.
+/// cleanly, since after a crash the WAL past the last checkpoint is unknown,
+/// or while a clone is unfinished.
 ///
 /// Exact for a primary, whose last record is its shutdown checkpoint, on the
 /// timeline it was writing. A standby's is its replay position: WAL it
@@ -57,7 +58,7 @@ pub(crate) async fn read_stopped_wal_end(
     pg_bin_dir: &Path,
     pg_data_dir: &Path,
 ) -> Result<Option<WalEnd>> {
-    if !pg_data_dir.join("global/pg_control").exists() {
+    if !data_dir::holds_database(pg_data_dir)? {
         return Ok(None);
     }
     let stdout = run_pg_controldata(pg_bin_dir, pg_data_dir).await?;

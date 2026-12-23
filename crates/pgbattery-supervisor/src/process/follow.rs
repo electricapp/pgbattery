@@ -2,6 +2,7 @@
 //! and the probes of the leader and of local replay that decide which.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::constants::PG_CTL_PROMOTE_TIMEOUT_MS;
@@ -9,9 +10,8 @@ use pgbattery_core::{Error, ReplicationSlot, Result};
 use tokio::fs;
 use tokio::process::Command;
 
-use super::config_files::{
-    SYNC_NAME, clear_dir_contents, conninfo_address, with_auto_conf_setting,
-};
+use super::config_files::{SYNC_NAME, conninfo_address, with_auto_conf_setting};
+use super::data_dir;
 use super::rewind::{RewindOutcome, RewindRecovery, former_primary_rewound, rewind_recovery};
 use super::standing::{Divergence, WalStanding};
 use super::{
@@ -801,13 +801,17 @@ impl Supervisor {
     /// checkpoint — fails identically at every boot, and the node has no
     /// leader address to repair against until Raft has started. So it leaves
     /// `PostgreSQL` down and the reconcile loop, which does know the leader,
-    /// arrives here. So does a node whose rewind failed with it stopped.
+    /// arrives here. So does a node whose rewind failed with it stopped, and one
+    /// that holds no database, such as one that has just joined.
     async fn restart_or_repair_standby(
         &mut self,
         new_leader_addr: SocketAddr,
         terms: FollowTerms,
     ) -> Result<()> {
         let lineage = terms.lineage;
+        if !data_dir::holds_database(&self.config.pg_data_dir)? {
+            return self.reprovision_from(new_leader_addr, lineage).await;
+        }
         let check = self.check_timeline_state(new_leader_addr, lineage).await;
         if former_primary_action(check) == FormerPrimaryAction::Rewind
             && let WalStanding::Past(divergence) = self.standing_against(new_leader_addr).await
@@ -1191,12 +1195,12 @@ impl Supervisor {
 
     /// Replace this node's data directory with one taken from `source_addr`.
     ///
-    /// For a directory this leader cannot be followed from in place: another
-    /// lineage, a copy a rewind left half-written, or a standby whose WAL the
-    /// leader no longer holds. A lineage this cluster never wrote to cannot
-    /// hold a write it acknowledged, and the others hold nothing the leader
-    /// lacks; anything else — a diverged but related history — goes through
-    /// the rewind gate, which refuses rather than discards.
+    /// For a directory this leader cannot be followed from in place: one with
+    /// no database, another lineage, a copy a rewind left half-written, or a
+    /// standby whose WAL the leader no longer holds. A lineage this cluster
+    /// never wrote to cannot hold a write it acknowledged, and the others hold
+    /// nothing the leader lacks; anything else — a diverged but related history
+    /// — goes through the rewind gate, which refuses rather than discards.
     ///
     /// The caller holds the supervisor lock, so no lease tick can observe a
     /// half-replaced directory.
@@ -1222,20 +1226,12 @@ impl Supervisor {
         tracing::warn!(
             source = %source_addr,
             data_dir = %self.config.pg_data_dir.display(),
-            "Discarding this data directory and cloning the leader's"
+            "Replacing what this data directory holds with a clone of the leader's"
         );
         self.stop().await?;
-        clear_dir_contents(&self.config.pg_data_dir).await?;
-        if let Err(e) = self.run_pg_basebackup(source_addr).await {
-            // A basebackup that dies mid-stream leaves debris that is not a
-            // data directory. Clear it so the next attempt starts from empty
-            // rather than wedging on a half-copy.
-            if let Err(cleanup) = clear_dir_contents(&self.config.pg_data_dir).await {
-                tracing::error!(error = %cleanup, "Could not discard a partial re-provision");
-            }
-            return Err(e);
-        }
-        self.ensure_standby_signal().await?;
+        let incoming = data_dir::begin(&self.config.pg_data_dir).await?;
+        self.run_pg_basebackup(source_addr, &incoming).await?;
+        data_dir::finish(&self.config.pg_data_dir).await?;
         self.configure_standby(source_addr).await?;
         // All its WAL is the source's.
         self.start_with_sync_name().await?;
@@ -1246,18 +1242,20 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Clone `source_addr`'s data directory into ours.
+    /// Clone `source_addr`'s database into `dir`.
     ///
     /// Streams WAL (`-Xs`) against this node's own replication slot, so the
-    /// source cannot recycle WAL the copy still needs.
-    async fn run_pg_basebackup(&self, source_addr: SocketAddr) -> Result<()> {
+    /// source cannot recycle WAL the copy still needs. The copy is a standby
+    /// (`-R` writes `standby.signal`) from the moment it is in place, or a
+    /// crash right then would start it as a second primary.
+    async fn run_pg_basebackup(&self, source_addr: SocketAddr, dir: &Path) -> Result<()> {
         let slot = ReplicationSlot::for_node(self.config.node_id).to_string();
         let status = Command::new(self.config.pg_bin_dir.join("pg_basebackup"))
             .arg("-w")
             .arg("-d")
             .arg(bounded_peer_conninfo(source_addr, &self.config.pg_user))
             .arg("-D")
-            .arg(&self.config.pg_data_dir)
+            .arg(dir)
             .arg("-Fp")
             // At once, not over the leader's next checkpoint interval.
             .arg("--checkpoint=fast")

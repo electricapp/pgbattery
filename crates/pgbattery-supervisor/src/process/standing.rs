@@ -349,8 +349,7 @@ mod tests {
         let leader = "127.0.0.1:5434".parse().unwrap();
         let pg_wal = dir.path().join("data/pg_wal");
         std::fs::create_dir(&pg_wal).unwrap();
-        std::fs::create_dir(dir.path().join("data/global")).unwrap();
-        std::fs::write(dir.path().join("data/global/pg_control"), "").unwrap();
+        std::fs::write(dir.path().join("data/PG_VERSION"), "").unwrap();
         for timeline in [2, 3] {
             let history = pg_wal.join(history_file_name(timeline));
             std::fs::write(history, "1\t0/4001EF0\treason\n").unwrap();

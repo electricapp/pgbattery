@@ -14,6 +14,7 @@ use crate::session::{
 mod config_files;
 mod controldata;
 mod cut_short;
+pub mod data_dir;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

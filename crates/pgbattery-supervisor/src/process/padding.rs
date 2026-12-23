@@ -155,8 +155,7 @@ mod tests {
             )],
         );
         let data = dir.join("data");
-        std::fs::create_dir(data.join("global")).unwrap();
-        std::fs::write(data.join("global/pg_control"), "").unwrap();
+        std::fs::write(data.join("PG_VERSION"), "").unwrap();
         std::fs::create_dir(data.join("pg_wal")).unwrap();
         let history = "1\t0/3000100\tno recovery target specified\n";
         std::fs::write(data.join("pg_wal/00000002.history"), history).unwrap();

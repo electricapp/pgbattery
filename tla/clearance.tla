@@ -41,9 +41,8 @@
  * 4. A standby confirms only what it holds. PostgreSQL's confirms a position,
  *    on whatever timeline it got there, so no standby may be counted whose WAL
  *    runs past the fork of the primary it streams from.
- * 5. No node loses its WAL. One that clears its directory to clone a leader,
- *    and loses that leader meanwhile, settles as holding nothing, and a write
- *    only those two had is then missed.
+ * 5. No node loses its WAL. One that clears its directory to clone a leader
+ *    does not settle before the clone has finished.
  * 6. A write waits for a majority. In an even cluster the binary waits for one
  *    node less, which still meets every majority (required_sync_standbys).
  *)

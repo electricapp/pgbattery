@@ -208,7 +208,7 @@ mod tests {
         );
         let data = dir.path().join("data");
         std::fs::create_dir(data.join("pg_wal")).unwrap();
-        for file in ["postgresql.conf", "pg_hba.conf"] {
+        for file in ["PG_VERSION", "postgresql.conf", "pg_hba.conf"] {
             std::fs::write(data.join(file), "").unwrap();
         }
 
@@ -254,7 +254,7 @@ mod tests {
             ],
         );
         assert_eq!(forked(&data, FORK - 100_000, Some(FORK)), file);
-        for name in ["postgresql.conf", "pg_hba.conf"] {
+        for name in ["PG_VERSION", "postgresql.conf", "pg_hba.conf"] {
             std::fs::write(data.join(name), "").unwrap();
         }
 

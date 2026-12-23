@@ -9,6 +9,7 @@ use pgbattery_core::{Error, Result, WalEnd};
 
 use super::Supervisor;
 use super::config_files::{conninfo_address, follows_another};
+use super::data_dir;
 
 /// A `synchronous_standby_names` no standby answers to: a primary under it
 /// confirms no commit, those already waiting included, and still does not
@@ -22,8 +23,7 @@ const STARTUP_LOOK_INTERVAL: Duration = Duration::from_millis(5);
 /// This node's WAL, as an older leader left it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettledWal {
-    /// No data directory. What one that it cleared to clone a leader held is
-    /// not known here.
+    /// The data directory is empty, which no clone cut short leaves it.
     Nothing,
     Ends(WalEnd),
     /// An older leader may still add to it.
@@ -42,10 +42,17 @@ impl Supervisor {
     /// seen [`NO_STANDBY`].
     ///
     /// # Errors
-    /// The server or its configuration could not be read.
+    /// The server or its configuration could not be read, or a clone into the
+    /// data directory has not finished.
     pub async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
-        if !self.config.pg_data_dir.join("PG_VERSION").exists() {
+        if data_dir::is_empty(&self.config.pg_data_dir) {
             return Ok(SettledWal::Nothing);
+        }
+        // It may have held the last copy of an acknowledged write.
+        if !data_dir::holds_database(&self.config.pg_data_dir)? {
+            return Err(Error::Postgres(
+                "this data directory is between two databases".to_string(),
+            ));
         }
         // The postmaster forks a session with the configuration it has itself,
         // and signals every process before it forks again. So a new session
