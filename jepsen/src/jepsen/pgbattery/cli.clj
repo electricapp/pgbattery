@@ -42,6 +42,11 @@
     :parse-fn cli/parse-comma-kws
     :validate [(partial every? (set pg-nemesis/partition-targets)) (cli/one-of pg-nemesis/partition-targets)]]
 
+   [nil "--schedule NAME" "random, or lapses: with partition and kill, cut the primary off until its lease lapses, heal, and kill it."
+    :default  :random
+    :parse-fn keyword
+    :validate [#{:random :lapses} "random or lapses"]]
+
    [nil "--isolation LEVEL" "Isolation level of every transaction."
     :default  :serializable
     :parse-fn keyword
@@ -108,10 +113,12 @@
         db       (if control? (db/postgres) (db/pgbattery opts))
         workload ((workload/workloads name) opts)
         package  (when (seq faults)
-                   (pg-nemesis/package {:db                db
-                                :faults            faults
-                                :interval          (:nemesis-interval opts)
-                                :partition-targets (:partition-targets opts)}))]
+                   (pg-nemesis/package
+                     {:db                db
+                      :faults            faults
+                      :interval          (:nemesis-interval opts)
+                      :partition-targets (:partition-targets opts)
+                      :schedule          (:schedule opts)}))]
     (merge tests/noop-test
            opts
            (dissoc workload :generator :final-generator :wrap-generator :checker)

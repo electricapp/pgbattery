@@ -11,7 +11,9 @@
             [clj-commons.slingshot :refer [try+ throw+]]
             [jepsen [control :as c]
                     [db :as db]
+                    [generator :as gen]
                     [nemesis :as n]
+                    [random :as rand]
                     [util :refer [real-pmap]]]
             [jepsen.nemesis [combined :as nc]
                             [time :as nt]]
@@ -133,15 +135,34 @@
 
     (teardown! [_ test] (n/teardown! nemesis test))))
 
+(defn lapses
+  "Cuts the primary off for about as long as its lease lasts without a quorum,
+  heals the network, and kills it at once. The lease comes back with no
+  election, over a primary whose standbys may not have heard from it yet, and
+  whatever it answered from then on has to outlive it."
+  []
+  (repeatedly
+    (fn []
+      [{:type :info, :f :start-partition, :value :primaries}
+       (gen/sleep (rand/double 1.5))
+       {:type :info, :f :stop-partition}
+       (gen/sleep (rand/double 0.5))
+       {:type :info, :f :kill, :value :primaries}
+       (gen/sleep 6)
+       {:type :info, :f :start, :value :all}
+       (gen/sleep 10)])))
+
 (defn package
-  "The combined nemesis package for the test's faults."
-  [{:keys [db faults interval partition-targets]}]
-  (update (nc/nemesis-package
-            {:db        db
-             :faults    faults
-             :interval  interval
-             :partition {:targets partition-targets}
-             :kill      {:targets [:primaries :one :minority :majority :all]}
-             :pause     {:targets [:primaries :one :minority :majority]}
-             :clock     {:targets [:primaries :one :minority :majority]}})
-          :nemesis (partial witnessed db)))
+  "The combined nemesis package for the test's faults, on Jepsen's random
+  schedule or on one of ours."
+  [{:keys [db faults interval partition-targets schedule]}]
+  (cond-> (update (nc/nemesis-package
+                    {:db        db
+                     :faults    faults
+                     :interval  interval
+                     :partition {:targets partition-targets}
+                     :kill      {:targets [:primaries :one :minority :majority :all]}
+                     :pause     {:targets [:primaries :one :minority :majority]}
+                     :clock     {:targets [:primaries :one :minority :majority]}})
+                  :nemesis (partial witnessed db))
+    (= :lapses schedule) (assoc :generator (lapses))))
