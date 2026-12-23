@@ -26,7 +26,8 @@ const SLOT_DROP_FAILURE_ESCALATION: u32 = 5;
 /// (`pgbattery_replication_slot_stuck`) for paging: WAL it pins is at risk.
 const SLOT_DROP_FAILURE_STUCK_THRESHOLD: u32 = 10;
 
-/// Replica health status.
+/// Published replica health. Lag here is replay lag: how stale a standby's
+/// reads are, never what it has acknowledged, so no decision reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaHealth {
     /// Connected and within the lag bounds.
@@ -40,12 +41,13 @@ pub enum ReplicaHealth {
 /// What the leader last saw of one replica.
 #[derive(Debug, Clone)]
 pub struct ReplicaStatus {
-    pub state: ReplicationState,
     pub health: ReplicaHealth,
     pub lag_bytes: u64,
     pub lag_seconds: f64,
     /// Last `pg_stat_replication` sample that listed it, on the lease clock.
     pub last_seen: Instant,
+    /// Last sample that found it streaming, which is all the sync plan asks.
+    pub last_streaming: Option<Instant>,
     pub sync_state: SyncState,
 }
 
@@ -236,11 +238,11 @@ impl Replicas {
     }
 
     /// Fold one `pg_stat_replication` sample in and return how many voter
-    /// peers are streaming and healthy.
+    /// peers streamed within `disconnect_timeout`.
     ///
     /// A replica PG no longer lists loses its `sync` state at once (PG claims
-    /// none for it) but keeps its health for `disconnect_timeout`, so a blip
-    /// does not flip the sync plan.
+    /// none for it) but still counts until the timeout, so neither a blip nor
+    /// a sample taken while it reconnects flips the sync plan.
     pub(super) fn observe(
         &mut self,
         stats: &[ReplicationStat],
@@ -274,14 +276,19 @@ impl Replicas {
             } else {
                 ReplicaHealth::Healthy
             };
+            let last_streaming = if stat.state == ReplicationState::Streaming {
+                Some(now)
+            } else {
+                self.status.get(&node_id).and_then(|s| s.last_streaming)
+            };
             self.status.insert(
                 node_id,
                 ReplicaStatus {
-                    state: stat.state,
                     health,
                     lag_bytes: stat.lag_bytes,
                     lag_seconds: stat.lag_seconds,
                     last_seen: now,
+                    last_streaming,
                     sync_state: stat.sync_state,
                 },
             );
@@ -291,22 +298,17 @@ impl Replicas {
                 continue;
             }
             status.sync_state = SyncState::Async;
-            // Strict `<`: unseen for exactly the timeout is already over it.
-            if now.duration_since(status.last_seen) < disconnect_timeout {
-                continue;
+            if now.duration_since(status.last_seen) >= disconnect_timeout {
+                status.health = ReplicaHealth::Unhealthy;
             }
-            status.health = ReplicaHealth::Unhealthy;
-            // With the health flip, not on first absence: resetting `state`
-            // during the blip would bypass the hysteresis below.
-            status.state = ReplicationState::Unknown;
         }
         self.publish(voters);
         self.status
             .iter()
             .filter(|(id, s)| {
                 voters.contains(id)
-                    && s.health == ReplicaHealth::Healthy
-                    && s.state == ReplicationState::Streaming
+                    && s.last_streaming
+                        .is_some_and(|at| now.duration_since(at) < disconnect_timeout)
             })
             .count()
     }
@@ -624,6 +626,37 @@ mod tests {
             replicas.status.get(&2).unwrap().health,
             ReplicaHealth::Unhealthy
         );
+    }
+
+    #[test]
+    fn a_streaming_standby_counts_however_far_behind_it_replays() {
+        // A long read or a bulk load holds replay back; the standby still
+        // flushes and acknowledges every commit.
+        let mut slow = stat(2, ReplicationState::Streaming, SyncState::Sync);
+        slow.lag_bytes = 10 * MAX_REPLICATION_LAG_BYTES;
+        slow.lag_seconds = 60.0;
+        let voters: HashSet<NodeId> = [1, 2, 3].into();
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            Replicas::default().observe(&[slow], &voters, &voters, Instant::now(), timeout),
+            1
+        );
+    }
+
+    #[test]
+    fn a_reconnecting_standby_counts_until_the_timeout() {
+        let mut replicas = Replicas::default();
+        let voters: HashSet<NodeId> = [1, 2, 3].into();
+        let timeout = Duration::from_secs(5);
+        let t0 = Instant::now();
+        let mut sampled = |state, now| {
+            let stats = [stat(2, state, SyncState::Async)];
+            replicas.observe(&stats, &voters, &voters, now, timeout)
+        };
+        assert_eq!(sampled(ReplicationState::Streaming, t0), 1);
+        let blip = t0 + Duration::from_secs(1);
+        assert_eq!(sampled(ReplicationState::Catchup, blip), 1);
+        assert_eq!(sampled(ReplicationState::Catchup, t0 + timeout), 0);
     }
 
     #[test]

@@ -313,8 +313,7 @@ fn resolve_restore(
 
     // Full backups require PostgreSQL to be stopped during restore.
     let is_full = filename.starts_with("full_backup_");
-    let is_leader = state.raft.metrics().borrow().current_leader == Some(state.node_id);
-
+    let is_leader = state.leads();
     if is_full && is_leader {
         tracing::warn!(
             node_id = state.node_id,
@@ -467,7 +466,7 @@ async fn execute_full_restore(
     // Re-check under the lock: `resolve_restore`'s leader check was a snapshot
     // and we may have won an election since. Wiping PGDATA under a node that
     // just became primary would destroy committed data.
-    if state.raft.metrics().borrow().current_leader == Some(state.node_id) {
+    if state.leads() {
         tracing::warn!(
             node_id = state.node_id,
             filename = %query.filename,

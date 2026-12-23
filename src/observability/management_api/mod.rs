@@ -44,12 +44,15 @@ use serde::Serialize;
 use std::time::Duration as StdDuration;
 use tower_http::timeout::TimeoutLayer;
 
+use openraft::alias::StoredMembershipOf;
+use openraft::async_runtime::WatchReceiver as _;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 use tracing::info;
 
 use crate::config::RedactedSecret;
-use crate::governor::raft::TypeConfig;
+use crate::governor::network::LocalWal;
+use crate::governor::raft::{Raft, TypeConfig, known_leader};
 use crate::governor::state_machine::{ClusterState, NodeId};
 use crate::observability::debug_events::DebugEventBuffer;
 
@@ -84,7 +87,9 @@ pub use crate::cluster::JoinRequest;
 /// Shared state for the management API
 pub struct ManagementApiState {
     pub node_id: NodeId,
-    pub raft: Arc<openraft::Raft<TypeConfig>>,
+    pub raft: Arc<Raft>,
+    /// This node's own WAL, which a transfer drains to its target.
+    pub local_wal: Arc<LocalWal>,
     pub cluster_state: Arc<RwLock<ClusterState>>,
     /// This node's lease, which carries the promotion hold-down anchor.
     pub lease: crate::governor::SharedLeaseState,
@@ -103,20 +108,11 @@ pub struct ManagementApiState {
     /// by the HTTP handlers that read it, so every emitter would be
     /// uncallable and the endpoint would always return an empty list.
     pub debug_events: Arc<DebugEventBuffer>,
-    /// Serializes concurrent leadership-transfer requests.  Two parallel
-    /// transfers would both disable heartbeats, both sleep through the
-    /// lease-drain window, and then both call trigger-elect on different
-    /// targets — producing a split-vote term cascade.  `try_lock` in the
-    /// handler fast-fails the second request instead.
+    /// One leadership transfer at a time; a second is refused.
     pub transfer_lock: tokio::sync::Mutex<()>,
-    /// Serializes membership mutations (join / promote / remove). Each of
-    /// these computes the new absolute voter set from a `RaftMetrics`
-    /// snapshot and then calls `change_membership(set, retain=false)`. Run
-    /// concurrently, two handlers can each snapshot the pre-change voter set
-    /// and the last writer's absolute set wins — silently resurrecting a
-    /// just-removed voter or dropping a just-added one. Holding this lock
-    /// across the snapshot and the `change_membership` call makes the computed
-    /// set reflect all prior committed changes.
+    /// One membership change at a time. A newcomer commits its addresses and
+    /// then its membership entry, and any other membership entry applied in
+    /// between drops the addresses of a node that is no member yet.
     pub membership_lock: tokio::sync::Mutex<()>,
     /// Serializes backup create/restore: two restores (or a restore racing a
     /// create) on the same PGDATA corrupt it, and the supervisor lock doesn't
@@ -169,6 +165,24 @@ pub struct PgPaths {
     pub data_dir: std::path::PathBuf,
     pub bin_dirs: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub wal_archive_dir: Option<std::path::PathBuf>,
+}
+
+impl ManagementApiState {
+    /// The leader as this node knows it ([`known_leader`]).
+    fn leader(&self) -> Option<NodeId> {
+        known_leader(&self.raft.metrics().borrow_watched())
+    }
+
+    fn leads(&self) -> bool {
+        self.leader() == Some(self.node_id)
+    }
+
+    /// The leader and the membership, read at one instant.
+    fn leader_and_membership(&self) -> (Option<NodeId>, Arc<StoredMembershipOf<TypeConfig>>) {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow_watched();
+        (known_leader(&m), Arc::clone(&m.membership_config))
+    }
 }
 
 impl std::fmt::Debug for ManagementApiState {
@@ -237,6 +251,15 @@ fn request_token(headers: &axum::http::HeaderMap) -> Option<Cow<'_, str>> {
         return Some(Cow::Owned(token.to_string()));
     }
     None
+}
+
+/// Run the handler in a task of its own: a client that disconnects drops the
+/// request's future, and with it whatever the handler had half done.
+async fn run_to_completion(request: Request, next: Next) -> Response {
+    tokio::spawn(next.run(request)).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "Management handler panicked");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
 }
 
 async fn require_management_token(
@@ -349,7 +372,6 @@ pub async fn start_management_api(
             post(cluster::transfer_leadership),
         )
         .route("/internal/elect-readiness", post(cluster::elect_readiness))
-        .route("/internal/trigger-elect", post(cluster::trigger_elect))
         .route("/api/v1/cluster/join", post(cluster::join_cluster))
         // LSN reporting is a write path (updates Raft state), so protect it too.
         .route("/api/v1/cluster/report-lsn", post(lsn::report_lsn))
@@ -382,15 +404,13 @@ pub async fn start_management_api(
             require_management_token,
         ));
 
-    // Backup create/restore are token-protected like the routes above but are
-    // DELIBERATELY exempt from the shared request timeout. A full restore holds
-    // the supervisor lock across stop() -> restore -> start() (backup.rs); if
-    // the TimeoutLayer cancelled that future between stop and start, dropping it
-    // would release the lock while PostgreSQL is stopped, and the 1 s health
-    // tick would then observe is_alive()==false and trigger a self-shutdown
-    // mid-restore (half-restored PGDATA, possible re-bootstrap). A multi-GB
-    // restore legitimately exceeds 30 s. These handlers bound their own work,
-    // so they must not sit under the outer cap.
+    // Token-protected like the routes above, but each runs to its end whatever
+    // the request does: exempt from the shared request timeout, and detached
+    // from the client (`run_to_completion`). A full restore holds the
+    // supervisor lock across stop() -> restore -> start(); cancelled between
+    // the two, it would release the lock over a stopped PostgreSQL and a
+    // directory its copy thread is still writing. A multi-GB restore
+    // legitimately exceeds 30 s; these handlers bound their own work.
     let backup_routes = Router::new()
         .route("/api/v1/backup/create", post(backup::create_backup))
         .route("/api/v1/backup/restore", post(backup::restore_backup))
@@ -470,6 +490,7 @@ pub async fn start_management_api(
             "/api/v1/admin/postgres-upgrade/rollback",
             post(upgrade::postgres_upgrade_rollback),
         )
+        .route_layer(middleware::from_fn(run_to_completion))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_management_token,
@@ -657,6 +678,30 @@ mod tests {
         headers.insert(header::AUTHORIZATION, "Bearer from-bearer".parse().unwrap());
         // x-pgbattery-token is checked first
         assert_eq!(request_token(&headers).as_deref(), Some("from-x-header"));
+    }
+
+    /// Ctrl-C in `pgbattery backup restore` must not leave a half-restored
+    /// directory behind an unlocked supervisor.
+    #[tokio::test]
+    async fn a_handler_outlives_the_client_that_asked_for_it() {
+        use axum::routing::post;
+        use tower::ServiceExt as _;
+
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(1);
+        let restore = move || async move {
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+            done_tx.send(()).await.unwrap();
+        };
+        let app = Router::<()>::new()
+            .route("/restore", post(restore))
+            .route_layer(middleware::from_fn(run_to_completion));
+        let request = Request::post("/restore")
+            .body(axum::body::Body::empty())
+            .unwrap();
+
+        let client = tokio::time::timeout(StdDuration::from_millis(10), app.oneshot(request));
+        assert!(client.await.is_err(), "the client should be gone first");
+        assert_eq!(done_rx.recv().await, Some(()));
     }
 
     /// The layering the backup-timeout exemption depends on: a `TimeoutLayer`

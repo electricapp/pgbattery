@@ -19,6 +19,7 @@ use std::time::Duration;
 use chrono::{DateTime, Local};
 use tokio::process::Command;
 
+use crate::process::{LockOwner, lock_owner, lock_pid};
 use pgbattery_core::{BackupConfig, BackupType, Error, Result};
 
 /// Wall-clock budget for a single `pg_basebackup` / `pg_dumpall` /
@@ -898,16 +899,8 @@ impl BackupManager {
         )))
     }
 
-    /// Fail-closed check that no live postmaster owns `pg_data_dir`.
-    ///
-    /// Proceeds (Ok) only when we can POSITIVELY establish absence: no
-    /// `postmaster.pid`, or a pid file whose PID is confirmed dead
-    /// (`/proc/<pid>` missing, or its `State:` is Zombie/dead). Anything we
-    /// cannot confirm dead — a readable live process, an unparseable pid file,
-    /// or `/proc` unavailable for a *present* pid — refuses the restore. This
-    /// mirrors the liveness logic in `Supervisor::cleanup_stale_postgres` but
-    /// with the opposite default: cleanup only acts when positively dead;
-    /// restore only proceeds when positively dead.
+    /// Refuse unless no live postmaster owns `pg_data_dir`: there is no
+    /// `postmaster.pid`, or the postmaster it names is certainly gone.
     async fn confirm_no_live_postmaster(&self) -> Result<()> {
         let pid_file = self.pg_data_dir.join("postmaster.pid");
         let content = match tokio::fs::read_to_string(&pid_file).await {
@@ -920,12 +913,7 @@ impl BackupManager {
                 )));
             }
         };
-        let Some(pid) = content
-            .lines()
-            .next()
-            .map(str::trim)
-            .and_then(|s| s.parse::<i32>().ok())
-        else {
+        let Some(pid) = lock_pid(&content) else {
             return Err(Error::Postgres(format!(
                 "Full restore: {} exists but its PID is unreadable; refusing to overwrite PGDATA \
                  (stop PostgreSQL and remove a stale pid file if the server is truly down)",
@@ -933,44 +921,14 @@ impl BackupManager {
             )));
         };
 
-        let proc_dir_exists = tokio::fs::metadata(format!("/proc/{pid}")).await.is_ok();
-        let proc_status = tokio::fs::read_to_string(format!("/proc/{pid}/status"))
-            .await
-            .ok();
-        let positively_dead = if proc_dir_exists {
-            proc_status.as_ref().is_some_and(|s| {
-                s.lines()
-                    .find(|l| l.starts_with("State:"))
-                    .is_some_and(|l| l.contains('Z') || l.contains('X'))
-            })
-        } else if tokio::fs::metadata("/proc/self").await.is_ok() {
-            // procfs is mounted and /proc/<pid> is absent → the process no
-            // longer exists. Known limits of this source: procfs mounted
-            // `hidepid=2` hides other users' pids, and a supervisor in a
-            // different PID namespace than the postmaster (sidecar sharing a
-            // volume) cannot see it — both would read a live postmaster as
-            // absent. The supported deployment runs the supervisor and
-            // postmaster in one container (same namespace, same user), where
-            // absence is authoritative.
-            true
-        } else {
-            // No procfs on this host (e.g. macOS/BSD dev boxes): the absence of
-            // /proc/<pid> proves nothing, so we CANNOT positively establish that
-            // the postmaster is dead. Fail closed rather than rename PGDATA out
-            // from under a possibly-live process. (Production runs in Linux
-            // containers where the branch above applies.)
-            false
-        };
-
-        if positively_dead {
-            Ok(())
-        } else {
-            Err(Error::Postgres(format!(
+        match lock_owner(Path::new("/proc"), pid).await {
+            LockOwner::Gone => Ok(()),
+            LockOwner::MaybeAlive => Err(Error::Postgres(format!(
                 "Full restore: postmaster.pid references PID {pid}, which may still be alive \
                  (pg_isready reported 'no response', but an alive-but-unresponsive postmaster reads \
                  the same). Refusing to rename PGDATA out from under a live process. Stop \
                  PostgreSQL and retry."
-            )))
+            ))),
         }
     }
 
@@ -2545,26 +2503,11 @@ mod tests {
         std::fs::write(&pid_file, "not-a-pid\n").unwrap();
         assert!(manager.confirm_no_live_postmaster().await.is_err());
 
-        // A high, definitely-nonexistent PID. On Linux, /proc positively
-        // confirms the process is gone → proceed. On a host without procfs
-        // (macOS/BSD dev boxes) the absence of /proc/<pid> proves nothing, so
-        // the check fails closed → refuse.
+        // A pid no process has: certain only where there is a /proc to ask.
         std::fs::write(&pid_file, "2147480000\n/var/lib/pgdata\n").unwrap();
-        #[cfg(target_os = "linux")]
-        assert!(manager.confirm_no_live_postmaster().await.is_ok());
-        #[cfg(not(target_os = "linux"))]
-        assert!(manager.confirm_no_live_postmaster().await.is_err());
-
-        // Our own (alive) PID must ALWAYS be refused — on Linux via the live
-        // /proc State, and on a non-procfs host via the fail-closed default.
-        // Treating an unverifiable pid as dead would rename PGDATA out from
-        // under a live postmaster.
-        std::fs::write(
-            &pid_file,
-            format!("{}\n/var/lib/pgdata\n", std::process::id()),
-        )
-        .unwrap();
-        let err = manager.confirm_no_live_postmaster().await.unwrap_err();
-        assert!(format!("{err}").contains("may still be alive"));
+        assert_eq!(
+            manager.confirm_no_live_postmaster().await.is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 }

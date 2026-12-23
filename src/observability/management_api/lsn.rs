@@ -83,7 +83,7 @@ pub(super) async fn get_node_lag(
     State(state): State<Arc<ManagementApiState>>,
     Path(node_id): Path<u64>,
 ) -> axum::response::Response {
-    let leader_id = state.raft.metrics().borrow().current_leader;
+    let leader_id = state.leader();
     if leader_id != Some(state.node_id) {
         return forward_lag_to_leader(&state, leader_id, node_id).await;
     }
@@ -161,9 +161,7 @@ pub(super) async fn report_lsn(
     State(state): State<Arc<ManagementApiState>>,
     Json(req): Json<ReportLsnRequest>,
 ) -> impl IntoResponse {
-    // Check if we're the leader. `current_leader` is `Copy`; no need to
-    // clone the full `RaftMetrics` snapshot on every report.
-    let current_leader = state.raft.metrics().borrow().current_leader;
+    let current_leader = state.leader();
     if current_leader != Some(state.node_id) {
         return (
             StatusCode::MISDIRECTED_REQUEST,

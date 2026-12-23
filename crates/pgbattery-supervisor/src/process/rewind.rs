@@ -6,8 +6,10 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use pgbattery_core::constants::{PG_REWIND_MAX_RETRIES, PG_REWIND_RETRY_DELAY_MS};
-use pgbattery_core::{Error, Result};
+use pgbattery_core::constants::{
+    PG_REWIND_DIVERGENCE_THRESHOLD_BYTES, PG_REWIND_MAX_RETRIES, PG_REWIND_RETRY_DELAY_MS,
+};
+use pgbattery_core::{Error, Result, WalEnd};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::sleep;
@@ -28,24 +30,12 @@ const PG_REWIND_BUDGET: Duration = Duration::from_mins(5);
 /// once we exit.
 const PG_REWIND_REAP_BUDGET: Duration = Duration::from_secs(5);
 
-/// How much divergent WAL a rewind may discard; the control plane decides
-/// from the cluster's committed sync mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RewindBudget {
-    /// Sync replication was in force: every acknowledged commit is on the new
-    /// leader, so the tail past the fork is unacknowledged whatever its size.
-    Unbounded,
-    /// Async or unknown: the tail may hold acknowledged commits, bounded by
-    /// the published async RPO.
-    Bytes(u64),
-}
-
 /// What `pg_rewind --dry-run` says the real run would do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RewindPlan {
     /// Local WAL past `fork`, where the histories split, is what a rewind
     /// discards.
-    Diverged { fork: u64 },
+    Diverged { fork: WalEnd },
     /// The target is already on the source's history.
     NothingToDiscard,
 }
@@ -59,8 +49,12 @@ fn parse_rewind_plan(output: &str) -> Option<RewindPlan> {
         return Some(RewindPlan::NothingToDiscard);
     }
     let rest = output.split("servers diverged at WAL location ").nth(1)?;
-    let lsn = rest.split_whitespace().next()?;
-    parse_lsn_local(lsn).map(|fork| RewindPlan::Diverged { fork })
+    let (lsn, rest) = rest.split_once(" on timeline ")?;
+    let fork = WalEnd {
+        timeline: rest.split_whitespace().next()?.parse().ok()?,
+        lsn: parse_lsn_local(lsn)?,
+    };
+    Some(RewindPlan::Diverged { fork })
 }
 
 /// The error a failed `pg_rewind` run stands for, decided where its stderr is
@@ -96,30 +90,34 @@ fn rewind_failure_error(stderr: &str, source_addr: SocketAddr, dry_run: bool) ->
 enum RewindDecision {
     /// Local WAL ends at or before the fork: nothing is discarded.
     Safe,
-    /// The tail past the fork fits the budget. Proceed and record its size.
+    /// The tail past the fork holds no acknowledged commit, or no more of them
+    /// than the async RPO. Proceed and record its size.
     WithinTolerance { divergence_bytes: u64 },
-    /// The tail exceeds the budget: rewinding could discard acknowledged
-    /// commits. Refuse for the operator to inspect.
+    /// Rewinding could discard acknowledged commits past the async RPO.
+    /// Refuse for the operator to inspect.
     Refuse { divergence_bytes: u64 },
 }
 
 /// Pure decision for the rewind data-loss gate: what `pg_rewind` discards is
 /// local WAL past the fork, never local WAL past the source's current
 /// position, which shrinks to nothing once the new leader writes enough.
+///
+/// A tail off a timeline newer than `async_through` ran under sync, so none
+/// of it was acknowledged, whatever its size. Any other may hold acknowledged
+/// commits, and only the published async RPO of it may go.
 const fn rewind_divergence_decision(
     local_end: u64,
-    fork: u64,
-    budget: RewindBudget,
+    fork: WalEnd,
+    async_through: u32,
 ) -> RewindDecision {
-    if local_end <= fork {
+    if local_end <= fork.lsn {
         return RewindDecision::Safe;
     }
-    let divergence_bytes = local_end - fork;
-    match budget {
-        RewindBudget::Bytes(limit) if divergence_bytes > limit => {
-            RewindDecision::Refuse { divergence_bytes }
-        }
-        _ => RewindDecision::WithinTolerance { divergence_bytes },
+    let divergence_bytes = local_end - fork.lsn;
+    if fork.timeline <= async_through && divergence_bytes > PG_REWIND_DIVERGENCE_THRESHOLD_BYTES {
+        RewindDecision::Refuse { divergence_bytes }
+    } else {
+        RewindDecision::WithinTolerance { divergence_bytes }
     }
 }
 
@@ -208,8 +206,23 @@ fn rewind_untouched(detail: impl Into<String>) -> Error {
     }
 }
 
-/// A `pg_rewind` failure the copy phase may have reached, leaving a mix of old
-/// and new blocks. Fail closed: only a fresh clone recovers it.
+/// Flushes all WAL the server has inserted so far, waiting for no standby.
+///
+/// A rewound node is consistent only past the source's *insert* position, and
+/// a standby is sent only what is flushed. A checkpoint, which a promotion
+/// starts, leaves its first record unflushed until it ends. Until then this
+/// node cannot vote, and losing one more takes the cluster down.
+const FLUSH_WAL_SQL: &str = "SET synchronous_commit = local; \
+     SELECT pg_logical_emit_message(true, 'pgbattery', 'rewound');";
+
+/// Whether `pg_rewind` could not read this node's own WAL back to the last
+/// checkpoint before the fork. A checkpoint recycled it, so no retry finds it.
+fn local_wal_is_gone(stderr: &str) -> bool {
+    stderr.contains("could not find previous WAL record")
+}
+
+/// A `pg_rewind` failure only a fresh clone recovers from: the copy phase may
+/// have left a mix of old and new blocks, or no rewind can ever succeed.
 fn rewind_compromised(detail: impl Into<String>) -> Error {
     Error::RewindFailed {
         target_intact: false,
@@ -310,10 +323,8 @@ impl Supervisor {
         parsed
     }
 
-    /// Refuse a rewind whose discard exceeds `budget`. What `pg_rewind`
-    /// discards is local WAL past the fork its dry run named, which may hold
-    /// acknowledged commits unless sync replication was in force
-    /// ([`RewindBudget`]).
+    /// Refuse a rewind that could discard acknowledged commits past the async
+    /// RPO ([`rewind_divergence_decision`]).
     ///
     /// `pre_stop_local_lsn` is the local end captured while PG was still up
     /// (the rewind paths stop it before this runs); `None` re-probes once.
@@ -324,7 +335,7 @@ impl Supervisor {
         &self,
         pre_stop_local_lsn: Option<u64>,
         plan: Option<RewindPlan>,
-        budget: RewindBudget,
+        async_through: u32,
     ) -> Result<()> {
         let local_lsn = match pre_stop_local_lsn {
             Some(lsn) => lsn,
@@ -349,14 +360,14 @@ impl Supervisor {
             }
         };
 
-        match rewind_divergence_decision(local_lsn, fork, budget) {
+        match rewind_divergence_decision(local_lsn, fork, async_through) {
             RewindDecision::Safe => Ok(()),
             RewindDecision::WithinTolerance { divergence_bytes } => {
                 tracing::warn!(
                     local_lsn,
-                    fork,
+                    ?fork,
                     divergence_bytes,
-                    ?budget,
+                    async_through,
                     "Discarding local WAL past the fork with pg_rewind"
                 );
                 Ok(())
@@ -365,21 +376,18 @@ impl Supervisor {
                 metrics::counter!("pgbattery_pg_rewind_refused_data_loss_risk").increment(1);
                 tracing::error!(
                     local_lsn,
-                    fork,
+                    ?fork,
                     divergence_bytes,
-                    ?budget,
+                    async_through,
                     "Refusing pg_rewind: the local WAL past the fork exceeds what may be \
                      discarded while sync replication was not in force. Manual intervention \
                      required."
                 );
                 Err(Error::RewindDataLossRisk {
                     local_lsn_bytes: local_lsn,
-                    fork_lsn_bytes: fork,
+                    fork_lsn_bytes: fork.lsn,
                     divergence_bytes,
-                    threshold_bytes: match budget {
-                        RewindBudget::Bytes(limit) => limit,
-                        RewindBudget::Unbounded => u64::MAX,
-                    },
+                    threshold_bytes: PG_REWIND_DIVERGENCE_THRESHOLD_BYTES,
                 })
             }
         }
@@ -394,7 +402,7 @@ impl Supervisor {
         terms: FollowTerms,
     ) -> Result<RewindOutcome> {
         let outcome = match self
-            .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.rewind_budget)
+            .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.async_through)
             .await
         {
             Ok(outcome) => outcome,
@@ -537,7 +545,7 @@ impl Supervisor {
         &self,
         source_addr: SocketAddr,
         pre_stop_local_lsn: Option<u64>,
-        budget: RewindBudget,
+        async_through: u32,
     ) -> Result<RewindOutcome> {
         let budget_deadline = Instant::now() + PG_REWIND_BUDGET;
 
@@ -559,12 +567,17 @@ impl Supervisor {
                 .run_pg_rewind_attempt(&pg_rewind, &source_connstr, budget_deadline, true)
                 .await?;
             let output = String::from_utf8_lossy(&output);
-            if !status.success() {
+            let unrewindable = !status.success() && local_wal_is_gone(&output);
+            if !status.success() && !unrewindable {
                 return Err(rewind_failure_error(&output, source_addr, true));
             }
             let plan = parse_rewind_plan(&output);
-            self.check_rewind_discard(pre_stop_local_lsn, plan, budget)
+            self.check_rewind_discard(pre_stop_local_lsn, plan, async_through)
                 .await?;
+            if unrewindable {
+                metrics::counter!("pgbattery_pg_rewind_local_wal_gone").increment(1);
+                return Err(rewind_compromised(output.trim()));
+            }
             if plan == Some(RewindPlan::NothingToDiscard) {
                 self.ensure_standby_signal().await?;
                 return Ok(RewindOutcome::OnLeaderHistory);
@@ -589,6 +602,9 @@ impl Supervisor {
                     // — ensures the only success path also marks the dir as
                     // a standby.
                     self.ensure_standby_signal().await?;
+                    if self.query_peer(source_addr, FLUSH_WAL_SQL).await.is_none() {
+                        tracing::warn!(source = %source_addr, "Could not flush the rewind source's WAL");
+                    }
                     return Ok(RewindOutcome::Rewound);
                 }
 
@@ -735,7 +751,12 @@ mod tests {
                       pg_rewind: Done!\n";
         assert_eq!(
             parse_rewind_plan(output),
-            Some(RewindPlan::Diverged { fork: 0x0300_0060 })
+            Some(RewindPlan::Diverged {
+                fork: WalEnd {
+                    timeline: 1,
+                    lsn: 0x0300_0060
+                }
+            })
         );
     }
 
@@ -757,6 +778,35 @@ mod tests {
         );
     }
 
+    /// Word for word from a node that then retried the same rewind every two
+    /// seconds: its shutdown checkpoint had recycled the segment before the
+    /// fork. The fork is still named, so the discard gate can still judge.
+    #[test]
+    fn a_rewind_that_needs_recycled_wal_is_a_rebuild() {
+        let output = "pg_rewind: connected to server\n\
+             pg_rewind: servers diverged at WAL location 0/3E000000 on timeline 13\n\
+             pg_rewind: error: could not open file \"/var/lib/postgresql/data/pg_wal/\
+             0000000D000000000000003D\": No such file or directory\n\
+             pg_rewind: error: could not find previous WAL record at 0/3D005D98\n";
+        assert!(local_wal_is_gone(output));
+        assert_eq!(
+            parse_rewind_plan(output),
+            Some(RewindPlan::Diverged {
+                fork: WalEnd {
+                    timeline: 13,
+                    lsn: 0x3E00_0000
+                }
+            })
+        );
+        assert_eq!(
+            rewind_recovery(&rewind_compromised(output)),
+            RewindRecovery::Reprovision
+        );
+        assert!(!local_wal_is_gone(
+            "pg_rewind: error: connection to server at \"10.0.0.1\" failed"
+        ));
+    }
+
     #[test]
     fn unreadable_dry_run_output_is_not_a_plan() {
         assert_eq!(parse_rewind_plan("pg_rewind: Done!\n"), None);
@@ -764,6 +814,15 @@ mod tests {
             parse_rewind_plan("servers diverged at WAL location garbage on timeline 1"),
             None
         );
+        assert_eq!(
+            parse_rewind_plan("servers diverged at WAL location 0/3000060 on timeline x"),
+            None
+        );
+    }
+
+    /// A fork off timeline 2.
+    const fn fork_at(lsn: u64) -> WalEnd {
+        WalEnd { timeline: 2, lsn }
     }
 
     /// The new leader writing more than the old primary diverged must not
@@ -774,7 +833,7 @@ mod tests {
         let fork = 100_000_000;
         let local_end = fork + 100 * 1024 * 1024;
         assert!(matches!(
-            rewind_divergence_decision(local_end, fork, RewindBudget::Bytes(16 * 1024 * 1024)),
+            rewind_divergence_decision(local_end, fork_at(fork), 2),
             RewindDecision::Refuse { .. }
         ));
     }
@@ -782,11 +841,13 @@ mod tests {
     /// Under sync replication every acknowledged commit is on the new
     /// leader, so a tail of any size is unacknowledged and may be discarded.
     #[test]
-    fn a_sync_cluster_never_refuses_a_rewind() {
-        assert!(matches!(
-            rewind_divergence_decision(u64::MAX, 0, RewindBudget::Unbounded),
-            RewindDecision::WithinTolerance { .. }
-        ));
+    fn a_tail_written_under_sync_is_never_refused() {
+        for async_through in [0, 1] {
+            assert!(matches!(
+                rewind_divergence_decision(u64::MAX, fork_at(0), async_through),
+                RewindDecision::WithinTolerance { .. }
+            ));
+        }
     }
 
     /// Pins the published async RPO. Changing it is a data-safety decision,
@@ -1112,15 +1173,15 @@ mod tests {
             #[test]
             fn prop_rewind_decision_monotone_in_divergence(
                 fork in 0u64..u64::MAX / 2,
-                threshold in 0u64..64 * 1024 * 1024,
+                async_through in 0u32..4,
                 lower_ahead in 0u64..256 * 1024 * 1024,
                 extra_ahead in 0u64..256 * 1024 * 1024,
             ) {
-                let budget = RewindBudget::Bytes(threshold);
                 let lower = fork.saturating_add(lower_ahead);
                 let higher = lower.saturating_add(extra_ahead);
-                let lower_decision = rewind_divergence_decision(lower, fork, budget);
-                let higher_decision = rewind_divergence_decision(higher, fork, budget);
+                let decide = |local| rewind_divergence_decision(local, fork_at(fork), async_through);
+                let lower_decision = decide(lower);
+                let higher_decision = decide(higher);
                 prop_assert!(
                     severity(lower_decision) <= severity(higher_decision),
                     "local {lower} gave {lower_decision:?} but local {higher} \
@@ -1132,17 +1193,19 @@ mod tests {
             /// operator-facing error carries.
             #[test]
             fn prop_rewind_decision_classification_is_exact(
-                local: u64,
-                fork: u64,
-                threshold: u64,
+                ahead in -64i64 * 1024 * 1024..64 * 1024 * 1024,
+                fork in 1u64 << 32..u64::MAX / 2,
+                async_through in 0u32..4,
             ) {
-                let decision =
-                    rewind_divergence_decision(local, fork, RewindBudget::Bytes(threshold));
+                let local = fork.saturating_add_signed(ahead);
+                let decision = rewind_divergence_decision(local, fork_at(fork), async_through);
                 if local <= fork {
                     prop_assert_eq!(decision, RewindDecision::Safe);
                 } else {
                     let divergence_bytes = local - fork;
-                    let expected = if divergence_bytes <= threshold {
+                    let expected = if async_through < 2
+                        || divergence_bytes <= PG_REWIND_DIVERGENCE_THRESHOLD_BYTES
+                    {
                         RewindDecision::WithinTolerance { divergence_bytes }
                     } else {
                         RewindDecision::Refuse { divergence_bytes }
@@ -1151,37 +1214,33 @@ mod tests {
                 }
             }
 
-            /// Documented boundary rule, for every threshold: divergence
-            /// *exactly* at the threshold proceeds (`<=`, so boundary
-            /// conditions cannot deadlock failover), one byte further refuses.
+            /// Documented boundary rule: divergence *exactly* at the threshold
+            /// proceeds (`<=`, so boundary conditions cannot deadlock
+            /// failover), one byte further refuses.
             #[test]
-            fn prop_rewind_decision_threshold_boundary(
-                fork in 0u64..u64::MAX / 4,
-                threshold in 1u64..64 * 1024 * 1024,
-            ) {
-                let budget = RewindBudget::Bytes(threshold);
+            fn prop_rewind_decision_threshold_boundary(fork in 0u64..u64::MAX / 4) {
+                let threshold = PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
                 prop_assert_eq!(
-                    rewind_divergence_decision(fork + threshold, fork, budget),
+                    rewind_divergence_decision(fork + threshold, fork_at(fork), 2),
                     RewindDecision::WithinTolerance { divergence_bytes: threshold }
                 );
                 prop_assert_eq!(
-                    rewind_divergence_decision(fork + threshold + 1, fork, budget),
+                    rewind_divergence_decision(fork + threshold + 1, fork_at(fork), 2),
                     RewindDecision::Refuse { divergence_bytes: threshold + 1 }
                 );
             }
 
             /// Local WAL ending at or before the fork has nothing for
-            /// `pg_rewind` to discard, so it is unconditionally safe — no
-            /// budget may turn it into a refusal.
+            /// `pg_rewind` to discard, so it is unconditionally safe.
             #[test]
             fn prop_rewind_never_refuses_when_local_not_past_the_fork(
                 local: u64,
                 behind_by: u64,
-                threshold: u64,
+                async_through: u32,
             ) {
-                let fork = local.saturating_add(behind_by);
+                let fork = fork_at(local.saturating_add(behind_by));
                 prop_assert_eq!(
-                    rewind_divergence_decision(local, fork, RewindBudget::Bytes(threshold)),
+                    rewind_divergence_decision(local, fork, async_through),
                     RewindDecision::Safe
                 );
             }

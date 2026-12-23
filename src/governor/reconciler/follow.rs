@@ -15,6 +15,7 @@ use crate::governor::SharedLeaseState;
 use crate::governor::fence::{TICK_SQL_BUDGET, log_termination};
 use crate::governor::pg_control::PgControl;
 use crate::governor::state_machine::{ClusterState, NodeId, TimelineClaim, TimelineTerms};
+use crate::supervisor::Followed;
 
 /// What a leader whose standby must promote does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +69,16 @@ pub(super) struct Promotion {
     /// Whether `PostgreSQL` is primary after the pass (`None` when
     /// unprobeable). The promotion watchdog reads it.
     pub primary: Option<bool>,
-    /// A timeline to claim before the next pass promotes.
-    pub claim: Option<u32>,
+    /// What the promotion still waits on.
+    pub pending: Option<Pending>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pending {
+    /// This long until the deposed leader's lease has expired.
+    HoldDown(Duration),
+    /// The log's claim on this timeline.
+    Claim(u32),
 }
 
 /// One `pg_is_in_recovery()` probe: `Some(true)` primary, `Some(false)`
@@ -115,7 +124,7 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
     let observed = observe_pg_primary(&*pg).await;
     let stay = Promotion {
         primary: observed,
-        claim: None,
+        pending: None,
     };
     // Already primary: skip the `pg_controldata` shell-out on every pass.
     if observed == Some(true) {
@@ -152,7 +161,10 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
             "Holding promotion until the deposed leader's lease has expired"
         );
         metrics::counter!("pgbattery_promotion_lease_holddowns").increment(1);
-        return stay;
+        return Promotion {
+            pending: Some(Pending::HoldDown(lease_duration.saturating_sub(elapsed))),
+            ..stay
+        };
     }
 
     let claimed = if timelines.claimed {
@@ -170,8 +182,8 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
                     term, "Claiming the timeline this promotion will create"
                 );
                 return Promotion {
-                    primary: observed,
-                    claim: Some(timeline),
+                    pending: Some(Pending::Claim(timeline)),
+                    ..stay
                 };
             }
             PromotionStep::Promote(timeline) => {
@@ -200,7 +212,7 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
             // The anchor stays for the open, which re-checks it and spends it.
             Promotion {
                 primary: Some(true),
-                claim: None,
+                pending: None,
             }
         }
         Err(e) => {
@@ -259,7 +271,8 @@ const fn leaves_stopped_standby(awaits_rejoin: bool, has_postmaster: bool) -> bo
 }
 
 /// Follow `leader_addr`, fencing first when local `PostgreSQL` may be a
-/// writable primary. Failures are logged; the next pass retries.
+/// writable primary. Failures are logged; the next pass retries. `Deferred`
+/// when there is nothing to follow there yet.
 ///
 /// The fence comes before the demote's stop, rewind and start: the read-only
 /// default plus terminating client backends stops an open transaction or a
@@ -269,7 +282,7 @@ pub(super) async fn demote_to_leader<P: PgControl>(
     leader_addr: SocketAddr,
     awaits_rejoin: bool,
     terms: crate::supervisor::FollowTerms,
-) {
+) -> Followed {
     // Logged once per upgrade so the pass cadence does not flood the log.
     static REJOIN_SKIP_LOGGED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -282,7 +295,7 @@ pub(super) async fn demote_to_leader<P: PgControl>(
                  upgrade orchestrator (further skips not logged)"
             );
         }
-        return;
+        return Followed::Settled;
     }
     if !awaits_rejoin {
         REJOIN_SKIP_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -291,16 +304,17 @@ pub(super) async fn demote_to_leader<P: PgControl>(
         if let Err(e) = pg.set_readonly(true).await {
             metrics::counter!("pgbattery_demote_fence_failures").increment(1);
             error!(error = %e, "Failed to fence before following the leader - aborting demote");
-            return;
+            return Followed::Settled;
         }
         log_termination(
             tokio::time::timeout(TICK_SQL_BUDGET, pg.terminate_client_backends()).await,
         );
     }
-    if let Err(e) = pg.demote(leader_addr, terms).await {
+    pg.demote(leader_addr, terms).await.unwrap_or_else(|e| {
         metrics::counter!("pgbattery_demote_apply_failures").increment(1);
         error!(error = %e, "Failed to configure standby for new leader");
-    }
+        Followed::Settled
+    })
 }
 
 #[cfg(test)]
@@ -375,7 +389,7 @@ mod tests {
             promotion,
             Promotion {
                 primary: Some(false),
-                claim: Some(2)
+                pending: Some(Pending::Claim(2))
             }
         );
         assert!(!pg.calls().iter().any(|c| c.starts_with("promote(")));
@@ -395,13 +409,13 @@ mod tests {
     async fn an_older_terms_claim_is_never_reused() {
         let mut pg = standby();
         assert_eq!(
-            claiming(&mut pg, Some(claim(TERM - 1, 4))).await.claim,
-            Some(5)
+            claiming(&mut pg, Some(claim(TERM - 1, 4))).await.pending,
+            Some(Pending::Claim(5))
         );
         let mut ahead = standby().on_timeline(7);
         assert_eq!(
-            claiming(&mut ahead, Some(claim(TERM, 6))).await.claim,
-            Some(8)
+            claiming(&mut ahead, Some(claim(TERM, 6))).await.pending,
+            Some(Pending::Claim(8))
         );
     }
 

@@ -54,12 +54,12 @@ pub const PG_CTL_PROMOTE_TIMEOUT_MS: u64 = 90_000;
 /// here usually indicates the data directory is on a frozen volume.
 pub const PG_CONTROLDATA_TIMEOUT_MS: u64 = 5_000;
 
-/// Most local WAL past the fork a rewind may discard while sync replication
-/// is not in force: the published async RPO.
+/// Most local WAL past the fork a rewind may discard when it may hold
+/// acknowledged commits: the published async RPO.
 ///
-/// One `PostgreSQL` WAL segment (16 MiB). Under committed sync replication
-/// the budget is unbounded instead, because every acknowledged commit is on
-/// the new leader and the tail is unacknowledged whatever its size. Past this
-/// bound under async, the node stays out with `Error::RewindDataLossRisk` for
-/// an operator to inspect rather than discard acknowledged writes.
+/// One `PostgreSQL` WAL segment (16 MiB). A tail written under sync has no
+/// bound, because every acknowledged commit is on the new leader and the tail
+/// is unacknowledged whatever its size. Past this bound under async, the node
+/// stays out with `Error::RewindDataLossRisk` for an operator to inspect
+/// rather than discard acknowledged writes.
 pub const PG_REWIND_DIVERGENCE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;

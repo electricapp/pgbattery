@@ -26,15 +26,17 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// On-disk Raft store schema version this binary writes and expects.
 ///
 /// Missing key = schema 0 (every existing store adopts without a stamp).
-/// Older → forward migrate before Raft join; newer → refuse (no downgrade).
-/// Pinned by `governor::compat_fixtures`.
+/// Older → restamped; newer → refuse (no downgrade). Pinned by
+/// `governor::compat_fixtures`.
 ///
 /// Schema 1 added `cutover` and `pg_upgrade` to the snapshot's `ClusterState`;
-/// schema 2 added `timeline_claim`. An older snapshot is rewritten in the
-/// current layout on open. The schema covers postcard-encoded record layouts,
-/// not just table shapes — postcard is positional, so any field change in a
-/// stored type is a schema change.
-pub const STORE_SCHEMA_VERSION: u32 = 2;
+/// schema 2 added `timeline_claim`; schema 3 added `async_through`. A stored
+/// snapshot keeps the layout it arrived in, from an older binary's store or an
+/// older leader, and `ClusterState::decode_snapshot` reads them all. The
+/// schema covers postcard-encoded record layouts, not just table shapes —
+/// postcard is positional, so any field change in a stored type is a schema
+/// change.
+pub const STORE_SCHEMA_VERSION: u32 = 3;
 
 /// Entry payload type for storage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,10 +297,8 @@ impl RedbLogStorage {
         Ok(db)
     }
 
-    /// Read or stamp `schema_version`; refuse newer stores; migrate older ones.
-    ///
-    /// Called inside the open write transaction, before Raft joins. Migrations
-    /// for versions below [`STORE_SCHEMA_VERSION`] must be idempotent.
+    /// Read or stamp `schema_version`; refuse newer stores. Called inside the
+    /// open write transaction, before Raft joins.
     fn ensure_schema_version(write_txn: &redb::WriteTransaction) -> Result<()> {
         let mut meta = write_txn
             .open_table(META_TABLE)
@@ -322,13 +322,6 @@ impl RedbLogStorage {
             )));
         }
 
-        // Forward migrations, one step per version, inside the open write
-        // transaction — the rewrite and the stamp commit together or not at
-        // all, and everything runs before Raft joins.
-        if on_disk < STORE_SCHEMA_VERSION {
-            Self::rewrite_snapshot_in_current_layout(write_txn, on_disk)?;
-        }
-
         if !key_present || on_disk != STORE_SCHEMA_VERSION {
             let bytes = STORE_SCHEMA_VERSION.to_le_bytes();
             meta.insert(SCHEMA_VERSION_KEY, bytes.as_slice())
@@ -337,59 +330,6 @@ impl RedbLogStorage {
                 })?;
         }
 
-        Ok(())
-    }
-
-    /// Every schema step grew `ClusterState` by trailing fields, and postcard
-    /// is positional, so an older snapshot no longer decodes as current.
-    /// Rewrite it in the current layout (new fields at their defaults) with a
-    /// fresh digest.
-    ///
-    /// Tries the current layout first, so re-running after a crash mid-open is
-    /// a no-op — and so a brand-new store (no snapshot at all) passes through
-    /// untouched. Log entries need no rewrite: `ClusterCommand` only appended
-    /// enum variants, and postcard discriminants are stable.
-    fn rewrite_snapshot_in_current_layout(
-        write_txn: &redb::WriteTransaction,
-        on_disk: u32,
-    ) -> Result<()> {
-        use super::state_machine::ClusterState;
-
-        let mut table = write_txn
-            .open_table(SNAPSHOT_TABLE)
-            .map_err(|e| Error::Storage(format!("Failed to open snapshot table: {e}")))?;
-
-        let Some(data) = table
-            .get("data")
-            .map_err(|e| Error::Storage(format!("Failed to read snapshot data: {e}")))?
-            .map(|v| v.value().to_vec())
-        else {
-            return Ok(());
-        };
-
-        if postcard::from_bytes::<ClusterState>(&data).is_ok() {
-            return Ok(());
-        }
-
-        let state = ClusterState::decode_snapshot(&data).map_err(|e| {
-            Error::Storage(format!(
-                "schema {on_disk}→{STORE_SCHEMA_VERSION} migration: snapshot decodes as no \
-                 ClusterState layout this binary knows (corrupt store?): {e}"
-            ))
-        })?;
-        let migrated = postcard::to_allocvec(&state)?;
-        let digest = Sha256::digest(&migrated);
-        table
-            .insert("data", migrated.as_slice())
-            .map_err(|e| Error::Storage(format!("Failed to rewrite snapshot data: {e}")))?;
-        table
-            .insert("data_sha256", digest.as_slice())
-            .map_err(|e| Error::Storage(format!("Failed to rewrite snapshot digest: {e}")))?;
-        tracing::info!(
-            from = on_disk,
-            to = STORE_SCHEMA_VERSION,
-            "Migrated raft.db snapshot to the current store schema"
-        );
         Ok(())
     }
 
@@ -1219,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn schema0_snapshot_migrates_on_open() {
+    fn a_schema0_store_opens_and_decodes() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("raft.db");
         write_schema0_store(&path);
@@ -1228,10 +1168,9 @@ mod tests {
 
         let data = storage
             .load_snapshot_verified()
-            .expect("digest must verify after migration")
-            .expect("migration must not drop the snapshot");
-        let state: ClusterState = postcard::from_bytes(&data)
-            .expect("post-migration snapshot must decode as the current ClusterState");
+            .expect("digest must verify")
+            .expect("snapshot present");
+        let state = ClusterState::decode_snapshot(&data).expect("an older snapshot must decode");
         assert_eq!(state.max_cluster_lsn, 4096);
         assert_eq!(state.sync_replication_active, Some(true));
         assert!(state.nodes.contains_key(&1));
@@ -1258,21 +1197,6 @@ mod tests {
             .try_into()
             .unwrap();
         assert_eq!(u32::from_le_bytes(raw), STORE_SCHEMA_VERSION);
-    }
-
-    /// A migrated (or already-current) store re-opens as a no-op: the
-    /// migration must be idempotent and must not touch a current snapshot.
-    #[test]
-    fn schema0_migration_is_idempotent_across_reopens() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("raft.db");
-        write_schema0_store(&path);
-
-        drop(RedbLogStorage::new(&path).expect("first open migrates"));
-        let storage = RedbLogStorage::new(&path).expect("second open is a no-op");
-        let data = storage.load_snapshot_verified().unwrap().unwrap();
-        let state: ClusterState = postcard::from_bytes(&data).unwrap();
-        assert_eq!(state.max_cluster_lsn, 4096);
     }
 
     #[test]
@@ -2110,69 +2034,46 @@ mod tests {
         drop(write_txn);
     }
 
-    /// openraft 0.9's own storage conformance suite (`openraft::testing::Suite`,
-    /// available unconditionally — no extra feature) run against the production
-    /// openraft glue: `governor::raft::LogStorageAdapter` and
-    /// `StateMachineStore`, both over a real `RedbLogStorage`. It exercises
-    /// append/read/truncate/purge/vote and the snapshot + applied-state
-    /// contracts far more thoroughly than hand-written cases.
-    ///
-    /// The suite drives the same types `Governor::new` builds, through the same
-    /// constructors, so nothing here can drift from production. It calls
-    /// `install_snapshot` and `build_snapshot` sequentially; the position
-    /// invariant that makes them safe to race is pinned in `raft.rs` tests.
+    /// openraft's own storage conformance suite, run against the types and
+    /// constructors `Governor::new` uses, over a real `RedbLogStorage`. It
+    /// never races a snapshot build with an install; `raft.rs` tests pin the
+    /// invariant that makes that safe.
     mod conformance {
         use super::*;
         use crate::governor::raft::{LogStorageAdapter, StateMachineStore, TypeConfig};
         use crate::governor::state_machine::ClusterState;
-        use openraft::testing::{StoreBuilder, Suite};
-        use openraft::{StorageError, StorageIOError};
+        use openraft::StorageError;
+        use openraft::testing::log::{StoreBuilder, Suite};
         use parking_lot::RwLock;
         use std::sync::Arc;
         use tempfile::TempDir;
 
-        fn build_err<E: std::error::Error + 'static>(e: &E) -> StorageError<NodeId> {
-            StorageIOError::<NodeId>::write(e).into()
-        }
+        type Stores = (TempDir, LogStorageAdapter, StateMachineStore);
 
         /// The `TempDir` is the suite's drop guard: it outlives the store and
         /// removes the `raft.db` when the case ends.
         struct Builder;
 
-        #[allow(
-            clippy::result_large_err,
-            reason = "returns openraft's StorageError, the error type StoreBuilder fixes"
-        )]
-        fn build_stores() -> std::result::Result<
-            (TempDir, LogStorageAdapter, StateMachineStore),
-            StorageError<NodeId>,
-        > {
-            let dir = tempdir().map_err(|e| build_err(&e))?;
-            let storage =
-                RedbLogStorage::new(dir.path().join("raft.db")).map_err(|e| build_err(&e))?;
+        fn build_stores() -> Stores {
+            let dir = tempdir().unwrap();
+            let storage = RedbLogStorage::new(dir.path().join("raft.db")).unwrap();
             let state_machine =
                 StateMachineStore::new(Arc::new(RwLock::new(ClusterState::new())), storage.clone());
-            Ok((dir, LogStorageAdapter::new(storage), state_machine))
+            (dir, LogStorageAdapter::new(storage), state_machine)
         }
 
         impl StoreBuilder<TypeConfig, LogStorageAdapter, StateMachineStore, TempDir> for Builder {
             fn build(
                 &self,
-            ) -> impl Future<
-                Output = std::result::Result<
-                    (TempDir, LogStorageAdapter, StateMachineStore),
-                    StorageError<NodeId>,
-                >,
-            > + Send {
-                std::future::ready(build_stores())
+            ) -> impl Future<Output = std::result::Result<Stores, StorageError<TypeConfig>>> + Send
+            {
+                std::future::ready(Ok(build_stores()))
             }
         }
 
-        /// `Suite::test_all` builds its own tokio runtime per case, so this must
-        /// be a plain `#[test]`, not `#[tokio::test]`.
-        #[test]
-        fn openraft_storage_conformance_suite() {
-            Suite::test_all(Builder).unwrap();
+        #[tokio::test]
+        async fn openraft_storage_conformance_suite() {
+            Suite::test_all(Builder).await.unwrap();
         }
     }
 }

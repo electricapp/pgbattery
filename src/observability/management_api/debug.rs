@@ -98,22 +98,12 @@ pub(super) struct StateResponse {
 ///
 /// GET /debug/state
 ///
-/// Reads leadership and membership from live `RaftMetrics` per
-/// `docs/STATE_MACHINE.md`. `current_leader` is the truth for `leader_id` /
-/// `is_leader`, and `membership_config` is the truth for `voters` / `learners`
-/// — the same source `/api/v1/cluster/members` uses. Reading the
-/// `cluster_state.voter_ids`/`learner_ids` mirror instead would lag a Raft
-/// apply cycle and let this endpoint disagree with `/members` during
-/// transitions. `node_count` reflects registered `NodeInfo` entries.
+/// `node_count` counts registered `NodeInfo` entries, not members.
 pub(super) async fn get_state(State(state): State<Arc<ManagementApiState>>) -> Json<StateResponse> {
-    let (leader_id, voters, learners) = {
-        let metrics = state.raft.metrics();
-        let m = metrics.borrow();
-        let membership = m.membership_config.membership();
-        let voters: Vec<u64> = membership.voter_ids().collect();
-        let learners: Vec<u64> = membership.learner_ids().collect();
-        (m.current_leader, voters, learners)
-    };
+    let (leader_id, membership_config) = state.leader_and_membership();
+    let membership = membership_config.membership();
+    let voters: Vec<u64> = membership.voter_ids().collect();
+    let learners: Vec<u64> = membership.non_write_voter_ids().collect();
     let failover_anchor_age_ms = {
         let lease = state.lease.read();
         lease.failover_anchor().map(|at| {

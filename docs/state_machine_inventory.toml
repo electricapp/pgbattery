@@ -39,6 +39,8 @@ enums.DonorClaim = ["Confirms", "Contradicts", "Silent"]
 enums.DonorPollVerdict = ["Confirmed", "Retry", "Expired"]
 enums.DonorRisk = ["Continue", "Abort"]
 enums.PostmasterState = ["Running", "NotRunning", "Exited"]
+enums.LockOwner = ["Gone", "MaybeAlive"]
+enums.Standing = ["Newcomer", "Learner", "Voter", "OneOfTwo", "Elsewhere"]
 # What a node knows of its own WAL when a vote is sent or answered (§1).
 enums.OwnWal = ["At", "Empty", "Unknown"]
 # Modeled transitions recorded for trace validation (§8).
@@ -85,9 +87,11 @@ types = [
   "DonorRisk",
   "UpgradeSite",
   "ConnectionState",
-  "HeartbeatGuard",
+  "Followed",
+  "HandOver",
   "LeadershipObservation",
   "LeaseState",
+  "LockOwner",
   "NodeInfo",
   "NodeRole",
   "PostmasterState",
@@ -105,6 +109,7 @@ types = [
   "ReplicaStatus",
   "SharedLeaseState",
   "StandbyAction",
+  "Standing",
   "TimelineCheck",
   "SessionChange",
   "StatementClass",

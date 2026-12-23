@@ -79,6 +79,14 @@ pub fn one_statement(sql: &str) -> Result<()> {
     }
 }
 
+/// Whether the connection is gone, broken or ended by the server. A `FATAL`
+/// ends the session it is sent on, so it says nothing of the query.
+fn ended_the_session(error: &tokio_postgres::Error) -> bool {
+    error
+        .as_db_error()
+        .is_none_or(|db| matches!(db.severity(), "FATAL" | "PANIC"))
+}
+
 /// The crate's error for a driver error, its server text and SQLSTATE kept.
 fn classify(error: &tokio_postgres::Error) -> Error {
     let Some(db) = error.as_db_error() else {
@@ -273,15 +281,15 @@ impl SqlSession {
     /// The connection is taken out for the query and put back only after a
     /// clean answer: one that failed, timed out, or whose caller stopped
     /// waiting is dropped with whatever it left behind, an aborted
-    /// transaction included. A connection that broke is retried once on a
-    /// fresh one; a server's error is its answer.
+    /// transaction included. A session that ended is retried once on a fresh
+    /// one; a server's error is its answer.
     #[allow(
         clippy::significant_drop_tightening,
         reason = "the lock serializes this session's queries for the whole call"
     )]
     async fn run(&self, sql: &str) -> Result<String> {
         let mut guard = self.client.lock().await;
-        for attempt in 0..2 {
+        for _ in 0..2 {
             let client = match guard.take() {
                 Some(client) if !client.is_closed() => client,
                 _ => self.target.connect().await?,
@@ -291,8 +299,8 @@ impl SqlSession {
                     *guard = Some(client);
                     return Ok(render_messages(&messages));
                 }
-                Ok(Err(e)) if attempt == 0 && e.as_db_error().is_none() => {
-                    tracing::debug!(error = %e, "Local PostgreSQL session broke, reconnecting");
+                Ok(Err(e)) if ended_the_session(&e) => {
+                    tracing::debug!(error = %e, "Local PostgreSQL session ended, reconnecting");
                 }
                 Ok(Err(e)) => return Err(classify(&e)),
                 Err(_) => {
@@ -305,7 +313,7 @@ impl SqlSession {
             }
         }
         Err(Error::PostgresNotReady(
-            "local PostgreSQL session broke twice".to_string(),
+            "local PostgreSQL ended two sessions in a row".to_string(),
         ))
     }
 
@@ -540,6 +548,21 @@ impl FenceSession {
         })
     }
 
+    /// Whether `node`'s standby has flushed everything this primary has.
+    ///
+    /// # Errors
+    /// The server did not answer, or is not a primary.
+    pub async fn standby_holds_all_wal(&self, node: u64) -> Result<bool> {
+        let held = self
+            .session
+            .execute_sql(&format!(
+                "SELECT coalesce(bool_or(flush_lsn >= pg_current_wal_flush_lsn()), false)::text \
+                 FROM pg_stat_replication WHERE application_name = 'pgbattery_node_{node}'"
+            ))
+            .await?;
+        Ok(held.trim() == "true")
+    }
+
     /// Whether there is a data directory at all.
     #[must_use]
     pub fn has_data_directory(&self) -> bool {
@@ -728,6 +751,51 @@ mod tests {
             sync_list_empty: false,
             sync_standbys: 1,
         }
+    }
+
+    /// A server that ends the first session under its query, as a shutdown or
+    /// `pg_terminate_backend` does, and serves the second.
+    async fn ends_its_first_session(listener: tokio::net::TcpListener) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const READY: &[u8] = b"Z\0\0\0\x05I";
+        for session in 0..2 {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut inbound = [0_u8; 1_024];
+            assert_ne!(conn.read(&mut inbound).await.unwrap(), 0, "startup");
+            conn.write_all(b"R\0\0\0\x08\0\0\0\0").await.unwrap();
+            conn.write_all(READY).await.unwrap();
+            assert_ne!(conn.read(&mut inbound).await.unwrap(), 0, "query");
+            if session == 0 {
+                let fields = b"SFATAL\0VFATAL\0C57P01\0Mterminating connection\0\0";
+                let length = u32::try_from(fields.len() + 4).unwrap();
+                conn.write_all(b"E").await.unwrap();
+                conn.write_all(&length.to_be_bytes()).await.unwrap();
+                conn.write_all(fields).await.unwrap();
+            } else {
+                conn.write_all(b"C\0\0\0\x08SET\0").await.unwrap();
+                conn.write_all(READY).await.unwrap();
+            }
+        }
+    }
+
+    /// The fence read the end of its session as a server that would not be
+    /// fenced, and logged a split-brain risk while `PostgreSQL` shut down.
+    #[tokio::test]
+    async fn a_session_that_was_ended_is_asked_again_on_a_new_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(ends_its_first_session(listener));
+        let session = SqlSession::new(Arc::new(SessionTarget::new(&SupervisorConfig {
+            pg_bin_dir: PathBuf::from("/nonexistent"),
+            pg_data_dir: PathBuf::from("/nonexistent"),
+            pg_port: port,
+            pg_user: "postgres".to_string(),
+            wal_level: WalLevel::Replica,
+            node_id: 1,
+            pg_auth_mode: PgAuthMode::Trust,
+            wal_archive_dir: None,
+        })));
+        session.execute_sql("SET a = 1").await.unwrap();
     }
 
     /// M5: an open whose `ALTER SYSTEM` landed and whose reload never ran

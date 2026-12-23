@@ -25,15 +25,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bytes::BytesMut;
-use redb::{ReadableDatabase, TableDefinition};
+use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, StoredMembershipOf, VoteOf};
+use openraft::impls::leader_id_adv::LeaderId;
+use openraft::raft::{AppendEntriesRequest, TransferLeaderRequest, VoteRequest};
+use openraft::{BasicNode, EntryPayload, Membership};
+use pgbattery_core::WalEnd;
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use sha2::{Digest, Sha256};
 
 use super::network::{
-    RAFT_RPC_FRAME_VERSION, RpcType, decode_rpc_frame_for_fuzz, encode_rpc_frame_for_fuzz,
+    RAFT_RPC_FRAME_VERSION, RpcType, SnapshotFrame, VoteFrame, decode_rpc_frame_for_fuzz,
+    encode_rpc_frame_for_fuzz,
 };
+use super::raft::{ClusterRequest, TypeConfig};
 use super::state_machine::{
-    ClusterCommand, ClusterState, ClusterStateV0, ClusterStateV1, CutoverAuthorityState,
-    CutoverPhase, NodeId, NodeInfo, NodeRole, PgUpgradeState, TimelineClaim,
+    ClusterCommand, ClusterState, ClusterStateV0, ClusterStateV1, ClusterStateV2,
+    CutoverAuthorityState, CutoverPhase, NodeId, NodeInfo, NodeRole, PgUpgradeState, TimelineClaim,
 };
 use super::storage::{
     LastAppliedState, LocalStoredMembership, LogEntry, LogEntryPayload, RedbLogStorage,
@@ -104,14 +111,23 @@ fn sample_state_v1() -> ClusterStateV1 {
     }
 }
 
-fn sample_state_current() -> ClusterState {
-    ClusterState {
-        feature_level: 2,
+fn sample_state_v2() -> ClusterStateV2 {
+    ClusterStateV2 {
+        v1: ClusterStateV1 {
+            feature_level: 2,
+            ..sample_state_v1()
+        },
         timeline_claim: Some(TimelineClaim {
             term: 3,
             timeline: 4,
         }),
-        ..ClusterState::from(sample_state_v1())
+    }
+}
+
+fn sample_state_current() -> ClusterState {
+    ClusterState {
+        async_through: 2,
+        ..ClusterState::from(sample_state_v2())
     }
 }
 
@@ -380,11 +396,7 @@ fn regenerate_raft_compat_fixtures() {
     fs::create_dir_all(root.join("supported")).unwrap();
     fs::create_dir_all(root.join("unsupported_newer")).unwrap();
 
-    // Supported: current emit frame (opaque body over the Vote type byte).
-    let mut frame = BytesMut::new();
-    encode_rpc_frame_for_fuzz(&mut frame, RpcType::Vote as u8, 0xdead_beef, b"compat")
-        .expect("encode current frame");
-    fs::write(root.join("supported/frame_v0_vote.bin"), &frame).unwrap();
+    fs::write(root.join("supported/frames_v1.bin"), sample_frames()).unwrap();
 
     // Supported: a populated genuine schema-0 store (no schema key, v0
     // snapshot). HEAD must open it, run the 0→1 migration, and decode
@@ -421,7 +433,7 @@ fn regenerate_raft_compat_fixtures() {
     // Golden postcard pins: the actual record encodings, not just header
     // bytes. Any field addition/removal/reorder in `ClusterState`,
     // `ClusterCommand`, or `LogEntry` turns these red — which is a store
-    // schema change and needs a bump plus a migration.
+    // schema change and needs a bump, with the older layout kept decodable.
     for (schema, state, log) in [
         (
             1,
@@ -451,7 +463,7 @@ fn regenerate_raft_compat_fixtures() {
     let manifest = format!(
         "# Raft frame + redb store compatibility pin.\n\
          # Patch/minor releases must not change these values. Bumping either\n\
-         # requires updating supported/ fixtures and keeping accept window N-1..=N.\n\
+         # requires updating supported/ and still decoding the previous release.\n\
          frame_version={RAFT_RPC_FRAME_VERSION}\n\
          store_schema_version={STORE_SCHEMA_VERSION}\n\
          package_version={}\n",
@@ -485,42 +497,110 @@ fn manifest_pins_match_binary_constants() {
         frame, RAFT_RPC_FRAME_VERSION,
         "frame_version in manifest drifted from RAFT_RPC_FRAME_VERSION — \
          patch/minor must not change the wire format; if this is an intentional \
-         major bump, regenerate fixtures and keep accept window at N-1..=N"
+         major bump, regenerate fixtures and keep the previous release decodable"
     );
     assert_eq!(
         schema, STORE_SCHEMA_VERSION,
         "store_schema_version in manifest drifted from STORE_SCHEMA_VERSION — \
          patch/minor must not change the store schema; if this is an intentional \
-         major bump, regenerate fixtures and add a forward migrate"
+         major bump, regenerate fixtures and keep the older layout decodable"
     );
 }
 
+/// One frame of every request a peer sends, as this binary encodes it.
+fn sample_frames() -> BytesMut {
+    let log_id = |index| {
+        LogIdOf::<TypeConfig>::new(
+            LeaderId {
+                term: 3,
+                node_id: 1,
+            },
+            index,
+        )
+    };
+    let leader = VoteOf::<TypeConfig>::new_committed(3, 1);
+    let vote = postcard::to_allocvec(&VoteFrame {
+        request: VoteRequest {
+            vote: VoteOf::<TypeConfig>::new(4, 2),
+            last_log_id: Some(log_id(9)),
+            leadership_transfer_from: Some(leader),
+        },
+        candidate_wal: Some(WalEnd {
+            timeline: 5,
+            lsn: 0x600_0028,
+        }),
+    })
+    .unwrap();
+    let membership = Membership::new(
+        vec![[1, 2].into()],
+        std::collections::BTreeMap::from([
+            (1, BasicNode::new("10.0.0.1:7001")),
+            (2, BasicNode::new("10.0.0.2:7001")),
+        ]),
+    )
+    .unwrap();
+    let append = postcard::to_allocvec(&AppendEntriesRequest::<TypeConfig> {
+        vote: leader,
+        prev_log_id: Some(log_id(9)),
+        entries: vec![
+            EntryOf::<TypeConfig> {
+                log_id: log_id(10),
+                payload: EntryPayload::Normal(ClusterRequest {
+                    command: ClusterCommand::SetSyncMode { active: true },
+                }),
+            },
+            EntryOf::<TypeConfig> {
+                log_id: log_id(11),
+                payload: EntryPayload::Membership(membership.clone()),
+            },
+        ],
+        leader_commit: Some(log_id(9)),
+    })
+    .unwrap();
+    let snapshot = postcard::to_allocvec(&SnapshotFrame {
+        vote: leader,
+        meta: SnapshotMetaOf::<TypeConfig> {
+            last_log_id: Some(log_id(9)),
+            last_membership: StoredMembershipOf::<TypeConfig>::new(Some(log_id(1)), membership),
+        },
+        data: vec![1, 2, 3],
+    })
+    .unwrap();
+    let transfer = postcard::to_allocvec(&TransferLeaderRequest::<TypeConfig>::new(
+        leader,
+        2,
+        Some(log_id(11)),
+    ))
+    .unwrap();
+
+    let mut frames = BytesMut::new();
+    for (rpc, body) in [
+        (RpcType::Vote, &vote),
+        (RpcType::PreVote, &vote),
+        (RpcType::AppendEntries, &append),
+        (RpcType::InstallSnapshot, &snapshot),
+        (RpcType::TransferLeader, &transfer),
+    ] {
+        encode_rpc_frame_for_fuzz(&mut frames, rpc as u8, 0xdead_beef, body).unwrap();
+    }
+    frames
+}
+
+/// A body whose bytes move is a frame version bump: postcard is positional, so
+/// a peer would read a different vote, not an error.
 #[test]
-fn supported_frame_fixture_decodes_and_round_trips() {
-    let bytes = fs::read(fixture_root().join("supported/frame_v0_vote.bin"))
-        .expect("supported frame fixture missing — run regenerate_raft_compat_fixtures --ignored");
-    assert_eq!(
-        bytes.get(4).copied(),
-        Some(RAFT_RPC_FRAME_VERSION),
-        "supported frame fixture must carry the current frame version"
-    );
+fn every_request_frame_keeps_its_committed_bytes() {
+    let committed = fs::read(fixture_root().join("supported/frames_v1.bin"))
+        .expect("frame fixture missing — run regenerate_raft_compat_fixtures --ignored");
+    assert_eq!(committed.get(4), Some(&RAFT_RPC_FRAME_VERSION));
+    assert_eq!(sample_frames(), committed);
 
-    let mut buf = BytesMut::from(bytes.as_slice());
-    let (type_byte, corr_id, body) = decode_rpc_frame_for_fuzz(&mut buf)
-        .expect("supported frame must decode")
-        .expect("supported frame must be complete");
-    assert!(buf.is_empty());
-    assert_eq!(type_byte, RpcType::Vote as u8);
-    assert_eq!(corr_id, 0xdead_beef);
-    assert_eq!(body, b"compat");
-
-    let mut re = BytesMut::new();
-    encode_rpc_frame_for_fuzz(&mut re, type_byte, corr_id, &body).unwrap();
-    assert_eq!(
-        &re[..],
-        bytes.as_slice(),
-        "HEAD encoder must still emit the committed supported frame bytes"
-    );
+    let mut buf = BytesMut::from(committed.as_slice());
+    let mut decoded = 0;
+    while decode_rpc_frame_for_fuzz(&mut buf).unwrap().is_some() {
+        decoded += 1;
+    }
+    assert_eq!((decoded, buf.len()), (5, 0));
 }
 
 /// Open a golden store on a scratch copy (open may migrate/write) and return
@@ -550,7 +630,7 @@ fn assert_stamped_current(storage: &RedbLogStorage) {
 }
 
 /// The schema-0 golden is a populated pre-versioning store: opening it must
-/// run the 0→1 snapshot migration and leave every record decodable.
+/// leave every record decodable.
 #[test]
 fn supported_schema0_store_migrates_and_decodes() {
     let (_dir, storage) = open_golden_copy("supported/store_schema0.raft.db");
@@ -558,10 +638,10 @@ fn supported_schema0_store_migrates_and_decodes() {
 
     let data = storage
         .load_snapshot_verified()
-        .expect("digest must verify after migration")
-        .expect("snapshot must survive migration");
+        .expect("snapshot digest must verify")
+        .expect("snapshot present");
     let state: ClusterState =
-        postcard::from_bytes(&data).expect("migrated snapshot must decode as current ClusterState");
+        ClusterState::decode_snapshot(&data).expect("an older snapshot must decode");
     assert_eq!(state.max_cluster_lsn, 4_096);
     assert_eq!(state.sync_replication_active, Some(true));
     assert!(state.nodes.contains_key(&1));
@@ -580,9 +660,8 @@ fn supported_schema0_store_migrates_and_decodes() {
     ));
 }
 
-/// The schema-1 golden: opening it must rewrite its snapshot in the current
-/// layout, keep what it held, start with no timeline claimed, and leave every
-/// log entry it could contain decodable.
+/// The schema-1 golden: its snapshot must decode with no timeline claimed, and
+/// every log entry it could contain must decode.
 #[test]
 fn supported_schema1_store_migrates_and_decodes() {
     let (_dir, storage) = open_golden_copy("supported/store_schema1.raft.db");
@@ -596,17 +675,38 @@ fn supported_schema1_store_migrates_and_decodes() {
 
     let data = storage
         .load_snapshot_verified()
-        .expect("digest must verify after migration")
-        .expect("snapshot must survive migration");
+        .expect("snapshot digest must verify")
+        .expect("snapshot present");
     let state: ClusterState =
-        postcard::from_bytes(&data).expect("migrated snapshot must decode as current ClusterState");
+        ClusterState::decode_snapshot(&data).expect("an older snapshot must decode");
     assert_eq!(state.cutover.epoch, 2);
     assert_eq!(state.primary_term, Some(3));
     assert_eq!(state.timeline_claim, None);
 }
 
-/// The current-schema golden must open with no migration and every record —
-/// vote, all command variants, snapshot — must decode.
+/// The schema-2 golden, the store 0.1.0-alpha.1 writes: which timelines ran
+/// async is unrecorded there, so every one before its newest claim counts.
+#[test]
+fn supported_schema2_store_opens_and_decodes() {
+    let (_dir, storage) = open_golden_copy("supported/store_schema2.raft.db");
+    assert_stamped_current(&storage);
+
+    let data = storage
+        .load_snapshot_verified()
+        .expect("snapshot digest must verify")
+        .expect("snapshot present");
+    assert_eq!(
+        postcard::to_allocvec(&sample_state_v2()).unwrap(),
+        data,
+        "the schema-2 golden is frozen: it is what that binary wrote"
+    );
+    let state = ClusterState::decode_snapshot(&data).expect("an older snapshot must decode");
+    assert_eq!(state.timeline_claim.map(|c| c.timeline), Some(4));
+    assert_eq!(state.async_through, 3);
+}
+
+/// The current-schema golden must open and every record — vote, all command
+/// variants, snapshot — must decode.
 #[test]
 fn supported_current_store_opens_and_decodes() {
     let (_dir, storage) = open_golden_copy(&format!(
@@ -663,7 +763,8 @@ fn schema1_log_entries_golden_still_decodes() {
 
 /// The committed snapshot bytes ARE the store schema: any field change in
 /// `ClusterState` (or anything it contains) changes this encoding and must
-/// come with a `STORE_SCHEMA_VERSION` bump plus a migration.
+/// come with a `STORE_SCHEMA_VERSION` bump and the older layout kept in
+/// `ClusterState::decode_snapshot`.
 #[test]
 fn snapshot_state_golden_pins_current_encoding() {
     let bytes = fs::read(fixture_root().join(format!(
@@ -677,8 +778,8 @@ fn snapshot_state_golden_pins_current_encoding() {
         postcard::to_allocvec(&sample_state_current()).unwrap(),
         bytes,
         "ClusterState postcard encoding drifted from the committed golden — \
-         this is a store schema change: bump STORE_SCHEMA_VERSION, add a \
-         migration, then regenerate fixtures"
+         this is a store schema change: bump STORE_SCHEMA_VERSION, keep the \
+         older layout decodable, then regenerate fixtures"
     );
 }
 
@@ -744,28 +845,18 @@ fn unsupported_newer_store_fixture_is_refused() {
     );
 }
 
+/// Version 0's bodies would decode as something else, so it is refused with
+/// every version not yet spoken.
 #[test]
-fn frame_accept_window_is_exactly_n_minus_one_through_n() {
-    // Major bumps may advance the spoken version by one; the accept window is
-    // always adjacent releases only.
-    let n = RAFT_RPC_FRAME_VERSION;
-    let min = n.saturating_sub(1);
-    for v in 0..=255u8 {
+fn only_versions_this_binary_can_decode_are_accepted() {
+    for version in 0..=u8::MAX {
         let mut buf = BytesMut::new();
         encode_rpc_frame_for_fuzz(&mut buf, RpcType::Vote as u8, 1, b"").unwrap();
-        buf[4] = v;
-        let result = decode_rpc_frame_for_fuzz(&mut buf);
-        let should_accept = (min..=n).contains(&v);
-        if should_accept {
-            assert!(
-                result.as_ref().ok().and_then(|f| f.as_ref()).is_some(),
-                "version {v} should be accepted in window {min}..={n}: {result:?}"
-            );
-        } else {
-            assert!(
-                result.is_err(),
-                "version {v} should be refused outside window {min}..={n}"
-            );
-        }
+        buf[4] = version;
+        assert_eq!(
+            decode_rpc_frame_for_fuzz(&mut buf).is_ok(),
+            version == 1,
+            "version {version}"
+        );
     }
 }

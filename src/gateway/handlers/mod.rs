@@ -29,6 +29,7 @@ use crate::gateway::protocol::{
     is_cancel_request, is_gssenc_request, is_ssl_request, startup_has_replication_option,
 };
 use crate::gateway::proxy::GatewayConfig;
+use crate::gateway::session_replay::Awaited;
 use crate::gateway::ssl::MaybeTlsStream;
 use crate::governor::raft::FenceState;
 
@@ -256,6 +257,8 @@ impl ConnectionHandler {
     async fn serve(&mut self, startup: &Bytes) -> Result<()> {
         let leader = self.await_route().await?;
         let mut backend = self.connect_to_backend(leader).await?;
+        // A login is a request in flight until its ReadyForQuery.
+        self.state.write().awaiting.push_back(Awaited::ready());
         // Bounded so a backend that accepts but never drains can't pin us.
         write_all_within_deadline(&mut backend, startup, self.id).await?;
         self.proxy_loop(&mut backend).await

@@ -213,7 +213,7 @@ pub fn init_metrics(addr: SocketAddr) -> Result<()> {
     );
     describe_counter!(
         "pgbattery_log_append_failures",
-        "Raft log append errors — openraft was notified via log_io_completed(Err)"
+        "Raft log append errors, each reported to openraft"
     );
     describe_counter!(
         "pgbattery_raft_storage_durability_pin_failures",

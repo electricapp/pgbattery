@@ -80,10 +80,7 @@ pub fn wedge_verdict(
     if leader_for < bound {
         return WedgeVerdict::Hold;
     }
-    // A yield costs the cluster a lease drain, and a target that could not take
-    // over a moment ago usually still cannot. Waiting between attempts is what
-    // keeps a cluster where nobody can serve from spending its whole time in
-    // handoffs instead of recovering.
+    // A target that could not take over a moment ago usually still cannot.
     if since_last_yield.is_some_and(|since| since < cooldown) {
         return WedgeVerdict::Hold;
     }

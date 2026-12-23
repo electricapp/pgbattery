@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 
 use pgbattery_core::{NodeId, Result};
 
-use crate::supervisor::{PgWriteState, TimelineInfo};
+use crate::supervisor::{Followed, PgWriteState, TimelineInfo};
 
 /// The `PostgreSQL` operations the orchestration layer performs.
 ///
@@ -84,7 +84,7 @@ pub trait PgControl: Send + Sync {
         &mut self,
         leader_addr: SocketAddr,
         terms: crate::supervisor::FollowTerms,
-    ) -> impl Future<Output = Result<()>> + Send;
+    ) -> impl Future<Output = Result<Followed>> + Send;
 
     /// Flip `default_transaction_read_only` and sever client backends.
     fn set_readonly(&self, readonly: bool) -> impl Future<Output = Result<()>> + Send;
@@ -225,7 +225,7 @@ impl PgControl for crate::supervisor::Supervisor {
         &mut self,
         leader_addr: SocketAddr,
         terms: crate::supervisor::FollowTerms,
-    ) -> Result<()> {
+    ) -> Result<Followed> {
         Self::demote(self, leader_addr, terms).await
     }
 
@@ -329,6 +329,8 @@ pub struct ModelPg {
     pub sync_standbys: usize,
     /// Whether the postmaster this node owned has exited.
     pub exited: bool,
+    /// The leader has no primary to follow yet.
+    pub leader_not_ready: bool,
     // Behind a `Mutex` because the commands that change them take `&self`,
     // like their real counterparts. `pub(crate)` only so `..Default::default()`
     // works at the call sites; construct them through the builders below.
@@ -361,6 +363,7 @@ impl Default for ModelPg {
             sync_list_empty: true,
             sync_standbys: 0,
             exited: false,
+            leader_not_ready: false,
             readonly: std::sync::Mutex::new(false),
             sync_names: std::sync::Mutex::new(None),
             slots: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -379,6 +382,7 @@ pub enum ModelOp {
     VerifyPromotionSafe,
     Demote,
     SetReadonly,
+    SetSyncNames,
     /// The probe itself refusing, which is what a standby that has not reached
     /// a consistent recovery state does to every connection.
     IsInRecovery,
@@ -568,15 +572,18 @@ impl PgControl for ModelPg {
         &mut self,
         leader_addr: SocketAddr,
         _terms: crate::supervisor::FollowTerms,
-    ) -> Result<()> {
+    ) -> Result<Followed> {
         self.note(&format!("demote({leader_addr})"));
         if self.fails == Some(ModelOp::Demote) {
             return Err(pgbattery_core::Error::Postgres(
                 "model: demote failed".to_string(),
             ));
         }
+        if self.leader_not_ready {
+            return Ok(Followed::Deferred);
+        }
         self.in_recovery = true;
-        Ok(())
+        Ok(Followed::Settled)
     }
 
     async fn set_readonly(&self, readonly: bool) -> Result<()> {
@@ -638,6 +645,11 @@ impl PgControl for ModelPg {
 
     async fn set_sync_standby_names(&self, names: &str) -> Result<()> {
         self.note(&format!("set_sync_standby_names({names})"));
+        if self.fails == Some(ModelOp::SetSyncNames) {
+            return Err(pgbattery_core::Error::Postgres(
+                "model: ALTER SYSTEM failed".to_string(),
+            ));
+        }
         if let Ok(mut current) = self.sync_names.lock() {
             *current = Some(names.to_string());
         }

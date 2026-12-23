@@ -469,7 +469,7 @@ impl ConnectionHandler {
         // Derived here rather than taken from the caller's scan: the unmodeled
         // fallback in `accumulate_query_analysis` is only sound when this flag
         // describes the same text that was parsed.
-        if let Ok(parsed) = pg_query::parse(query) {
+        if let Ok(parsed) = pg_query::parse(query, 0) {
             return Self::analyze_parse_result(
                 &parsed.protobuf,
                 Self::query_keyword_flags(query).temp_object,
@@ -489,7 +489,7 @@ impl ConnectionHandler {
         let mut analysis = QueryAnalysis::default();
         if let Ok(statements) = pg_query::split_with_scanner(query) {
             for statement in statements {
-                if let Ok(parsed) = pg_query::parse(statement) {
+                if let Ok(parsed) = pg_query::parse(statement, 0) {
                     Self::accumulate_query_analysis(
                         &mut analysis,
                         &parsed.protobuf,
@@ -827,6 +827,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_deeply_nested_statement_cannot_overflow_the_parsers_stack() {
+        // A stack overflow ends the process, not the session.
+        let query = format!("SET x=1;SELECT 1{}", "+1".repeat(30_000));
+        assert!(ConnectionHandler::analyzer_finds_session_state(&query));
+    }
+
+    #[test]
     fn test_build_query_message() {
         let msg = ConnectionHandler::build_query_message("SELECT 1");
 
@@ -1060,7 +1067,7 @@ mod tests {
             ("GRANT SELECT ON readings TO alice", "GrantStmt"),
             ("LOAD 'auto_explain'", "LoadStmt"),
         ] {
-            let parsed = pg_query::parse(sql).unwrap();
+            let parsed = pg_query::parse(sql, 0).unwrap();
             let node = parsed.protobuf.stmts[0]
                 .stmt
                 .as_ref()
@@ -1074,7 +1081,7 @@ mod tests {
     /// it would put client text into a metric.
     #[test]
     fn node_type_name_excludes_the_payload() {
-        let parsed = pg_query::parse("VACUUM some_table_named_here").unwrap();
+        let parsed = pg_query::parse("VACUUM some_table_named_here", 0).unwrap();
         let node = parsed.protobuf.stmts[0]
             .stmt
             .as_ref()
@@ -1116,7 +1123,7 @@ mod tests {
             "SELECT id FROM readings WHERE id = 1",
             "SELECT 1",
         ] {
-            let parsed = pg_query::parse(query).unwrap();
+            let parsed = pg_query::parse(query, 0).unwrap();
             let protobuf = parsed.protobuf;
             let node = protobuf
                 .stmts

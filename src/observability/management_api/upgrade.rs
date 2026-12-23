@@ -116,15 +116,9 @@ pub(super) async fn self_upgrade(
         );
     };
 
-    let (is_leader, voters) = {
-        let metrics = state.raft.metrics();
-        let m = metrics.borrow();
-        (
-            m.current_leader == Some(state.node_id),
-            m.membership_config.membership().voter_ids().count(),
-        )
-    };
-    if self_upgrade_refused_on_leader(is_leader, voters) {
+    let (leader, membership_config) = state.leader_and_membership();
+    let voters = membership_config.voter_ids().count();
+    if self_upgrade_refused_on_leader(leader == Some(state.node_id), voters) {
         return (
             StatusCode::CONFLICT,
             Json(SelfUpgradeResponse {
@@ -597,6 +591,22 @@ pub(super) async fn commit_upgrade_step(
             }),
         )
     };
+    let (frozen, committed) = {
+        let cluster = state.cluster_state.read();
+        (cluster.pg_upgrade.frozen, cluster.lineage)
+    };
+    // Only the leader can commit the step, and its data directory is the one
+    // the freeze is about.
+    if frozen && state.leads() {
+        let Ok(_running) = state.upgrade_lock.try_lock() else {
+            let message = "an upgrade step is still running on the primary; retry once it ends";
+            return answer(StatusCode::CONFLICT, false, Some(message.to_string()));
+        };
+        let serving = super::discovery::local_lineage(&state).await;
+        if let Some(refusal) = thaw_refusal(&step, committed, serving) {
+            return answer(StatusCode::CONFLICT, false, Some(refusal.to_string()));
+        }
+    }
     match crate::governor::propose::propose(&state.raft, &state.cluster_state, step.command()).await
     {
         Ok(resp) if resp.outcome.applied() => {
@@ -616,6 +626,31 @@ pub(super) async fn commit_upgrade_step(
             false,
             Some(format!("{described} not committed here: {e}")),
         ),
+    }
+}
+
+/// Why a frozen record may not end by `step`, if it may not.
+///
+/// `pg_upgrade` mints a new lineage, so the primary has swapped exactly when
+/// it no longer serves the committed one. Aborting then would leave the
+/// cluster's lineage naming data only the stopped standbys hold, and the next
+/// failover would hand it back to them.
+const fn thaw_refusal(
+    step: &UpgradeRecordStep,
+    committed: Option<u64>,
+    serving: Option<u64>,
+) -> Option<&'static str> {
+    let (Some(committed), Some(serving)) = (committed, serving) else {
+        return None;
+    };
+    match step {
+        UpgradeRecordStep::Abort if serving != committed => {
+            Some("the primary already serves the upgraded data; finish with --resume")
+        }
+        UpgradeRecordStep::Serve { lineage: Some(_) } if serving == committed => {
+            Some("the primary never left the data the cluster had; finish with --abort")
+        }
+        _ => None,
     }
 }
 
@@ -694,37 +729,13 @@ pub struct PostgresUpgradeApplyResponse {
 }
 
 /// Run primary-side `pg_upgrade` (standbys must already be stopped; cluster frozen).
-///
-/// The work runs in its own task: axum drops a handler future when the HTTP
-/// client disconnects, and `pg_upgrade` is `kill_on_drop`, so an unwrapped
-/// body would kill it mid-run on a dropped connection. The `upgrade_lock`
-/// inside the task still serializes re-entry; the handler awaits the task.
-pub(super) async fn postgres_upgrade_apply(
-    State(state): State<Arc<ManagementApiState>>,
-    Json(body): Json<PostgresUpgradeApplyRequest>,
-) -> impl IntoResponse {
-    let to_major = body.to_major;
-    match tokio::spawn(postgres_upgrade_apply_inner(state, body)).await {
-        Ok(resp) => resp,
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(PostgresUpgradeApplyResponse {
-                success: false,
-                message: Some(format!("apply task panicked or was cancelled: {e}")),
-                from_major: 0,
-                to_major,
-            }),
-        ),
-    }
-}
-
 #[allow(
     clippy::too_many_lines,
     reason = "apply handler is one refuse path + one success path"
 )]
-async fn postgres_upgrade_apply_inner(
-    state: Arc<ManagementApiState>,
-    body: PostgresUpgradeApplyRequest,
+pub(super) async fn postgres_upgrade_apply(
+    State(state): State<Arc<ManagementApiState>>,
+    Json(body): Json<PostgresUpgradeApplyRequest>,
 ) -> (StatusCode, Json<PostgresUpgradeApplyResponse>) {
     let mut paths = {
         let guard = state.pg_paths.lock();
@@ -741,10 +752,9 @@ async fn postgres_upgrade_apply_inner(
         };
         paths.clone()
     };
-    let is_leader = state.raft.metrics().borrow().current_leader == Some(state.node_id);
     let refusal = apply_refusal(
         &state.cluster_state.read().pg_upgrade,
-        is_leader,
+        state.leads(),
         state.node_id,
     );
     if let Some(why) = refusal {
@@ -1190,7 +1200,7 @@ pub(super) async fn postgres_upgrade_rollback(
 mod tests {
     use super::{
         PgUpgradeState, SelfUpgradeHttpRequest, UpgradeRecordStep, apply_refusal, rejoin_refusal,
-        self_upgrade_refused_on_leader, unverified_without_consent,
+        self_upgrade_refused_on_leader, thaw_refusal, unverified_without_consent,
     };
 
     /// The API token alone must not choose what a node runs: a request that
@@ -1265,6 +1275,15 @@ mod tests {
         let freeze: UpgradeRecordStep =
             serde_json::from_str(r#"{"step":"freeze","standbys":[2,3]}"#).unwrap();
         assert!(matches!(freeze, UpgradeRecordStep::Freeze { standbys } if standbys == [2, 3]));
+        // Which way a freeze ends is the data directory's to say, not the
+        // orchestrator's: it may have timed out over an apply that succeeded.
+        let serve = UpgradeRecordStep::Serve { lineage: Some(8) };
+        let abort = UpgradeRecordStep::Abort;
+        assert!(thaw_refusal(&abort, Some(7), Some(8)).is_some());
+        assert!(thaw_refusal(&serve, Some(7), Some(8)).is_none());
+        assert!(thaw_refusal(&abort, Some(7), Some(7)).is_none());
+        assert!(thaw_refusal(&serve, Some(7), Some(7)).is_some());
+
         let abort: UpgradeRecordStep = serde_json::from_str(r#"{"step":"abort"}"#).unwrap();
         assert!(matches!(abort, UpgradeRecordStep::Abort));
     }

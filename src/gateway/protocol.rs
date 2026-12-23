@@ -338,21 +338,33 @@ pub fn build_cancel_request(pid: i32, secret: &[u8]) -> Vec<u8> {
     msg
 }
 
-/// The SQLSTATE (`C` field) of a backend `ErrorResponse`.
-#[must_use]
-pub fn error_sqlstate(msg: &[u8]) -> Option<&str> {
+/// One field of a backend `ErrorResponse`.
+fn error_field(msg: &[u8], wanted: u8) -> Option<&str> {
     let mut fields = msg.get(5..)?;
     while let Some((&code, rest)) = fields.split_first() {
         if code == 0 {
             return None;
         }
         let end = rest.iter().position(|&b| b == 0)?;
-        if code == b'C' {
+        if code == wanted {
             return std::str::from_utf8(rest.get(..end)?).ok();
         }
         fields = rest.get(end + 1..)?;
     }
     None
+}
+
+/// The SQLSTATE of a backend `ErrorResponse`.
+#[must_use]
+pub fn error_sqlstate(msg: &[u8]) -> Option<&str> {
+    error_field(msg, b'C')
+}
+
+/// Whether a backend `ErrorResponse` is its last message: the backend exits
+/// after it. Read from the severity `PostgreSQL` never translates.
+#[must_use]
+pub fn error_ends_backend(msg: &[u8]) -> bool {
+    matches!(error_field(msg, b'V'), Some("FATAL" | "PANIC"))
 }
 
 /// Whether a backend that refused a session is merely not ready for it yet.

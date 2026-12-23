@@ -15,19 +15,20 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use crate::cluster::MemberRole;
 use crate::config::Config;
 use crate::config::constants;
 use crate::gateway::Gateway;
 use crate::governor::Governor;
 use crate::governor::network::{LocalWal, RaftRpcServer};
-use crate::governor::raft::FenceState;
+use crate::governor::raft::{FenceState, Raft};
 use crate::governor::reconciler;
 use crate::governor::state_machine::NodeId;
 use crate::governor::storage::RedbLogStorage;
 use crate::governor::tls::RaftTlsConfig;
 use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{
-    LeaderResponse, ManagementApiState, start_management_api,
+    LeaderResponse, ManagementApiState, MemberInfo, start_management_api,
 };
 use crate::supervisor::{BackupManager, Supervisor};
 
@@ -43,15 +44,14 @@ pub struct App {
     config_path: Option<PathBuf>,
 }
 
-#[derive(Debug)]
-struct DataNodeTaskHandles {
-    governor: JoinHandle<()>,
-    gateway: JoinHandle<()>,
-    reconciler: JoinHandle<()>,
-    rpc: JoinHandle<()>,
-    management_api: JoinHandle<()>,
-    lease_fence: JoinHandle<()>,
-    transition_observer: JoinHandle<()>,
+/// How this process came to run the node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// May found a cluster if there is none to return to.
+    Bootstrap,
+    Resume,
+    /// The leader has just taken this node in with an empty log.
+    Joined,
 }
 
 #[derive(Debug)]
@@ -100,7 +100,7 @@ struct RuntimeChannels {
 
 struct DataNodeSpawnInputs {
     governor: Governor,
-    raft: Arc<openraft::Raft<crate::governor::raft::TypeConfig>>,
+    raft: Arc<Raft>,
     cluster_state: Arc<parking_lot::RwLock<crate::governor::state_machine::ClusterState>>,
     postgres_manager: Arc<tokio::sync::Mutex<Supervisor>>,
     backup_manager: Option<Arc<BackupManager>>,
@@ -156,7 +156,12 @@ impl App {
         crate::observability::logging::init_logging(self.config.log_json);
         crate::observability::metrics::init_metrics(self.config.metrics_addr)?;
 
-        self.run_data_node(bootstrap).await
+        self.run_data_node(if bootstrap {
+            Start::Bootstrap
+        } else {
+            Start::Resume
+        })
+        .await
     }
 
     /// Run as a data node - full `PostgreSQL` HA.
@@ -165,7 +170,8 @@ impl App {
     /// - `--bootstrap`: Initialize new single-node cluster (run initdb if needed)
     /// - Normal: Start with existing data (error if no data exists)
     /// - Join flow handled separately by `run_join_flow`
-    async fn run_data_node(self, bootstrap: bool) -> Result<()> {
+    async fn run_data_node(self, start: Start) -> Result<()> {
+        let bootstrap = start == Start::Bootstrap;
         self.log_data_node_startup(bootstrap);
 
         let RuntimeChannels {
@@ -202,7 +208,7 @@ impl App {
                 Arc::clone(&local_wal),
             )
             .await?;
-        self.initialize_membership(&storage, &governor, bootstrap)
+        self.initialize_membership(&storage, &governor, start)
             .await?;
 
         let raft = Arc::new(governor.raft().clone());
@@ -264,7 +270,7 @@ impl App {
     /// already has other members raises its level through finalize. Runs on
     /// every bootstrap start, so a crash before the first commit is retried.
     async fn commit_genesis_feature_level(
-        raft: Arc<openraft::Raft<crate::governor::raft::TypeConfig>>,
+        raft: Arc<Raft>,
         cluster_state: Arc<parking_lot::RwLock<crate::governor::state_machine::ClusterState>>,
         node_id: NodeId,
     ) {
@@ -440,7 +446,7 @@ impl App {
             }
             // A wiped node a live cluster still lists clones from its leader;
             // an initdb here would mint a lineage no peer follows.
-            if let Some(peer) = self.peer_listing_this_node().await {
+            if let Some((peer, _)) = self.peer_listing_this_node().await {
                 info!(
                     %peer,
                     "No PostgreSQL data, and a peer's cluster lists this node — leaving \
@@ -528,27 +534,26 @@ impl App {
         &self,
         storage: &RedbLogStorage,
         governor: &Governor,
-        bootstrap: bool,
+        start: Start,
     ) -> Result<()> {
         let has_membership = storage
             .has_membership()
             .map_err(|e| anyhow::anyhow!("Failed to read Raft membership from storage: {e}"))?;
 
-        if bootstrap && !has_membership {
-            // A bootstrap node that lost its state must not mint a second
-            // cluster under an id a live one still lists, on the address its
-            // peers follow: a peer whose leader view is stale would then
-            // follow the impostor. It waits for that cluster's leader to
-            // replicate to it instead.
-            if let Some(peer) = self.peer_listing_this_node().await {
-                warn!(
-                    node_id = self.config.node_id,
-                    %peer,
-                    "A configured peer's cluster lists this node; waiting for its leader \
-                     instead of bootstrapping a new cluster"
-                );
-                return Ok(());
-            }
+        if has_membership || start == Start::Joined {
+            return Ok(());
+        }
+        // Its Raft store is gone while a live cluster still counts on it.
+        // Founding a second one here would put an impostor under this id.
+        if let Some((peer, voters)) = self.peer_listing_this_node().await {
+            warn!(
+                node_id = self.config.node_id,
+                %peer,
+                "No Raft state, and a peer's cluster lists this node; joining it anew"
+            );
+            return self.start_over(peer, voters).await;
+        }
+        if start == Start::Bootstrap {
             let mut initial_membership = std::collections::BTreeMap::new();
             initial_membership.insert(
                 self.config.node_id,
@@ -566,26 +571,58 @@ impl App {
             return Ok(());
         }
 
-        if !has_membership {
-            warn!("No Raft membership found - node may need to rejoin cluster");
-        }
-        Ok(())
+        anyhow::bail!(
+            "No Raft state, and no reachable peer lists this node. Use one of:\n\
+             - `pgbattery join --peer <addr>` to join an existing cluster\n\
+             - `pgbattery run --bootstrap` to found a new one"
+        )
     }
 
-    /// The first configured peer whose committed membership lists this node.
-    async fn peer_listing_this_node(&self) -> Option<SocketAddr> {
+    /// The first configured peer whose committed membership lists this node,
+    /// and how many voters that has.
+    async fn peer_listing_this_node(&self) -> Option<(SocketAddr, usize)> {
         let client = Self::build_management_http_client(Duration::from_secs(3), None).ok()?;
         for peer in &self.config.peers {
             let addr = peer.get_mgmt_addr();
-            if matches!(
-                self.is_in_committed_membership(&client, &addr.to_string())
-                    .await,
-                Ok(true)
-            ) {
-                return Some(addr);
+            let Ok(members) = Self::committed_members(&client, &addr.to_string()).await else {
+                continue;
+            };
+            if members.iter().any(|m| m.node_id == self.config.node_id) {
+                let voters = members.iter().filter(|m| m.role == MemberRole::Voter);
+                return Some((addr, voters.count()));
             }
         }
         None
+    }
+
+    /// Have the leader take this node in with an empty log, before Raft starts
+    /// here: until then the cluster counts this node for a log it lost.
+    async fn start_over(&self, peer: SocketAddr, voters: usize) -> Result<()> {
+        let client = self.join_client()?;
+        let peer = peer.to_string();
+        let joined = retry_join_step(JOIN_CLONE_ATTEMPTS, JOIN_CLONE_RETRY, |_| async {
+            let leader = self.discover_join_leader(&client, &peer).await?;
+            self.register_with_leader(&client, &leader.mgmt_addr, false)
+                .await
+        })
+        .await;
+        match joined {
+            // The other of two voters holds everything that committed, and
+            // cannot lead without this one's vote.
+            Err(e) if voters == 2 => {
+                warn!(error = %e, "Returning as one of two voters without a leader's word");
+                Ok(())
+            }
+            joined => joined,
+        }
+    }
+
+    fn join_client(&self) -> Result<reqwest::Client> {
+        let token = self.config.management_api_token.as_ref();
+        Self::build_management_http_client(
+            Duration::from_secs(30),
+            token.map(pgbattery_core::RedactedSecret::as_str),
+        )
     }
 
     fn create_backup_manager(&self) -> Option<Arc<BackupManager>> {
@@ -604,7 +641,7 @@ impl App {
     async fn spawn_data_node_tasks(
         &self,
         input: DataNodeSpawnInputs,
-    ) -> Result<DataNodeTaskHandles> {
+    ) -> Result<Vec<JoinHandle<()>>> {
         let DataNodeSpawnInputs {
             mut governor,
             raft,
@@ -642,7 +679,7 @@ impl App {
             self.config.raft_addr,
             raft.clone(),
             cluster_state.clone(),
-            local_wal,
+            Arc::clone(&local_wal),
             raft_tls_config,
             shutdown_rx.clone(),
         )
@@ -663,34 +700,40 @@ impl App {
             shutdown_tx.clone(),
             fence_tx,
             wal_positions,
+            local_wal,
         );
         let management_addr = self.config.get_mgmt_addr();
 
-        Ok(DataNodeTaskHandles {
-            governor: Self::spawn_logging_errors("Governor", async move { governor.run().await }),
-            gateway: Self::spawn_logging_errors("Gateway", async move { gateway.run().await }),
-            reconciler: tokio::spawn(reconciler.run()),
-            rpc: Self::spawn_logging_errors(
-                "Raft RPC server",
-                async move { rpc_server.run().await },
+        Ok(vec![
+            Self::spawn_component(
+                "governor",
+                &shutdown_tx,
+                async move { governor.run().await },
             ),
-            management_api: Self::spawn_logging_errors("Management API", async move {
-                start_management_api(management_addr, mgmt_state, management_shutdown_rx).await
+            Self::spawn_component("gateway", &shutdown_tx, async move { gateway.run().await }),
+            Self::spawn_component("reconciler", &shutdown_tx, async move {
+                reconciler.run().await;
+                Ok::<(), std::convert::Infallible>(())
             }),
-            lease_fence: crate::governor::fence::spawn(
-                fence_session,
-                lease_state,
-                shutdown_tx,
-                shutdown_rx.clone(),
+            Self::spawn_component("raft-rpc", &shutdown_tx, rpc_server.run()),
+            Self::spawn_component(
+                "management-api",
+                &shutdown_tx,
+                start_management_api(management_addr, mgmt_state, management_shutdown_rx),
             ),
-            transition_observer: Self::spawn_transition_observer(
+            Self::spawn_component(
+                "lease-fence",
+                &shutdown_tx,
+                crate::governor::fence::run(fence_session, lease_state, shutdown_rx.clone()),
+            ),
+            Self::spawn_transition_observer(
                 self.config.node_id,
                 debug_events,
                 observer_leader_rx,
                 observer_fence_rx,
                 shutdown_rx,
             ),
-        })
+        ])
     }
 
     /// The node reconciler, wired to this node's handles and clients.
@@ -704,7 +747,7 @@ impl App {
     )]
     fn build_reconciler(
         &self,
-        raft: &Arc<openraft::Raft<crate::governor::raft::TypeConfig>>,
+        raft: &Arc<Raft>,
         cluster_state: &Arc<parking_lot::RwLock<crate::governor::state_machine::ClusterState>>,
         postgres: &Arc<tokio::sync::Mutex<Supervisor>>,
         lease: &crate::governor::SharedLeaseState,
@@ -722,7 +765,7 @@ impl App {
             .map(|s| s.as_str().to_string());
         let report_client =
             Self::build_management_http_client(Duration::from_secs(2), token.as_deref())?;
-        // A yield spends a full lease drain inside the endpoint.
+        // A yield waits for the handover inside the endpoint.
         let yield_client = Self::build_management_http_client(
             Duration::from_secs(constants::LEADERSHIP_YIELD_CLIENT_TIMEOUT_SECS),
             token.as_deref(),
@@ -785,28 +828,16 @@ impl App {
     async fn shutdown_data_node(
         &self,
         shutdown_tx: watch::Sender<bool>,
-        handles: DataNodeTaskHandles,
+        components: Vec<JoinHandle<()>>,
     ) -> Result<()> {
         info!("Shutting down data node...");
         shutdown_tx.send(true)?;
 
         let shutdown_result = tokio::time::timeout(Duration::from_secs(30), async {
-            let (governor, gateway, reconciler, rpc, management, fence, observer) = tokio::join!(
-                handles.governor,
-                handles.gateway,
-                handles.reconciler,
-                handles.rpc,
-                handles.management_api,
-                handles.lease_fence,
-                handles.transition_observer,
-            );
-            Self::log_join_error(observer, "Transition observer");
-            Self::log_join_error(governor, "Governor");
-            Self::log_join_error(gateway, "Gateway");
-            Self::log_join_error(reconciler, "Node reconciler");
-            Self::log_join_error(rpc, "RPC server");
-            Self::log_join_error(management, "Management API");
-            Self::log_join_error(fence, "Lease fence");
+            for component in components {
+                // Each logs its own failure as it ends.
+                drop(component.await);
+            }
         })
         .await;
 
@@ -818,12 +849,6 @@ impl App {
         }
         info!("Data node shutdown complete");
         Ok(())
-    }
-
-    fn log_join_error(res: std::result::Result<(), tokio::task::JoinError>, name: &str) {
-        if let Err(e) = res {
-            error!(error = ?e, "{name} task panicked");
-        }
     }
 
     /// Setup Raft TLS configuration if enabled.
@@ -850,20 +875,26 @@ impl App {
         }
     }
 
-    /// Spawn a long-running component, logging its terminal error under `name`.
-    ///
-    /// These loops all end the same way — run to completion, or return an error
-    /// nobody is left to propagate to — so the shape is shared rather than
-    /// repeated once per component.
-    fn spawn_logging_errors<F, E>(name: &'static str, fut: F) -> JoinHandle<()>
+    /// Spawn a component this node cannot run without: however it ends, by
+    /// return, error or panic, the node shuts down with it. A node that lost
+    /// its lease fence, reconciler or Raft core still answers, and wrongly.
+    fn spawn_component<F, E>(
+        name: &'static str,
+        shutdown_tx: &watch::Sender<bool>,
+        fut: F,
+    ) -> JoinHandle<()>
     where
         F: Future<Output = std::result::Result<(), E>> + Send + 'static,
         E: std::fmt::Display + Send + 'static,
     {
+        let shutdown_tx = shutdown_tx.clone();
         tokio::spawn(async move {
-            if let Err(e) = fut.await {
-                error!(error = %e, component = name, "Component error");
+            match tokio::spawn(fut).await {
+                Ok(Ok(())) => info!(component = name, "Component ended"),
+                Ok(Err(e)) => error!(error = %e, component = name, "Component failed"),
+                Err(e) => error!(error = %e, component = name, "Component panicked"),
             }
+            shutdown_tx.send_replace(true);
         })
     }
 
@@ -879,7 +910,7 @@ impl App {
     )]
     fn build_management_state(
         &self,
-        raft: &Arc<openraft::Raft<crate::governor::raft::TypeConfig>>,
+        raft: &Arc<Raft>,
         cluster_state: &Arc<parking_lot::RwLock<crate::governor::state_machine::ClusterState>>,
         lease: &crate::governor::SharedLeaseState,
         postgres_manager: &Arc<tokio::sync::Mutex<Supervisor>>,
@@ -888,10 +919,12 @@ impl App {
         shutdown_tx: watch::Sender<bool>,
         fence_tx: watch::Sender<FenceState>,
         wal_positions: SharedWalPositions,
+        local_wal: Arc<LocalWal>,
     ) -> Arc<ManagementApiState> {
         Arc::new(ManagementApiState {
             node_id: self.config.node_id,
             wal_positions,
+            local_wal,
             raft: raft.clone(),
             cluster_state: cluster_state.clone(),
             lease: lease.clone(),
@@ -1122,9 +1155,11 @@ impl App {
         }
     }
 
-    fn has_existing_raft_state(&self) -> bool {
-        let raft_db_path = self.config.get_raft_data_dir().join("raft.db");
-        raft_db_path.exists()
+    /// Whether this node's own log says what cluster it is in. A store without
+    /// a membership is as good as none.
+    fn has_raft_membership(&self) -> Result<bool> {
+        let path = self.config.get_raft_data_dir().join("raft.db");
+        Ok(path.exists() && RedbLogStorage::new(&path)?.has_membership()?)
     }
 
     /// Whether a `PostgreSQL` data directory exists here. Same marker
@@ -1194,16 +1229,11 @@ impl App {
         false
     }
 
-    /// Check whether this `node_id` is in the cluster's committed membership.
-    ///
-    /// Returns `Ok(true)` if the peer reports our node as a current member
-    /// (voter or learner), `Ok(false)` if not, or an error if the peer can't
-    /// be reached.
-    async fn is_in_committed_membership(
-        &self,
+    /// The members of the cluster `peer_addr` is in, as that peer knows them.
+    async fn committed_members(
         client: &reqwest::Client,
         peer_addr: &str,
-    ) -> Result<bool> {
+    ) -> Result<Vec<MemberInfo>> {
         let url = format!("http://{peer_addr}/api/v1/cluster/members");
         let resp: crate::observability::management_api::MembershipResponse = client
             .get(&url)
@@ -1213,10 +1243,7 @@ impl App {
             .json()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to parse membership from {peer_addr}: {e}"))?;
-        Ok(resp
-            .members
-            .iter()
-            .any(|m| m.node_id == self.config.node_id))
+        Ok(resp.members)
     }
 
     /// Wipe the Raft storage directory in preparation for a fresh join.
@@ -1364,13 +1391,14 @@ impl App {
         }
     }
 
-    async fn register_as_learner(
+    /// Ask the leader to take this node in with an empty Raft log.
+    async fn register_with_leader(
         &self,
         client: &reqwest::Client,
         leader_mgmt_addr: &str,
         voter: bool,
     ) -> Result<()> {
-        info!(voter, "Registering as learner with leader...");
+        info!(voter, "Registering with leader...");
         let join_request = crate::cluster::JoinRequest {
             voter,
             ..crate::cluster::JoinRequest::from_config(&self.config)
@@ -1398,40 +1426,19 @@ impl App {
             })?;
 
         if join_resp.status().is_success() {
-            info!("Registered as learner in Raft cluster");
+            info!("Registered in Raft cluster");
             return Ok(());
         }
 
-        // Idempotent retry: if a prior attempt already registered us (e.g.
-        // the join crashed mid-flow during pg_basebackup), the leader will
-        // return 409 CONFLICT. Treat that as success IF the returned
-        // membership actually contains our node_id — we're already
-        // registered and can proceed to data preparation.
         let status = join_resp.status();
-        if status == reqwest::StatusCode::CONFLICT
-            && let Ok(parsed) = join_resp
-                .json::<crate::observability::management_api::MembershipResponse>()
-                .await
-            && parsed
-                .members
-                .iter()
-                .any(|m| m.node_id == self.config.node_id)
-        {
-            info!(
-                node_id = self.config.node_id,
-                "Already registered as learner from prior attempt - continuing join"
-            );
-            return Ok(());
-        }
-
-        anyhow::bail!("Leader rejected join request ({status})");
+        let why = join_resp.text().await.unwrap_or_default();
+        anyhow::bail!("Leader rejected join request ({status}): {why}");
     }
 
     /// Clone the leader's data directory, asking again when the copy dies.
     ///
-    /// The learner registration is left standing across attempts:
-    /// [`Self::register_as_learner`] is idempotent, and rolling it back between
-    /// tries would put a membership change through Raft for every one.
+    /// The registration stands across attempts: taking it back in between would
+    /// put a membership change through Raft for every one.
     async fn clone_from_leader(&self, leader: &JoinLeaderInfo) -> Result<()> {
         retry_join_step(
             JOIN_CLONE_ATTEMPTS,
@@ -1482,6 +1489,8 @@ impl App {
             .arg("-D")
             .arg(&self.config.pg_data_dir)
             .arg("-Fp")
+            // At once, not over the leader's next checkpoint interval.
+            .arg("--checkpoint=fast")
             .arg("-Xs")
             .arg("-P")
             .arg("-R")
@@ -1560,13 +1569,7 @@ impl App {
     /// Returns an error if the peer is unreachable, the basebackup or node
     /// startup fails, or learner registration / promotion fails.
     pub async fn run_join_flow(self, peer_addr: String, auto_promote: bool) -> Result<()> {
-        let client = Self::build_management_http_client(
-            Duration::from_secs(30),
-            self.config
-                .management_api_token
-                .as_ref()
-                .map(pgbattery_core::RedactedSecret::as_str),
-        )?;
+        let client = self.join_client()?;
 
         // Decide: resume vs fresh-join.
         //
@@ -1575,8 +1578,11 @@ impl App {
         // brand new) and its local state — if any — is stale relative to the
         // cluster's committed term. We must wipe it before joining, else the
         // rejoining node would reject all heartbeats from the current leader.
-        if self.has_existing_raft_state() {
-            match self.is_in_committed_membership(&client, &peer_addr).await {
+        if self.has_raft_membership()? {
+            let listed = Self::committed_members(&client, &peer_addr)
+                .await
+                .map(|members| members.iter().any(|m| m.node_id == self.config.node_id));
+            match listed {
                 Ok(true) if self.has_existing_pg_data() => {
                     info!(
                         node_id = self.config.node_id,
@@ -1630,10 +1636,8 @@ impl App {
                     self.wipe_raft_state()?;
                 }
                 Err(e) => {
-                    // Can't reach peer — conservative fallback: resume with
-                    // existing state. If this node was legitimately removed,
-                    // CheckQuorum (enable_elect=false when no quorum) will
-                    // prevent it from disrupting the cluster on reconnect.
+                    // Resume with the existing state. A removed node loses
+                    // every pre-vote, so it cannot disrupt the cluster.
                     warn!(
                         node_id = self.config.node_id,
                         error = %e,
@@ -1655,7 +1659,7 @@ impl App {
 
         let leader_lineage = self.peer_cluster_lineage(&client, &leader.mgmt_addr).await;
         self.ensure_join_data_dir_ready(leader_lineage).await?;
-        self.register_as_learner(&client, &leader.mgmt_addr, auto_promote)
+        self.register_with_leader(&client, &leader.mgmt_addr, auto_promote)
             .await?;
 
         if let Err(e) = self.clone_from_leader(&leader).await {
@@ -1674,7 +1678,7 @@ impl App {
             "Join preparation complete, starting node"
         );
 
-        self.run_data_node(false).await
+        self.run_data_node(Start::Joined).await
     }
 }
 
@@ -2162,6 +2166,21 @@ mod tests {
             }
             shutdown_tx.send(true).unwrap();
             drop(tokio::time::timeout(std::time::Duration::from_secs(5), handle).await);
+        }
+
+        #[tokio::test]
+        async fn a_component_that_ends_takes_the_node_down() {
+            for panics in [false, true] {
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let ends = std::future::poll_fn(move |_| {
+                    assert!(!panics, "lease fence bug");
+                    std::task::Poll::Ready(Err::<(), _>("raft core stopped"))
+                });
+                App::spawn_component("test", &shutdown_tx, ends)
+                    .await
+                    .unwrap();
+                assert!(*shutdown_rx.borrow(), "outlived it (panics: {panics})");
+            }
         }
 
         #[tokio::test]

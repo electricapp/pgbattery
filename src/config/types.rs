@@ -448,35 +448,15 @@ impl Config {
             );
         }
 
-        // The leader's lease renews on per-heartbeat quorum acks, and the
-        // metrics watchdog fences a leader whose Raft metrics stall for
-        // METRICS_WATCHDOG_TIMEOUT_MS (which is itself fixed below the 2 s
-        // lease duration). Heartbeats must therefore land at least twice per
-        // watchdog window: any slower and a single delayed ack stalls the
-        // metrics stream past the watchdog, perpetually self-fencing an
-        // otherwise healthy leader.
-        let max_heartbeat = crate::config::constants::METRICS_WATCHDOG_TIMEOUT_MS / 2;
+        // A leader without a quorum ack for QUORUM_TIMEOUT_MS fences itself, so
+        // one lost heartbeat must fit inside it.
+        let max_heartbeat = crate::config::constants::QUORUM_TIMEOUT_MS / 2;
         if self.heartbeat_interval_ms >= max_heartbeat {
             anyhow::bail!(
-                "heartbeat_interval_ms ({}) must be < {max_heartbeat} (half the {} ms metrics \
-                 watchdog): the leader lease renews on per-heartbeat quorum acks, so slower \
-                 heartbeats let the watchdog fire between renewals and self-fence the leader",
+                "heartbeat_interval_ms ({}) must be < {max_heartbeat}, half the {} ms a leader \
+                 may go without a quorum ack before it fences itself",
                 self.heartbeat_interval_ms,
-                crate::config::constants::METRICS_WATCHDOG_TIMEOUT_MS
-            );
-        }
-
-        // A leadership transfer drains the follower leases and then goes on
-        // being silent while it hands over. The drain un-gates follower
-        // elections, so everything after it must fit inside one election
-        // timeout or a third node takes the term mid-transfer.
-        let lame_duck_ms = crate::config::constants::lame_duck_budget_after_drain_ms();
-        if self.election_timeout_ms <= lame_duck_ms {
-            anyhow::bail!(
-                "election_timeout_ms ({}) must exceed the {lame_duck_ms} ms a leadership \
-                 transfer stays silent after draining the follower leases, or a third node \
-                 elects itself while the handover is still in flight",
-                self.election_timeout_ms
+                crate::config::constants::QUORUM_TIMEOUT_MS
             );
         }
 
@@ -1218,11 +1198,9 @@ mod tests {
     }
 
     #[test]
-    fn test_heartbeat_slower_than_watchdog_window_rejected() {
-        // Passes the legacy heartbeat < election/2 ratio, but the heartbeat
-        // outruns the metrics watchdog window: the lease renews on
-        // per-heartbeat quorum acks, so the watchdog would fire between
-        // renewals and perpetually self-fence the leader.
+    fn test_heartbeat_slower_than_the_quorum_window_rejected() {
+        // Within half the election timeout, but the leader would fence itself
+        // between two heartbeats.
         let toml = r#"
             node_id = 1
             listen_addr = "0.0.0.0:5432"
@@ -1239,35 +1217,11 @@ mod tests {
         file.write_all(toml.as_bytes()).unwrap();
         let result = Config::load_from(file.path().to_str().unwrap());
         let message = result.err().map_or_default(|e| e.to_string());
-        assert!(message.contains("watchdog"), "got: {message}");
+        assert!(message.contains("fences itself"), "got: {message}");
     }
 
     #[test]
-    fn test_election_timeout_under_the_transfer_silence_rejected() {
-        // A transfer drains the follower leases and keeps quiet while handing
-        // over. Configure an election timeout shorter than that silence and a
-        // third node elects itself mid-transfer, every time.
-        let toml = r#"
-            node_id = 1
-            listen_addr = "0.0.0.0:5432"
-            raft_addr = "0.0.0.0:5433"
-            metrics_addr = "0.0.0.0:9090"
-            management_api_token = "test-token"
-            pg_bin_dir = "/usr/lib/postgresql/16/bin"
-            pg_data_dir = "/var/lib/postgresql/data"
-            election_timeout_ms = 300
-            heartbeat_interval_ms = 100
-        "#;
-
-        let mut file = NamedTempFile::new().unwrap();
-        file.write_all(toml.as_bytes()).unwrap();
-        let result = Config::load_from(file.path().to_str().unwrap());
-        let message = result.err().map_or_default(|e| e.to_string());
-        assert!(message.contains("stays silent"), "got: {message}");
-    }
-
-    #[test]
-    fn test_heartbeat_within_watchdog_window_accepted() {
+    fn test_heartbeat_twice_per_quorum_window_accepted() {
         let toml = r#"
             node_id = 1
             listen_addr = "0.0.0.0:5432"
@@ -1278,7 +1232,7 @@ mod tests {
             pg_data_dir = "/var/lib/postgresql/data"
             pg_auth_mode = "trust"
             election_timeout_ms = 10000
-            heartbeat_interval_ms = 700
+            heartbeat_interval_ms = 450
         "#;
 
         let mut file = NamedTempFile::new().unwrap();

@@ -15,7 +15,6 @@
 use std::time::Duration;
 
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 use super::SharedLeaseState;
 use super::lease::LEASE_CHECK_INTERVAL;
@@ -47,48 +46,52 @@ pub(crate) fn budget_ms() -> u64 {
     u64::try_from(TICK_SQL_BUDGET.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Spawn the fence on `session`, a connection of its own.
-pub(crate) fn spawn<F: PgFence + 'static>(
+/// Run the fence on `session`, a connection of its own, until shutdown.
+///
+/// # Errors
+/// A lease lapsed and `PostgreSQL` would not go read-only: the process must
+/// not outlive this.
+pub(crate) async fn run<F: PgFence>(
     session: F,
     lease: SharedLeaseState,
-    shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(LEASE_CHECK_INTERVAL);
-        // A tick slower than the interval (a probe at its budget) is followed
-        // by one catch-up tick, never a burst.
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut failures: u32 = 0;
-        // The last write state traced, so only changes are recorded.
-        let mut traced = None;
-        tracing::info!("Lease fence started");
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        tracing::info!("Lease fence shutting down");
-                        break;
-                    }
+) -> pgbattery_core::Result<()> {
+    let mut interval = tokio::time::interval(LEASE_CHECK_INTERVAL);
+    // A tick slower than the interval (a probe at its budget) is followed
+    // by one catch-up tick, never a burst.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut failures: u32 = 0;
+    // The last write state traced, so only changes are recorded.
+    let mut traced = None;
+    tracing::info!("Lease fence started");
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    tracing::info!("Lease fence shutting down");
+                    return Ok(());
                 }
-                _ = interval.tick() => {
-                    if tick(&session, &lease, &mut failures, &shutdown_tx, &mut traced).await {
-                        break;
-                    }
+            }
+            _ = interval.tick() => {
+                if tick(&session, &lease, &mut failures, &mut traced).await {
+                    return Err(pgbattery_core::Error::Postgres(
+                        "fence failures exceeded the threshold; shutting down to prevent \
+                         split-brain writes"
+                            .to_string(),
+                    ));
                 }
             }
         }
-    })
+    }
 }
 
-/// One fence tick. Returns `true` once the failure threshold has shut the
-/// process down. Traces the write state the tick leaves when it differs from
+/// One fence tick. Returns `true` once failures reach the threshold that ends
+/// the process. Traces the write state the tick leaves when it differs from
 /// `traced`.
 async fn tick<F: PgFence>(
     session: &F,
     lease: &SharedLeaseState,
     failures: &mut u32,
-    shutdown_tx: &watch::Sender<bool>,
     traced: &mut Option<SpecEvent>,
 ) -> bool {
     let (in_recovery, writable) = probe(session).await;
@@ -100,7 +103,7 @@ async fn tick<F: PgFence>(
     };
     // Fail-closed: a write state the probe could not read is fenced.
     let (stop, writable_after) = match action(lease_valid, writable.unwrap_or(true), in_recovery) {
-        FenceAction::Close => match close(session, failures, shutdown_tx).await {
+        FenceAction::Close => match close(session, failures).await {
             Closed::Fenced => (false, Some(false)),
             Closed::Failed { stop } => (stop, writable),
         },
@@ -195,13 +198,8 @@ const fn failure_is_split_brain_risk(error: &pgbattery_core::Error) -> bool {
 }
 
 /// Lease lapsed over a writable primary: set the read-only default and evict
-/// client backends. A failure that reaches the threshold shuts the process
-/// down.
-async fn close<F: PgFence>(
-    session: &F,
-    failures: &mut u32,
-    shutdown_tx: &watch::Sender<bool>,
-) -> Closed {
+/// client backends.
+async fn close<F: PgFence>(session: &F, failures: &mut u32) -> Closed {
     tracing::error!("EMERGENCY FENCE: Lease expired, forcing read-only");
     metrics::counter!("pgbattery_emergency_fence").increment(1);
 
@@ -242,14 +240,9 @@ async fn close<F: PgFence>(
         ),
         Ok(Ok(())) => unreachable!("matches! covers Ok(Ok)"),
     }
-    let stop = *failures >= FENCE_FAILURE_SHUTDOWN_THRESHOLD;
-    if stop {
-        tracing::error!(
-            "Fence failures exceeded threshold — shutting down to prevent split-brain writes"
-        );
-        let _ = shutdown_tx.send(true);
+    Closed::Failed {
+        stop: *failures >= FENCE_FAILURE_SHUTDOWN_THRESHOLD,
     }
-    Closed::Failed { stop }
 }
 
 /// Whether a termination ended any client session. The fence re-runs every
@@ -321,10 +314,9 @@ mod tests {
     #[tokio::test]
     async fn an_expired_lease_fences_a_writable_primary() {
         let (pg, lease) = expired_lease_over(ModelPg::default());
-        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let mut failures = 0;
 
-        let stopped = tick(&pg, &lease, &mut failures, &shutdown_tx, &mut None).await;
+        let stopped = tick(&pg, &lease, &mut failures, &mut None).await;
 
         assert!(!stopped, "one fence attempt must not stop the loop");
         let (readonly, calls) = {
@@ -347,10 +339,9 @@ mod tests {
         // The trace checker reads writability after the tick acts: a closed
         // fence is a writable edge down, not a writable primary.
         let (pg, lease) = expired_lease_over(ModelPg::default());
-        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let mut traced = None;
 
-        tick(&pg, &lease, &mut 0, &shutdown_tx, &mut traced).await;
+        tick(&pg, &lease, &mut 0, &mut traced).await;
 
         assert_eq!(
             traced,
@@ -370,14 +361,13 @@ mod tests {
             fails: Some(ModelOp::SetReadonly),
             ..ModelPg::default()
         });
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut failures = 0;
 
         let mut ticks = 0;
         let mut stopped = false;
         while ticks < FENCE_FAILURE_SHUTDOWN_THRESHOLD * 2 {
             ticks += 1;
-            if tick(&pg, &lease, &mut failures, &shutdown_tx, &mut None).await {
+            if tick(&pg, &lease, &mut failures, &mut None).await {
                 stopped = true;
                 break;
             }
@@ -390,10 +380,6 @@ mod tests {
         assert_eq!(
             ticks, FENCE_FAILURE_SHUTDOWN_THRESHOLD,
             "escalated after {ticks} failures, not the declared threshold"
-        );
-        assert!(
-            *shutdown_rx.borrow(),
-            "the loop stopped without signalling shutdown"
         );
         assert!(
             !pg.lock().await.is_readonly(),
@@ -409,15 +395,14 @@ mod tests {
             fails: Some(ModelOp::SetReadonly),
             ..ModelPg::default()
         });
-        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let mut failures = 0;
         for _ in 0..FENCE_FAILURE_SHUTDOWN_THRESHOLD - 1 {
-            tick(&pg, &lease, &mut failures, &shutdown_tx, &mut None).await;
+            tick(&pg, &lease, &mut failures, &mut None).await;
         }
         assert_eq!(failures, FENCE_FAILURE_SHUTDOWN_THRESHOLD - 1);
 
         pg.lock().await.fails = None;
-        let stopped = tick(&pg, &lease, &mut failures, &shutdown_tx, &mut None).await;
+        let stopped = tick(&pg, &lease, &mut failures, &mut None).await;
 
         assert!(!stopped);
         assert_eq!(failures, 0, "consecutive-failure count did not reset");
@@ -432,13 +417,11 @@ mod tests {
             in_recovery: true,
             ..ModelPg::default()
         });
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut failures = 0;
 
-        let stopped = tick(&pg, &lease, &mut failures, &shutdown_tx, &mut None).await;
+        let stopped = tick(&pg, &lease, &mut failures, &mut None).await;
 
-        assert!(!stopped);
-        assert!(!*shutdown_rx.borrow(), "fenced a standby into shutdown");
+        assert!(!stopped, "fenced a standby into shutdown");
         assert_eq!(
             pg.lock().await.calls(),
             vec!["probe_role_and_readonly"],
@@ -455,9 +438,8 @@ mod tests {
         let pg = Arc::new(tokio::sync::Mutex::new(
             ModelPg::default().starting_readonly(),
         ));
-        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
 
-        tick(&pg, &lease, &mut 0, &shutdown_tx, &mut None).await;
+        tick(&pg, &lease, &mut 0, &mut None).await;
 
         assert!(pg.lock().await.is_readonly(), "the fence opened writes");
     }

@@ -10,7 +10,7 @@ use tokio::fs;
 use tokio::process::Command;
 
 use super::config_files::{clear_dir_contents, with_auto_conf_setting};
-use super::rewind::{RewindBudget, RewindOutcome, RewindRecovery, rewind_recovery};
+use super::rewind::{RewindOutcome, RewindRecovery, rewind_recovery};
 use super::{
     PostmasterState, Supervisor, SupervisorConfig, bounded_peer_conninfo, parse_lsn_local,
 };
@@ -33,11 +33,21 @@ pub(super) enum TimelineCheck {
     Foreign,
 }
 
+/// What an attempt to follow the leader came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Followed {
+    /// Following it, or reconfigured to.
+    Settled,
+    /// The leader could not be followed yet, and nothing was changed.
+    Deferred,
+}
+
 /// What the committed cluster record lets a standby do to follow a leader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FollowTerms {
-    /// How much divergent WAL a rewind may discard.
-    pub rewind_budget: RewindBudget,
+    /// The newest timeline that may end in commits acknowledged without a
+    /// standby; 0 when none does.
+    pub async_through: u32,
     /// Which lineage a followed or cloned source must serve.
     pub lineage: LineageTerm,
 }
@@ -170,10 +180,7 @@ impl Supervisor {
     /// into the writer means the orchestration layer can stay dumb and
     /// trust this layer.
     pub(super) async fn configure_standby(&self, leader_addr: SocketAddr) -> Result<bool> {
-        let auto_conf_path = self.config.pg_data_dir.join("postgresql.auto.conf");
-        let existing = fs::read_to_string(&auto_conf_path)
-            .await
-            .unwrap_or_default();
+        let existing = self.read_auto_conf().await?;
         let new_config = Self::compute_standby_auto_conf(&existing, leader_addr, &self.config);
 
         if new_config == existing {
@@ -181,7 +188,7 @@ impl Supervisor {
             return Ok(false);
         }
 
-        self.write_file_durably(&auto_conf_path, new_config.as_bytes())
+        self.write_file_durably(&self.auto_conf_path(), new_config.as_bytes())
             .await?;
         tracing::debug!(leader = %leader_addr, "Standby configured (preserved existing settings)");
         Ok(true)
@@ -193,10 +200,7 @@ impl Supervisor {
     /// at all when we're already in recovery. A pure file read + string
     /// compare; no PG queries.
     async fn standby_config_would_change(&self, leader_addr: SocketAddr) -> Result<bool> {
-        let auto_conf_path = self.config.pg_data_dir.join("postgresql.auto.conf");
-        let existing = fs::read_to_string(&auto_conf_path)
-            .await
-            .unwrap_or_default();
+        let existing = self.read_auto_conf().await?;
         let new_config = Self::compute_standby_auto_conf(&existing, leader_addr, &self.config);
         Ok(new_config != existing)
     }
@@ -662,14 +666,17 @@ impl Supervisor {
         &mut self,
         new_leader_addr: SocketAddr,
         terms: FollowTerms,
-    ) -> Result<()> {
+    ) -> Result<Followed> {
         match self
             .decide_standby_action(new_leader_addr, terms.lineage)
             .await?
         {
-            StandbyAction::NoOp | StandbyAction::Defer => return Ok(()),
+            StandbyAction::NoOp => return Ok(Followed::Settled),
+            StandbyAction::Defer => return Ok(Followed::Deferred),
             StandbyAction::Reprovision => {
-                return self.reprovision_from(new_leader_addr, terms.lineage).await;
+                self.reprovision_from(new_leader_addr, terms.lineage)
+                    .await?;
+                return Ok(Followed::Settled);
             }
             StandbyAction::Repoint => {
                 // `primary_conninfo` and `primary_slot_name` reload from
@@ -695,7 +702,7 @@ impl Supervisor {
                     .rewind_onto_leader(new_leader_addr, pre_stop_lsn, terms)
                     .await?
                 {
-                    RewindOutcome::Reprovisioned => return Ok(()),
+                    RewindOutcome::Reprovisioned => return Ok(Followed::Settled),
                     // Not diverged, so not ahead of the leader: the gap on a
                     // matching timeline. Restarting it unchanged would only
                     // bring it back here.
@@ -704,7 +711,9 @@ impl Supervisor {
                             == StandbyAction::Reprovision =>
                     {
                         report_wal_hole(new_leader_addr);
-                        return self.reprovision_from(new_leader_addr, terms.lineage).await;
+                        self.reprovision_from(new_leader_addr, terms.lineage)
+                            .await?;
+                        return Ok(Followed::Settled);
                     }
                     RewindOutcome::Rewound | RewindOutcome::OnLeaderHistory => {}
                 }
@@ -716,7 +725,7 @@ impl Supervisor {
         if let Err(e) = self.drop_inactive_replica_slots().await {
             tracing::warn!(error = %e, "Could not enumerate slots to sweep after demote");
         }
-        Ok(())
+        Ok(Followed::Settled)
     }
 
     /// Bring a stopped `PostgreSQL` back as a standby of `new_leader_addr`,
@@ -775,11 +784,15 @@ impl Supervisor {
     /// # Errors
     /// Returns an error if the recovery-state probe fails, or the node cannot
     /// be reconfigured and restarted to follow `new_leader_addr`.
-    pub async fn demote(&mut self, new_leader_addr: SocketAddr, terms: FollowTerms) -> Result<()> {
+    pub async fn demote(
+        &mut self,
+        new_leader_addr: SocketAddr,
+        terms: FollowTerms,
+    ) -> Result<Followed> {
         if self.postmaster_state()? == PostmasterState::NotRunning {
-            return self
-                .restart_or_repair_standby(new_leader_addr, terms.lineage)
-                .await;
+            self.restart_or_repair_standby(new_leader_addr, terms.lineage)
+                .await?;
+            return Ok(Followed::Settled);
         }
         let in_recovery = self.is_in_recovery().await.map_err(|e| {
             Error::Postgres(format!(
@@ -807,7 +820,7 @@ impl Supervisor {
                 "New leader's timeline could not be probed - deferring demote rather than \
                  stopping PostgreSQL to rewind onto a node that may not be able to serve"
             );
-            return Ok(());
+            return Ok(Followed::Deferred);
         }
 
         // For demoting a former primary:
@@ -820,7 +833,7 @@ impl Supervisor {
         //    This is necessary because the former primary may have WAL on a different timeline
         tracing::info!("Running pg_rewind to sync timelines");
         if let Err(e) = self
-            .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.rewind_budget)
+            .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.async_through)
             .await
         {
             // Same recovery as the in-recovery path: a directory this leader
@@ -830,7 +843,10 @@ impl Supervisor {
                 RewindRecovery::RestartInPlace => return Err(e),
                 RewindRecovery::Reprovision => {
                     metrics::counter!("pgbattery_pg_rewind_target_compromised").increment(1);
-                    return self.reprovision_from(new_leader_addr, terms.lineage).await;
+                    tracing::error!(error = %e, "This directory cannot be rewound; rebuilding it from the leader");
+                    self.reprovision_from(new_leader_addr, terms.lineage)
+                        .await?;
+                    return Ok(Followed::Settled);
                 }
             }
         }
@@ -868,7 +884,7 @@ impl Supervisor {
         tracing::info!("Demotion complete, now replica");
         metrics::gauge!("pgbattery_pg_is_primary").set(0.0);
 
-        Ok(())
+        Ok(Followed::Settled)
     }
 
     /// Have we replayed PAST the leader's current WAL position?
@@ -988,19 +1004,22 @@ impl Supervisor {
 
     /// Leader's CURRENT writing timeline and its lineage, in one round trip.
     ///
-    /// `pg_walfile_name(pg_current_wal_lsn())` returns e.g.
-    /// `000000050000000000000004` where the first 8 hex chars are the
-    /// timeline. This reflects the active write timeline, unlike
-    /// `pg_control_checkpoint().timeline_id` which lags behind until the
-    /// first post-promotion checkpoint. The lineage is the server's database
-    /// system identifier. `None` on any failure; callers treat that as
-    /// `TimelineCheck::Unknown` and retry next tick.
+    /// The WAL file name starts with the live write timeline;
+    /// `pg_control_checkpoint().timeline_id` lags it until the first
+    /// post-promotion checkpoint. `None` when the leader does not answer, is
+    /// not a primary yet, or has no slot for this node yet: a walreceiver
+    /// refused for that waits `wal_retrieve_retry_interval` (5 s) to retry.
     async fn probe_leader(&self, addr: SocketAddr) -> Option<(u64, u64)> {
         let output = self
             .query_peer(
                 addr,
-                "SELECT pg_walfile_name(pg_current_wal_lsn()) || '|' || system_identifier \
-                 FROM pg_control_system();",
+                &format!(
+                    "SELECT CASE WHEN NOT pg_is_in_recovery() \
+                     THEN pg_walfile_name(pg_current_wal_lsn()) || '|' || system_identifier END \
+                     FROM pg_control_system() \
+                     WHERE EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = '{}');",
+                    ReplicationSlot::for_node(self.config.node_id)
+                ),
             )
             .await?;
         parse_leader_probe(&output)
@@ -1017,7 +1036,7 @@ impl Supervisor {
     /// One query against a peer's server, its trimmed output; `None` on an
     /// unreachable peer, a failed query, or the 1.5 s budget running out.
     /// Every caller is on a follower's reconciler pass.
-    async fn query_peer(&self, addr: SocketAddr, sql: &str) -> Option<String> {
+    pub(super) async fn query_peer(&self, addr: SocketAddr, sql: &str) -> Option<String> {
         let psql = self.config.pg_bin_dir.join("psql");
         let conninfo = format!(
             "host={} port={} user={} dbname=postgres connect_timeout=1",
@@ -1129,7 +1148,7 @@ impl Supervisor {
         tracing::warn!(
             source = %source_addr,
             data_dir = %self.config.pg_data_dir.display(),
-            "Discarding a data directory from another cluster and re-provisioning from the leader"
+            "Discarding this data directory and cloning the leader's"
         );
         self.stop().await?;
         clear_dir_contents(&self.config.pg_data_dir).await?;
@@ -1165,6 +1184,8 @@ impl Supervisor {
             .arg("-D")
             .arg(&self.config.pg_data_dir)
             .arg("-Fp")
+            // At once, not over the leader's next checkpoint interval.
+            .arg("--checkpoint=fast")
             .arg("-Xs")
             .arg("-R")
             .arg("-S")

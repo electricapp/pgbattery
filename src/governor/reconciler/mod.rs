@@ -21,10 +21,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use openraft::async_runtime::WatchReceiver as _;
 use parking_lot::RwLock;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
+use self::follow::Pending;
 use self::replication::{
     Replicas, SyncPlan, peer_voter_names, plan_sync_replication, required_sync_standbys,
     sync_standby_list, writes_may_open,
@@ -35,20 +37,20 @@ use super::pg_control::PgControl;
 use super::promotion_watchdog::{
     LeadershipObservation, PromotionWatchdog, WedgeVerdict, YieldCandidate, choose_yield_target,
 };
-use super::raft::{FenceState, Governor, TypeConfig};
+use super::raft::{FenceState, Governor, MetricsView, Raft};
 use super::state_machine::{
     ClusterCommand, ClusterState, CutoverPhase, NodeId, PgUpgradeState, TimelineTerms,
 };
 use super::wal_positions::SharedWalPositions;
 use crate::observability::spec_trace::{self, SpecEvent};
-use crate::supervisor::{FollowTerms, LineageTerm, PostmasterState, Supervisor};
+use crate::supervisor::{FollowTerms, Followed, LineageTerm, PostmasterState, Supervisor};
 
 /// Pass cadence with nothing to wake it sooner.
 const PASS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Pass cadence while a leader's primary waits to open writes. What it waits
-/// on, a standby turning `sync`, has no event, and every tick here is write
-/// unavailability after a failover.
+/// Pass cadence, on every node, while the leader's primary has yet to open
+/// writes. What it waits on, a standby turning `sync`, has no event, and every
+/// tick here is write unavailability after a failover.
 const OPENING_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Deadline on every effect. A leader without quorum never commits.
@@ -184,7 +186,7 @@ impl Naming {
     }
 }
 
-/// This node's Raft role, from one `RaftMetrics::current_leader` read.
+/// This node's Raft role, from one [`MetricsView`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     NoLeader,
@@ -229,22 +231,15 @@ struct View {
 impl View {
     fn read(
         node_id: NodeId,
-        raft: &openraft::Raft<TypeConfig>,
+        raft: &Raft,
         cluster_state: &RwLock<ClusterState>,
         client_fence: &ClientFenceConfig,
     ) -> Self {
-        let (leader, has_quorum, raft_voters, term) = {
-            let metrics = raft.metrics();
-            let m = metrics.borrow();
-            let voters: Vec<NodeId> = m.membership_config.membership().voter_ids().collect();
-            let has_quorum = Governor::has_quorum_decision(
-                m.current_leader == Some(node_id),
-                m.current_leader.is_some(),
-                voters.len(),
-                m.millis_since_quorum_ack,
-            );
-            (m.current_leader, has_quorum, voters, m.current_term)
-        };
+        let metrics = MetricsView::from_metrics(&raft.metrics().borrow_watched());
+        let leader = metrics.current_leader;
+        let has_quorum = Governor::has_quorum(&metrics, leader == Some(node_id));
+        let raft_voters = metrics.membership_config.voter_ids().collect();
+        let term = metrics.current_term;
         let state = cluster_state.read();
         let role = match leader {
             None => Role::NoLeader,
@@ -316,8 +311,9 @@ struct Outcome {
     died: bool,
     /// A postmaster is running, so the liveness probe has something to ask.
     running: bool,
-    /// A primary is waiting to open writes; pass again soon.
-    opening: bool,
+    /// Pass again this soon rather than after `PASS_INTERVAL`: what this node
+    /// waits on has no event.
+    again_in: Option<Duration>,
     effects: Vec<Effect>,
 }
 
@@ -460,7 +456,14 @@ impl NodeReconciler {
                     ),
                     Some(addr) => {
                         let awaits_rejoin = view.pg_upgrade.leaves_stopped(self.node_id);
-                        follow::demote_to_leader(pg, addr, awaits_rejoin, view.follow_terms).await;
+                        let followed =
+                            follow::demote_to_leader(pg, addr, awaits_rejoin, view.follow_terms)
+                                .await;
+                        // Its primary is about to come up, and opens writes
+                        // only once a standby streams from it.
+                        if followed == Followed::Deferred && !view.primary_opened {
+                            out.again_in = Some(OPENING_INTERVAL);
+                        }
                     }
                 }
                 None
@@ -471,7 +474,9 @@ impl NodeReconciler {
         let required = required_sync_standbys(peer_voter_names(&view.voters, self.node_id).len());
         if view.is_leader() && primary == Some(true) {
             let gate = self.lead(pg, view, now, &mut out).await;
-            out.opening = gate == WriteGate::Opening;
+            if gate == WriteGate::Opening {
+                out.again_in = Some(OPENING_INTERVAL);
+            }
             // Gateways route to this leader only once the log says its
             // primary is open in this term.
             if gate == WriteGate::Open && !view.primary_opened {
@@ -521,14 +526,13 @@ impl NodeReconciler {
             view.term,
         )
         .await;
-        if let Some(timeline) = promotion.claim {
-            out.propose(
-                view,
-                Effect::ClaimTimeline {
-                    term: view.term,
-                    timeline,
-                },
-            );
+        match promotion.pending {
+            Some(Pending::HoldDown(left)) => out.again_in = Some(left),
+            Some(Pending::Claim(timeline)) => {
+                let term = view.term;
+                out.propose(view, Effect::ClaimTimeline { term, timeline });
+            }
+            None => {}
         }
         let primary = if promotion.primary == Some(true) && !view.pg_upgrade.frozen {
             follow::hold_to_claimed_timeline(pg, view.timelines).await
@@ -633,7 +637,7 @@ impl NodeReconciler {
                 return WriteGate::Unknown;
             }
         };
-        let healthy = self.replicas.observe(
+        let streaming = self.replicas.observe(
             &stats,
             &view.members,
             &view.voters,
@@ -645,7 +649,7 @@ impl NodeReconciler {
             .leader_for(now)
             .is_some_and(|tenure| tenure < self.disconnect_timeout);
         let (plan, degraded) =
-            plan_sync_replication(peers.len(), healthy, view.has_quorum, in_grace);
+            plan_sync_replication(peers.len(), streaming, view.has_quorum, in_grace);
         self.replicas.record_rpo(degraded);
         let list = match plan {
             SyncPlan::FullList => sync_standby_list(&peers),
@@ -655,26 +659,32 @@ impl NodeReconciler {
         // An emptied list waits for async to be committed: a rewind budgets on
         // the committed mode, so acknowledging at RPO>0 while the log says sync
         // would let a later rewind discard acknowledged commits unchecked.
-        // Sync only tightens, so its list goes in first.
+        // Sync only tightens, so its list goes in first, and sync is committed
+        // only over a list that did.
         let installs = active || view.committed_sync == Some(false);
-        if installs {
-            match tokio::time::timeout(TICK_SQL_BUDGET, pg.set_sync_standby_names(&list)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => warn!(error = %e, "Failed to set synchronous_standby_names"),
-                Err(_) => warn!(
-                    budget_ms = budget_ms(),
-                    "Setting synchronous_standby_names exceeded its budget"
-                ),
-            }
-        }
-        if view.committed_sync != Some(active) {
+        let installed = installs
+            && match tokio::time::timeout(TICK_SQL_BUDGET, pg.set_sync_standby_names(&list)).await {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => {
+                    warn!(error = %e, "Failed to set synchronous_standby_names");
+                    false
+                }
+                Err(_) => {
+                    warn!(
+                        budget_ms = budget_ms(),
+                        "Setting synchronous_standby_names exceeded its budget"
+                    );
+                    false
+                }
+            };
+        if view.committed_sync != Some(active) && (installed || !active) {
             out.propose(view, Effect::CommitSyncMode(active));
         }
         // The list in force: an empty one held back keeps the previous list.
         let listed = active || !installs;
         metrics::gauge!("pgbattery_replication_sync").set(if listed { 1.0 } else { 0.0 });
         #[allow(clippy::cast_precision_loss, reason = "small voter count")]
-        metrics::gauge!("pgbattery_sync_standbys").set(if listed { healthy as f64 } else { 0.0 });
+        metrics::gauge!("pgbattery_sync_standbys").set(if listed { streaming as f64 } else { 0.0 });
         self.open_writes(pg, view, required).await
     }
 
@@ -816,14 +826,14 @@ fn publish_sync_durability(confirmed: Option<usize>, required: usize) {
 pub(crate) struct Driver {
     pub reconciler: NodeReconciler,
     pub postgres: Arc<tokio::sync::Mutex<Supervisor>>,
-    pub raft: Arc<openraft::Raft<TypeConfig>>,
+    pub raft: Arc<Raft>,
     pub leader_rx: watch::Receiver<Option<SocketAddr>>,
     pub fence_rx: watch::Receiver<FenceState>,
     pub shutdown_rx: watch::Receiver<bool>,
     pub shutdown_tx: watch::Sender<bool>,
     /// For LSN reports to the leader; a 2 s budget.
     pub report_client: reqwest::Client,
-    /// For the yield, which spends a full lease drain inside the endpoint.
+    /// For the yield, which waits for the handover inside the endpoint.
     pub yield_client: reqwest::Client,
     /// This node's management API port, which the yield calls on loopback.
     pub mgmt_port: u16,
@@ -851,17 +861,16 @@ impl Driver {
         let mut last_probe: Option<Instant> = None;
         let mut version_reported = false;
         loop {
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                changed = self.leader_rx.changed() => if changed.is_err() { return },
-                changed = self.fence_rx.changed() => if changed.is_err() { return },
-                _ = self.shutdown_rx.changed() => {
-                    if *self.shutdown_rx.borrow() {
-                        self.stop_postgres().await;
-                        return;
-                    }
-                    continue;
-                }
+            // A closed channel is a governor that is gone.
+            let ending = tokio::select! {
+                () = tokio::time::sleep(wait) => false,
+                changed = self.leader_rx.changed() => changed.is_err(),
+                changed = self.fence_rx.changed() => changed.is_err(),
+                _ = self.shutdown_rx.changed() => *self.shutdown_rx.borrow(),
+            };
+            if ending {
+                self.stop_postgres().await;
+                return;
             }
             let (outcome, probe_target) = {
                 let postgres = Arc::clone(&self.postgres);
@@ -891,14 +900,13 @@ impl Driver {
                     version_reported = self.report_server_version().await;
                 }
             }
+            wait = outcome.again_in.unwrap_or(PASS_INTERVAL);
             for effect in outcome.effects {
-                self.execute(effect).await;
+                // The log moved past what the pass decided on: decide again.
+                if self.execute(effect).await {
+                    wait = wait.min(OPENING_INTERVAL);
+                }
             }
-            wait = if outcome.opening {
-                OPENING_INTERVAL
-            } else {
-                PASS_INTERVAL
-            };
         }
     }
 
@@ -927,9 +935,10 @@ impl Driver {
         }
     }
 
-    /// Commit one effect's command; a failure is retried by the next pass
-    /// that still finds the log without it.
-    async fn commit(&self, command: ClusterCommand, counts_failures: bool) {
+    /// Commit one effect's command and return whether it changed the log's
+    /// state; a failure is retried by the next pass that still finds the log
+    /// without it.
+    async fn commit(&self, command: ClusterCommand, counts_failures: bool) -> bool {
         let cluster_state = Arc::clone(&self.reconciler.cluster_state);
         let proposed = format!("{command:?}");
         let committed = tokio::time::timeout(
@@ -937,34 +946,29 @@ impl Driver {
             super::propose::propose(&self.raft, &cluster_state, command),
         )
         .await;
-        let failed = match committed {
+        match committed {
             Ok(Ok(resp)) if resp.outcome.applied() => {
                 info!(command = %proposed, "Committed to cluster state");
-                false
+                return true;
             }
             Ok(Ok(_)) => {
                 warn!(command = %proposed, "Committed, but the log already records otherwise");
-                false
+                return false;
             }
-            Ok(Err(e)) => {
-                warn!(command = %proposed, error = %e, "Could not commit; retrying");
-                true
-            }
-            Err(_) => {
-                warn!(command = %proposed, "Commit missed its deadline; retrying");
-                true
-            }
-        };
-        if failed && counts_failures {
+            Ok(Err(e)) => warn!(command = %proposed, error = %e, "Could not commit; retrying"),
+            Err(_) => warn!(command = %proposed, "Commit missed its deadline; retrying"),
+        }
+        if counts_failures {
             metrics::counter!("pgbattery_sync_mode_commit_failures").increment(1);
         }
+        false
     }
 
-    async fn execute(&mut self, effect: Effect) {
+    /// Run one effect and return whether it changed the log's state.
+    async fn execute(&mut self, effect: Effect) -> bool {
         if let Some(command) = self.command_for(&effect) {
             let counts_failures = matches!(effect, Effect::CommitSyncMode(_));
-            self.commit(command, counts_failures).await;
-            return;
+            return self.commit(command, counts_failures).await;
         }
         match effect {
             Effect::CommitSyncMode(_)
@@ -979,7 +983,7 @@ impl Driver {
                 }
             }
             Effect::Yield { target } => {
-                // Detached: the endpoint drains a full lease, and passes go on.
+                // Detached: the endpoint waits for the handover, and passes go on.
                 let client = self.yield_client.clone();
                 let url = format!(
                     "http://127.0.0.1:{}/api/v1/cluster/transfer-leadership/{target}",
@@ -1001,6 +1005,7 @@ impl Driver {
                 });
             }
         }
+        false
     }
 
     async fn report_lsn_to_leader(&self, mgmt_addr: SocketAddr, lsn_bytes: u64) -> bool {
@@ -1125,7 +1130,7 @@ impl Driver {
 mod tests {
     use super::*;
     use crate::governor::lease::LeaseState;
-    use crate::governor::pg_control::ModelPg;
+    use crate::governor::pg_control::{ModelOp, ModelPg};
     use crate::governor::state_machine::FEATURE_LEVEL;
 
     fn reconciler(disconnect_timeout: Duration) -> NodeReconciler {
@@ -1215,6 +1220,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_is_committed_only_once_its_list_is_installed() {
+        // The log saying sync over an empty list lifts the rewind budget off
+        // writes nothing but this primary holds.
+        let mut pg = ModelPg {
+            fails: Some(ModelOp::SetSyncNames),
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.committed_sync = Some(false);
+
+        let out = node.pass(&mut pg, &view).await;
+        assert_eq!(sync_commits(&out), Vec::<&Effect>::new());
+
+        pg.fails = None;
+        let out = node.pass(&mut pg, &view).await;
+        assert_eq!(sync_commits(&out), vec![&Effect::CommitSyncMode(true)]);
+    }
+
+    #[tokio::test]
     async fn a_promoted_primary_opens_once_a_standby_is_sync() {
         // Inside the leadership grace the full list stays, and writes wait
         // for a standby PG designates `sync`, re-passing soon meanwhile.
@@ -1224,7 +1249,7 @@ mod tests {
 
         let out = node.pass(&mut pg, &view).await;
         assert!(pg.is_readonly(), "opened before any standby held a commit");
-        assert!(out.opening, "a waiting primary must re-pass soon");
+        assert_eq!(out.again_in, Some(OPENING_INTERVAL));
         assert!(pg.calls().contains(
             &"set_sync_standby_names(FIRST 1 (pgbattery_node_2, pgbattery_node_3))".to_string()
         ));
@@ -1232,7 +1257,63 @@ mod tests {
         pg.sync_standbys = 1;
         let out = node.pass(&mut pg, &view).await;
         assert!(!pg.is_readonly(), "a sync standby is holding commits");
-        assert!(!out.opening);
+        assert_eq!(out.again_in, None);
+    }
+
+    /// The new primary opens writes only once a standby streams from it, so a
+    /// follower looks for it often. One already re-pointed must not: a pass
+    /// before streaming starts reads as divergence, and rewinds.
+    #[tokio::test]
+    async fn a_follower_passes_again_soon_only_while_it_has_nothing_to_follow() {
+        let mut pg = ModelPg {
+            in_recovery: true,
+            leader_not_ready: true,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.role = Role::Follower {
+            leader: 2,
+            pg_addr: Some(SocketAddr::from(([10, 0, 0, 2], 5_434))),
+            mgmt_addr: None,
+        };
+        view.primary_opened = false;
+        let out = node.pass(&mut pg, &view).await;
+        assert_eq!(out.again_in, Some(OPENING_INTERVAL));
+
+        pg.leader_not_ready = false;
+        let out = node.pass(&mut pg, &view).await;
+        assert_eq!(out.again_in, None, "re-pointed; give it time to stream");
+
+        // A leader that opened and then stopped answering is not about to.
+        pg.leader_not_ready = true;
+        view.primary_opened = true;
+        let out = node.pass(&mut pg, &view).await;
+        assert_eq!(out.again_in, None);
+    }
+
+    #[tokio::test]
+    async fn a_held_promotion_passes_again_when_its_holddown_ends() {
+        // Every moment past the hold-down is write unavailability, and its
+        // end has no event.
+        let left = Duration::from_millis(300);
+        let mut pg = ModelPg {
+            in_recovery: true,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        {
+            let mut lease = node.lease.write();
+            let anchor = (lease.now() + left).checked_sub(crate::governor::DEFAULT_LEASE_DURATION);
+            lease.set_failover_anchor(anchor);
+        }
+        let out = node.pass(&mut pg, &leading()).await;
+        assert!(pg.in_recovery, "promoted inside the hold-down");
+        assert!(
+            out.again_in.is_some_and(|wait| wait <= left),
+            "{:?} past a {left:?} hold",
+            out.again_in
+        );
     }
 
     #[tokio::test]
@@ -1281,7 +1362,7 @@ mod tests {
 
         let out = node.pass(&mut pg, &leading()).await;
         assert!(pg.is_readonly(), "opened inside the hold-down");
-        assert!(out.opening, "a held primary must re-pass soon");
+        assert_eq!(out.again_in, Some(OPENING_INTERVAL));
 
         {
             let mut lease = node.lease.write();
@@ -1392,7 +1473,7 @@ mod tests {
             ..ModelPg::default().starting_readonly()
         };
         let out = node.pass(&mut waiting, &view).await;
-        assert!(out.opening);
+        assert_eq!(out.again_in, Some(OPENING_INTERVAL));
         assert!(
             !out.effects.contains(&Effect::PrimaryOpened(3)),
             "{:?}",

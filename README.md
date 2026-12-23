@@ -223,7 +223,7 @@ brew install uv                                       # or: pipx install uv
 ### What Works
 
 - Leader failure: idle connections keep their connection and resume on the new leader once it opens; a request in flight, COMMIT included, gets SQLSTATE 08006 with its outcome unknown
-- Network partition: layered fencing (Raft CheckQuorum, lease expiry, gateway routing, PG read-only + backend termination) keeps writes on one node
+- Network partition: layered fencing (Raft pre-vote, lease expiry, gateway routing, PG read-only + backend termination) keeps writes on one node
 - Connection migration: idle transactions survive failover; sessions carrying backend-local state are severed with SQLSTATE 08006 rather than silently migrated
 - Data integrity: synchronous replication, LSN-aware elections, and timeline verification
 
@@ -234,7 +234,7 @@ Stated explicitly because they bound what the contracts above guarantee:
 - **Fencing is SQL-level.** A deposed primary is fenced by `default_transaction_read_only` plus termination of client backends, which requires PostgreSQL to still answer its supervisor. A wedged postmaster escalates to process exit and container restart; the container runtime is the backstop, not pgbattery.
 - **The internal PostgreSQL port trusts the cluster network.** Managed `pg_hba` uses `trust`, so the fencing perimeter assumes only the gateway and cluster peers reach port 5434. Firewall it in production.
 - **A deposed leader that retains a quorum excluding the election winner** is the one split-brain window the promotion hold-down does not close; safety there rests on the quorum-loss self-fence and synchronous replication refusing un-acked commits. `tla/lease_fencing.tla` models it with explicit quorum sets, so it is a reachable state the checker explores; see also `docs/STATE_MACHINE.md` §2.
-- **Async fallback trades RPO for availability.** With no healthy standby for 30 s the leader drops to asynchronous replication and the published RPO becomes non-zero (up to the 16 MB election/rewind threshold).
+- **Async fallback trades RPO for availability.** With no standby streaming for 30 s the leader drops to asynchronous replication and the published RPO becomes non-zero (up to the 16 MB election/rewind threshold).
 - **Power-loss durability is tested on LazyFS, not on real disks.** The dirty-crash and torn-write suites (`durability_crash.py`, `torn_write.py`, `torn_raft.py`, `wal_enospc.py`) drop un-fsynced writes and tear pages through a FUSE filesystem; they prove the software honours `fsync`, not that your storage does. See `HARDENING.md`.
 
 ### Manual Recovery Required

@@ -100,14 +100,6 @@ pub fn acknowledge(state: &mut ConnectionState, ack: Ack) {
             other => out_of_step(state, other.as_ref()),
         },
         Ack::Error => {
-            // The backend skips the rest of an extended batch up to its Sync,
-            // so no Parse or Close still awaited before it ever ran.
-            while matches!(
-                state.awaiting.front(),
-                Some(Awaited::Parse(_) | Awaited::Close(_))
-            ) {
-                state.awaiting.pop_front();
-            }
             if let Some(Awaited::Ready { changes, .. }) = state.awaiting.front_mut()
                 && !changes.is_empty()
             {
@@ -115,7 +107,12 @@ pub fn acknowledge(state: &mut ConnectionState, ack: Ack) {
                 mark_unknowable(state, "a tracked change in a query that failed");
             }
         }
-        Ack::Ready(status) => match state.awaiting.pop_front() {
+        // After an error the backend skips an extended batch up to its Sync,
+        // whatever of it the client had yet to send, so no Parse or Close
+        // still awaited before this ever ran.
+        Ack::Ready(status) => match std::iter::from_fn(|| state.awaiting.pop_front())
+            .find(|awaited| matches!(awaited, Awaited::Ready { .. }))
+        {
             Some(Awaited::Ready {
                 changes,
                 controls_transaction,
@@ -126,9 +123,8 @@ pub fn acknowledge(state: &mut ConnectionState, ack: Ack) {
                     mark_unknowable(state, "a tracked change inside a transaction block");
                 }
             }
-            // The startup's ReadyForQuery answers no forwarded request.
-            Some(Awaited::Ready { .. }) | None => {}
-            Some(other) => out_of_step(state, Some(&other)),
+            Some(Awaited::Ready { .. }) => {}
+            other => out_of_step(state, other.as_ref()),
         },
     }
 }
@@ -439,10 +435,14 @@ mod tests {
         assert!(state.awaiting.is_empty());
     }
 
-    /// The startup's `ReadyForQuery` arrives with nothing awaited.
+    /// A pipelined client is still sending when the error comes back: the
+    /// backend skips what arrives after it too, up to the Sync.
     #[test]
-    fn an_unprompted_ready_changes_nothing() {
-        let state = settled(Vec::new(), &[Ack::Ready(TransactionStatus::Idle)]);
+    fn a_parse_sent_after_the_error_is_skipped_with_the_rest() {
+        let mut state = settled(vec![Awaited::Parse(None)], &[Ack::Error]);
+        state.awaiting.push_back(Awaited::Parse(None));
+        state.awaiting.push_back(Awaited::ready());
+        acknowledge(&mut state, Ack::Ready(TransactionStatus::Idle));
         assert!(state.is_migratable());
     }
 }

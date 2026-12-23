@@ -17,7 +17,7 @@
 "governor/raft.rs" = [
   "QUORUM_TIMEOUT_MS",
   "has_quorum",
-  "millis_since_quorum_ack",
+  "quorum_ack_age",
   "should_anchor_term_advance",
   "should_clear_stale_failover_anchor",
 ]

@@ -60,7 +60,7 @@ pub struct ClusterState {
     /// follower through normal Raft apply. Read only through
     /// [`ClusterState::lsn_catchup_threshold_bytes`],
     /// [`ClusterState::vote_lsn_threshold_bytes`] and
-    /// [`ClusterState::rewind_budget`], which each apply the fail-safe rule.
+    /// [`ClusterState::follow_terms`], which each apply the fail-safe rule.
     ///
     /// Apply lag is safe-by-construction: a follower that hasn't yet seen the
     /// leader's transition to async still uses the tight threshold, which can
@@ -114,6 +114,13 @@ pub struct ClusterState {
     /// directory whose history restarts.
     #[serde(default)]
     pub timeline_claim: Option<TimelineClaim>,
+
+    /// The newest timeline a promotion left behind while sync was not
+    /// committed: up to it, a deposed leader's WAL may end in commits only it
+    /// holds. 0 when there is none. Read through
+    /// [`ClusterState::follow_terms`].
+    #[serde(default)]
+    pub async_through: u32,
 }
 
 /// A committed promotion's timeline and the term whose leader made it.
@@ -133,9 +140,30 @@ pub struct TimelineTerms {
     pub newest: Option<TimelineClaim>,
 }
 
+/// [`ClusterState`] as store schema 2 serialized it — before
+/// `async_through`. Postcard is positional, so each older snapshot decodes
+/// only with exactly its own field set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ClusterStateV2 {
+    pub v1: ClusterStateV1,
+    pub timeline_claim: Option<TimelineClaim>,
+}
+
+impl From<ClusterStateV2> for ClusterState {
+    fn from(v2: ClusterStateV2) -> Self {
+        Self {
+            timeline_claim: v2.timeline_claim,
+            // Unrecorded, so every earlier timeline counts as async.
+            async_through: v2
+                .timeline_claim
+                .map_or(0, |claim| claim.timeline.saturating_sub(1)),
+            ..Self::from(v2.v1)
+        }
+    }
+}
+
 /// [`ClusterState`] as store schema 1 serialized it — before
-/// `timeline_claim`. Postcard is positional, so a schema-1 snapshot decodes
-/// only with exactly this field set.
+/// `timeline_claim`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ClusterStateV1 {
     pub nodes: HashMap<NodeId, NodeInfo>,
@@ -170,6 +198,7 @@ impl From<ClusterStateV1> for ClusterState {
             lineage: v1.lineage,
             primary_term: v1.primary_term,
             timeline_claim: None,
+            async_through: 0,
         }
     }
 }
@@ -204,6 +233,7 @@ impl From<ClusterStateV0> for ClusterState {
             lineage: None,
             primary_term: None,
             timeline_claim: None,
+            async_through: 0,
         }
     }
 }
@@ -220,8 +250,9 @@ impl ClusterState {
     /// The current layout's decode error when no layout fits.
     pub(crate) fn decode_snapshot(data: &[u8]) -> Result<Self, postcard::Error> {
         postcard::from_bytes::<Self>(data).or_else(|current| {
-            postcard::from_bytes::<ClusterStateV1>(data)
+            postcard::from_bytes::<ClusterStateV2>(data)
                 .map(Self::from)
+                .or_else(|_| postcard::from_bytes::<ClusterStateV1>(data).map(Self::from))
                 .or_else(|_| postcard::from_bytes::<ClusterStateV0>(data).map(Self::from))
                 .map_err(|_| current)
         })
@@ -756,6 +787,9 @@ impl ClusterState {
                     return CommandOutcome::OutOfOrder;
                 }
                 self.timeline_claim = Some(TimelineClaim { term, timeline });
+                if self.sync_replication_active != Some(true) {
+                    self.async_through = timeline.saturating_sub(1);
+                }
             }
             ClusterCommand::SetLineage { system_identifier } => match self.lineage {
                 Some(current) if current != system_identifier => {
@@ -773,10 +807,16 @@ impl ClusterState {
                 self.lineage = Some(swapped);
                 // The swapped directory starts its own history at timeline 1.
                 self.timeline_claim = None;
+                self.async_through = 0;
                 return self
                     .pg_upgrade
                     .apply(ClusterCommand::PgUpgradeServe { lineage: None });
             }
+            // Not frozen, so nothing swapped under this record: a retry that
+            // already landed, or a release that lost to an abort.
+            ClusterCommand::PgUpgradeServe {
+                lineage: Some(swapped),
+            } if self.lineage != Some(swapped) => return CommandOutcome::OutOfOrder,
             // Wire-compat only: never issued in production. Does not affect
             // Raft leadership (`RaftMetrics::current_leader`).
             ClusterCommand::UpdateNode { id, role } => {
@@ -926,19 +966,6 @@ impl ClusterState {
         CommandOutcome::Applied
     }
 
-    /// How much divergent WAL a rewind may discard: without bound only while
-    /// the committed record says sync replication is in force, when every
-    /// acknowledged commit is on the new leader; otherwise the async RPO.
-    #[must_use]
-    pub const fn rewind_budget(&self) -> crate::supervisor::RewindBudget {
-        match self.sync_replication_active {
-            Some(true) => crate::supervisor::RewindBudget::Unbounded,
-            _ => crate::supervisor::RewindBudget::Bytes(
-                pgbattery_core::constants::PG_REWIND_DIVERGENCE_THRESHOLD_BYTES,
-            ),
-        }
-    }
-
     /// Whether clients may be routed to the leader of `current_term`: its
     /// primary is recorded open in that term. Below the feature level that
     /// records it, the leader is routed to as soon as it is elected.
@@ -973,7 +1000,11 @@ impl ClusterState {
         }
         .required_feature_level();
         crate::supervisor::FollowTerms {
-            rewind_budget: self.rewind_budget(),
+            // The current timeline too, unless sync is committed now.
+            async_through: match self.sync_replication_active {
+                Some(true) => self.async_through,
+                _ => u32::MAX,
+            },
             lineage: if self.feature_level >= records_lineage {
                 crate::supervisor::LineageTerm::Committed(self.lineage)
             } else {
@@ -1253,7 +1284,8 @@ mod tests {
         });
         assert_eq!(
             state.apply(ClusterCommand::PgUpgradeServe { lineage: Some(9) }),
-            CommandOutcome::Applied
+            CommandOutcome::OutOfOrder,
+            "it moved nothing, so it must not report that it did"
         );
         assert_eq!(state.lineage, Some(7), "nothing was frozen");
 
@@ -1263,6 +1295,11 @@ mod tests {
             CommandOutcome::Applied
         );
         assert_eq!(state.lineage, Some(9));
+        assert_eq!(
+            state.apply(ClusterCommand::PgUpgradeServe { lineage: Some(9) }),
+            CommandOutcome::Applied,
+            "a retry of the release that landed"
+        );
         assert!(!state.pg_upgrade.frozen);
         assert!(state.pg_upgrade.leaves_stopped(2));
     }
@@ -1293,19 +1330,29 @@ mod tests {
         assert_eq!(state.pg_upgrade.awaiting_rejoin, vec![3]);
     }
 
-    /// A rewind may discard without bound only while the committed record
-    /// says sync replication is in force; async and unknown both get the RPO.
+    /// What a deposed leader acknowledged alone stays marked after its
+    /// successor is back to sync; async and unknown mark the timeline being
+    /// written too.
     #[test]
-    fn a_rewind_discards_freely_only_under_committed_sync() {
-        use crate::supervisor::RewindBudget;
-        let rpo =
-            RewindBudget::Bytes(pgbattery_core::constants::PG_REWIND_DIVERGENCE_THRESHOLD_BYTES);
+    fn the_log_remembers_which_timelines_ran_async() {
         let mut state = at_current_level();
-        assert_eq!(state.rewind_budget(), rpo);
-        state.apply(ClusterCommand::SetSyncMode { active: false });
-        assert_eq!(state.rewind_budget(), rpo);
-        state.apply(ClusterCommand::SetSyncMode { active: true });
-        assert_eq!(state.rewind_budget(), RewindBudget::Unbounded);
+        let mut after = |command| {
+            state.apply(command);
+            state.follow_terms().async_through
+        };
+        let claim = |timeline| ClusterCommand::ClaimTimeline {
+            term: u64::from(timeline),
+            timeline,
+        };
+        assert_eq!(after(ClusterCommand::SetSyncMode { active: true }), 0);
+        assert_eq!(after(claim(2)), 0, "timeline 1 ended under sync");
+        assert_eq!(
+            after(ClusterCommand::SetSyncMode { active: false }),
+            u32::MAX
+        );
+        after(claim(3));
+        assert_eq!(after(ClusterCommand::SetSyncMode { active: true }), 2);
+        assert_eq!(after(claim(4)), 2, "timeline 3 ended under sync");
     }
 
     /// Raising the level admits the command set it names, and the level

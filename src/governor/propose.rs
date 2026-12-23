@@ -4,11 +4,10 @@
 //! proposed, so no member is ever sent an entry its binary cannot decode.
 //! `testing/lint_propose.py` keeps `client_write` out of every other module.
 
-use openraft::BasicNode;
-use openraft::error::{ClientWriteError, RaftError};
+use openraft::errors::{ClientWriteError, RaftError};
 use parking_lot::RwLock;
 
-use super::raft::{ClusterRequest, ClusterResponse, TypeConfig};
+use super::raft::{ClusterRequest, ClusterResponse, Raft, TypeConfig};
 use super::state_machine::{ClusterCommand, ClusterState, CommandOutcome, NodeId};
 
 /// Why a proposal did not commit.
@@ -23,7 +22,7 @@ pub enum ProposeError {
     RaisesLevel,
     /// Some member's support for the next level is unknown or too low.
     MembersNotReady(String),
-    Raft(Box<RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>>),
+    Raft(Box<RaftError<TypeConfig, ClientWriteError<TypeConfig>>>),
 }
 
 impl std::fmt::Display for ProposeError {
@@ -50,8 +49,8 @@ impl std::fmt::Display for ProposeError {
 
 impl std::error::Error for ProposeError {}
 
-impl From<RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>> for ProposeError {
-    fn from(e: RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>) -> Self {
+impl From<RaftError<TypeConfig, ClientWriteError<TypeConfig>>> for ProposeError {
+    fn from(e: RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> Self {
         Self::Raft(Box::new(e))
     }
 }
@@ -80,7 +79,7 @@ pub const fn admit(state: &ClusterState, command: &ClusterCommand) -> Result<(),
 /// # Errors
 /// Refused admission, or the Raft write's own failure.
 pub async fn propose(
-    raft: &openraft::Raft<TypeConfig>,
+    raft: &Raft,
     state: &RwLock<ClusterState>,
     command: ClusterCommand,
 ) -> Result<ClusterResponse, ProposeError> {
@@ -133,7 +132,7 @@ pub enum Finalized {
 /// # Errors
 /// A silent member, or the Raft write's own failure.
 pub async fn finalize_feature_level(
-    raft: &openraft::Raft<TypeConfig>,
+    raft: &Raft,
     state: &RwLock<ClusterState>,
     members: &[(NodeId, Option<u32>)],
 ) -> Result<Finalized, ProposeError> {

@@ -9,6 +9,7 @@
 
 pub mod fence;
 pub mod lease;
+pub mod membership;
 pub mod network;
 pub mod pg_control;
 pub mod promotion_watchdog;
@@ -20,6 +21,12 @@ pub mod storage;
 pub mod tls;
 pub mod wal_positions;
 
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
+mod cluster_tests;
 #[cfg(test)]
 mod compat_fixtures;
 

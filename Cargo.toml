@@ -82,25 +82,26 @@ tokio = { version = "1", features = ["full", "tracing"] }
 clap = { version = "4", features = ["derive", "env"] }
 # Pinned to the clap 4.6 family already in the lockfile (org policy: no deps
 # newer than 7 days). Used for `pgbattery completions` and `pgbattery man`.
-clap_complete = "=4.6.11"
-clap_mangen = "=0.3.3"
+clap_complete = "=4.6.12"
+clap_mangen = "=0.3.4"
 
 # Protocol Parsing
 bytes = "1"
-pg_query = "6"
+futures-util = { version = "0.3", default-features = false }
+pg_query = "18"
 
 # Consensus
-openraft = { version = "0.9", features = ["storage-v2", "serde"] }
+openraft = { version = "0.10", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
 
 # Storage (Pure Rust, ACID)
-redb = "4"
+redb = "5"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # No default features: the default `heapless-cas` pulls heapless 0.7 and
 # atomic-polyfill, which only the fixed-capacity API uses.
-postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 
 # TLS (for SSL termination mode)
 tokio-rustls = "0.26"
@@ -116,12 +117,12 @@ toml_edit = "0.25"
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
-metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
+metrics = "0.25"
+metrics-exporter-prometheus = "0.19"
 
 # Utilities
 anyhow = "1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 dashmap = "6"
 sha2 = "0.11"
 
@@ -131,7 +132,7 @@ sha2 = "0.11"
 # `native-tls`/openssl; we route TLS through rustls (the rest of the binary is
 # rustls-only). `cosign` gives `Client::verify_blob` + `CertificateVerifier`;
 # `sigstore-trust-root` gives the TUF-backed Fulcio/Rekor trust root.
-sigstore = { version = "0.14", default-features = false, features = [
+sigstore = { version = "0.15", default-features = false, features = [
     "cosign",
     "sigstore-trust-root",
     "rustls-tls",

@@ -1181,12 +1181,10 @@ async fn check_one_app_role(
 
     let superuser = supervisor
         .execute_sql(&format!(
-            "SELECT rolsuper::text FROM pg_roles WHERE rolname = '{escaped}';"
+            "SELECT rolsuper FROM pg_roles WHERE rolname = '{escaped}';"
         ))
-        .await?
-        .trim()
-        .eq_ignore_ascii_case("t");
-    if superuser {
+        .await?;
+    if super::client_fence::parse_pg_bool(&superuser)? {
         failures.push(format!(
             "app role {role:?} is a superuser; REVOKE cannot fence superuser writes"
         ));

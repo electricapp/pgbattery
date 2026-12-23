@@ -16,7 +16,9 @@ use parking_lot::RwLock;
 use pgbattery_core::{Clock, SystemClock};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
+use super::raft::FenceState;
 use crate::observability::spec_trace::{self, SpecEvent};
 
 /// Default lease duration - conservative value
@@ -50,10 +52,12 @@ pub struct LeaseState {
     /// Updated by Governor, used for metrics/logging
     is_leader: bool,
 
+    /// This leader is giving leadership away ([`HandOver`]): no renewal.
+    handing_over: bool,
+
     /// The promotion hold-down anchor: the latest instant a deposed leader
-    /// could still hold quorum, stamped by the governor on this clock. Here
-    /// rather than on the replicated `ClusterState`, where a snapshot install
-    /// replaced it with nothing.
+    /// could still hold quorum, stamped by the governor on this clock. Not
+    /// replicated: a snapshot install would clear it.
     failover_anchor: Option<Instant>,
 }
 
@@ -63,6 +67,7 @@ impl std::fmt::Debug for LeaseState {
             .field("expires_at", &self.expires_at)
             .field("duration", &self.duration)
             .field("is_leader", &self.is_leader)
+            .field("handing_over", &self.handing_over)
             .field("failover_anchor", &self.failover_anchor)
             .field("clock", &"<dyn Clock>")
             .finish()
@@ -87,6 +92,7 @@ impl LeaseState {
             expires_at,
             duration: DEFAULT_LEASE_DURATION,
             is_leader: false,
+            handing_over: false,
             failover_anchor: None,
         }
     }
@@ -168,10 +174,9 @@ impl LeaseState {
         let was_valid = self.is_valid();
         self.is_leader = is_leader;
 
-        if is_leader && has_quorum {
+        if is_leader && has_quorum && !self.handing_over {
             self.renew(quorum_ack_age);
         } else {
-            // Lost leadership or quorum - immediate expiry
             let now = self.clock.now();
             self.expires_at = now.checked_sub(Duration::from_nanos(1)).unwrap_or(now);
         }
@@ -277,6 +282,31 @@ impl Default for LeaseState {
 
 /// Shared lease state (thread-safe)
 pub type SharedLeaseState = Arc<RwLock<LeaseState>>;
+
+/// Keeps this node's lease expired while it gives leadership away, so its
+/// writes stop. Dropped, the next quorum ack renews the lease again.
+#[derive(Debug)]
+pub struct HandOver(SharedLeaseState);
+
+impl HandOver {
+    /// The fence goes up first: sessions hold for the next leader, where an
+    /// expired lease alone would sever them.
+    #[must_use]
+    pub fn begin(lease: &SharedLeaseState, fence: &watch::Sender<FenceState>) -> Self {
+        let mut state = lease.write();
+        state.handing_over = true;
+        fence.send_modify(|fence| fence.fenced = true);
+        state.expire();
+        drop(state);
+        Self(Arc::clone(lease))
+    }
+}
+
+impl Drop for HandOver {
+    fn drop(&mut self) {
+        self.0.write().handing_over = false;
+    }
+}
 
 /// Create a new shared lease state with the system clock.
 #[must_use]
@@ -402,6 +432,21 @@ mod tests {
             "lease ({lease_ms} ms) outlives the election timeout ({election_ms} ms); \
              the promotion lease hold-down is load-bearing"
         );
+    }
+
+    #[test]
+    fn a_leader_handing_over_holds_no_lease_until_it_stops() {
+        let lease = new_shared_lease();
+        lease.write().update_from_raft(true, true, Duration::ZERO);
+
+        let handing_over = HandOver::begin(&lease, &watch::channel(FenceState::unfenced()).0);
+        assert!(!lease.read().is_valid());
+        lease.write().update_from_raft(true, true, Duration::ZERO);
+        assert!(!lease.read().is_valid(), "a quorum ack renewed it");
+
+        drop(handing_over);
+        lease.write().update_from_raft(true, true, Duration::ZERO);
+        assert!(lease.read().is_valid());
     }
 
     #[test]

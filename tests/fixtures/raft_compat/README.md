@@ -8,14 +8,13 @@ relies on: a node on release N must talk to and open the state of release N-1.
 | Path                                   | Role                                                                              |
 | -------------------------------------- | --------------------------------------------------------------------------------- |
 | `manifest`                             | Pins `frame_version` and `store_schema_version` to the binary constants           |
-| `supported/frame_v0_vote.bin`          | Current frame bytes; HEAD must decode and re-emit them byte-identically           |
-| `supported/store_schema0.raft.db`      | Populated pre-versioning store; HEAD must open it and rewrite its snapshot        |
-| `supported/store_schema1.raft.db`      | Populated schema-1 store, as that binary wrote it; HEAD must open and rewrite it  |
-| `supported/store_schema2.raft.db`      | Populated current-schema store; HEAD must open it and decode every record         |
+| `supported/frames_v1.bin`              | One frame of every request type; HEAD must emit these bytes                       |
+| `supported/store_schema{0,1,2}.*`      | Populated older stores, frozen; HEAD must open them and decode every record       |
+| `supported/store_schema3.raft.db`      | Populated current-schema store; HEAD must open it and decode every record         |
 | `supported/snapshot_state_schema1.bin` | Schema-1 `ClusterState` bytes, frozen; HEAD must decode them                      |
 | `supported/log_entries_schema1.bin`    | Every schema-1 `ClusterCommand` variant, frozen; HEAD must decode them            |
-| `supported/snapshot_state_schema2.bin` | Postcard bytes of a populated `ClusterState`; HEAD must re-encode identically     |
-| `supported/log_entries_schema2.bin`    | Postcard bytes of every `ClusterCommand` variant; HEAD must re-encode identically |
+| `supported/snapshot_state_schema3.bin` | Postcard bytes of a populated `ClusterState`; HEAD must re-encode identically     |
+| `supported/log_entries_schema3.bin`    | Postcard bytes of every `ClusterCommand` variant; HEAD must re-encode identically |
 | `unsupported_newer/`                   | Inversion artifacts HEAD **must** refuse                                          |
 
 ## Policy
@@ -27,10 +26,10 @@ relies on: a node on release N must talk to and open the state of release N-1.
   pins. If `RAFT_RPC_FRAME_VERSION` or `STORE_SCHEMA_VERSION` drifts from
   `manifest`, or an encoding drifts from its pin, without regenerating
   fixtures, `governor::compat_fixtures` fails in CI. An intentional encoding
-  change is a schema bump and needs a forward migration
-  (`RedbLogStorage::ensure_schema_version`).
-- Majors may bump either version by one; the accept window stays `N-1..=N`
-  (`frame_accept_window_is_exactly_n_minus_one_through_n`).
+  change is a schema bump and keeps every older layout readable
+  (`ClusterState::decode_snapshot`).
+- A major may bump either version by one and must still decode the release
+  before it. Frame version 0 predates the first release and is refused.
 - When a real prior release exists, add its frame/store under `supported/`
   and keep HEAD able to open them (N−1). Do not delete older supported
   fixtures until they fall outside the window.

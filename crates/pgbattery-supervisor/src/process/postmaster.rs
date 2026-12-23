@@ -1,18 +1,19 @@
 //! The postmaster's lifecycle: `initdb`, start, readiness, stop, reload, and
 //! telling an exit that refused the data directory apart from any other.
 
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::constants::{PG_CTL_RELOAD_TIMEOUT_MS, PG_CTL_STOP_TIMEOUT_MS};
 use pgbattery_core::{Error, Result};
-use tokio::fs;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::sleep;
 
 use super::Supervisor;
 use super::config_files::clear_dir_contents;
+use super::locks::release_if_stale;
 
 /// What a liveness poll found of the postmaster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,59 +118,6 @@ fn pg_line_level(line: &str, previous: tracing::Level) -> tracing::Level {
         .min_by_key(|(at, _)| *at)
         .and_then(|(_, level)| level)
         .unwrap_or(previous)
-}
-
-/// Whether a `postmaster.pid` entry can be positively confirmed stale.
-///
-/// Fail closed: everything ambiguous returns `false`, leaving the file for
-/// `PostgreSQL`'s own startup check to arbitrate. Deleting the pid file of a
-/// postmaster that is actually running would hand two postmasters one data
-/// directory.
-///
-/// Positive confirmations, in order of how directly they answer the question:
-///
-/// - The process directory is gone, so the pid does not exist.
-/// - The process is a zombie or dead (`State: Z` / `X`), which is what an
-///   orphaned postmaster reparented to tini looks like — and which
-///   `kill(pid, 0)` reports as alive, so `PostgreSQL` will not start on it.
-/// - The pid is **our own**. A supervisor is not a postmaster, so the recorded
-///   one is gone and the pid has been reused. This is not hypothetical: after
-///   a container is recreated the supervisor reliably lands on a low pid, and
-///   a pid file written by the previous incarnation's postmaster can name it
-///   exactly. Left alone, the node never starts again — `PostgreSQL` refuses
-///   the data directory, the health check fails, the container restarts, and
-///   the new supervisor takes the same pid.
-/// - The cmdline is readable and does not name the `postgres` binary. A
-///   postmaster always execs `postgres`, so a readable cmdline that is
-///   something else is proof of pid reuse rather than a guess. An unreadable
-///   cmdline stays ambiguous — under `hidepid`, a live foreign postmaster
-///   reads the same as a dead one.
-fn postmaster_pid_is_stale(
-    proc_dir_exists: bool,
-    proc_status: Option<&str>,
-    cmdline: Option<&str>,
-    recorded_pid: i32,
-    our_pid: i32,
-) -> bool {
-    if !proc_dir_exists {
-        return true;
-    }
-    let zombie = proc_status.is_some_and(|s| {
-        s.lines()
-            .find(|l| l.starts_with("State:"))
-            .is_some_and(|l| l.contains('Z') || l.contains('X'))
-    });
-    if zombie {
-        return true;
-    }
-    if recorded_pid == our_pid {
-        return true;
-    }
-    match cmdline {
-        Some(cmd) if !cmd.trim().is_empty() => !cmd.contains("postgres"),
-        // Unreadable or empty (a kernel thread) — not evidence either way.
-        _ => false,
-    }
 }
 
 impl Supervisor {
@@ -277,14 +225,6 @@ impl Supervisor {
         self.invalidate_sql_client().await;
         self.exited = None;
 
-        // Clean up any stale postmaster.pid / zombie postgres left behind
-        // by a previous pgbattery process that was killed abruptly (SIGKILL,
-        // OOM-kill, panic). Without this, PG would see the dead-but-zombie
-        // PID in postmaster.pid, `kill(pid, 0)` would return success (zombies
-        // are still in the process table on Linux), and PG would refuse to
-        // start, crash-looping pgbattery forever.
-        self.cleanup_stale_postgres().await;
-
         // postgresql.conf, not just the directory: a clone that failed partway
         // leaves files without one.
         if !self.config.pg_data_dir.join("postgresql.conf").exists() {
@@ -306,6 +246,10 @@ impl Supervisor {
             if let Err(e) = std::fs::set_permissions(&self.config.pg_data_dir, perms) {
                 tracing::warn!(error = %e, "Failed to set data directory permissions");
             }
+        }
+
+        for lock in self.lock_files().await {
+            release_if_stale(Path::new("/proc"), &lock).await;
         }
 
         // Start PostgreSQL
@@ -395,117 +339,23 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Clean up any stale postmaster.pid / zombie postgres from a previous
-    /// abruptly-terminated pgbattery process.
-    ///
-    /// Why this is needed:
-    /// - `tokio::process::Command::spawn` doesn't set `PR_SET_PDEATHSIG`, so
-    ///   a SIGKILL on pgbattery doesn't propagate to its child postgres.
-    /// - The orphan postgres gets reparented to PID 1 (tini), eventually
-    ///   exits, but its parent process (the *new* pgbattery, after Docker
-    ///   restart) hasn't `wait()`'d on it — so it becomes a zombie.
-    /// - The new postgres started by us reads `postmaster.pid`, sees the
-    ///   zombie's PID, calls `kill(pid, 0)` — Linux returns success on a
-    ///   zombie. PG concludes a live postmaster owns the data dir and
-    ///   refuses to start.
-    /// - Result: infinite "starting postgres → not ready in 30s → exit →
-    ///   Docker restart" loop.
-    ///
-    /// Best-effort: if anything in this routine fails we log and continue;
-    /// the regular start path will surface a real error if PG still
-    /// refuses to come up.
-    async fn cleanup_stale_postgres(&self) {
-        let pid_file = self.config.pg_data_dir.join("postmaster.pid");
-        if !pid_file.exists() {
-            return;
+    /// The locks this data directory's postmaster takes: its own, and one per
+    /// socket directory, which `postgres -C` names without starting.
+    async fn lock_files(&self) -> Vec<PathBuf> {
+        let mut locks = vec![self.config.pg_data_dir.join("postmaster.pid")];
+        let named = Command::new(self.config.pg_bin_dir.join("postgres"))
+            .arg("-D")
+            .arg(&self.config.pg_data_dir)
+            .args(["-C", "unix_socket_directories"])
+            .output()
+            .await;
+        if let Ok(named) = named {
+            let dirs = String::from_utf8_lossy(&named.stdout);
+            let dirs = dirs.split(',').map(str::trim).filter(|d| !d.is_empty());
+            let lock = format!(".s.PGSQL.{}.lock", self.config.pg_port);
+            locks.extend(dirs.map(|dir| Path::new(dir).join(&lock)));
         }
-        let content = match fs::read_to_string(&pid_file).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "Could not read postmaster.pid; leaving as-is");
-                return;
-            }
-        };
-        let Some(pid_str) = content.lines().next().map(str::trim) else {
-            return;
-        };
-        let Ok(pid) = pid_str.parse::<i32>() else {
-            tracing::warn!(content = %pid_str, "postmaster.pid first line is not a PID");
-            return;
-        };
-
-        // Liveness check, fail closed. We only clean up when we can POSITIVELY
-        // confirm the process is gone:
-        //   - /proc/<pid> missing entirely  → process does not exist
-        //   - /proc/<pid>/status State is Z/X → zombie/dead, safe to clear
-        // Anything else is indeterminate: a readable live process (don't
-        // touch it), OR /proc unreadable for reasons unrelated to death — on
-        // non-Linux, restricted containers, or `hidepid` mounts a LIVE
-        // foreign postmaster reads exactly the same as a dead one. Killing on
-        // that ambiguity would SIGKILL a healthy PG and delete its pid file,
-        // so we leave the pid file in place and let PG's own startup pid-file
-        // check surface the conflict.
-        let proc_dir_exists = fs::metadata(format!("/proc/{pid}")).await.is_ok();
-        let proc_status = fs::read_to_string(format!("/proc/{pid}/status")).await.ok();
-        let cmdline = fs::read_to_string(format!("/proc/{pid}/cmdline"))
-            .await
-            .ok()
-            .map(|raw| raw.replace('\0', " "));
-        let positively_dead = postmaster_pid_is_stale(
-            proc_dir_exists,
-            proc_status.as_deref(),
-            cmdline.as_deref(),
-            pid,
-            #[allow(
-                clippy::cast_possible_wrap,
-                reason = "a pid always fits in i32 on the platforms we run"
-            )]
-            {
-                std::process::id() as i32
-            },
-        );
-        if !positively_dead {
-            tracing::warn!(
-                pid,
-                proc_readable = proc_status.is_some(),
-                "postmaster.pid references a process we cannot confirm is dead; \
-                 leaving pid file in place so PG's startup check arbitrates"
-            );
-            return;
-        }
-
-        tracing::warn!(
-            pid,
-            zombie = proc_status.is_some(),
-            "Stale postmaster.pid — cleaning up before starting fresh postgres"
-        );
-        // Force-kill anything still matching the postgres command line.
-        // The zombie itself can't be killed (already dead), but any live
-        // child / sibling postmaster would be. `|| true` swallows the
-        // expected non-zero exit when there's nothing to kill.
-        Command::new("pkill")
-            .arg("-9")
-            .arg("-f")
-            .arg(format!("postgres -D {}", self.config.pg_data_dir.display()))
-            .status()
-            .await
-            .ok();
-        // Reap any zombie children we inherited (defensive — the postmaster's
-        // grandchildren shouldn't be ours, but a previous spawn that wasn't
-        // wait()'d on would surface here).
-        // (No portable Rust API; the OS reaper kicks in once the parent
-        // exits, and Docker restarts us anyway, so we just remove the pid
-        // file and move on.)
-        if let Err(e) = fs::remove_file(&pid_file).await {
-            tracing::warn!(
-                error = %e,
-                "Failed to remove stale postmaster.pid; PG may still refuse to start"
-            );
-        }
-        // Also clean the shared-memory segment / lock files PG leaves
-        // behind in pg_dynshmem and pg_stat_tmp if they reference the
-        // zombie. PG handles these itself when postmaster.pid is gone,
-        // so usually nothing more is needed.
+        locks
     }
 
     /// Initialize a new `PostgreSQL` database cluster.
@@ -786,8 +636,6 @@ impl Drop for Supervisor {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
-    use std::path::PathBuf;
-
     use pgbattery_core::{PgAuthMode, WalLevel};
 
     use super::super::SupervisorConfig;
@@ -804,6 +652,20 @@ mod tests {
             pg_auth_mode: PgAuthMode::Trust,
             wal_archive_dir: None,
         })
+    }
+
+    /// Settings an operator made with `ALTER SYSTEM` outlive a file this node
+    /// could not read (here, one in another encoding).
+    #[tokio::test]
+    async fn an_unreadable_auto_conf_is_never_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("postgresql.auto.conf");
+        let kept = b"cluster_name = '\xe9'\n";
+        std::fs::write(&conf, kept).unwrap();
+        let supervisor = supervisor_on(dir.path().to_path_buf());
+        let leader = "127.0.0.1:5434".parse().unwrap();
+        assert!(supervisor.configure_standby(leader).await.is_err());
+        assert_eq!(std::fs::read(&conf).unwrap(), kept);
     }
 
     /// `PostgreSQL`'s own severity decides the level: a FATAL relayed at INFO
@@ -848,95 +710,6 @@ mod tests {
             Level::INFO,
             "the first tag on the line wins"
         );
-    }
-
-    /// A live postmaster's cmdline, as `/proc/<pid>/cmdline` renders it once
-    /// the NUL separators are replaced.
-    const POSTMASTER_CMDLINE: &str =
-        "/usr/lib/postgresql/18/bin/postgres -D /var/lib/postgresql/data ";
-    const RUNNING: &str = "Name:\tpostgres\nState:\tS (sleeping)\n";
-    const ZOMBIE: &str = "Name:\tpostgres\nState:\tZ (zombie)\n";
-
-    #[test]
-    fn test_a_missing_process_directory_is_stale() {
-        assert!(postmaster_pid_is_stale(false, None, None, 19, 7));
-    }
-
-    #[test]
-    fn test_a_zombie_is_stale() {
-        // The orphaned-postmaster case: kill(pid, 0) says alive, so PG will
-        // not start until the pid file goes.
-        assert!(postmaster_pid_is_stale(
-            true,
-            Some(ZOMBIE),
-            Some(POSTMASTER_CMDLINE),
-            19,
-            7
-        ));
-    }
-
-    #[test]
-    fn test_our_own_pid_is_stale() {
-        // A recreated container hands the supervisor a low pid, which the
-        // previous incarnation's pid file can name. Treating that as a live
-        // postmaster wedges the node permanently: PG refuses the data
-        // directory, the container restarts, and the pid is taken again.
-        // cmdline unreadable, so only the identity of the pid can settle it —
-        // otherwise the cmdline rule below would decide this case and the
-        // self-pid rule could be deleted without any test noticing.
-        assert!(
-            postmaster_pid_is_stale(true, Some(RUNNING), None, 19, 19),
-            "the supervisor read its own pid as a possibly-live postmaster"
-        );
-        // And with a readable cmdline it is still stale, by either route.
-        assert!(postmaster_pid_is_stale(
-            true,
-            Some(RUNNING),
-            Some("pgbattery run --bootstrap "),
-            19,
-            19
-        ));
-    }
-
-    #[test]
-    fn test_a_reused_pid_is_stale() {
-        // Any readable cmdline that is not the postgres binary is proof the
-        // recorded postmaster is gone, not a guess.
-        assert!(postmaster_pid_is_stale(
-            true,
-            Some(RUNNING),
-            Some("/usr/bin/tini -- pgbattery run "),
-            19,
-            7
-        ));
-    }
-
-    #[test]
-    fn test_a_live_postmaster_is_never_stale() {
-        // The one answer that must never be wrong: deleting this pid file
-        // would put two postmasters on one data directory.
-        assert!(!postmaster_pid_is_stale(
-            true,
-            Some(RUNNING),
-            Some(POSTMASTER_CMDLINE),
-            19,
-            7
-        ));
-    }
-
-    #[test]
-    fn test_an_unreadable_cmdline_stays_ambiguous() {
-        // Under hidepid a live foreign postmaster reads exactly like a dead
-        // one, so fail closed and let PG's own check arbitrate.
-        assert!(!postmaster_pid_is_stale(true, Some(RUNNING), None, 19, 7));
-        assert!(!postmaster_pid_is_stale(true, None, None, 19, 7));
-        assert!(!postmaster_pid_is_stale(
-            true,
-            Some(RUNNING),
-            Some("   "),
-            19,
-            7
-        ));
     }
 
     /// M4: reaping an exit erased it, so whoever polled first — a readiness

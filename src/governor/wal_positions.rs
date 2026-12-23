@@ -33,6 +33,11 @@ impl WalPositions {
         self.reports.write().insert(node, (lsn, at));
     }
 
+    /// Drop what `node` reported before it lost its state.
+    pub fn forget(&self, node: NodeId) {
+        self.reports.write().remove(&node);
+    }
+
     /// `node`'s position if reported within [`POSITION_FRESHNESS`] of `now`.
     #[must_use]
     pub fn fresh(&self, node: NodeId, now: Instant) -> Option<u64> {

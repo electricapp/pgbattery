@@ -1,41 +1,24 @@
 //! Raft RPC network transport.
 //!
-//! Provides TCP-based RPC transport for Raft consensus messages
-//! including `AppendEntries`, `Vote`, and `InstallSnapshot`.
+//! TCP, optionally TLS. `len` counts everything after itself:
+//! `len(4, big-endian) + version(1) + type(1) + corr_id(8) + body`.
 //!
-//! Supports optional TLS for secure inter-node communication.
-//!
-//! # Wire format and cancellation safety
-//!
-//! Every frame is `len(4, big-endian) + version(1) + type(1) + corr_id(8) +
-//! body`, where `len` counts everything after itself. A response echoes its
-//! request's `corr_id`. [`RAFT_RPC_FRAME_VERSION`] is the version this binary
-//! emits; peers may send `N-1..=N` once `N > 0` (today `N = 0`, so only `0`).
-//! A version outside that window is a typed protocol error, so a rolling
-//! upgrade never runs a peer it cannot parse (`governor::compat_fixtures`).
-//!
-//! openraft cancels an RPC by dropping its future, and a drop can land at
-//! any await point — after half a frame was written, or with half a response
-//! read. The client therefore keeps per-connection staging buffers that
-//! survive cancellation (`FramedIo`): a torn outbound frame is completed
-//! before the next request is sent (the peer never sees a byte-desynced
-//! stream), and a partially-read inbound frame resumes exactly where it
-//! stopped. The correlation ID then makes response matching structural: a
-//! straggler response to an abandoned request is skipped by ID, an ID from
-//! the future or a type mismatch is a protocol violation that drops the
-//! connection. Desync is impossible by construction, not by the discipline
-//! of remembering to drop connections after every cancellation — and a
-//! cancelled RPC no longer costs a TCP+TLS reconnect.
+//! openraft cancels an RPC by dropping its future, at any await point. The
+//! per-connection buffers survive that (`FramedIo`): a torn frame is finished
+//! before the next request, and a late response is skipped by its `corr_id`.
 
+use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, BytesMut};
+use openraft::alias::{SnapshotMetaOf, VoteOf};
+use openraft::async_runtime::WatchReceiver as _;
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, StreamAppendResult, TransferLeaderRequest, VoteRequest, VoteResponse,
 };
+use openraft::storage::Snapshot;
 use parking_lot::RwLock;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
@@ -44,7 +27,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 
-use super::raft::TypeConfig;
+use super::raft::{Raft, TypeConfig};
 use super::state_machine::{ClusterState, NodeId};
 use super::tls::RaftTlsConfig;
 use crate::error::{Error, Result};
@@ -52,16 +35,17 @@ use crate::observability::spec_trace::{self, SpecEvent, VoterWal};
 use crate::supervisor::RunningWal;
 use pgbattery_core::WalEnd;
 
-/// Maximum RPC frame size. 4 MB is generous for Raft messages —
-/// the state machine snapshot is just node IDs/LSNs.
-/// Previously 64 MB, reduced to limit DoS-induced allocation.
+/// Maximum RPC frame size. A snapshot travels in one frame and is a few KB:
+/// node ids, addresses and the cutover record.
 const MAX_RPC_FRAME_LEN: usize = 4 * 1024 * 1024;
 
-/// Raft RPC frame version this binary emits.
-///
-/// Accept window is `saturating_sub(1)..=RAFT_RPC_FRAME_VERSION`. Bump only
-/// with a rolling-upgrade plan and regenerated `tests/fixtures/raft_compat/`.
-pub const RAFT_RPC_FRAME_VERSION: u8 = 0;
+/// Raft RPC frame version this binary emits. A bump needs regenerated
+/// `tests/fixtures/raft_compat/`.
+pub const RAFT_RPC_FRAME_VERSION: u8 = 1;
+
+/// Oldest version whose bodies this binary decodes. Version 0 carries
+/// openraft 0.9's vote and snapshot layouts.
+const OLDEST_RPC_FRAME_VERSION: u8 = 1;
 
 /// Bytes after `len`: version (1) + type (1) + correlation ID (8).
 const FRAME_OVERHEAD_AFTER_LEN: usize = 1 + 1 + 8;
@@ -97,8 +81,7 @@ fn validate_rpc_frame_len(len: usize, context: &str) -> Result<usize> {
 }
 
 fn frame_version_accepted(version: u8) -> bool {
-    let min = RAFT_RPC_FRAME_VERSION.saturating_sub(1);
-    (min..=RAFT_RPC_FRAME_VERSION).contains(&version)
+    (OLDEST_RPC_FRAME_VERSION..=RAFT_RPC_FRAME_VERSION).contains(&version)
 }
 
 /// Read `(version, corr_id)` from a staged frame header without consuming it.
@@ -112,7 +95,7 @@ fn peek_frame_header(buf: &BytesMut) -> Option<(u8, u64)> {
     Some((version, u64::from_be_bytes(<[u8; 8]>::try_from(corr).ok()?)))
 }
 
-/// Whether `version` is in this binary's Raft RPC accept window (`N-1..=N`).
+/// Whether this binary decodes Raft RPC frames of `version`.
 #[doc(hidden)]
 #[must_use]
 pub fn raft_rpc_frame_version_accepted(version: u8) -> bool {
@@ -254,10 +237,8 @@ fn take_frame(buf: &mut BytesMut, context: &str) -> Result<Option<Frame>> {
         .ok_or_else(|| Error::Protocol(format!("RPC {context} frame missing version byte")))?;
     if !frame_version_accepted(version) {
         return Err(Error::Protocol(format!(
-            "Raft RPC frame version {version} is not accepted (this node speaks \
-             {RAFT_RPC_FRAME_VERSION}, window \
-             {}..={RAFT_RPC_FRAME_VERSION})",
-            RAFT_RPC_FRAME_VERSION.saturating_sub(1)
+            "Raft RPC frame version {version} is not accepted (this node decodes \
+             {OLDEST_RPC_FRAME_VERSION}..={RAFT_RPC_FRAME_VERSION})"
         )));
     }
     let mut frame = buf.split_to(total);
@@ -287,6 +268,31 @@ pub enum RpcType {
     /// Typed refusal for a frame version outside the accept window, so the
     /// sender learns why instead of seeing an unexplained close.
     VersionNotAccepted = 7,
+    PreVote = 8,
+    PreVoteResponse = 9,
+    TransferLeader = 10,
+    TransferLeaderResponse = 11,
+}
+
+impl RpcType {
+    /// The one response type this request may get.
+    fn response(self) -> Result<Self> {
+        match self {
+            Self::AppendEntries => Ok(Self::AppendEntriesResponse),
+            Self::Vote => Ok(Self::VoteResponse),
+            Self::InstallSnapshot => Ok(Self::InstallSnapshotResponse),
+            Self::PreVote => Ok(Self::PreVoteResponse),
+            Self::TransferLeader => Ok(Self::TransferLeaderResponse),
+            Self::AppendEntriesResponse
+            | Self::VoteResponse
+            | Self::InstallSnapshotResponse
+            | Self::VersionNotAccepted
+            | Self::PreVoteResponse
+            | Self::TransferLeaderResponse => {
+                Err(Error::Protocol(format!("not a request RPC type: {self:?}")))
+            }
+        }
+    }
 }
 
 impl TryFrom<u8> for RpcType {
@@ -301,19 +307,28 @@ impl TryFrom<u8> for RpcType {
             5 => Ok(Self::InstallSnapshot),
             6 => Ok(Self::InstallSnapshotResponse),
             7 => Ok(Self::VersionNotAccepted),
+            8 => Ok(Self::PreVote),
+            9 => Ok(Self::PreVoteResponse),
+            10 => Ok(Self::TransferLeader),
+            11 => Ok(Self::TransferLeaderResponse),
             _ => Err(Error::Protocol(format!("Invalid RPC type: {value}"))),
         }
     }
 }
 
-/// Raft RPC server that listens for incoming requests.
-pub struct RaftRpcServer {
-    listener: TcpListener,
-    raft: Arc<openraft::Raft<TypeConfig>>,
+/// What answering a peer reads.
+struct RpcService {
+    raft: Arc<Raft>,
     /// Committed state, whose sync mode sets the vote gate's threshold.
     cluster_state: Arc<RwLock<ClusterState>>,
     /// This node's own WAL position, read live for each vote request.
     local_wal: Arc<LocalWal>,
+}
+
+/// Raft RPC server that listens for incoming requests.
+pub struct RaftRpcServer {
+    listener: TcpListener,
+    service: Arc<RpcService>,
     /// Optional TLS configuration for secure transport
     tls_config: Option<RaftTlsConfig>,
     shutdown_rx: watch::Receiver<bool>,
@@ -335,7 +350,7 @@ impl RaftRpcServer {
     /// Returns an error if the listener cannot bind to `addr`.
     pub async fn new_with_tls(
         addr: SocketAddr,
-        raft: Arc<openraft::Raft<TypeConfig>>,
+        raft: Arc<Raft>,
         cluster_state: Arc<RwLock<ClusterState>>,
         local_wal: Arc<LocalWal>,
         tls_config: Option<RaftTlsConfig>,
@@ -360,9 +375,11 @@ impl RaftRpcServer {
 
         Ok(Self {
             listener,
-            raft,
-            cluster_state,
-            local_wal,
+            service: Arc::new(RpcService {
+                raft,
+                cluster_state,
+                local_wal,
+            }),
             tls_config,
             shutdown_rx,
         })
@@ -403,10 +420,8 @@ impl RaftRpcServer {
                                 drop(stream);
                                 continue;
                             };
-                            let raft = self.raft.clone();
-                            let cluster_state = self.cluster_state.clone();
+                            let service = Arc::clone(&self.service);
                             let tls_config = self.tls_config.clone();
-                            let local_wal = Arc::clone(&self.local_wal);
 
                             tokio::spawn(async move {
                                 // Held for the connection's lifetime, freeing the
@@ -424,7 +439,7 @@ impl RaftRpcServer {
                                     .await
                                     {
                                         Ok(Ok(tls_stream)) => {
-                                            handle_connection_generic(tls_stream, peer_addr, raft, cluster_state, local_wal).await
+                                            serve_peer(tls_stream, peer_addr, &service).await
                                         }
                                         Ok(Err(e)) => {
                                             tracing::warn!(%peer_addr, error = %e, "TLS handshake failed");
@@ -436,8 +451,7 @@ impl RaftRpcServer {
                                         }
                                     }
                                 } else {
-                                    // Plaintext connection
-                                    handle_connection_generic(stream, peer_addr, raft, cluster_state, local_wal).await
+                                    serve_peer(stream, peer_addr, &service).await
                                 };
 
                                 if let Err(e) = result {
@@ -457,20 +471,11 @@ impl RaftRpcServer {
     }
 }
 
-/// Serve RPC requests on a peer connection until it closes or idles out
-/// (generic over stream type for TLS support).
+/// Serve framed requests on a peer connection until it closes or idles out.
 ///
-/// Clients hold one persistent connection per peer, so this loops over
-/// framed requests. Waiting for the next frame is bounded by
-/// [`SERVER_IDLE_TIMEOUT`]; once a frame has started, each read/write is
-/// bounded by [`RPC_IO_TIMEOUT`] so a half-open peer cannot pin this task.
-async fn handle_connection_generic<S>(
-    mut stream: S,
-    peer_addr: SocketAddr,
-    raft: Arc<openraft::Raft<TypeConfig>>,
-    cluster_state: Arc<RwLock<ClusterState>>,
-    local_wal: Arc<LocalWal>,
-) -> Result<()>
+/// The wait for a frame is bounded by [`SERVER_IDLE_TIMEOUT`], each read or
+/// write inside one by [`RPC_IO_TIMEOUT`].
+async fn serve_peer<S>(mut stream: S, peer_addr: SocketAddr, service: &RpcService) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -553,19 +558,15 @@ where
         };
         let rpc_type = RpcType::try_from(frame.type_byte)?;
 
-        // The response echoes the request's correlation ID so the client can
-        // match it — including skipping responses to abandoned requests.
-        process_request(
-            rpc_type,
-            &frame.body,
-            frame.corr_id,
-            peer_addr,
-            &raft,
-            &cluster_state,
-            &local_wal,
-            &mut response_buf,
-        )
-        .await?;
+        service
+            .answer(
+                rpc_type,
+                &frame.body,
+                frame.corr_id,
+                peer_addr,
+                &mut response_buf,
+            )
+            .await?;
 
         tokio::time::timeout(RPC_IO_TIMEOUT, stream.write_all(&response_buf))
             .await
@@ -576,13 +577,22 @@ where
     }
 }
 
-/// A vote as it travels: openraft's request plus where the candidate's WAL ends.
+/// A vote or pre-vote as it travels: openraft's request plus where the
+/// candidate's WAL ends.
 #[derive(Debug, Serialize, Deserialize)]
-struct VoteFrame {
-    request: VoteRequest<NodeId>,
+pub(super) struct VoteFrame {
+    pub(super) request: VoteRequest<TypeConfig>,
     /// Where the candidate's WAL ended when it asked ([`LocalWal::read`]);
     /// `None` when it could not say.
-    candidate_wal: Option<WalEnd>,
+    pub(super) candidate_wal: Option<WalEnd>,
+}
+
+/// A whole snapshot as it travels.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct SnapshotFrame {
+    pub(super) vote: VoteOf<TypeConfig>,
+    pub(super) meta: SnapshotMetaOf<TypeConfig>,
+    pub(super) data: Vec<u8>,
 }
 
 /// What a node knows of its own WAL when a vote is sent or answered.
@@ -669,6 +679,7 @@ impl LocalWal {
     const SQL_BUDGET: Duration = Duration::from_millis(500);
     /// How long a vote waits for this node's WAL position at all.
     const BUDGET: Duration = Duration::from_secs(1);
+    const DRAIN_POLL: Duration = Duration::from_millis(20);
 
     #[must_use]
     pub const fn new(session: crate::supervisor::FenceSession) -> Self {
@@ -703,134 +714,131 @@ impl LocalWal {
             .await
             .unwrap_or(OwnWal::Unknown)
     }
+
+    /// Wait until this node's `PostgreSQL` takes no client writes and `target`
+    /// holds everything it wrote.
+    ///
+    /// A standby, or a server that is not running, writes nothing.
+    pub async fn drained_to(&self, target: NodeId) {
+        loop {
+            match self.session.probe().await {
+                Err(Error::PostgresNotReady(_)) => return,
+                Ok(state) if state.in_recovery => return,
+                Ok(state)
+                    if !state.client_writable()
+                        && matches!(self.session.standby_holds_all_wal(target).await, Ok(true)) =>
+                {
+                    return;
+                }
+                Ok(_) | Err(_) => {}
+            }
+            tokio::time::sleep(Self::DRAIN_POLL).await;
+        }
+    }
 }
 
-/// Dispatch a single decoded RPC request to the local Raft instance,
-/// framing the response (echoing `corr_id`) into `response_buf`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the frame, the peer, and the three handles a request reads"
-)]
-async fn process_request(
-    rpc_type: RpcType,
-    body: &[u8],
-    corr_id: u64,
-    peer_addr: SocketAddr,
-    raft: &openraft::Raft<TypeConfig>,
-    cluster_state: &RwLock<ClusterState>,
-    local_wal: &LocalWal,
-    response_buf: &mut BytesMut,
-) -> Result<()> {
-    match rpc_type {
-        RpcType::AppendEntries => {
-            let req: AppendEntriesRequest<TypeConfig> = postcard::from_bytes(body)?;
-            tracing::trace!(%peer_addr, "Received AppendEntries");
-            let resp = raft
-                .append_entries(req)
-                .await
-                .map_err(|e| Error::Raft(e.to_string()))?;
-            append_frame_serialize(response_buf, RpcType::AppendEntriesResponse, corr_id, &resp)
-        }
-        RpcType::Vote => {
-            let VoteFrame {
-                request: req,
-                candidate_wal,
-            } = postcard::from_bytes(body)?;
-            let candidate_id = req.vote.leader_id().node_id;
-            let term = req.vote.leader_id().get_term();
+fn raft_err<E: std::fmt::Display>(e: E) -> Error {
+    Error::Raft(e.to_string())
+}
 
-            let own = local_wal.read().await;
-            let threshold = cluster_state.read().vote_lsn_threshold_bytes();
-            let gate = vote_lsn_gate(candidate_wal, own, threshold);
-            let traced = |granted| {
-                spec_trace::record(SpecEvent::Vote {
-                    term,
-                    candidate: candidate_id,
-                    granted,
-                    candidate_wal,
-                    voter_wal: own.traced(),
-                    threshold,
-                });
-            };
-
-            if gate.is_ok() {
-                tracing::trace!(%peer_addr, candidate_id, ?candidate_wal, ?own, "Vote request LSN check passed");
-                let resp = raft
-                    .vote(req)
+impl RpcService {
+    /// Answer one request, framing the response into `out`.
+    async fn answer(
+        &self,
+        rpc: RpcType,
+        body: &[u8],
+        corr_id: u64,
+        peer_addr: SocketAddr,
+        out: &mut BytesMut,
+    ) -> Result<()> {
+        let reply = rpc.response()?;
+        tracing::trace!(%peer_addr, ?rpc, "Received Raft RPC");
+        match rpc {
+            RpcType::AppendEntries => {
+                let req: AppendEntriesRequest<TypeConfig> = postcard::from_bytes(body)?;
+                let result = self.raft.append_entries(req).await.map_err(raft_err)?;
+                let resp: StreamAppendResult<TypeConfig> = result.map_err(Into::into);
+                append_frame_serialize(out, reply, corr_id, &resp)
+            }
+            RpcType::Vote | RpcType::PreVote => {
+                let frame: VoteFrame = postcard::from_bytes(body)?;
+                let resp = self.answer_vote(rpc, frame).await?;
+                append_frame_serialize(out, reply, corr_id, &resp)
+            }
+            RpcType::InstallSnapshot => {
+                let SnapshotFrame { vote, meta, data } = postcard::from_bytes(body)?;
+                let snapshot = Snapshot {
+                    meta,
+                    snapshot: Cursor::new(data),
+                };
+                let resp = self
+                    .raft
+                    .install_full_snapshot(vote, snapshot)
                     .await
-                    .map_err(|e| Error::Raft(e.to_string()))?;
-                traced(resp.vote_granted);
-                append_frame_serialize(response_buf, RpcType::VoteResponse, corr_id, &resp)
-            } else {
-                traced(false);
+                    .map_err(raft_err)?;
+                append_frame_serialize(out, reply, corr_id, &resp)
+            }
+            RpcType::TransferLeader => {
+                let req: TransferLeaderRequest<TypeConfig> = postcard::from_bytes(body)?;
+                let resp = self
+                    .raft
+                    .handle_transfer_leader(req)
+                    .await
+                    .map_err(raft_err)?;
+                append_frame_serialize(out, reply, corr_id, &resp)
+            }
+            _ => Err(Error::Protocol(format!("Unexpected request type: {rpc:?}"))),
+        }
+    }
+
+    /// Answer a vote or a pre-vote. Raft is asked only about a candidate that
+    /// holds this voter's WAL.
+    async fn answer_vote(
+        &self,
+        rpc: RpcType,
+        frame: VoteFrame,
+    ) -> Result<VoteResponse<TypeConfig>> {
+        let VoteFrame {
+            request,
+            candidate_wal,
+        } = frame;
+        let candidate = request.vote.leader_id().node_id;
+        let term = request.vote.leader_id().term;
+        let own = self.local_wal.read().await;
+        let threshold = self.cluster_state.read().vote_lsn_threshold_bytes();
+
+        let resp = match vote_lsn_gate(candidate_wal, own, threshold) {
+            Ok(()) if rpc == RpcType::PreVote => {
+                self.raft.pre_vote(request).await.map_err(raft_err)?
+            }
+            Ok(()) => self.raft.vote(request).await.map_err(raft_err)?,
+            Err(reason) => {
                 tracing::warn!(
-                    candidate_id,
-                    %peer_addr,
+                    candidate,
+                    ?rpc,
                     ?candidate_wal,
                     ?own,
                     threshold,
-                    reason = gate.err().unwrap_or_default(),
+                    reason,
                     "Rejecting a candidate behind this voter's WAL"
                 );
                 metrics::counter!("pgbattery_votes_lsn_rejected").increment(1);
-                // Return a proper VoteResponse{vote_granted=false} instead of
-                // a transport-error Protocol Err. Previously this Err became
-                // a connection failure on the caller side; openraft treats
-                // transport failures as "try again later" and retried the
-                // vote forever, while *we* had committed to rejecting it.
-                // That mismatch is an election livelock: candidate keeps
-                // bumping term, we keep rejecting with a transport-shaped
-                // error, no progress.
-                //
-                // Build the response from our local metrics without invoking
-                // `raft.vote(req)` so we don't persist a `voted_for=candidate`
-                // (a "no" doesn't bind the voter, but a "yes" via openraft's
-                // vote() would). Carrying *our* current vote lets the
-                // candidate learn our term and step down if it's behind.
-                //
-                // `last_log_id` is deliberately `None`. openraft 0.9's
-                // RaftMetrics exposes `last_log_index` but NOT the term of
-                // that entry, and the entry's term is generally NOT our
-                // current vote term (e.g. we're a follower at log term 5 that
-                // has since voted in term 7). Fabricating
-                // (current_vote_term, last_log_index) would advertise a
-                // log-up-to-date position the candidate could misjudge on a
-                // safety-critical path. `None` is the honest, safe fallback
-                // ("voter's log position unknown"); the `vote` field still
-                // does the work of conveying our term.
-                //
-                // Caveat: `RaftMetrics` is an eventually-consistent projection
-                // that can lag our durably-persisted vote by a core-loop tick,
-                // so the term echoed here may be slightly stale. That only
-                // prolongs an election round — a rejection never binds the
-                // voter and this path can never *grant* a vote — so it is a
-                // liveness footnote, not a safety hazard.
-                let vote = raft.metrics().borrow().vote;
-                let resp = VoteResponse::<NodeId> {
-                    vote,
-                    vote_granted: false,
-                    last_log_id: None,
-                };
-                append_frame_serialize(response_buf, RpcType::VoteResponse, corr_id, &resp)
+                // This voter's own vote tells the candidate its term. The log
+                // position stays unsaid: the metrics lack its term.
+                VoteResponse::new(self.raft.metrics().borrow_watched().vote, None, false)
             }
+        };
+        if rpc == RpcType::Vote {
+            spec_trace::record(SpecEvent::Vote {
+                term,
+                candidate,
+                granted: resp.vote_granted,
+                candidate_wal,
+                voter_wal: own.traced(),
+                threshold,
+            });
         }
-        RpcType::InstallSnapshot => {
-            let req: InstallSnapshotRequest<TypeConfig> = postcard::from_bytes(body)?;
-            tracing::debug!(%peer_addr, "Received InstallSnapshot");
-            let resp = raft
-                .install_snapshot(req)
-                .await
-                .map_err(|e| Error::Raft(e.to_string()))?;
-            append_frame_serialize(
-                response_buf,
-                RpcType::InstallSnapshotResponse,
-                corr_id,
-                &resp,
-            )
-        }
-        _ => Err(Error::Protocol(format!(
-            "Unexpected request type: {rpc_type:?}"
-        ))),
+        Ok(resp)
     }
 }
 
@@ -880,18 +888,7 @@ impl PeerConnection {
     where
         T: Serialize + Sync + ?Sized,
     {
-        // Each request type has exactly one valid response type; validating it
-        // catches a desynced stream before postcard decodes the wrong frame.
-        let expected = match rpc_type {
-            RpcType::AppendEntries => RpcType::AppendEntriesResponse,
-            RpcType::Vote => RpcType::VoteResponse,
-            RpcType::InstallSnapshot => RpcType::InstallSnapshotResponse,
-            other => {
-                return Err(Error::Protocol(format!(
-                    "not a request RPC type: {other:?}"
-                )));
-            }
-        };
+        let expected = rpc_type.response()?;
         let corr_id = self.next_corr_id;
         self.next_corr_id += 1;
         let addr = self.addr;
@@ -1077,74 +1074,27 @@ impl RaftRpcClient {
         }
     }
 
-    /// Send an `AppendEntries` request, reusing `conn` when possible.
+    /// Send `req` and decode the reply.
     ///
     /// # Errors
-    /// Returns an error if serialization, transport, or deserialization fails.
-    pub async fn append_entries(
+    /// Serialization, transport or deserialization failed.
+    pub(super) async fn call<Q, R>(
         &self,
         conn: &mut Option<PeerConnection>,
         addr: SocketAddr,
-        req: AppendEntriesRequest<TypeConfig>,
-    ) -> Result<AppendEntriesResponse<NodeId>> {
-        let response = self
-            .request(conn, addr, RpcType::AppendEntries, &req)
-            .await?;
-        let resp: AppendEntriesResponse<NodeId> = postcard::from_bytes(&response)?;
-        Ok(resp)
+        rpc_type: RpcType,
+        req: &Q,
+    ) -> Result<R>
+    where
+        Q: Serialize + Sync,
+        R: serde::de::DeserializeOwned,
+    {
+        let response = self.request(conn, addr, rpc_type, req).await?;
+        Ok(postcard::from_bytes(&response)?)
     }
 
-    /// Send a `Vote` request, reusing `conn` when possible.
-    ///
-    /// # Errors
-    /// Returns an error if serialization, transport, or deserialization fails.
-    pub async fn vote(
-        &self,
-        conn: &mut Option<PeerConnection>,
-        addr: SocketAddr,
-        req: VoteRequest<NodeId>,
-        candidate_wal: Option<WalEnd>,
-    ) -> Result<VoteResponse<NodeId>> {
-        let frame = VoteFrame {
-            request: req,
-            candidate_wal,
-        };
-        let response = self.request(conn, addr, RpcType::Vote, &frame).await?;
-        let resp: VoteResponse<NodeId> = postcard::from_bytes(&response)?;
-        Ok(resp)
-    }
-
-    /// Send an `InstallSnapshot` request, reusing `conn` when possible.
-    ///
-    /// # Errors
-    /// Returns an error if serialization, transport, or deserialization fails.
-    pub async fn install_snapshot(
-        &self,
-        conn: &mut Option<PeerConnection>,
-        addr: SocketAddr,
-        req: InstallSnapshotRequest<TypeConfig>,
-    ) -> Result<InstallSnapshotResponse<NodeId>> {
-        let response = self
-            .request(conn, addr, RpcType::InstallSnapshot, &req)
-            .await?;
-        let resp: InstallSnapshotResponse<NodeId> = postcard::from_bytes(&response)?;
-        Ok(resp)
-    }
-
-    /// Run one request/response cycle against `addr`, reusing the cached
-    /// connection in `conn` and reconnecting once if it fails.
-    ///
-    /// The connection stays in the slot for the whole exchange: `exchange`
-    /// is cancellation-safe (torn frames are staged in the connection and
-    /// resumed; correlation IDs make straggler responses skippable), so a
-    /// future dropped mid-exchange — openraft cancels RPCs on timeout —
-    /// retains the connection for the next attempt instead of paying a
-    /// TCP+TLS reconnect. Only an `Err` from `exchange` (I/O failure, EOF,
-    /// stalled progress, protocol violation) clears the slot; that most
-    /// likely means the connection went stale (peer restart, server idle
-    /// reaping), so one fresh connect + retry is attempted. A failure on the
-    /// fresh connection fails the RPC — openraft handles RPC errors with its
-    /// own retry logic, so no backoff here.
+    /// One exchange on the connection in `conn`, reconnecting once if it has
+    /// gone stale. A cancelled exchange leaves the connection usable.
     async fn request<T>(
         &self,
         conn: &mut Option<PeerConnection>,
@@ -1413,17 +1363,14 @@ mod tests {
         assert!(validate_rpc_frame_len(MAX_RPC_FRAME_LEN + 1, "request").is_err());
     }
 
-    /// Tripwire for the first frame bump. Every frame, responses included, is
-    /// stamped with this binary's own version, and a client refused by an
-    /// older peer gives up. With one version in existence that is invisible;
-    /// after a bump, an N-1 leader rejects every response from an upgraded
-    /// follower, and an N leader cannot reach an N-1 one. The bump must land
-    /// with responses echoing the request's version and clients retrying in
-    /// the version a refusal names, then move this bound.
+    /// Tripwire for the first bump after a release: version 1 is the first one
+    /// released. A bump must land with responses echoing the request's version
+    /// and clients retrying in the version a refusal names, or a roll splits
+    /// the cluster in two.
     #[test]
     fn a_frame_bump_needs_version_negotiation_first() {
         assert_eq!(
-            RAFT_RPC_FRAME_VERSION, 0,
+            RAFT_RPC_FRAME_VERSION, 1,
             "bumping the frame version requires per-connection negotiation"
         );
     }

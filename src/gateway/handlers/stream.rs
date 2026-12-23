@@ -8,7 +8,7 @@ use crate::config::MAX_GATEWAY_BUFFER_SIZE;
 use crate::error::{Error, Result};
 use crate::gateway::connection::ProxyMode;
 use crate::gateway::protocol::{
-    MessageType, PacketHeader, TransactionStatus, extract_transaction_status,
+    MessageType, PacketHeader, TransactionStatus, error_ends_backend, extract_transaction_status,
 };
 use crate::gateway::session_replay::{self, Ack, Awaited, CloseTarget, ReplayChange};
 
@@ -436,12 +436,17 @@ impl ConnectionHandler {
         // instead of one per message, which dominates on DataRow floods.
         let mut batch = BackendDataBatch::default();
         let mut consumed = 0usize;
+        let mut last_words = None;
         while let Some(header) = buf.get(consumed..).and_then(PacketHeader::parse) {
             self.validate_backend_header(header)?;
             let total_len = header.total_length();
             let Some(msg) = buf.get(consumed..consumed + total_len) else {
                 break; // Wait for more data
             };
+            if header.msg_type == MessageType::ErrorResponse && error_ends_backend(msg) {
+                last_words = Some(total_len);
+                break;
+            }
             self.observe_backend_message(header.msg_type, msg, &mut batch);
             consumed += total_len;
         }
@@ -451,6 +456,16 @@ impl ConnectionHandler {
             write_all_within_deadline(&mut self.client, &span, self.id).await?;
         }
         self.apply_backend_data_batch(&batch);
+
+        // Decided once everything before it has settled. A session that will
+        // move to another backend outlives this one, and its client would take
+        // the FATAL for the answer to its next request.
+        if let Some(len) = last_words {
+            let msg = buf.split_to(len);
+            if !self.state.read().is_migratable() {
+                write_all_within_deadline(&mut self.client, &msg, self.id).await?;
+            }
+        }
         Ok(())
     }
 
@@ -888,6 +903,59 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// The fence terminates idle backends too. A session about to move on
+    /// must not read that as the answer to the next thing it sends.
+    #[tokio::test]
+    async fn a_fatal_that_ends_an_idle_backend_never_reaches_the_client() {
+        use crate::gateway::connection::ConnectionState;
+        use crate::gateway::protocol::build_fatal_error_response;
+        use tokio::io::AsyncReadExt;
+
+        let terminated = build_fatal_error_response("57P01", "terminating connection");
+        let state = Arc::new(parking_lot::RwLock::new(ConnectionState::new(0)));
+        let (mut handler, mut client) = test_handler_with_peer(state.clone()).await;
+        let mut told = BytesMut::new();
+        backend_answers(&mut handler, std::slice::from_ref(&terminated)).await;
+        // With a request owed an answer, that is its answer.
+        state.write().awaiting.push_back(Awaited::ready());
+        backend_answers(&mut handler, std::slice::from_ref(&terminated)).await;
+        drop(handler);
+        while client.read_buf(&mut told).await.unwrap() > 0 {}
+        assert_eq!(told, terminated, "told once, for the request it owed");
+    }
+
+    /// A login is a request in flight: refused, it ends; it never reconnects
+    /// behind a client that already has its answer.
+    #[tokio::test]
+    async fn a_refused_login_ends_the_session() {
+        use crate::gateway::connection::ConnectionState;
+        use crate::gateway::protocol::build_fatal_error_response;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_leader_tx, leader_rx) =
+            tokio::sync::watch::channel(Some(server.local_addr().unwrap()));
+        let (_fence_tx, fence_rx) =
+            tokio::sync::watch::channel(crate::governor::raft::FenceState::unfenced());
+        let state = Arc::new(parking_lot::RwLock::new(ConnectionState::new(0)));
+        let (mut handler, mut client) = test_handler_with_watches(state, leader_rx, fence_rx).await;
+        let refuse = async {
+            let (mut backend, _) = server.accept().await.unwrap();
+            let full = build_fatal_error_response("53300", "too many clients already");
+            backend.write_all(&full).await.unwrap();
+        };
+        let startup = Bytes::from_static(&[0, 0, 0, 8, 0, 3, 0, 0]);
+        let session = async {
+            let ((), ended) = tokio::join!(refuse, handler.serve(&startup));
+            ended
+        };
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(3), session).await;
+        assert!(matches!(ended, Ok(Err(_))), "{ended:?}");
+        let mut seen = [0_u8; 1];
+        client.read_exact(&mut seen).await.unwrap();
+        assert_eq!(seen, *b"E");
     }
 
     /// M16: replay state was recorded when the client sent a Parse, so a

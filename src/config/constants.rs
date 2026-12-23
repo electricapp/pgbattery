@@ -27,10 +27,10 @@ pub const DEFAULT_MGMT_PORT: u16 = 9091;
 /// `PostgreSQL` major whose grammar the gateway's embedded SQL parser
 /// (`pg_query`, see Cargo.toml) carries.
 ///
-/// Bump together with the `pg_query` major: crate 6.x embeds PG 17. A
+/// Bump together with the `pg_query` major, which is the PG major it embeds. A
 /// server ahead of this still works — the analyzer fails closed on syntax
 /// it cannot parse — but the startup probe warns so the gap is visible.
-pub const EMBEDDED_PARSER_PG_MAJOR: u32 = 17;
+pub const EMBEDDED_PARSER_PG_MAJOR: u32 = 18;
 
 /// Gateway buffer size (64KB)
 pub const GATEWAY_BUFFER_SIZE: usize = 65536;
@@ -72,11 +72,7 @@ pub const REPLICA_DISCONNECT_TIMEOUT_MS: u64 = 30_000;
 /// Default Raft election timeout in milliseconds.
 ///
 /// Source of truth for `Config::election_timeout_ms` default — see
-/// `default_election_timeout` in `config::types`. Sized wider than the
-/// textbook 150-300 ms because `openraft` 0.9 lacks `PreVote`, so we want
-/// election timer churn to be uncommon in healthy clusters; the
-/// leaderless-watchdog (`LEADERLESS_RECOVERY_BASE_TIMEOUTS`) is the real
-/// recovery floor.
+/// `default_election_timeout` in `config::types`.
 pub const DEFAULT_ELECTION_TIMEOUT_MS: u64 = 1_000;
 
 /// Default Raft heartbeat interval in milliseconds.
@@ -106,66 +102,6 @@ pub const BOOTSTRAP_PROBE_INTERVAL_MS: u64 = 500;
 
 /// Quorum detection threshold in milliseconds
 pub const QUORUM_TIMEOUT_MS: u64 = 1_000;
-
-// ---------------------------------------------------------------------------
-// Leaderless-recovery watchdog.
-//
-// All three knobs below are expressed as **multiples of the Raft election
-// timeout**, not absolute milliseconds. That keeps them principled and
-// self-scaling: the watchdog's windows are sized relative to how long a single
-// openraft election attempt takes (openraft's own election window is
-// `[election_timeout, 2 * election_timeout]`), so changing `election_timeout_ms`
-// in config automatically rescales the watchdog instead of silently
-// invalidating hand-tuned absolute values. At the default 1000 ms election
-// timeout these reproduce the previously-tuned 5 s / 8 s / 15 s.
-//
-// The watchdog forces an election (`raft.trigger().elect()`) when a voter has
-// seen `RaftMetrics::current_leader == None` for too long — breaking the
-// openraft-0.9 deadlock where a term holds a persisted-but-undelivered vote
-// that nobody can supersede (openraft 0.9 ships no pre-vote). Recovery is
-// ordered by **voter rank**: the lowest-id voter in the current membership
-// fires first, and each successive rank fires one stagger window later, so the
-// lowest *reachable* voter effectively drives recovery (a dead lower-id voter
-// simply never fires and the next live rank takes over).
-//
-// TODO(prevote): openraft added PreVote on `main` (unreleased as of 2026-06).
-// Adopt it once it ships in a release and revisit this watchdog and the
-// CheckQuorum `elect(false)` gate in `raft.rs` — PreVote removes the
-// persisted-vote deadlock and the term inflation both exist to work around.
-// ---------------------------------------------------------------------------
-
-/// Base leaderless duration, in election timeouts, before the lowest-rank
-/// voter forces an election.
-///
-/// Gives openraft's own election timers (which fire within `[1, 2]` election
-/// timeouts) a chance to recover first.
-pub const LEADERLESS_RECOVERY_BASE_TIMEOUTS: u32 = 5;
-
-/// Per-rank stagger, in election timeouts, between successive voters' forced
-/// elections: `effective_threshold = (BASE + rank * STAGGER) * election_timeout`.
-///
-/// Sized wider than one full election attempt so a lower-rank voter gets a
-/// clear window — election round-trip (up to 2 timeouts) + lease grant —
-/// before the next rank fires. A narrower stagger lets two forced elections
-/// collide in the same term, which openraft 0.9 rejects (cross-term vote
-/// responses) and the cluster wedges. Wider forces serialisation.
-pub const LEADERLESS_RECOVERY_STAGGER_TIMEOUTS: u32 = 8;
-
-// The cooldown between one voter's forced elections is not a constant: it is
-// one full pass over the rank schedule, so it depends on how many voters there
-// are. `Governor::leaderless_cooldown` derives it, and carries the account of
-// why a constant was wrong.
-
-/// Metrics watchdog timeout in milliseconds.
-///
-/// If the Raft metrics channel stops updating while this node is the leader,
-/// fire an emergency fence after this interval. The value MUST be strictly
-/// less than the leader lease duration ([`crate::governor::DEFAULT_LEASE_DURATION`])
-/// so the lease expires — and write authority is surrendered — before the
-/// watchdog escalates. A watchdog that fires after the lease would create a
-/// window where the leader has self-fenced but the lease still looks valid to
-/// racing readers.
-pub const METRICS_WATCHDOG_TIMEOUT_MS: u64 = 1_500;
 
 /// Maximum Raft message size (64MB)
 pub const MAX_RAFT_MESSAGE_SIZE: u64 = 64 * 1024 * 1024;
@@ -246,25 +182,12 @@ pub const PG_REWIND_MAX_RETRIES: u32 = 10;
 /// Delay between `pg_rewind` retry attempts in milliseconds.
 pub const PG_REWIND_RETRY_DELAY_MS: u64 = 1_000;
 
-/// Extra wait on top of the leader lease before triggering an election on a
-/// transfer target.
-///
-/// `openraft`'s `CheckQuorum` refuses to grant votes while a follower's lease
-/// for the current leader is still valid, so we stop heartbeating, sleep
-/// through the lease window plus this safety margin, then tell the target
-/// to elect. Without this the target burns a term for nothing, the cluster
-/// can end up leaderless, and the next transfer fails.
-pub const LEADERSHIP_TRANSFER_LEASE_SAFETY_MS: u64 = 100;
+/// How long a transfer holds writes closed for the target to flush the last of
+/// this node's WAL.
+pub const LEADERSHIP_TRANSFER_DRAIN_MS: u64 = 2_000;
 
-/// Maximum log-entry gap a transfer target may be behind the current leader
-/// and still be considered caught up enough for leadership transfer.
-///
-/// Strict equality would reject every transfer under concurrent write load,
-/// since replication inherently trails the leader's accepted log by 1-N
-/// entries. This tolerance lets transfers succeed under load while still
-/// guaranteeing the target won't need to catch up a meaningful amount of
-/// WAL before it can safely start serving writes.
-pub const LEADERSHIP_TRANSFER_CATCHUP_TOLERANCE: u64 = 5;
+/// How long a transfer waits to see a new leader.
+pub const LEADERSHIP_TRANSFER_WAIT_MS: u64 = 10_000;
 
 /// How long this node may be Raft leader without its `PostgreSQL` being primary
 /// before it hands leadership to a peer that can serve.
@@ -283,62 +206,23 @@ pub const LEADERSHIP_TRANSFER_CATCHUP_TOLERANCE: u64 = 5;
 pub const LEADER_WITHOUT_PRIMARY_YIELD_MS: u64 = 60_000;
 
 /// Client timeout for the yield's call to this node's own transfer-leadership
-/// endpoint.
-///
-/// Must exceed the management API's own per-request timeout, or the yield gives
-/// up before the endpoint answers and reports a timeout where there was a
-/// decision. The handoff spends a full lease drain plus a readiness call inside
-/// that window, so it is seconds rather than milliseconds by construction. A
-/// test in `observability::management_api` pins the relationship.
+/// endpoint. Exceeds the management API's own request timeout, so the yield
+/// hears the endpoint's decision.
 pub const LEADERSHIP_YIELD_CLIENT_TIMEOUT_SECS: u64 = 35;
 
 /// Minimum spacing between yields driven by
-/// [`LEADER_WITHOUT_PRIMARY_YIELD_MS`].
-///
-/// A yield costs the cluster a lease drain, and a peer that could not take over
-/// a moment ago usually still cannot. Without the spacing a cluster where
-/// nobody can serve would spend its time in handoffs rather than recovering.
+/// [`LEADER_WITHOUT_PRIMARY_YIELD_MS`]: a peer that could not take over a
+/// moment ago usually still cannot.
 pub const LEADER_YIELD_COOLDOWN_MS: u64 = 15_000;
 
-/// Max supervisor-lock wait in `/internal/elect-readiness`.
-///
-/// Affordable because it runs before the leader stops heartbeating;
-/// `pg_rewind` and restart-to-follow hold the lock for seconds.
+/// Max supervisor-lock wait in `/internal/elect-readiness`; `pg_rewind` and
+/// restart-to-follow hold the lock for seconds.
 pub const ELECT_READINESS_SUPERVISOR_WAIT_SECS: u64 = 10;
 
 /// Client timeout for the readiness call. Must exceed
 /// [`ELECT_READINESS_SUPERVISOR_WAIT_SECS`] so a busy target answers rather
 /// than times out.
 pub const ELECT_READINESS_CLIENT_TIMEOUT_SECS: u64 = 12;
-
-/// Max supervisor-lock wait in `/internal/trigger-elect` before refusing 503.
-///
-/// Short because the leader is silent while it waits — see
-/// [`lame_duck_budget_after_drain_ms`]. Readiness was established before the
-/// drain; this only re-checks nothing changed during it.
-pub const TRIGGER_ELECT_SUPERVISOR_WAIT_MS: u64 = 250;
-
-/// Client timeout for the trigger call, spent inside the lame-duck window.
-/// Must exceed [`TRIGGER_ELECT_SUPERVISOR_WAIT_MS`] so a refusal arrives as a
-/// 503 rather than a timeout.
-pub const TRIGGER_ELECT_CLIENT_TIMEOUT_MS: u64 = 400;
-
-/// How long the leader waits to see the handover after triggering the target's
-/// election. Spent silent, so it counts against the lame-duck budget.
-pub const LEADERSHIP_TRANSFER_OBSERVE_MS: u64 = 200;
-
-/// Worst-case leader silence *after* the lease drain during a transfer.
-///
-/// The drain is safe by construction — openraft refuses votes while a
-/// follower's lease is live. Draining it is what makes every follower eligible,
-/// so only what comes after races their election timers. The safety margin
-/// counts: the drain oversleeps the lease by it.
-#[must_use]
-pub const fn lame_duck_budget_after_drain_ms() -> u64 {
-    LEADERSHIP_TRANSFER_LEASE_SAFETY_MS
-        .saturating_add(TRIGGER_ELECT_CLIENT_TIMEOUT_MS)
-        .saturating_add(LEADERSHIP_TRANSFER_OBSERVE_MS)
-}
 
 #[cfg(test)]
 #[allow(
@@ -447,76 +331,18 @@ mod tests {
     }
 
     #[test]
-    fn test_watchdog_is_tighter_than_lease() {
-        // The metrics watchdog must trip BEFORE the leader lease expires
-        // so the leader surrenders write authority before the emergency fence
-        // (which runs on a separate path) kicks in.
-        let watchdog_ms = black_box(METRICS_WATCHDOG_TIMEOUT_MS);
-        let lease_ms = crate::governor::DEFAULT_LEASE_DURATION.as_millis();
-        let lease_ms = u64::try_from(lease_ms).unwrap_or(u64::MAX);
-        assert!(
-            watchdog_ms < lease_ms,
-            "watchdog ({watchdog_ms} ms) must be < lease duration ({lease_ms} ms)"
-        );
-    }
-
-    #[test]
-    fn test_trigger_elect_timeouts_coordinated() {
-        // Each client must outwait its server's lock-wait, so a busy target
-        // answers rather than timing out at the caller.
+    fn test_a_transfer_answers_within_the_request_timeout() {
         assert!(
             black_box(ELECT_READINESS_CLIENT_TIMEOUT_SECS)
                 > black_box(ELECT_READINESS_SUPERVISOR_WAIT_SECS),
-            "readiness client timeout must exceed its server wait"
+            "a busy target must answer before its caller gives up"
         );
+        let worst_ms = black_box(ELECT_READINESS_CLIENT_TIMEOUT_SECS) * 1_000
+            + black_box(LEADERSHIP_TRANSFER_DRAIN_MS)
+            + black_box(LEADERSHIP_TRANSFER_WAIT_MS);
         assert!(
-            black_box(TRIGGER_ELECT_CLIENT_TIMEOUT_MS)
-                > black_box(TRIGGER_ELECT_SUPERVISOR_WAIT_MS),
-            "trigger client timeout must exceed its server wait"
-        );
-    }
-
-    #[test]
-    fn test_lame_duck_window_cannot_outlast_a_follower_election_timeout() {
-        // A leadership transfer stops the leader's heartbeats and drains the
-        // follower leases so the target's vote request is not rejected. The
-        // drain is safe: no follower may elect while its lease is live. What is
-        // not safe is anything the leader does *after* it, because the drain is
-        // exactly what makes every follower eligible again.
-        //
-        // A follower's election timer fires `DEFAULT_ELECTION_TIMEOUT_MS` after
-        // its lease expires, so the whole post-drain window -- triggering the
-        // target's election and observing the handover -- has to fit inside
-        // that. It does not fit if the trigger is allowed to block on the
-        // target's supervisor lock: a target mid-demote holds it for seconds,
-        // the leader stays silent throughout, and a third node takes the term.
-        let after_drain_ms = black_box(lame_duck_budget_after_drain_ms());
-        let election_min_ms = black_box(DEFAULT_ELECTION_TIMEOUT_MS);
-        assert!(
-            after_drain_ms < election_min_ms,
-            "post-drain silence ({after_drain_ms} ms) must be < a follower's election \
-             timeout ({election_min_ms} ms), or a third node elects itself mid-transfer"
-        );
-    }
-
-    #[test]
-    fn test_leaderless_recovery_windows_ordered() {
-        let base = black_box(LEADERLESS_RECOVERY_BASE_TIMEOUTS);
-        let stagger = black_box(LEADERLESS_RECOVERY_STAGGER_TIMEOUTS);
-
-        // Stagger must exceed openraft's worst-case election window
-        // (2x election timeout) so two ranks' forced elections can't collide
-        // in the same term. The separation between *rounds* is not a constant
-        // and is asserted where it is derived, in `raft.rs`.
-        assert!(
-            stagger > 2,
-            "per-rank stagger must exceed 2x election timeout"
-        );
-        // Base gives openraft's own timers (which fire within 1-2 timeouts) a
-        // chance before the watchdog forces anything.
-        assert!(
-            base >= 2,
-            "base must give openraft's own election timers a chance"
+            worst_ms < crate::observability::management_api::MGMT_API_REQUEST_TIMEOUT_SECS * 1_000,
+            "readiness, drain and handover ({worst_ms} ms) must fit in one request"
         );
     }
 

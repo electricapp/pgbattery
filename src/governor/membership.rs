@@ -1,0 +1,129 @@
+//! Who is in the cluster, and who may vote: every membership change goes
+//! through here.
+//!
+//! A node votes only with the log it voted with. One that lost its Raft store
+//! asks to join again, and until it holds the log anew it is no voter.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use openraft::alias::StoredMembershipOf;
+use openraft::async_runtime::WatchReceiver as _;
+use openraft::errors::{ChangeMembershipError, ClientWriteError, RaftError};
+use openraft::raft::Precondition;
+use openraft::{BasicNode, ChangeMembers, Membership};
+
+use super::raft::{Raft, TypeConfig};
+use super::state_machine::NodeId;
+use crate::config::constants::{MGMT_API_JOIN_MAX_RETRIES, MGMT_API_JOIN_RETRY_DELAY_MS};
+use crate::error::{Error, Result};
+
+/// What a node that asks to join already is to the cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    Newcomer,
+    Learner,
+    /// One voter of several: the others commit without it.
+    Voter,
+    /// One of two voters. Nothing commits without it, and the leader alone
+    /// holds everything that did.
+    OneOfTwo,
+    /// The id belongs to a member at another address.
+    Elsewhere {
+        registered: String,
+    },
+}
+
+impl Standing {
+    #[must_use]
+    pub fn of(membership: &Membership<NodeId, BasicNode>, id: NodeId, raft_addr: &str) -> Self {
+        let Some(node) = membership.get_node(&id) else {
+            return Self::Newcomer;
+        };
+        if node.addr != raft_addr {
+            return Self::Elsewhere {
+                registered: node.addr.clone(),
+            };
+        }
+        let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
+        match (voters.contains(&id), voters.len()) {
+            (false, _) => Self::Learner,
+            (true, 2) => Self::OneOfTwo,
+            (true, _) => Self::Voter,
+        }
+    }
+}
+
+/// Take in a node with an empty log. Never waits for the node itself: it
+/// starts Raft only once this has answered.
+///
+/// # Errors
+/// Returns an error if the change does not commit, or if `id` is a member at
+/// another address.
+pub async fn admit(raft: &Raft, id: NodeId, raft_addr: &str) -> Result<()> {
+    let membership = Arc::clone(&raft.metrics().borrow_watched().membership_config);
+    match Standing::of(membership.membership(), id, raft_addr) {
+        Standing::Newcomer => {
+            let node = BTreeMap::from([(id, BasicNode::new(raft_addr))]);
+            return change(raft, ChangeMembers::AddNodes(node)).await;
+        }
+        Standing::Elsewhere { registered } => {
+            return Err(Error::Raft(format!(
+                "node {id} is a member at {registered}, not {raft_addr}"
+            )));
+        }
+        Standing::Voter => change(raft, ChangeMembers::RemoveVoters([id].into())).await?,
+        Standing::Learner | Standing::OneOfTwo => {}
+    }
+    raft.trigger()
+        .allow_next_revert(&id, true)
+        .await
+        .map_err(|e| Error::Raft(e.to_string()))?
+        .map_err(|e| Error::Raft(e.to_string()))
+}
+
+/// Make learners voters, in one change.
+///
+/// # Errors
+/// Returns an error if the change does not commit.
+pub async fn promote(raft: &Raft, ids: BTreeSet<NodeId>) -> Result<()> {
+    change(raft, ChangeMembers::AddVoterIds(ids)).await
+}
+
+/// Take `id` out, voter or learner. `seen` is the membership that allowed it:
+/// any change since then refuses this one.
+///
+/// # Errors
+/// Returns an error if the change does not commit.
+pub async fn remove(raft: &Raft, id: NodeId, seen: &StoredMembershipOf<TypeConfig>) -> Result<()> {
+    let change = ChangeMembers::Batch(vec![
+        ChangeMembers::RemoveVoters([id].into()),
+        ChangeMembers::RemoveNodes([id].into()),
+    ]);
+    let unchanged = Precondition::LastMembershipLogId {
+        last_membership_log_id: *seen.log_id(),
+    };
+    raft.change_membership_if(change, true, [unchanged])
+        .await
+        .map_err(|e| Error::Raft(e.to_string()))?;
+    Ok(())
+}
+
+/// Commit one change, waiting out the one before it.
+async fn change(raft: &Raft, change: ChangeMembers<NodeId, BasicNode>) -> Result<()> {
+    let mut retries = MGMT_API_JOIN_MAX_RETRIES;
+    loop {
+        match raft.change_membership(change.clone(), true).await {
+            Ok(_) => return Ok(()),
+            Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                ChangeMembershipError::InProgress(_)
+                | ChangeMembershipError::UncommittedLeaderLog(_),
+            ))) if retries > 0 => {
+                retries -= 1;
+                tokio::time::sleep(Duration::from_millis(MGMT_API_JOIN_RETRY_DELAY_MS)).await;
+            }
+            Err(e) => return Err(Error::Raft(e.to_string())),
+        }
+    }
+}

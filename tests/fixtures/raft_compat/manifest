@@ -1,6 +1,6 @@
 # Raft frame + redb store compatibility pin.
 # Patch/minor releases must not change these values. Bumping either
-# requires updating supported/ fixtures and keeping accept window N-1..=N.
-frame_version=0
-store_schema_version=2
+# requires updating supported/ and still decoding the previous release.
+frame_version=1
+store_schema_version=3
 package_version=0.1.0-alpha.1

@@ -112,12 +112,11 @@ pub struct PeerInfo {
 
 /// Get current leader.
 ///
-/// Truth source: `openraft::RaftMetrics::current_leader`. `cluster_state` is
-/// used only for the `id → addresses` lookup on the membership map.
+/// `cluster_state` is used only for the `id → addresses` lookup.
 pub(super) async fn get_leader(
     State(state): State<Arc<ManagementApiState>>,
 ) -> Json<LeaderResponse> {
-    let leader_id = state.raft.metrics().borrow().current_leader;
+    let leader_id = state.leader();
     let cluster_state = state.cluster_state.read();
     let leader_addr = leader_id.and_then(|id| {
         cluster_state
@@ -144,10 +143,8 @@ pub(super) async fn get_leader(
 }
 
 /// Get all nodes with their management addresses (for CLI auto-discovery).
-///
-/// Same truth-source discipline as [`get_leader`]: `RaftMetrics::current_leader`.
 pub(super) async fn get_nodes(State(state): State<Arc<ManagementApiState>>) -> Json<NodesResponse> {
-    let leader_id = state.raft.metrics().borrow().current_leader;
+    let leader_id = state.leader();
     let cluster_state = state.cluster_state.read();
 
     let mut nodes: Vec<NodeDiscoveryInfo> = cluster_state
@@ -178,29 +175,28 @@ pub(super) async fn get_nodes(State(state): State<Arc<ManagementApiState>>) -> J
 pub(super) async fn get_cluster_identity(
     State(state): State<Arc<ManagementApiState>>,
 ) -> Json<ClusterIdentityResponse> {
-    let paths = state.pg_paths.lock().clone();
-    let cluster_lineage = match paths.as_ref() {
-        Some(paths) => crate::supervisor::read_system_identifier(&paths.bin_dir, &paths.data_dir)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "Could not read this node's cluster lineage");
-                None
-            }),
-        None => None,
-    };
     Json(ClusterIdentityResponse {
         node_id: state.node_id,
-        cluster_lineage,
+        cluster_lineage: local_lineage(&state).await,
     })
 }
 
+/// The lineage this node's data directory holds, `None` when it cannot say.
+pub(super) async fn local_lineage(state: &ManagementApiState) -> Option<u64> {
+    let paths = state.pg_paths.lock().clone()?;
+    crate::supervisor::read_system_identifier(&paths.bin_dir, &paths.data_dir)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "Could not read this node's cluster lineage");
+            None
+        })
+}
+
 /// Get join info for simplified cluster joining.
-///
-/// Same truth-source discipline as [`get_leader`]: live `RaftMetrics`.
 pub(super) async fn get_join_info(
     State(state): State<Arc<ManagementApiState>>,
 ) -> Json<JoinInfoResponse> {
-    let leader_id = state.raft.metrics().borrow().current_leader;
+    let leader_id = state.leader();
     let cluster_state = state.cluster_state.read();
 
     // Calculate next available node ID (max + 1). `checked_add` because the

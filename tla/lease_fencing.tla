@@ -60,7 +60,7 @@
  *      authority still ends LeaseDuration after the real ack, not after `now`.
  *
  *   2. Quorum-loss self-fence.
- *      CODE: governor/raft.rs has_quorum := millis_since_quorum_ack < QUORUM_TIMEOUT_MS,
+ *      CODE: governor/raft.rs has_quorum := quorum_ack_age < QUORUM_TIMEOUT_MS,
  *      feeding LeaseState::update_from_raft.
  *      Here: LeaseIsValid conjoins BelievesHasQuorum. Since QuorumTimeout <
  *      LeaseDuration this is the tighter of the two bounds, and it is the one
@@ -79,8 +79,8 @@
  * The bound a hold-down needs is "when could the deposed leader last have had
  * quorum", and that instant is the one a majority moved past its term — the
  * vote the winner is campaigning for. It is NOT the instant the winner first
- * noticed the leader gone: an election that splits, is dropped, or is retried by
- * the leaderless watchdog can win arbitrarily later, and an anchor stamped at
+ * noticed the leader gone: an election that splits, is dropped, or is retried
+ * can win arbitrarily later, and an anchor stamped at
  * the first observation has already counted out by then. The winner would
  * promote the moment it won, while the old leader's last ack was one message
  * flight ago and its self-fence is still QuorumTimeout away. That is a real L1
@@ -172,7 +172,7 @@ Dec(x) == IF x > 0 THEN x - 1 ELSE 0
 
 Majorities == {Q \in SUBSET Nodes : Cardinality(Q) * 2 > Cardinality(Nodes)}
 
-\* CODE: governor/raft.rs — has_quorum := millis_since_quorum_ack < QUORUM_TIMEOUT_MS
+\* CODE: governor/raft.rs — has_quorum := quorum_ack_age < QUORUM_TIMEOUT_MS
 BelievesHasQuorum(n) == quorumAckAge[n] < QuorumTimeout
 
 \* Lease validity. CODE: governor/lease.rs is_valid() plus the quorum-loss
@@ -246,9 +246,10 @@ Bootstrap(n, Q) ==
     /\ UNCHANGED <<campaigning, campaignAge, leaseRemaining, holdDownRemaining,
                    anchored, leaseIsLeader, pgWritable>>
 
-(* n's election timer fires: it bumps its term and solicits votes. openraft
- * clears `current_leader` on the vote change, so this IS the leader→none edge
- * the anchor is stamped on — and every later retry is another one of these.
+(* n campaigns: it bumps its term and solicits votes. openraft clears
+ * `current_leader` on the vote change, so this IS the leader→none edge the
+ * anchor is stamped on — and every later retry is another one of these.
+ * Pre-vote only withholds campaigns this action allows.
  * CODE: governor/raft.rs should_anchor_term_advance. *)
 StartCampaign(n) ==
     /\ bootstrapped

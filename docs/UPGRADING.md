@@ -22,7 +22,7 @@ turns it into a refusal.
 0.1.0-alpha.1 is the first release.
 
 - Rolling the binary with `pgbattery upgrade --cluster` is the supported
-  upgrade path. The Raft frame version (0), the Raft store schema (2), and the
+  upgrade path. The Raft frame version (1), the Raft store schema (3), and the
   byte encoding of every stored record are pinned by committed fixtures in
   `tests/fixtures/raft_compat/`, which CI checks on every change. A patch or
   minor release does not change them. A major release may raise each by one,
@@ -372,7 +372,7 @@ If the leader's part fails, it restarts the old cluster (except in
 [link mode](#link-mode)), and the command commits an abort once a primary
 serves: clients and standbys resume on the old major. If no primary serves
 within 3 minutes, the cluster stays frozen and the command tells you to run
-`--abort`.
+`--abort`, or `--resume` if the primary had already moved to the new major.
 
 ### What clients see
 
@@ -450,8 +450,8 @@ major and whether a rollback anchor is present.
 
 | Where it stopped                                | What to run                                                                                                                                                                                                                        |
 | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Frozen, before the primary served               | `--abort`: waits up to 3 minutes for a primary, then releases clients and lets the stopped standbys restart on the major they hold                                                                                                 |
-| After the primary served, with standbys stopped | `--resume`: rebuilds each standby the record still lists, then runs the verification gate. Refused while the record is frozen                                                                                                      |
+| Frozen, the primary still on the old data       | `--abort`: waits up to 3 minutes for a primary, then releases clients and lets the stopped standbys restart on the major they hold. Refused once the primary serves the upgraded data                                              |
+| The primary on the upgraded data, frozen or not | `--resume`: releases clients if they are still held, rebuilds each standby the record lists, then runs the verification gate                                                                                                       |
 | The apply failed inside `pg_upgrade`            | The apply again: a leftover new data directory is discarded and the upgrade starts over from the old one, provided the old control file is intact and no watermark exists. Otherwise it refuses and asks for a rollback or confirm |
 
 ```bash

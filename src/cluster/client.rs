@@ -26,6 +26,10 @@ use crate::config::{Config, PeerConfig, RedactedSecret};
 
 const MANAGEMENT_API_TOKEN_HEADER: &str = "x-pgbattery-token";
 
+/// For a request whose work copies the database: it runs as long as the
+/// database is large, and giving up on one still running helps nobody.
+const DATABASE_COPY_TIMEOUT: Duration = Duration::from_hours(24);
+
 /// Client for cluster management API operations.
 ///
 /// Handles address resolution, HTTP requests, and provides a clean
@@ -576,6 +580,7 @@ impl ClusterClient {
         let url = format!("http://{addr}/api/v1/admin/postgres-upgrade/preflight");
         let resp = self
             .add_management_token(self.client.post(&url).json(body))
+            .timeout(DATABASE_COPY_TIMEOUT)
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to contact {addr}: {e}"))?;
@@ -800,6 +805,7 @@ impl ClusterClient {
         let url = format!("http://{addr}/api/v1/admin/postgres-upgrade/apply");
         let resp = self
             .add_management_token(self.client.post(&url).json(body))
+            .timeout(DATABASE_COPY_TIMEOUT)
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to contact {addr}: {e}"))?;
@@ -835,6 +841,7 @@ impl ClusterClient {
         let url = format!("http://{addr}/api/v1/admin/postgres-upgrade/rejoin");
         let resp = self
             .add_management_token(self.client.post(&url).json(body))
+            .timeout(DATABASE_COPY_TIMEOUT)
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to contact {addr}: {e}"))?;

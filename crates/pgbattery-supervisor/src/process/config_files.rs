@@ -2,7 +2,7 @@
 //! `pg_hba.conf` blocks, the start-time write fence in `postgresql.auto.conf`,
 //! and the crash-atomic writer every one of them goes through.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pgbattery_core::{Error, PgAuthMode, Result, WalLevel};
 use tokio::fs;
@@ -13,6 +13,16 @@ use super::Supervisor;
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
     s.get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// The `archive_command` that copies a segment into `dir`. A segment already
+/// there is a success, or a shutdown hangs retrying it, so one appears only
+/// whole and on disk: `PostgreSQL` recycles its copy on that answer.
+fn archive_command(dir: &str) -> String {
+    format!(
+        "test -f {dir}/%f || {{ cp %p {dir}/%f.tmp && sync {dir}/%f.tmp && \
+         mv {dir}/%f.tmp {dir}/%f; }}"
+    )
 }
 
 /// `postgresql.auto.conf` with the read-only default forced on and every
@@ -224,15 +234,12 @@ impl Supervisor {
                         dir.display()
                     ))
                 })?;
-                // Idempotent: succeed if the segment is already archived.
-                // `test ! -f && cp` exits 1 when the file exists, which makes
-                // shutdown hang retrying archive and stalls Track B rejoin.
-                let dir_disp = dir.display().to_string().replace('\'', "''");
+                let command = archive_command(&dir.display().to_string()).replace('\'', "''");
                 (
                     "on",
                     format!(
                         "archive_mode = on\n\
-                         archive_command = 'test -f {dir_disp}/%f || cp %p {dir_disp}/%f'\n\
+                         archive_command = '{command}'\n\
                          # Force a segment at least once a minute so PITR has recent WAL \
                          # even under light write load.\n\
                          archive_timeout = 60\n"
@@ -250,6 +257,7 @@ listen_addresses = '*'
 port = {}
 wal_level = '{}'
 max_wal_senders = 10
+wal_sender_timeout = '{}s'
 max_replication_slots = 10
 hot_standby = on
 hot_standby_feedback = on
@@ -272,7 +280,10 @@ shared_buffers = '128MB'
 effective_cache_size = '512MB'
 # END pgbattery managed config
 ",
-            self.config.pg_port, wal_level_str, archive_lines
+            self.config.pg_port,
+            wal_level_str,
+            super::PEER_LIVENESS_TIMEOUT.as_secs(),
+            archive_lines
         );
 
         let conf_existing = fs::read_to_string(&conf_path)
@@ -359,22 +370,30 @@ host all all ::/0 {auth_method}
     /// lease loop opens them again. A missing file is empty; any other read
     /// failure stops the start rather than rewrite settings it could not read.
     pub(super) async fn fence_writes_at_start(&self) -> Result<()> {
-        let path = self.config.pg_data_dir.join("postgresql.auto.conf");
-        let existing = match fs::read_to_string(&path).await {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                return Err(Error::Postgres(format!(
-                    "could not read {} to fence the start: {e}",
-                    path.display()
-                )));
-            }
-        };
+        let existing = self.read_auto_conf().await?;
         let fenced = with_writes_fenced(&existing);
         if fenced != existing {
-            self.write_file_durably(&path, fenced.as_bytes()).await?;
+            self.write_file_durably(&self.auto_conf_path(), fenced.as_bytes())
+                .await?;
         }
         Ok(())
+    }
+
+    pub(super) fn auto_conf_path(&self) -> PathBuf {
+        self.config.pg_data_dir.join("postgresql.auto.conf")
+    }
+
+    /// `postgresql.auto.conf`, empty when there is none. One that cannot be
+    /// read is an error: written back as empty, it would lose every setting
+    /// an operator made with `ALTER SYSTEM`.
+    pub(super) async fn read_auto_conf(&self) -> Result<String> {
+        let path = self.auto_conf_path();
+        match fs::read_to_string(&path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            read => {
+                read.map_err(|e| Error::Postgres(format!("could not read {}: {e}", path.display())))
+            }
+        }
     }
 
     /// Durably install `bytes` at `path` (see [`write_file_durably_in`]).
@@ -392,6 +411,33 @@ host all all ::/0 {auth_method}
 )]
 mod tests {
     use super::*;
+
+    /// `PostgreSQL` recycles a segment once the command succeeds, so a retry
+    /// must not take what a failed copy left for the archived segment.
+    #[test]
+    fn a_copy_that_dies_midway_is_not_an_archived_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        std::fs::create_dir(&archive).unwrap();
+        let segment = dir.path().join("000000010000000000000001");
+        std::fs::write(&segment, vec![7_u8; 1024 * 1024]).unwrap();
+        let command = archive_command(archive.to_str().unwrap())
+            .replace("%p", segment.to_str().unwrap())
+            .replace("%f", "000000010000000000000001");
+        let run = |script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        assert!(!run(&format!("ulimit -f 512; {command}")), "disk full");
+        assert!(run(&command), "the retry");
+        let archived = archive.join("000000010000000000000001");
+        assert_eq!(std::fs::read(&archived).unwrap().len(), 1024 * 1024);
+        assert!(run(&command), "already archived");
+    }
 
     #[tokio::test]
     async fn write_file_durably_atomic_and_idempotent() {

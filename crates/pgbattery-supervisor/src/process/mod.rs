@@ -14,6 +14,7 @@ use crate::session::{
 mod config_files;
 mod controldata;
 mod follow;
+mod locks;
 mod postmaster;
 mod replication;
 mod rewind;
@@ -21,13 +22,18 @@ mod timelines;
 
 pub(crate) use controldata::read_stopped_wal_end;
 pub use controldata::read_system_identifier;
-pub use follow::{FollowTerms, LineageTerm};
+pub use follow::{FollowTerms, Followed, LineageTerm};
+pub(crate) use locks::{LockOwner, lock_owner, lock_pid};
 pub use postmaster::PostmasterState;
 pub use replication::{ReplicationStat, ReplicationState, SyncState};
-pub use rewind::RewindBudget;
 
-/// How long a libpq client we spawn waits on a peer's `PostgreSQL` — to
-/// connect, and to have data acknowledged once it has.
+/// How long one node's `PostgreSQL` waits on another's: a libpq client we
+/// spawn, to connect and to have data acknowledged; a walsender, for a standby
+/// that went silent (`wal_sender_timeout`).
+///
+/// A fast shutdown waits for every standby to take the last WAL, so a primary
+/// deposed by a partition stops only once its walsenders give up. That has to
+/// fit in the stop budget, with room for the shutdown itself.
 ///
 /// libpq bounds neither by default, so a peer severed mid-copy leaves
 /// `pg_rewind` blocked on the OS TCP timeout with `PostgreSQL` stopped and the
@@ -36,13 +42,17 @@ pub use rewind::RewindBudget;
 /// else. `tcp_user_timeout` bounds a connection that dies with data in flight,
 /// the keepalives one that dies while idle.
 const PEER_LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
+const _: () = assert!(
+    PEER_LIVENESS_TIMEOUT.as_millis() * 2
+        < pgbattery_core::constants::PG_CTL_STOP_TIMEOUT_MS as u128
+);
 
 /// A libpq conninfo for `addr` that fails rather than hangs once the peer
 /// stops answering. See [`PEER_LIVENESS_TIMEOUT`].
 fn bounded_peer_conninfo(addr: SocketAddr, user: &str) -> String {
     let secs = PEER_LIVENESS_TIMEOUT.as_secs();
     format!(
-        "host={} port={} user={user} connect_timeout={secs} tcp_user_timeout={} \
+        "host={} port={} user={user} dbname=postgres connect_timeout={secs} tcp_user_timeout={} \
          keepalives=1 keepalives_idle={secs} keepalives_interval={secs} keepalives_count=1",
         addr.ip(),
         addr.port(),
@@ -429,6 +439,8 @@ mod tests {
         assert!(conninfo.contains("host=172.28.0.11"), "{conninfo}");
         assert!(conninfo.contains("port=5434"), "{conninfo}");
         assert!(conninfo.contains("user=postgres"), "{conninfo}");
+        // libpq defaults it to the user's name, which initdb never creates.
+        assert!(conninfo.contains("dbname=postgres"), "{conninfo}");
         // libpq waits forever on both by default, and pg_rewind inherits that
         // with PostgreSQL stopped and the supervisor mutex held.
         assert!(conninfo.contains("connect_timeout=10"), "{conninfo}");

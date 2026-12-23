@@ -4,28 +4,37 @@
 //! Redb storage backend and provide leader election + cluster coordination.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use openraft::error::{InitializeError, InstallSnapshotError, RPCError, RaftError, Unreachable};
-use openraft::network::{RaftNetwork, RaftNetworkFactory};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+use futures_util::{Stream, TryStreamExt as _};
+use openraft::alias::{
+    EntryOf, LogIdOf, SerdeInstantOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
-use openraft::storage::{LogFlushed, LogState, RaftLogStorage, RaftStateMachine, Snapshot};
+use openraft::async_runtime::WatchReceiver as _;
+use openraft::errors::{
+    InitializeError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
+};
+use openraft::impls::leader_id_adv::LeaderId;
+use openraft::network::{Backoff, RPCOption, RaftNetworkFactory, RaftNetworkV2};
+use openraft::raft::{
+    AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult,
+    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+};
+use openraft::storage::{
+    EntryResponder, IOFlushed, LogState, RaftLogStorage, RaftStateMachine, Snapshot,
+};
 use openraft::{
-    BasicNode, CommittedLeaderId, Config as RaftConfig, Entry, EntryPayload, LogId, OptionalSend,
-    RaftLogReader, RaftSnapshotBuilder, SnapshotMeta as OpenRaftSnapshotMeta, StorageError,
-    StorageIOError, StoredMembership, Vote as OpenRaftVote,
+    BasicNode, Config as RaftConfig, EntryPayload, Instant as _, Membership, OptionalSend,
+    RaftLogReader, RaftSnapshotBuilder,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::network::RaftRpcClient;
+use super::network::{RaftRpcClient, RpcType, SnapshotFrame, VoteFrame};
 use super::state_machine::{
     ClusterCommand, ClusterState, CommandOutcome, NodeId, NodeInfo, NodeRole,
 };
@@ -45,15 +54,21 @@ openraft::declare_raft_types!(
         R = ClusterResponse,
         NodeId = NodeId,
         Node = BasicNode,
-        Entry = Entry<TypeConfig>,
-        SnapshotData = Cursor<Vec<u8>>,
-        AsyncRuntime = openraft::TokioRuntime
 );
+
+/// This cluster's Raft instance.
+pub type Raft = openraft::Raft<TypeConfig, StateMachineStore>;
 
 /// Request type for cluster state changes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterRequest {
     pub command: ClusterCommand,
+}
+
+impl std::fmt::Display for ClusterRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.command)
+    }
 }
 
 /// Response type for cluster state changes.
@@ -141,16 +156,12 @@ impl FenceState {
 /// The Governor - Raft consensus coordinator.
 pub struct Governor {
     node_id: NodeId,
-    raft: openraft::Raft<TypeConfig>,
+    raft: Raft,
     state: Arc<RwLock<ClusterState>>,
     leader_tx: watch::Sender<Option<SocketAddr>>,
     fence_tx: watch::Sender<FenceState>,
     shutdown_rx: watch::Receiver<bool>,
     lease: super::SharedLeaseState,
-    /// Raft election timeout (ms). The leaderless-recovery watchdog sizes its
-    /// windows as multiples of this so they scale with the configured timeout
-    /// instead of being hard-coded absolutes.
-    election_timeout_ms: u64,
     /// `Config::cluster_id`, compared against the committed cutover authority
     /// to decide whether this cluster may accept client writes.
     cluster_id: Arc<str>,
@@ -173,48 +184,21 @@ impl std::fmt::Debug for Governor {
 struct GovernorRunState {
     prev_leader_id: Option<u64>,
     prev_is_leader: bool,
-    /// `None` until the first metrics evaluation so the election gate is
-    /// level-triggered on that tick — see [`Governor::fence_gate_needs_apply`].
-    prev_should_fence: Option<bool>,
-    last_metrics_update: Instant,
     /// When did we last lose the leader? Used to measure election phase duration.
     leader_lost_at: Option<Instant>,
     /// The Raft term at the previous metrics observation. Seeded from the
     /// term at subscription, so the first observed advance is a real one.
     prev_term: u64,
-    /// When did the leaderless watchdog last fire? Suppresses retriggers
-    /// at less than the recovery interval so multiple nodes don't all
-    /// stampede into elections back-to-back.
-    leaderless_recovery_last_fired_at: Option<Instant>,
-    /// When this node's current leaderless window began; the leaderless
-    /// watchdog measures from it.
-    leaderless_since: Option<Instant>,
 }
 
 impl GovernorRunState {
-    /// A node that boots without a leader is leaderless from its first
-    /// instant: the first metrics tick applies `elect(false)`, so nothing but
-    /// the watchdog will campaign for it.
-    fn at_boot(now: Instant, term: u64, has_leader: bool) -> Self {
+    const fn at_boot(term: u64) -> Self {
         Self {
             prev_leader_id: None,
             prev_is_leader: false,
-            prev_should_fence: None,
-            last_metrics_update: now,
             leader_lost_at: None,
             prev_term: term,
-            leaderless_recovery_last_fired_at: None,
-            leaderless_since: (!has_leader).then_some(now),
         }
-    }
-
-    /// Carry the leaderless window while no leader is seen; end it when one is.
-    fn observe_leader(&mut self, has_leader: bool, now: Instant) {
-        self.leaderless_since = if has_leader {
-            None
-        } else {
-            Some(self.leaderless_since.unwrap_or(now))
-        };
     }
 }
 
@@ -252,6 +236,9 @@ impl Governor {
             heartbeat_interval: heartbeat_interval_ms,
             election_timeout_min: election_timeout_ms,
             election_timeout_max: election_timeout_ms * 2,
+            // A node that cannot win, isolated or behind a voter's WAL, asks
+            // first and so never moves the term.
+            enable_pre_vote: Some(true),
             ..Default::default()
         };
         let config = Arc::new(config.validate().map_err(|e| Error::Raft(e.to_string()))?);
@@ -318,7 +305,6 @@ impl Governor {
             fence_tx,
             shutdown_rx,
             lease,
-            election_timeout_ms,
             cluster_id: Arc::from(cluster_id),
             awaits_authority_from: awaits_authority_from.map(Arc::from),
         })
@@ -334,36 +320,18 @@ impl Governor {
 
         let mut metrics_rx = self.raft.metrics();
         let mut shutdown_rx = self.shutdown_rx.clone();
-        let mut runtime = {
-            let metrics = metrics_rx.borrow();
-            GovernorRunState::at_boot(
-                self.lease.read().now(),
-                metrics.current_term,
-                metrics.current_leader.is_some(),
-            )
-        };
-        // Tick wakes the loop so the watchdogs run even when no Raft
-        // metrics update arrives — the exact failure mode the leaderless
-        // watchdog has to recover from (e.g., post-SIGSTOP chaos where
-        // openraft's election timeout stays suppressed because every
-        // voter has already cast its vote for the current term).
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut runtime = GovernorRunState::at_boot(metrics_rx.borrow_watched().current_term);
+        // Silence publishes nothing: a leader losing its quorum, or a follower
+        // its leader, is seen on this tick.
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
 
         loop {
             tokio::select! {
-                biased;  // Check shutdown first, then metrics, then watchdog
+                biased;
 
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         tracing::info!("Governor shutting down");
-                        // We're already on the shutdown path, but a Raft
-                        // shutdown that errors here is a real signal — it
-                        // means openraft's background tasks failed to drain
-                        // cleanly, and the redb store may have an in-flight
-                        // write that didn't fsync. Log it loudly so an
-                        // operator inspecting the shutdown record can see
-                        // it; we still break the loop because there's no
-                        // recovery path.
                         if let Err(e) = self.raft.shutdown().await {
                             tracing::error!(error = %e, "openraft shutdown returned error");
                             metrics::counter!("pgbattery_raft_shutdown_errors").increment(1);
@@ -372,18 +340,21 @@ impl Governor {
                     }
                 }
 
-                Ok(()) = metrics_rx.changed() => {
-                    runtime.last_metrics_update = self.lease.read().now();
-                    let metrics = MetricsView::from_metrics(&metrics_rx.borrow());
-                    self.process_metrics_update(&metrics, &mut runtime);
+                changed = metrics_rx.changed() => {
+                    if changed.is_err() || metrics_rx.borrow_watched().running_state.is_err() {
+                        return Err(Error::Raft(
+                            "the Raft core stopped; this node can no longer vote or learn who \
+                             leads"
+                                .to_string(),
+                        ));
+                    }
                 }
 
                 _ = tick.tick() => {}
             }
 
-            self.run_metrics_watchdog(&mut runtime, &metrics_rx);
-            self.run_leaderless_watchdog(&mut runtime, &metrics_rx)
-                .await;
+            let metrics = MetricsView::from_metrics(&metrics_rx.borrow_watched());
+            self.process_metrics_update(&metrics, &mut runtime);
         }
 
         Ok(())
@@ -399,18 +370,7 @@ impl Governor {
         }
         let leader_addr =
             leader_id.and_then(|id| self.state.read().nodes.get(&id).map(|n| n.pg_addr));
-        // openraft emits a `RaftMetrics` update on every heartbeat and on
-        // every match-index advance, so this code path runs many times per
-        // second. `send_if_modified` only wakes subscribers when the leader
-        // address actually changes — without it, the reconciler would
-        // pass (and re-probe PG) on every heartbeat, generating log
-        // spam and unnecessary psql round-trips. The stored value is
-        // always brought up-to-date, so a late subscriber still observes
-        // the current leader. See docs/STATE_MACHINE.md.
-        //
-        // Leadership decisions use `RaftMetrics::current_leader` directly;
-        // `leader_rx` is the derived address/wakeup channel for gateway and
-        // reconcile — not a second copy on `ClusterState`.
+        // Runs on every heartbeat; subscribers wake only on a change.
         self.leader_tx.send_if_modified(|current| {
             if *current == leader_addr {
                 false
@@ -420,52 +380,34 @@ impl Governor {
             }
         });
 
-        // Failover election phase instrumentation.
-        // Track when leader is lost and when a new leader is elected.
-        let tracking_election = runtime.leader_lost_at.is_some();
-        if runtime.prev_leader_id.is_some() && leader_id.is_none() && !tracking_election {
-            // Leader just disappeared — start the election timer. Stamped from
-            // the lease's clock so the hold-down and the lease it guards can
-            // never measure different time sources.
+        if runtime.prev_leader_id.is_some()
+            && leader_id.is_none()
+            && runtime.leader_lost_at.is_none()
+        {
+            // On the lease's clock, like everything the hold-down measures.
             let mut lease = self.lease.write();
             let lost_at = lease.now();
             runtime.leader_lost_at = Some(lost_at);
             lease.set_failover_anchor(Some(lost_at));
-        } else if leader_id.is_some() && tracking_election {
-            // A new leader appeared while we were tracking an election.
-            if let Some(lost_at) = runtime.leader_lost_at.take() {
-                let elapsed = self
-                    .lease
-                    .read()
-                    .now()
-                    .duration_since(lost_at)
-                    .as_secs_f64();
-                metrics::histogram!("pgbattery_failover_election_seconds").record(elapsed);
-                tracing::info!(
-                    election_secs = elapsed,
-                    new_leader = ?leader_id,
-                    "Failover election phase complete"
-                );
-            }
+        } else if leader_id.is_some()
+            && let Some(lost_at) = runtime.leader_lost_at.take()
+        {
+            let now = self.lease.read().now();
+            let election_secs = now.duration_since(lost_at).as_secs_f64();
+            metrics::histogram!("pgbattery_failover_election_seconds").record(election_secs);
+            tracing::info!(
+                election_secs,
+                new_leader = ?leader_id,
+                "Failover election phase complete"
+            );
         }
 
-        runtime.observe_leader(leader_id.is_some(), self.lease.read().now());
         let is_leader = leader_id == Some(self.node_id);
 
-        // A different node is the stable leader — clear any anchor this node
-        // stamped for a failover it did not win, so a later win cannot read it
-        // as long expired. A win with no anchor stamps one at its first
-        // promotion attempt, which also covers a watch that coalesced the
-        // leader→none edge away.
         if Self::should_clear_stale_failover_anchor(leader_id, is_leader) {
             self.lease.write().set_failover_anchor(None);
         }
 
-        // A deposed leader keeps its quorum until a majority moves past its
-        // term, so every term this node observes moves that bound forward —
-        // including the term of the election it is about to win. Stamping only
-        // at the leader→none edge dates the anchor to the first attempt, and a
-        // second attempt promotes with the hold-down already spent.
         if Self::should_anchor_term_advance(
             runtime.prev_term,
             metrics.current_term,
@@ -480,64 +422,46 @@ impl Governor {
 
         let has_quorum = Self::has_quorum(metrics, is_leader);
         let quorum_ack_age = Self::quorum_ack_age(metrics, is_leader);
-        // Expire lease BEFORE activating fence: the per-message lease check in
-        // the gateway fires more frequently than the per-loop fence check, so
-        // expiring the lease first minimises the window for stale writes.
+        // Lease first: the fence follows it.
         self.update_lease_state(is_leader, has_quorum, quorum_ack_age);
-        self.update_fencing_state(leader_id, has_quorum, metrics.current_term, runtime);
+        self.update_fencing_state(leader_id, has_quorum, metrics.current_term);
         self.log_leadership_changes(leader_id, is_leader, runtime);
         self.emit_raft_metrics(metrics, leader_id, has_quorum);
         self.sync_voter_ids(metrics);
     }
 
-    fn has_quorum(metrics: &MetricsView, is_leader: bool) -> bool {
+    pub(super) fn has_quorum(metrics: &MetricsView, is_leader: bool) -> bool {
         let voter_count = metrics.membership_config.membership().voter_ids().count();
         Self::has_quorum_decision(
             is_leader,
             metrics.current_leader.is_some(),
             voter_count,
-            metrics.millis_since_quorum_ack,
+            metrics.quorum_ack_age,
         )
     }
 
-    /// Pure decision for whether this node currently holds Raft quorum — the
-    /// input to `CheckQuorum` via `runtime_config().elect(has_quorum)` in
-    /// [`Self::update_fencing_state`]. Extracted so the quorum-loss →
-    /// disable-elections behavior can be unit-tested without constructing a
-    /// live `RaftMetrics`.
+    /// Whether this node currently holds Raft quorum.
     ///
     /// - A non-leader has quorum iff it can see a leader.
     /// - A leader has quorum iff it is a sole voter (its own quorum) or its
     ///   most recent quorum acknowledgement is fresher than `QUORUM_TIMEOUT_MS`.
-    ///
-    /// When this returns `false` the governor calls `elect(false)`. That is the
-    /// mechanism that stops an isolated leader/candidate from inflating its term
-    /// while partitioned (openraft has no pre-vote, so `CheckQuorum` is the only
-    /// guard against term inflation) — see the `term_does_not_inflate_*` tests.
-    pub(crate) const fn has_quorum_decision(
+    fn has_quorum_decision(
         is_leader: bool,
         leader_known: bool,
         voter_count: usize,
-        millis_since_quorum_ack: Option<u64>,
+        quorum_ack_age: Option<Duration>,
     ) -> bool {
         if !is_leader {
             return leader_known;
         }
-        if voter_count == 1 {
-            return true;
-        }
-        match millis_since_quorum_ack {
-            Some(ms) => ms < crate::config::constants::QUORUM_TIMEOUT_MS,
-            None => false,
-        }
+        voter_count == 1
+            || quorum_ack_age.is_some_and(|age| {
+                age < Duration::from_millis(crate::config::constants::QUORUM_TIMEOUT_MS)
+            })
     }
 
-    /// How long ago this leader's most recent quorum acknowledgment arrived.
-    /// Used to anchor the write lease on the real ack instant rather than on
-    /// `now`, so the lease never extends authority past `DEFAULT_LEASE_DURATION`
-    /// from actual quorum contact. A single-voter cluster is its own quorum, so
-    /// the ack is "now" (age zero). For non-leaders the lease is never renewed,
-    /// so the value is unused (returns zero).
+    /// How long ago the request behind this leader's latest quorum ack was
+    /// sent: what its lease is anchored on. A sole voter is its own quorum.
     fn quorum_ack_age(metrics: &MetricsView, is_leader: bool) -> Duration {
         if !is_leader {
             return Duration::ZERO;
@@ -546,41 +470,18 @@ impl Governor {
         if voter_count == 1 {
             return Duration::ZERO;
         }
-        metrics
-            .millis_since_quorum_ack
-            .map_or(Duration::ZERO, Duration::from_millis)
-    }
-
-    /// Whether this metrics tick must (re)apply the election gate via
-    /// `runtime_config().elect`.
-    ///
-    /// Level-triggered on the first evaluation (`prev == None`): a node that
-    /// boots without quorum must still receive `elect(false)` — edge-triggering
-    /// off an assumed initial fence state would leave an isolated booting node
-    /// free to inflate its term (openraft 0.9 has no pre-vote; this gate is the
-    /// only guard), forcing a needless step-down when the partition heals.
-    /// Subsequent ticks are edge-triggered on the fence state.
-    const fn fence_gate_needs_apply(prev: Option<bool>, should_fence: bool) -> bool {
-        match prev {
-            None => true,
-            Some(p) => p != should_fence,
-        }
+        metrics.quorum_ack_age.unwrap_or_default()
     }
 
     /// Whether this tick's Raft term advance must (re-)stamp the promotion
     /// hold-down anchor.
     ///
-    /// The anchor bounds the latest instant a deposed leader could still have
-    /// held quorum: when a majority moved past its term, not when this node
-    /// first saw the leader go. An election that splits or is retried wins
-    /// arbitrarily later, and an anchor dated to the first attempt has already
-    /// counted out — the winner promotes on winning while the deposed leader's
-    /// self-fence is still `QUORUM_TIMEOUT_MS` away (contract L1).
+    /// A deposed leader can hold quorum until a majority moves past its term,
+    /// so the anchor follows the term, not the first sight of the leader gone:
+    /// a retried election would win with that one already spent (contract L1).
     ///
-    /// Two exclusions. A term observed while a *different* node leads belongs
-    /// to a failover this node is not completing, and re-stamping would undo
-    /// `should_clear_stale_failover_anchor`. Term 0 means no predecessor
-    /// exists, so bootstrap does not hold itself down against nobody.
+    /// Not while another node leads, whose failover is not this node's, nor
+    /// from term 0, which has no predecessor to wait out.
     ///
     /// Modeled as `RestampAnchorOnCampaign` in `tla/lease_fencing.tla`, with
     /// `lease_fencing.inv-anchor-not-restamped.cfg` as the counterexample.
@@ -598,12 +499,9 @@ impl Governor {
 
     /// Whether a stale promotion-hold-down anchor must be cleared this tick.
     ///
-    /// True when a *different* node is the stable leader. The anchor is only
-    /// meaningful for a failover *this* node goes on to win, and a promotion
-    /// clears it. One kept from a failover this node witnessed but lost would
-    /// read as long expired on a later win, and promote while the deposed
-    /// leader's lease may still be valid (split-brain). Cleared, a later win
-    /// with no anchor holds a full lease instead.
+    /// True when another node leads: an anchor kept from a failover this node
+    /// lost would read as long expired at its next win. With none, that win
+    /// holds a full lease.
     const fn should_clear_stale_failover_anchor(
         leader_id: Option<NodeId>,
         is_leader: bool,
@@ -611,55 +509,23 @@ impl Governor {
         leader_id.is_some() && !is_leader
     }
 
-    fn update_fencing_state(
-        &self,
-        leader_id: Option<NodeId>,
-        has_quorum: bool,
-        current_term: u64,
-        runtime: &mut GovernorRunState,
-    ) {
-        let should_fence = !has_quorum;
-        if Self::fence_gate_needs_apply(runtime.prev_should_fence, should_fence) {
+    fn update_fencing_state(&self, leader_id: Option<NodeId>, has_quorum: bool, current_term: u64) {
+        // A leader serves while its lease holds, a follower's gateway while
+        // there is a leader to route to.
+        let fenced = if leader_id == Some(self.node_id) {
+            !self.lease.read().is_valid()
+        } else {
+            !has_quorum
+        };
+        if self.fence_tx.borrow().fenced != fenced {
             tracing::info!(
-                has_quorum = has_quorum,
-                should_fence = should_fence,
+                has_quorum,
+                fenced,
                 current_leader = ?leader_id,
                 "Fence state changed"
             );
-            runtime.prev_should_fence = Some(should_fence);
-            // CheckQuorum: when a node can't reach a quorum (partitioned or
-            // isolated), disable elections. Openraft 0.9 has no pre-vote, so
-            // an isolated node would otherwise bump its term forever, ending up
-            // with a stored term far ahead of the cluster's committed term and
-            // disrupting the cluster when it reconnects. Re-enable elections
-            // when quorum is restored so legitimate failover still works.
-            //
-            // Deliberate liveness tradeoff: a follower whose leader just died
-            // also has `has_quorum == false` (it sees no leader yet), so this
-            // disables its election *retries* too — even if it is actually in
-            // the majority partition and could win. If its first openraft-driven
-            // election does not immediately succeed (split vote, or the LSN
-            // vote-gate rejects it), the cluster stays leaderless until
-            // `run_leaderless_watchdog` force-triggers a staggered election
-            // (~`LEADERLESS_RECOVERY_BASE_TIMEOUTS` election timeouts). That
-            // bounded window is the price of term-inflation safety without
-            // pre-vote; do NOT "fix" it by letting followers elect freely — that
-            // reintroduces the term inflation and split-vote cascades the gate +
-            // staggered watchdog exist to prevent. The real fix is adopting
-            // openraft's PreVote once released (see the TODO in config/constants).
-            self.raft.runtime_config().elect(has_quorum);
         }
-        // `send_if_modified` stores (and wakes receivers) only when the fence
-        // state actually changed. This runs on every Raft metrics update —
-        // tens per second — and during a failover every connection parked in
-        // the gateway's fence/failover waits subscribes to this watch; an
-        // unconditional store would wake all of them (up to max_connections)
-        // per heartbeat just to re-observe the same state. A late subscriber
-        // still sees the current value: the stored state is always the latest
-        // one, changed or not.
-        // Derived outside the watch closure: taking `state.read()` inside
-        // `send_if_modified` would hold the watch lock across another lock,
-        // on every metrics update.
+        // Read before the watch lock is taken, never under it.
         let (client_write_authority, authority_pg_addr, upgrade_frozen, primary_open) = {
             let state = self.state.read();
             let (authority, relay) = Self::cutover_authority_projection(
@@ -674,9 +540,10 @@ impl Governor {
                 state.routes_to_leader(current_term),
             )
         };
+        // Every parked session wakes on a store, so only a change is stored.
         self.fence_tx.send_if_modified(|current| {
             let new_fence = FenceState {
-                fenced: should_fence,
+                fenced,
                 has_quorum,
                 upgrade_frozen,
                 client_write_authority,
@@ -776,22 +643,19 @@ impl Governor {
             current_term = metrics.current_term,
             current_leader = ?leader_id,
             last_log_index = ?metrics.last_log_index,
-            millis_since_quorum_ack = ?metrics.millis_since_quorum_ack,
+            quorum_ack_age = ?metrics.quorum_ack_age,
             has_quorum,
             "Raft metrics update"
         );
 
         #[allow(clippy::cast_precision_loss, reason = "raft term fits in f64 mantissa")]
         metrics::gauge!("pgbattery_raft_term").set(metrics.current_term as f64);
-        // openraft 0.9's RaftMetrics carries no separate committed log id, so
-        // report `last_applied` — entries apply only after commit, so it is
-        // the closest monotonic proxy for the commit index.
         #[allow(
             clippy::cast_precision_loss,
             reason = "raft index fits in f64 mantissa"
         )]
         metrics::gauge!("pgbattery_raft_commit_index")
-            .set(metrics.last_applied.map_or(0, |l| l.index) as f64);
+            .set(metrics.committed.map_or(0, |l| l.index) as f64);
         metrics::gauge!("pgbattery_raft_is_leader").set(if leader_id == Some(self.node_id) {
             1.0
         } else {
@@ -799,7 +663,9 @@ impl Governor {
         });
 
         let membership = metrics.membership_config.membership();
-        let is_learner = membership.learner_ids().any(|id| id == self.node_id);
+        let is_learner = membership
+            .non_write_voter_ids()
+            .any(|id| id == self.node_id);
         metrics::gauge!("pgbattery_raft_is_learner").set(if is_learner { 1.0 } else { 0.0 });
         metrics::gauge!("pgbattery_raft_has_quorum").set(if has_quorum { 1.0 } else { 0.0 });
 
@@ -819,189 +685,6 @@ impl Governor {
             return;
         }
         self.state.write().voter_ids = membership.voter_ids().collect();
-    }
-
-    fn run_metrics_watchdog(
-        &self,
-        runtime: &mut GovernorRunState,
-        metrics_rx: &watch::Receiver<openraft::RaftMetrics<NodeId, BasicNode>>,
-    ) {
-        let timeout = Duration::from_millis(crate::config::constants::METRICS_WATCHDOG_TIMEOUT_MS);
-        let elapsed = self
-            .lease
-            .read()
-            .now()
-            .duration_since(runtime.last_metrics_update);
-        if elapsed <= timeout {
-            return;
-        }
-
-        // Only fence if we believe we're the leader — followers don't accept
-        // writes and fencing them is a no-op that generates noisy logs.
-        //
-        // Read leadership from `RaftMetrics::current_leader` (the canonical
-        // truth source per `docs/STATE_MACHINE.md` row "Who is Raft leader")
-        // rather than from `self.lease.is_leader`. The lease is downstream
-        // state we wrote ourselves in `update_lease_state`; consulting it
-        // here is the "ask our own process for state we already wrote"
-        // antipattern that STATE_MACHINE.md §4 prohibits. Reading the watch
-        // is also strictly cheaper (one atomic borrow vs RwLock read).
-        let is_leader = {
-            let m = metrics_rx.borrow();
-            let v = m.current_leader == Some(self.node_id);
-            drop(m);
-            v
-        };
-        if !is_leader {
-            runtime.last_metrics_update = self.lease.read().now();
-            return;
-        }
-
-        tracing::error!(
-            stall_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-            "Raft metrics stalled while leader — triggering emergency fence"
-        );
-        self.lease.write().expire();
-        self.fence_tx.send_if_modified(|current| {
-            let next = FenceState {
-                fenced: true,
-                has_quorum: false,
-                upgrade_frozen: current.upgrade_frozen,
-                client_write_authority: current.client_write_authority,
-                authority_pg_addr: current.authority_pg_addr,
-                primary_open: current.primary_open,
-            };
-            if *current == next {
-                false
-            } else {
-                *current = next;
-                true
-            }
-        });
-        runtime.last_metrics_update = self.lease.read().now();
-    }
-
-    /// Force an election when the cluster has been leaderless for too long.
-    ///
-    /// openraft 0.9 lacks `PreVote`, so a chaotic-but-rare sequence (e.g.
-    /// SIGSTOP leader, kill sync replica, resume) can leave every voter
-    /// with a persisted-but-undelivered vote for the current term. None
-    /// of openraft's internal election timers fire (each node thinks
-    /// it's already voted), and the cluster stays leaderless forever.
-    /// This watchdog breaks that deadlock by calling
-    /// `raft.trigger().elect()` — openraft advances the term, all
-    /// voters reset their `voted_for`, and a fresh election runs.
-    ///
-    /// Recovery is ordered by **voter rank**: a voter's trigger threshold is
-    /// `(BASE + rank * STAGGER) * election_timeout`, where `rank` is its
-    /// 0-based position among the current voter ids (lowest id = rank 0). The
-    /// lowest-id voter fires first; if it's dead it never fires and the next
-    /// rank takes over a stagger window later, so the lowest *reachable* voter
-    /// effectively drives recovery. Sizing everything in election-timeout units
-    /// (rather than absolute ms) keeps the windows correct if `election_timeout`
-    /// is reconfigured, and rank (rather than raw `node_id`) keeps the stagger
-    /// bounded under non-contiguous / large node ids.
-    ///
-    /// Skipped for non-voters (learners can't be elected) and silently
-    /// retried while a previous trigger is still racing (cooldown via
-    /// `leaderless_recovery_last_fired_at`).
-    async fn run_leaderless_watchdog(
-        &self,
-        runtime: &mut GovernorRunState,
-        metrics_rx: &watch::Receiver<openraft::RaftMetrics<NodeId, BasicNode>>,
-    ) {
-        // Extract everything we need from the watch::Ref synchronously so
-        // we can drop the borrow before any `await` — the Ref is `!Send`.
-        // `rank` is this node's 0-based position among the sorted voter ids
-        // (i.e. how many voters sort before it); lowest voter id => rank 0.
-        let (has_leader, is_voter, rank, voters) = {
-            let metrics = metrics_rx.borrow();
-            let has_leader = metrics.current_leader.is_some();
-            let mut is_voter = false;
-            let mut rank: u32 = 0;
-            let mut voters: u32 = 0;
-            for id in metrics.membership_config.membership().voter_ids() {
-                voters = voters.saturating_add(1);
-                if id == self.node_id {
-                    is_voter = true;
-                } else if id < self.node_id {
-                    rank = rank.saturating_add(1);
-                }
-            }
-            drop(metrics);
-            (has_leader, is_voter, rank, voters)
-        };
-
-        if has_leader {
-            runtime.leaderless_recovery_last_fired_at = None;
-            return;
-        }
-        // Only voters can win an election. Learners stay quiet.
-        if !is_voter {
-            return;
-        }
-
-        let Some(leaderless_since) = runtime.leaderless_since else {
-            return;
-        };
-
-        let threshold = Self::leaderless_threshold(rank, self.election_timeout_ms);
-        let now = self.lease.read().now();
-        if now.duration_since(leaderless_since) < threshold {
-            return;
-        }
-
-        // Cooldown: one full pass over every rank, so a re-fire lands on this
-        // node's own next slot rather than inside someone else's.
-        let cooldown = Self::leaderless_cooldown(voters, self.election_timeout_ms);
-        if let Some(last) = runtime.leaderless_recovery_last_fired_at
-            && now.duration_since(last) < cooldown
-        {
-            return;
-        }
-
-        tracing::warn!(
-            node_id = self.node_id,
-            rank = rank,
-            stall_ms =
-                u64::try_from(now.duration_since(leaderless_since).as_millis()).unwrap_or(u64::MAX),
-            threshold_ms = u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX),
-            "Cluster leaderless past threshold — forcing election to break openraft no-pre-vote deadlock"
-        );
-        metrics::counter!("pgbattery_leaderless_recovery_triggered").increment(1);
-        if let Err(e) = self.raft.trigger().elect().await {
-            tracing::warn!(error = %e, "Forced election trigger failed");
-        }
-        runtime.leaderless_recovery_last_fired_at = Some(self.lease.read().now());
-    }
-
-    /// Leaderless duration after which the voter at `rank` (0-based position
-    /// among sorted voter ids) forces an election:
-    /// `(BASE + rank * STAGGER) * election_timeout`. Pure so the stagger
-    /// ordering can be unit-tested without a live cluster.
-    fn leaderless_threshold(rank: u32, election_timeout_ms: u64) -> Duration {
-        let timeouts = crate::config::constants::LEADERLESS_RECOVERY_BASE_TIMEOUTS.saturating_add(
-            rank.saturating_mul(crate::config::constants::LEADERLESS_RECOVERY_STAGGER_TIMEOUTS),
-        );
-        Duration::from_millis(u64::from(timeouts).saturating_mul(election_timeout_ms))
-    }
-
-    /// How long a voter waits before forcing a *second* election: one full pass
-    /// over the rank schedule, `voters * STAGGER * election_timeout`.
-    ///
-    /// The stagger only separates ranks on their first attempt. A flat cooldown
-    /// separates a node from itself, which is a different property and not the
-    /// one that matters — at three voters and the tuned 5/13/21 s schedule, a
-    /// 15-timeout cooldown put rank 0's second attempt at 20 s, one second
-    /// ahead of rank 2's first. openraft 0.9 rejects the cross-term votes and
-    /// the cluster stays leaderless through the case's whole budget, which is
-    /// the `leaderless-wedge-recovery` flake. Repeating the cycle keeps every
-    /// fire, in every round, a full stagger from every other.
-    fn leaderless_cooldown(voters: u32, election_timeout_ms: u64) -> Duration {
-        let timeouts = voters
-            .max(1)
-            .saturating_mul(crate::config::constants::LEADERLESS_RECOVERY_STAGGER_TIMEOUTS);
-        Duration::from_millis(u64::from(timeouts).saturating_mul(election_timeout_ms))
     }
 
     /// Initialize the cluster with the given members.
@@ -1034,40 +717,9 @@ impl Governor {
     /// Returns false if Raft is in initial empty state.
     #[must_use]
     pub fn has_membership(&self) -> bool {
-        let metrics = self.raft.metrics().borrow().clone();
-        // Check if membership_config has any voters
-        // An uninitialized Raft has empty membership
-        // voter_ids() returns an iterator, so we check if there's at least one
-        metrics
-            .membership_config
-            .membership()
-            .voter_ids()
-            .next()
-            .is_some()
-    }
-
-    /// Add a learner node to the cluster.
-    ///
-    /// # Errors
-    /// Returns an error if the Raft `add_learner` operation fails.
-    pub async fn add_learner(&self, id: NodeId, node: BasicNode) -> Result<()> {
-        self.raft
-            .add_learner(id, node, true)
-            .await
-            .map_err(|e| Error::Raft(e.to_string()))?;
-        Ok(())
-    }
-
-    /// Change membership to promote learners to voters.
-    ///
-    /// # Errors
-    /// Returns an error if the Raft `change_membership` operation fails.
-    pub async fn change_membership(&self, members: BTreeSet<NodeId>, retain: bool) -> Result<()> {
-        self.raft
-            .change_membership(members, retain)
-            .await
-            .map_err(|e| Error::Raft(e.to_string()))?;
-        Ok(())
+        let metrics = self.raft.metrics();
+        let membership = Arc::clone(&metrics.borrow_watched().membership_config);
+        membership.voter_ids().next().is_some()
     }
 
     /// Check if this node is the current leader.
@@ -1089,7 +741,7 @@ impl Governor {
 
     /// Get a reference to the Raft instance for RPC handling.
     #[must_use]
-    pub const fn raft(&self) -> &openraft::Raft<TypeConfig> {
+    pub const fn raft(&self) -> &Raft {
         &self.raft
     }
 
@@ -1110,14 +762,10 @@ pub struct LogStorageAdapter {
     storage: RedbLogStorage,
 }
 
-#[allow(
-    clippy::result_large_err,
-    reason = "returns openraft's StorageError, the error type its storage traits fix"
-)]
 impl LogStorageAdapter {
     /// Wrap a log store.
     ///
-    /// Exists so `openraft::testing::Suite` can run against this adapter rather
+    /// Exists so `openraft::testing::log::Suite` can run against this adapter rather
     /// than a hand-mirrored copy of its delegation — a conformance violation in
     /// the adapter itself is only reachable through the real type.
     pub(crate) const fn new(storage: RedbLogStorage) -> Self {
@@ -1127,7 +775,7 @@ impl LogStorageAdapter {
     fn entries_in<RB: std::ops::RangeBounds<u64>>(
         &self,
         range: &RB,
-    ) -> std::result::Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    ) -> io::Result<Vec<EntryOf<TypeConfig>>> {
         let start = match range.start_bound() {
             std::ops::Bound::Included(&n) => n,
             std::ops::Bound::Excluded(&n) => n.saturating_add(1),
@@ -1139,19 +787,14 @@ impl LogStorageAdapter {
             std::ops::Bound::Unbounded => u64::MAX,
         };
 
-        let entries = self
-            .storage
+        self.storage
             .get_entries(start, end)
-            .map_err(|e| storage_read_err(&e))?;
-
-        Ok(entries.into_iter().map(log_entry_to_openraft).collect())
+            .and_then(|entries| entries.into_iter().map(log_entry_to_openraft).collect())
+            .map_err(io::Error::other)
     }
 
-    fn log_state(&self) -> std::result::Result<LogState<TypeConfig>, StorageError<NodeId>> {
-        let last = self
-            .storage
-            .last_entry()
-            .map_err(|e| storage_read_err(&e))?;
+    fn log_state(&self) -> io::Result<LogState<TypeConfig>> {
+        let last = self.storage.last_entry().map_err(io::Error::other)?;
 
         // The real purge point recorded by `purge` — not fabricated from
         // snapshot meta, which would claim a purge that never happened (and
@@ -1160,7 +803,7 @@ impl LogStorageAdapter {
         let last_purged = self
             .storage
             .load_last_purged()
-            .map_err(|e| storage_read_err(&e))?
+            .map_err(io::Error::other)?
             .map(|p| make_log_id(p.term, p.leader_node_id, p.index));
 
         // Contract: `last_log_id` is the last present entry, or
@@ -1175,10 +818,8 @@ impl LogStorageAdapter {
         })
     }
 
-    fn stored_vote(
-        &self,
-    ) -> std::result::Result<Option<OpenRaftVote<NodeId>>, StorageError<NodeId>> {
-        let vote = self.storage.load_vote().map_err(|e| storage_read_err(&e))?;
+    fn stored_vote(&self) -> io::Result<Option<VoteOf<TypeConfig>>> {
+        let vote = self.storage.load_vote().map_err(io::Error::other)?;
 
         tracing::trace!(
             term = vote.term,
@@ -1206,10 +847,11 @@ impl LogStorageAdapter {
             metrics::counter!("pgbattery_vote_missing_voted_for").increment(1);
             0
         });
-        let mut result = OpenRaftVote::new(vote.term, voted_for);
-        if vote.committed {
-            result.commit();
-        }
+        let result = if vote.committed {
+            VoteOf::<TypeConfig>::new_committed(vote.term, voted_for)
+        } else {
+            VoteOf::<TypeConfig>::new(vote.term, voted_for)
+        };
 
         tracing::trace!(
             term = vote.term,
@@ -1227,34 +869,23 @@ impl RaftLogReader<TypeConfig> for LogStorageAdapter {
     >(
         &mut self,
         range: RB,
-    ) -> impl Future<Output = std::result::Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>>> + Send
-    {
+    ) -> impl Future<Output = io::Result<Vec<EntryOf<TypeConfig>>>> + Send {
         std::future::ready(self.entries_in(&range))
+    }
+
+    fn read_vote(&mut self) -> impl Future<Output = io::Result<Option<VoteOf<TypeConfig>>>> + Send {
+        std::future::ready(self.stored_vote())
     }
 }
 
 impl RaftLogStorage<TypeConfig> for LogStorageAdapter {
     type LogReader = Self;
 
-    fn get_log_state(
-        &mut self,
-    ) -> impl Future<Output = std::result::Result<LogState<TypeConfig>, StorageError<NodeId>>> + Send
-    {
+    fn get_log_state(&mut self) -> impl Future<Output = io::Result<LogState<TypeConfig>>> + Send {
         std::future::ready(self.log_state())
     }
 
-    fn read_vote(
-        &mut self,
-    ) -> impl Future<
-        Output = std::result::Result<Option<OpenRaftVote<NodeId>>, StorageError<NodeId>>,
-    > + Send {
-        std::future::ready(self.stored_vote())
-    }
-
-    async fn save_vote(
-        &mut self,
-        vote: &OpenRaftVote<NodeId>,
-    ) -> std::result::Result<(), StorageError<NodeId>> {
+    async fn save_vote(&mut self, vote: &VoteOf<TypeConfig>) -> io::Result<()> {
         tracing::trace!(
             term = vote.leader_id().term,
             node_id = vote.leader_id().node_id,
@@ -1268,7 +899,7 @@ impl RaftLogStorage<TypeConfig> for LogStorageAdapter {
         };
         storage_io(&self.storage, move |s| s.save_vote(&v))
             .await
-            .map_err(|e| storage_write_err(&e))
+            .map_err(io::Error::other)
     }
 
     fn get_log_reader(&mut self) -> impl Future<Output = Self::LogReader> + Send {
@@ -1282,17 +913,12 @@ impl RaftLogStorage<TypeConfig> for LogStorageAdapter {
     /// during a flush. Combined with the per-apply-batch `last_applied`
     /// persistence, sustained write throughput ceilings at roughly half the
     /// disk's fsync rate (hundreds of batches/s on ordinary SSDs). That is
-    /// orders of magnitude above this log's workload — coordination entries
-    /// plus LSN heartbeats, single digits per second — so simplicity wins
-    /// over pipelining here. Revisit only if the log ever carries a
-    /// high-rate command stream.
-    async fn append<I>(
-        &mut self,
-        entries: I,
-        callback: LogFlushed<TypeConfig>,
-    ) -> std::result::Result<(), StorageError<NodeId>>
+    /// orders of magnitude above this log's workload, coordination entries
+    /// alone, so simplicity wins over pipelining here. Revisit only if the
+    /// log ever carries a high-rate command stream.
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<TypeConfig>) -> io::Result<()>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
+        I: IntoIterator<Item = EntryOf<TypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         let log_entries: Vec<LogEntry> = entries
@@ -1323,38 +949,31 @@ impl RaftLogStorage<TypeConfig> for LogStorageAdapter {
             if let Err(e) = storage_io(&self.storage, move |s| s.append_entries(&log_entries)).await
             {
                 // Storage failed. openraft's `RaftLogStorage::append` contract:
-                // the implementation MUST call `callback.log_io_completed(...)`
-                // to notify completion (success OR failure). Returning Err
-                // alone leaves the openraft core waiting for a flush ack that
-                // never arrives — a hard livelock on the AppendEntries path
-                // any time storage hiccups (disk full, I/O error). Notify
-                // failure first, then propagate.
-                let storage_err = storage_write_err(&e);
-                tracing::error!(error = %e, "Log append failed — notifying openraft via log_io_completed(Err)");
+                // the implementation MUST call `callback.io_completed(...)` to
+                // notify completion (success OR failure). Returning Err alone
+                // leaves the openraft core waiting for a flush ack that never
+                // arrives — a hard livelock on the AppendEntries path any time
+                // storage hiccups (disk full, I/O error). Notify failure
+                // first, then propagate.
+                tracing::error!(error = %e, "Log append failed — notifying openraft");
                 metrics::counter!("pgbattery_log_append_failures").increment(1);
-                callback.log_io_completed(Err(io_err_for_callback(&e)));
-                return Err(storage_err);
+                callback.io_completed(Err(io::Error::other(e.to_string())));
+                return Err(io::Error::other(e));
             }
         }
 
-        tracing::trace!("Calling log_io_completed callback");
-        callback.log_io_completed(Ok(()));
+        callback.io_completed(Ok(()));
         Ok(())
     }
 
-    async fn truncate(
-        &mut self,
-        log_id: LogId<NodeId>,
-    ) -> std::result::Result<(), StorageError<NodeId>> {
-        storage_io(&self.storage, move |s| s.delete_from(log_id.index))
+    async fn truncate_after(&mut self, last: Option<LogIdOf<TypeConfig>>) -> io::Result<()> {
+        let from = last.map_or(0, |id| id.index.saturating_add(1));
+        storage_io(&self.storage, move |s| s.delete_from(from))
             .await
-            .map_err(|e| storage_write_err(&e))
+            .map_err(io::Error::other)
     }
 
-    async fn purge(
-        &mut self,
-        log_id: LogId<NodeId>,
-    ) -> std::result::Result<(), StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: LogIdOf<TypeConfig>) -> io::Result<()> {
         tracing::debug!(
             purge_index = log_id.index,
             "Purging logs covered by snapshot"
@@ -1366,7 +985,7 @@ impl RaftLogStorage<TypeConfig> for LogStorageAdapter {
         };
         storage_io(&self.storage, move |s| s.delete_up_to(&purge))
             .await
-            .map_err(|e| storage_write_err(&e))
+            .map_err(io::Error::other)
     }
 }
 
@@ -1379,35 +998,17 @@ impl RaftLogStorage<TypeConfig> for LogStorageAdapter {
 pub struct StateMachineStore {
     state: Arc<RwLock<ClusterState>>,
     storage: RedbLogStorage,
-    /// Exclusive end of the durably-persisted applied range: holds
-    /// `last_applied_index + 1`, with 0 meaning nothing applied. The +1
-    /// encoding keeps "entry at index 0 applied" distinguishable from
-    /// "nothing applied" — a plain index with 0 as sentinel would make the
-    /// duplicate-entry guard silently skip the bootstrap membership entry,
-    /// which openraft writes at index 0.
-    ///
-    /// Mirrors the redb `last_applied` record: seeded by `applied_state`
-    /// at startup (openraft calls it before any `apply`) and advanced by
-    /// every persist path (membership apply, batch high-water, snapshot
-    /// install), so `apply()` can read it without a redb transaction per
-    /// batch. Atomic because the snapshot builder clones the struct.
+    /// `last_applied_index + 1`, 0 when nothing is applied: index 0 is a real
+    /// entry. Mirrors redb's `last_applied`, so `apply` reads no transaction.
     applied_end: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The applied position and membership `RaftStateMachine::applied_state` reports.
-type AppliedState = (Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>);
+type AppliedState = (Option<LogIdOf<TypeConfig>>, StoredMembershipOf<TypeConfig>);
 
-#[allow(
-    clippy::result_large_err,
-    reason = "returns openraft's StorageError, the error type its storage traits fix"
-)]
 impl StateMachineStore {
-    /// Build a state machine over `state` and `storage`.
-    ///
-    /// `applied_end` starts at 0 (nothing applied); openraft calls
-    /// `applied_state` before any `apply`, which seeds it from redb. Exists so
-    /// `openraft::testing::Suite` can exercise this type rather than a mirror of
-    /// it.
+    /// `applied_state`, which openraft calls before any `apply`, seeds
+    /// `applied_end` from redb.
     pub(crate) fn new(state: Arc<RwLock<ClusterState>>, storage: RedbLogStorage) -> Self {
         Self {
             state,
@@ -1416,16 +1017,8 @@ impl StateMachineStore {
         }
     }
 
-    fn load_applied_state(&self) -> std::result::Result<AppliedState, StorageError<NodeId>> {
-        // Load last applied state using proper Option semantics
-        let last_applied = self
-            .storage
-            .load_last_applied()
-            .map_err(|e| storage_read_err(&e))?;
-
-        // Seed the applied-range mirror so `apply()` can use it without a
-        // redb read, and so post-restart applies don't rewrite the index
-        // they just loaded.
+    fn load_applied_state(&self) -> Result<AppliedState> {
+        let last_applied = self.storage.load_last_applied()?;
         self.applied_end.store(
             last_applied
                 .last_applied_index
@@ -1435,26 +1028,12 @@ impl StateMachineStore {
 
         let log_id = last_applied_log_id(&last_applied);
 
-        // Get membership: priority is 1) persisted applied membership, 2) snapshot, 3) default
-        let membership = if let Some(local_mem) = self
-            .storage
-            .load_applied_membership()
-            .map_err(|e| storage_read_err(&e))?
-        {
-            local_to_stored_membership(&local_mem)
-        } else if let Some(meta) = self
-            .storage
-            .load_snapshot_meta()
-            .map_err(|e| storage_read_err(&e))?
-        {
-            // Fall back to the snapshot's membership, reconstructed at full
-            // fidelity (joint configs preserved, learners stay learners).
-            local_to_stored_membership(&meta.membership)
+        let membership = if let Some(applied) = self.storage.load_applied_membership()? {
+            local_to_stored_membership(&applied)?
+        } else if let Some(meta) = self.storage.load_snapshot_meta()? {
+            local_to_stored_membership(&meta.membership)?
         } else {
-            tracing::debug!(
-                "applied_state returning default membership (no applied membership, no snapshot)"
-            );
-            StoredMembership::default()
+            StoredMembershipOf::<TypeConfig>::default()
         };
 
         tracing::debug!(
@@ -1469,32 +1048,25 @@ impl StateMachineStore {
 }
 
 impl RaftStateMachine<TypeConfig> for StateMachineStore {
+    type SnapshotData = Cursor<Vec<u8>>;
     type SnapshotBuilder = Self;
 
-    fn applied_state(
-        &mut self,
-    ) -> impl Future<Output = std::result::Result<AppliedState, StorageError<NodeId>>> + Send {
-        std::future::ready(self.load_applied_state())
+    fn applied_state(&mut self) -> impl Future<Output = io::Result<AppliedState>> + Send {
+        std::future::ready(self.load_applied_state().map_err(io::Error::other))
     }
 
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> std::result::Result<Vec<ClusterResponse>, StorageError<NodeId>>
+    async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
-        I::IntoIter: OptionalSend,
+        S: Stream<Item = io::Result<EntryResponder<TypeConfig>>> + Unpin + OptionalSend,
     {
-        tracing::debug!("apply() called - processing committed entries");
+        // Answered only once the batch is durable.
         let mut responses = Vec::new();
-        let mut last_applied_log_id: Option<LogId<NodeId>> = None;
-        // Mirror of the redb `last_applied` record (see `applied_end` docs);
-        // reading it here saves a redb read transaction per applied batch.
+        let mut last_applied_log_id: Option<LogIdOf<TypeConfig>> = None;
         let applied_end = self.applied_end.load(std::sync::atomic::Ordering::Relaxed);
 
-        for entry in entries {
+        while let Some((entry, responder)) = entries.try_next().await? {
             if Self::is_duplicate_entry(&entry, applied_end) {
-                responses.push(ClusterResponse::applied());
+                responses.push((responder, ClusterResponse::applied()));
                 continue;
             }
             tracing::debug!(
@@ -1508,39 +1080,36 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             );
             last_applied_log_id = Some(entry.log_id);
 
-            match entry.payload {
-                EntryPayload::Normal(req) => {
-                    let outcome = self.apply_normal_entry(entry.log_id.index, req);
-                    responses.push(ClusterResponse {
-                        success: true,
-                        outcome,
-                    });
-                }
+            let response = match entry.payload {
+                EntryPayload::Normal(req) => ClusterResponse {
+                    success: true,
+                    outcome: self.apply_normal_entry(entry.log_id.index, req),
+                },
                 EntryPayload::Membership(ref membership) => {
-                    // Persist applied_membership and last_applied together in
-                    // one redb transaction so a crash between the two writes
-                    // cannot leave last_applied behind the membership index.
-                    // The trailing persist_last_applied below remains a
-                    // (cheap, idempotent) update for the batch high-water.
                     self.apply_membership_entry_atomic(entry.log_id, membership)
                         .await
-                        .map_err(|e| storage_write_err(&e))?;
-                    responses.push(ClusterResponse::applied());
+                        .map_err(io::Error::other)?;
+                    ClusterResponse::applied()
                 }
                 EntryPayload::Blank => {
                     self.state.write().note_applied(entry.log_id.index);
-                    responses.push(ClusterResponse::applied());
+                    ClusterResponse::applied()
                 }
-            }
+            };
+            responses.push((responder, response));
         }
 
         if let Some(log_id) = last_applied_log_id {
             self.persist_last_applied(log_id)
                 .await
-                .map_err(|e| storage_write_err(&e))?;
+                .map_err(io::Error::other)?;
         }
-
-        Ok(responses)
+        for (responder, response) in responses {
+            if let Some(responder) = responder {
+                responder.send(response);
+            }
+        }
+        Ok(())
     }
 
     fn get_snapshot_builder(&mut self) -> impl Future<Output = Self::SnapshotBuilder> + Send {
@@ -1551,35 +1120,18 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         })
     }
 
-    fn begin_receiving_snapshot(
-        &mut self,
-    ) -> impl Future<Output = std::result::Result<Box<Cursor<Vec<u8>>>, StorageError<NodeId>>> + Send
-    {
-        std::future::ready(Ok(Box::new(Cursor::new(Vec::new()))))
-    }
-
     async fn install_snapshot(
         &mut self,
-        meta: &OpenRaftSnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> std::result::Result<(), StorageError<NodeId>> {
-        // openraft serialises all `RaftStateMachine` method calls — `apply`,
-        // `install_snapshot`, `get_snapshot_builder`, `applied_state` —
-        // through a single state-machine task. Concurrent installs (or a
-        // concurrent install + apply) are not possible from openraft's side.
-        // The redb write below relies on that invariant: it does NOT take
-        // its own lock around the parse-then-write transition. If a future
-        // change moves this code outside the state-machine task, the
-        // half-applied state below becomes observable to readers — re-add
-        // a guard at that point.
+        meta: &SnapshotMetaOf<TypeConfig>,
+        snapshot: Cursor<Vec<u8>>,
+    ) -> io::Result<()> {
+        // Unguarded: openraft runs every state-machine call on one task.
         let data = snapshot.into_inner();
 
-        // Parse the incoming snapshot BEFORE touching any state so a malformed
-        // snapshot cannot corrupt in-memory or on-disk data.
-        let state = ClusterState::decode_snapshot(&data)
-            .map_err(|e| storage_read_err(&Error::Serialization(e)))?;
+        // Decoded before anything changes, so a malformed snapshot is refused whole.
+        let state = ClusterState::decode_snapshot(&data).map_err(io::Error::other)?;
         let state = state_at_snapshot_position(state, meta.last_log_id.map(|l| l.index))
-            .map_err(|e| storage_read_err(&e))?;
+            .map_err(io::Error::other)?;
 
         let snapshot_meta = SnapshotMeta {
             last_applied: log_id_to_last_applied(meta.last_log_id),
@@ -1595,18 +1147,13 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         // position, which re-delivery skips, never a position its data lacks.
         *self.state.write() = state;
 
-        // Persist data, metadata, and the snapshot's applied position +
-        // membership in ONE transaction. The install replaces the state
-        // machine wholesale, so `last_applied` and `applied_membership` must
-        // move with it atomically — leaving them stale would make a
-        // post-install restart report a `last_applied` below the purge point
-        // and an out-of-date membership (`applied_state` prioritizes the
-        // applied membership, so a stale one is a split-brain enabler).
+        // One transaction: a restart must not pair this data with an older
+        // applied position or membership.
         storage_io(&self.storage, move |s| {
             s.save_installed_snapshot(&snapshot_meta, &data)
         })
         .await
-        .map_err(|e| storage_write_err(&e))?;
+        .map_err(io::Error::other)?;
         self.applied_end
             .store(installed_end, std::sync::atomic::Ordering::Relaxed);
 
@@ -1617,25 +1164,17 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 
     async fn get_current_snapshot(
         &mut self,
-    ) -> std::result::Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        // Off the runtime thread: the verified load reads the full snapshot
-        // and SHA-256s it — cheap at current sizes, but a cold read on a
-        // stalled disk would otherwise pin an async worker (writes already
-        // route through `storage_io`; reads deserve the same discipline).
+    ) -> io::Result<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>> {
         let (meta, data) = storage_io(&self.storage, |s| {
             Ok((s.load_snapshot_meta()?, s.load_snapshot_verified()?))
         })
         .await
-        .map_err(|e| storage_read_err(&e))?;
+        .map_err(io::Error::other)?;
 
         match (meta, data) {
             (Some(meta), Some(data)) => Ok(Some(Snapshot {
-                meta: OpenRaftSnapshotMeta {
-                    last_log_id: last_applied_log_id(&meta.last_applied),
-                    last_membership: local_to_stored_membership(&meta.membership),
-                    snapshot_id: snapshot_id_of(&meta.last_applied),
-                },
-                snapshot: Box::new(Cursor::new(data)),
+                meta: openraft_snapshot_meta(&meta).map_err(io::Error::other)?,
+                snapshot: Cursor::new(data),
             })),
             _ => Ok(None),
         }
@@ -1646,7 +1185,7 @@ impl StateMachineStore {
     /// `applied_end` is the exclusive end of the applied range
     /// (`last_applied_index + 1`, 0 = nothing applied), so an entry is a
     /// duplicate iff its index falls inside the range.
-    fn is_duplicate_entry(entry: &Entry<TypeConfig>, applied_end: u64) -> bool {
+    fn is_duplicate_entry(entry: &EntryOf<TypeConfig>, applied_end: u64) -> bool {
         if entry.log_id.index >= applied_end {
             return false;
         }
@@ -1678,10 +1217,11 @@ impl StateMachineStore {
         )))
     }
 
+    /// Persist the membership and the applied position in one transaction.
     async fn apply_membership_entry_atomic(
         &self,
-        log_id: LogId<NodeId>,
-        membership: &openraft::Membership<NodeId, BasicNode>,
+        log_id: LogIdOf<TypeConfig>,
+        membership: &Membership<NodeId, BasicNode>,
     ) -> Result<()> {
         let local_membership = membership_to_local(Some(log_id), membership);
         let (voters, learners) = split_membership_nodes(&local_membership);
@@ -1717,15 +1257,10 @@ impl StateMachineStore {
         Ok(())
     }
 
-    async fn persist_last_applied(&self, log_id: LogId<NodeId>) -> Result<()> {
+    async fn persist_last_applied(&self, log_id: LogIdOf<TypeConfig>) -> Result<()> {
         use std::sync::atomic::Ordering;
 
-        // Skip the redb write when the index hasn't advanced. `apply()`
-        // routinely calls this with the same high-water index after a batch
-        // of membership-applied entries (which already persisted their own
-        // index inside `apply_membership_entry_atomic`); without this guard
-        // each call is a separate redb transaction flush. At 1 k applied
-        // entries/s the per-flush cost dominates.
+        // A batch ending in a membership entry has persisted it already.
         let applied_end = self.applied_end.load(Ordering::Relaxed);
         if log_id.index.saturating_add(1) <= applied_end {
             tracing::trace!(
@@ -1813,34 +1348,23 @@ fn track_membership_nodes(
     }
 }
 
-impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
-    async fn build_snapshot(
-        &mut self,
-    ) -> std::result::Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        // Durable position first, state second. Every writer moves the state
-        // before the position (`ensure_state_reflects`), so the clone is at or
-        // ahead of the position it is recorded under, and re-delivery skips
-        // whatever it already reflects. The position and its membership come
-        // from one read transaction, so they always belong together.
-        let (last_applied, persisted_membership) = self
-            .storage
-            .load_applied_position()
-            .map_err(|e| storage_read_err(&e))?;
+impl StateMachineStore {
+    async fn snapshot_now(&self) -> Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
+        // Position first, state second: writers move the state first, so the
+        // clone is never behind the position recorded with it.
+        let (last_applied, persisted_membership) = self.storage.load_applied_position()?;
         let state_snapshot: ClusterState = self.state.read().clone();
         if let Some(index) = last_applied.last_applied_index
             && !state_snapshot.reflects(index)
         {
-            return Err(storage_read_err(&Error::Storage(format!(
+            return Err(Error::Storage(format!(
                 "state machine is behind its durable position {index}"
-            ))));
+            )));
         }
-        let data = postcard::to_allocvec(&state_snapshot)
-            .map_err(|e| storage_write_err(&Error::Serialization(e)))?;
+        let data = postcard::to_allocvec(&state_snapshot)?;
 
-        // Prefer the persisted applied membership (full fidelity: joint
-        // configs, learners, addresses). Before any membership entry has
-        // been applied-and-persisted, derive from the live state so the
-        // snapshot still carries a usable voter set.
+        // Before the first membership entry is applied, the live state names
+        // the voters.
         let membership = persisted_membership.unwrap_or_else(|| LocalStoredMembership {
             log_id_index: None,
             log_id_term: None,
@@ -1853,35 +1377,30 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
                 .collect(),
         });
 
-        let meta = SnapshotMeta {
+        let local = SnapshotMeta {
             last_applied,
             membership,
         };
-        let last_log_id = last_applied_log_id(&meta.last_applied);
-        let last_membership = local_to_stored_membership(&meta.membership);
-        let snapshot_id = snapshot_id_of(&meta.last_applied);
-
-        // Persist data + metadata atomically so a crash mid-build cannot
-        // leave storage with metadata pointing at unwritten data. The bytes
-        // ride into the blocking closure and back out for the returned
-        // Cursor — one buffer, no copy.
+        let meta = openraft_snapshot_meta(&local)?;
         let data = storage_io(&self.storage, move |s| {
-            s.save_snapshot(&meta, &data)?;
+            s.save_snapshot(&local, &data)?;
             Ok(data)
         })
-        .await
-        .map_err(|e| storage_write_err(&e))?;
+        .await?;
 
-        tracing::info!(?last_log_id, "Built snapshot");
-
+        tracing::info!(last_log_id = ?meta.last_log_id, "Built snapshot");
         Ok(Snapshot {
-            meta: OpenRaftSnapshotMeta {
-                last_log_id,
-                last_membership,
-                snapshot_id,
-            },
-            snapshot: Box::new(Cursor::new(data)),
+            meta,
+            snapshot: Cursor::new(data),
         })
+    }
+}
+
+impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
+    type SnapshotData = Cursor<Vec<u8>>;
+
+    async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
+        self.snapshot_now().await.map_err(io::Error::other)
     }
 }
 
@@ -1946,40 +1465,8 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
     }
 }
 
-/// Report a transport failure as openraft's [`Unreachable`], never as
-/// `NetworkError`.
-///
-/// `NetworkError` is documented as "retry immediately", and
-/// `RaftRpcClient::request` has already reconnected and retried once by the
-/// time an error reaches here — so immediately means a connect-refused spin,
-/// thousands of attempts a second against a peer that is merely down.
-/// `Unreachable` is the only variant openraft applies [`RaftNetwork::backoff`]
-/// to.
-fn unreachable<E, R>(cause: &E) -> RPCError<NodeId, BasicNode, R>
-where
-    E: std::error::Error + 'static,
-    R: std::error::Error,
-{
-    RPCError::Unreachable(Unreachable::new(cause))
-}
-
-/// A peer openraft asked for that membership and the peer config both lack an
-/// address for. Unreachable in the same sense: no attempt can succeed until
-/// something else changes.
-fn no_target_addr<R: std::error::Error>() -> RPCError<NodeId, BasicNode, R> {
-    unreachable(&std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "no address for this peer in membership or peer config",
-    ))
-}
-
 /// Sleep intervals between attempts to reach a peer, from one heartbeat
 /// interval doubling to four.
-///
-/// The floor is the heartbeat interval because a retry sooner than that
-/// carries nothing the next heartbeat would not. The cap keeps a peer that
-/// stays down at a couple of connect attempts per election timeout, and keeps
-/// one that returns waiting no longer than that to be picked up again.
 fn unreachable_backoff(heartbeat: Duration) -> impl Iterator<Item = Duration> {
     let cap = heartbeat * 4;
     std::iter::successors(Some(heartbeat), move |d| Some((*d * 2).min(cap)))
@@ -2002,82 +1489,107 @@ pub struct NetworkConnection {
     local_wal: Arc<super::network::LocalWal>,
 }
 
-impl RaftNetwork<TypeConfig> for NetworkConnection {
-    fn backoff(&self) -> openraft::network::Backoff {
-        openraft::network::Backoff::new(unreachable_backoff(self.heartbeat))
+impl NetworkConnection {
+    /// One RPC to this peer.
+    ///
+    /// Every failure is `Unreachable`, the one error openraft backs off on:
+    /// the client has already reconnected and retried once.
+    async fn call<Q, R>(
+        &mut self,
+        rpc: RpcType,
+        req: &Q,
+    ) -> std::result::Result<R, Unreachable<TypeConfig>>
+    where
+        Q: Serialize + Sync,
+        R: serde::de::DeserializeOwned,
+    {
+        let Some(addr) = self.target_addr else {
+            return Err(Unreachable::new(&io::Error::new(
+                io::ErrorKind::NotFound,
+                "no address for this peer in membership or peer config",
+            )));
+        };
+        self.rpc_client
+            .call(&mut self.conn, addr, rpc, req)
+            .await
+            .map_err(|e| {
+                tracing::warn!(%addr, ?rpc, error = %e, "Raft RPC failed");
+                Unreachable::new(&e)
+            })
+    }
+
+    /// Ask for a vote, or whether one would be granted, with this node's WAL
+    /// position as of now.
+    async fn ask_vote(
+        &mut self,
+        rpc: RpcType,
+        request: VoteRequest<TypeConfig>,
+    ) -> std::result::Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let candidate_wal = self.local_wal.read().await.position();
+        let frame = VoteFrame {
+            request,
+            candidate_wal,
+        };
+        Ok(self.call(rpc, &frame).await?)
+    }
+}
+
+impl RaftNetworkV2<TypeConfig> for NetworkConnection {
+    type SnapshotData = Cursor<Vec<u8>>;
+
+    fn backoff(&self) -> Option<Backoff> {
+        Some(Backoff::new(unreachable_backoff(self.heartbeat)))
     }
 
     async fn append_entries(
         &mut self,
         req: AppendEntriesRequest<TypeConfig>,
-        _option: openraft::network::RPCOption,
-    ) -> std::result::Result<
-        AppendEntriesResponse<NodeId>,
-        RPCError<NodeId, BasicNode, RaftError<NodeId>>,
-    > {
-        tracing::debug!(
-            target = ?self.target_addr,
-            prev_log_id = ?req.prev_log_id,
-            entries_count = req.entries.len(),
-            leader_commit = ?req.leader_commit,
-            "NetworkConnection::append_entries called"
-        );
-
-        let addr = self.target_addr.ok_or_else(no_target_addr)?;
-
-        let result = self
-            .rpc_client
-            .append_entries(&mut self.conn, addr, req)
-            .await;
-
-        match &result {
-            Ok(resp) => {
-                tracing::debug!(
-                    target = ?addr,
-                    response = ?resp,
-                    "AppendEntries response received"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target = ?addr,
-                    error = %e,
-                    "AppendEntries failed"
-                );
-            }
-        }
-
-        result.map_err(|e| unreachable(&e))
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        req: InstallSnapshotRequest<TypeConfig>,
-        _option: openraft::network::RPCOption,
-    ) -> std::result::Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
-    > {
-        let addr = self.target_addr.ok_or_else(no_target_addr)?;
-
-        self.rpc_client
-            .install_snapshot(&mut self.conn, addr, req)
-            .await
-            .map_err(|e| unreachable(&e))
+        _option: RPCOption,
+    ) -> std::result::Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        let reply: StreamAppendResult<TypeConfig> = self.call(RpcType::AppendEntries, &req).await?;
+        Ok(reply.map_err(Into::into))
     }
 
     async fn vote(
         &mut self,
-        req: VoteRequest<NodeId>,
-        _option: openraft::network::RPCOption,
-    ) -> std::result::Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>>
-    {
-        let addr = self.target_addr.ok_or_else(no_target_addr)?;
-        let own_lsn = self.local_wal.read().await.position();
-        self.rpc_client
-            .vote(&mut self.conn, addr, req, own_lsn)
-            .await
-            .map_err(|e| unreachable(&e))
+        req: VoteRequest<TypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        self.ask_vote(RpcType::Vote, req).await
+    }
+
+    async fn pre_vote(
+        &mut self,
+        req: VoteRequest<TypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        self.ask_vote(RpcType::PreVote, req).await
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<TypeConfig>,
+        snapshot: SnapshotOf<TypeConfig, Cursor<Vec<u8>>>,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        _option: RPCOption,
+    ) -> std::result::Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
+        let frame = SnapshotFrame {
+            vote,
+            meta: snapshot.meta,
+            data: snapshot.snapshot.into_inner(),
+        };
+        tokio::select! {
+            closed = cancel => Err(closed.into()),
+            reply = self.call(RpcType::InstallSnapshot, &frame) => Ok(reply?),
+        }
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<TypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
+        Ok(self.call(RpcType::TransferLeader, &req).await?)
     }
 }
 
@@ -2086,47 +1598,48 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
 // ============================================================================
 
 /// Create a `LogId` from term, `node_id`, and index.
-fn make_log_id(term: u64, node_id: NodeId, index: u64) -> LogId<NodeId> {
-    LogId::new(CommittedLeaderId::new(term, node_id), index)
+fn make_log_id(term: u64, node_id: NodeId, index: u64) -> LogIdOf<TypeConfig> {
+    LogIdOf::<TypeConfig>::new(LeaderId { term, node_id }, index)
 }
 
-/// Run a redb write transaction on the blocking pool.
+/// The leader: this node, or the one it heard from within a lease.
 ///
-/// redb commits at `Durability::Immediate` (fsync); running that on a tokio
-/// worker thread would pin it for the duration of any disk stall, starving
-/// lease and gateway tasks. The returned future resolves only after the
-/// closure has committed, so durability ordering relative to openraft
-/// callbacks is preserved by awaiting this before signalling completion.
-/// (`spawn_blocking`, not `block_in_place`: the latter panics on
-/// current-thread runtimes.)
-///
-/// A panic inside `op` is translated rather than reported as a failed task.
-/// redb panics instead of returning an error when it walks a damaged
-/// structure, and every runtime read and write reaches redb through here, so
-/// this is where a corrupt store shows up once the node is past startup. The
-/// closures passed in are thin wrappers over storage methods, so a panic
-/// raised inside one is redb's.
-/// The subset of `RaftMetrics` the governor reads per update, copied out
-/// under the watch borrow so the sender is never blocked. `RaftMetrics`
-/// additionally carries the leader's per-node replication map, which
-/// nothing here reads.
-struct MetricsView {
-    current_leader: Option<NodeId>,
-    current_term: u64,
-    millis_since_quorum_ack: Option<u64>,
+/// openraft names a dead leader until a new term begins, and an isolated node
+/// never sees one begin.
+#[must_use]
+pub fn known_leader(m: &openraft::RaftMetrics<TypeConfig>) -> Option<NodeId> {
+    m.current_leader.filter(|&leader| {
+        leader == m.id
+            || age(m.last_leader_contact).is_some_and(|age| age < super::DEFAULT_LEASE_DURATION)
+    })
+}
+
+/// How long ago openraft made `stamp`, as of now rather than of the metric's
+/// publication: a process suspended in between must not see it fresh.
+fn age(stamp: Option<SerdeInstantOf<TypeConfig>>) -> Option<Duration> {
+    // clock-lint: allow — openraft keeps its stamps opaque to any other clock.
+    stamp.map(|at| at.elapsed())
+}
+
+/// The subset of `RaftMetrics` a decision reads, copied out under the watch
+/// borrow so the sender is never blocked.
+pub(super) struct MetricsView {
+    pub(super) current_leader: Option<NodeId>,
+    pub(super) current_term: u64,
+    quorum_ack_age: Option<Duration>,
     last_log_index: Option<u64>,
-    last_applied: Option<LogId<NodeId>>,
-    membership_config: Arc<StoredMembership<NodeId, BasicNode>>,
+    committed: Option<LogIdOf<TypeConfig>>,
+    pub(super) membership_config: Arc<StoredMembershipOf<TypeConfig>>,
 }
 
 impl MetricsView {
-    fn from_metrics(m: &openraft::RaftMetrics<NodeId, BasicNode>) -> Self {
+    pub(super) fn from_metrics(m: &openraft::RaftMetrics<TypeConfig>) -> Self {
         Self {
-            current_leader: m.current_leader,
+            current_leader: known_leader(m),
             current_term: m.current_term,
-            millis_since_quorum_ack: m.millis_since_quorum_ack,
+            quorum_ack_age: age(m.last_quorum_acked),
             last_log_index: m.last_log_index,
-            last_applied: m.last_applied,
+            committed: m.local_committed,
             membership_config: Arc::clone(&m.membership_config),
         }
     }
@@ -2151,6 +1664,10 @@ fn voter_set_matches(
     count == current.len()
 }
 
+/// Run a redb transaction on the blocking pool; resolves once it has committed.
+///
+/// redb panics on a damaged structure, so a panic here is reported as a
+/// corrupt store.
 async fn storage_io<T, F>(storage: &RedbLogStorage, op: F) -> Result<T>
 where
     F: FnOnce(&RedbLogStorage) -> Result<T> + Send + 'static,
@@ -2171,14 +1688,14 @@ where
 }
 
 /// `LogId` recorded by a `LastAppliedState`, when anything has been applied.
-fn last_applied_log_id(s: &LastAppliedState) -> Option<LogId<NodeId>> {
+fn last_applied_log_id(s: &LastAppliedState) -> Option<LogIdOf<TypeConfig>> {
     match (s.last_applied_term, s.last_applied_index) {
         (Some(term), Some(index)) => Some(make_log_id(term, s.last_applied_leader_node_id, index)),
         _ => None,
     }
 }
 
-fn log_id_to_last_applied(log_id: Option<LogId<NodeId>>) -> LastAppliedState {
+fn log_id_to_last_applied(log_id: Option<LogIdOf<TypeConfig>>) -> LastAppliedState {
     LastAppliedState {
         last_applied_term: log_id.map(|l| l.leader_id.term),
         last_applied_index: log_id.map(|l| l.index),
@@ -2186,20 +1703,18 @@ fn log_id_to_last_applied(log_id: Option<LogId<NodeId>>) -> LastAppliedState {
     }
 }
 
-/// Stable snapshot identifier derived from the applied position.
-fn snapshot_id_of(last_applied: &LastAppliedState) -> String {
-    format!(
-        "{}-{}",
-        last_applied.last_applied_term.unwrap_or(0),
-        last_applied.last_applied_index.unwrap_or(0)
-    )
+fn openraft_snapshot_meta(meta: &SnapshotMeta) -> Result<SnapshotMetaOf<TypeConfig>> {
+    Ok(SnapshotMetaOf::<TypeConfig> {
+        last_log_id: last_applied_log_id(&meta.last_applied),
+        last_membership: local_to_stored_membership(&meta.membership)?,
+    })
 }
 
 /// Convert an openraft membership (and the log id it was committed at) into
 /// the storable full-fidelity form: joint configs and the complete node list.
 fn membership_to_local(
-    log_id: Option<LogId<NodeId>>,
-    membership: &openraft::Membership<NodeId, BasicNode>,
+    log_id: Option<LogIdOf<TypeConfig>>,
+    membership: &Membership<NodeId, BasicNode>,
 ) -> LocalStoredMembership {
     LocalStoredMembership {
         log_id_index: log_id.map(|l| l.index),
@@ -2217,13 +1732,9 @@ fn membership_to_local(
     }
 }
 
-/// Reconstruct openraft's `StoredMembership` faithfully from the stored form:
-/// joint configs preserved, nodes outside every config remain learners.
-/// Flattening to one voter set here would weaken quorum during joint configs
-/// and promote learners to voters in receivers' views.
-fn local_to_stored_membership(
-    local: &LocalStoredMembership,
-) -> StoredMembership<NodeId, BasicNode> {
+/// Openraft's membership from the stored form: joint configs preserved, nodes
+/// outside every config remain learners.
+fn openraft_membership(local: &LocalStoredMembership) -> Result<Membership<NodeId, BasicNode>> {
     let configs: Vec<BTreeSet<NodeId>> = local
         .configs
         .iter()
@@ -2234,11 +1745,21 @@ fn local_to_stored_membership(
         .iter()
         .map(|(id, addr)| (*id, BasicNode { addr: addr.clone() }))
         .collect();
+    Membership::new(configs, all_nodes)
+        .map_err(|e| Error::Storage(format!("stored membership names an unknown voter: {e}")))
+}
+
+fn local_to_stored_membership(
+    local: &LocalStoredMembership,
+) -> Result<StoredMembershipOf<TypeConfig>> {
     let log_id = match (local.log_id_term, local.log_id_index) {
         (Some(term), Some(index)) => Some(make_log_id(term, local.log_id_leader_node_id, index)),
         _ => None,
     };
-    StoredMembership::new(log_id, openraft::Membership::new(configs, all_nodes))
+    Ok(StoredMembershipOf::<TypeConfig>::new(
+        log_id,
+        openraft_membership(local)?,
+    ))
 }
 
 /// Node-id/raft-address pairs for one side of a membership split.
@@ -2296,7 +1817,7 @@ fn load_snapshot_state(storage: &RedbLogStorage) -> Result<(ClusterState, u64)> 
     let data = storage.load_snapshot_verified()?.ok_or_else(|| {
         Error::Storage("snapshot metadata present without snapshot data".to_string())
     })?;
-    let state: ClusterState = postcard::from_bytes(&data)?;
+    let state = ClusterState::decode_snapshot(&data)?;
     let position = meta.last_applied.last_applied_index;
     let state = state_at_snapshot_position(state, position)?;
     Ok((state, position.map_or(0, |i| i.saturating_add(1))))
@@ -2339,82 +1860,29 @@ fn replay_applied_entries(
     Ok(())
 }
 
-/// Convert a storage error to openraft `StorageError`.
-fn storage_read_err<E: std::error::Error + 'static>(e: &E) -> StorageError<NodeId> {
-    StorageIOError::<NodeId>::read(e).into()
-}
-
-/// Convert a storage error to openraft `StorageError` (write).
-fn storage_write_err<E: std::error::Error + 'static>(e: &E) -> StorageError<NodeId> {
-    StorageIOError::<NodeId>::write(e).into()
-}
-
-/// Build a `std::io::Error` to pass into `LogFlushed::log_io_completed(Err)`.
-///
-/// openraft's flush-callback error type is `std::io::Error`. Storage errors
-/// from our local `Storage` layer don't impl `Into<io::Error>`, so synthesise
-/// an `Other`-kind `io::Error` preserving the message.
-fn io_err_for_callback<E: std::fmt::Display>(e: &E) -> std::io::Error {
-    std::io::Error::other(format!("pgbattery storage append failure: {e}"))
-}
-
-/// Convert our `LogEntry` to openraft `Entry`.
-fn log_entry_to_openraft(entry: LogEntry) -> Entry<TypeConfig> {
+/// Convert our `LogEntry` to openraft's.
+fn log_entry_to_openraft(entry: LogEntry) -> Result<EntryOf<TypeConfig>> {
     let payload = match entry.payload {
         LogEntryPayload::Blank => EntryPayload::Blank,
         LogEntryPayload::Normal(cmd) => EntryPayload::Normal(ClusterRequest { command: cmd }),
         LogEntryPayload::Membership(stored) => {
-            // Restore joint config structure
-            let configs: Vec<BTreeSet<NodeId>> = stored
-                .configs
-                .into_iter()
-                .map(|config| config.into_iter().collect())
-                .collect();
-
-            // Build nodes map from stored nodes
-            let all_nodes: BTreeMap<NodeId, BasicNode> = stored
-                .nodes
-                .into_iter()
-                .map(|(id, addr)| (id, BasicNode { addr }))
-                .collect();
-
-            let membership = openraft::Membership::new(configs, all_nodes);
-            EntryPayload::Membership(membership)
+            EntryPayload::Membership(openraft_membership(&stored)?)
         }
     };
 
-    Entry {
+    Ok(EntryOf::<TypeConfig> {
         log_id: make_log_id(entry.term, entry.leader_node_id, entry.index),
         payload,
-    }
+    })
 }
 
-/// Convert openraft `Entry` to our `LogEntry`.
-fn openraft_to_log_entry(entry: Entry<TypeConfig>) -> LogEntry {
+/// Convert openraft's entry to our `LogEntry`.
+fn openraft_to_log_entry(entry: EntryOf<TypeConfig>) -> LogEntry {
     let payload = match entry.payload {
         EntryPayload::Blank => LogEntryPayload::Blank,
         EntryPayload::Normal(req) => LogEntryPayload::Normal(req.command),
         EntryPayload::Membership(membership) => {
-            // Preserve joint config structure (each config is a set of voter IDs)
-            let configs: Vec<Vec<NodeId>> = membership
-                .get_joint_config()
-                .iter()
-                .map(|config| config.iter().copied().collect())
-                .collect();
-
-            // Extract all nodes with addresses
-            let nodes: Vec<(NodeId, String)> = membership
-                .nodes()
-                .map(|(id, node)| (*id, node.addr.clone()))
-                .collect();
-
-            LogEntryPayload::Membership(LocalStoredMembership {
-                log_id_index: Some(entry.log_id.index),
-                log_id_term: Some(entry.log_id.leader_id.term),
-                log_id_leader_node_id: entry.log_id.leader_id.node_id,
-                configs,
-                nodes,
-            })
+            LogEntryPayload::Membership(membership_to_local(Some(entry.log_id), &membership))
         }
     };
 
@@ -2481,7 +1949,7 @@ mod tests {
                     entries: vec![],
                     leader_commit: None,
                 },
-                openraft::network::RPCOption::new(Duration::from_secs(1)),
+                RPCOption::new(Duration::from_secs(1)),
             )
             .await;
         let Err(err) = appended else {
@@ -2495,11 +1963,8 @@ mod tests {
         let mut conn = connection_to_a_closed_port().await;
         let voted = conn
             .vote(
-                VoteRequest {
-                    vote: openraft::Vote::new(1, 1),
-                    last_log_id: None,
-                },
-                openraft::network::RPCOption::new(Duration::from_secs(1)),
+                VoteRequest::new(openraft::Vote::new(1, 1), None),
+                RPCOption::new(Duration::from_secs(1)),
             )
             .await;
         let Err(err) = voted else {
@@ -2522,11 +1987,8 @@ mod tests {
         };
         let voted = conn
             .vote(
-                VoteRequest {
-                    vote: openraft::Vote::new(1, 1),
-                    last_log_id: None,
-                },
-                openraft::network::RPCOption::new(Duration::from_secs(1)),
+                VoteRequest::new(openraft::Vote::new(1, 1), None),
+                RPCOption::new(Duration::from_secs(1)),
             )
             .await;
         let Err(err) = voted else {
@@ -2543,7 +2005,7 @@ mod tests {
         // Read through `backoff()` — openraft only consults that, so an
         // unused iterator would leave the default 500 ms constant in force.
         let conn = connection_to_a_closed_port().await;
-        let waits: Vec<Duration> = conn.backoff().take(6).collect();
+        let waits: Vec<Duration> = conn.backoff().unwrap().take(6).collect();
         assert_eq!(
             waits,
             vec![
@@ -2696,48 +2158,21 @@ mod tests {
         );
     }
 
-    // ---- CheckQuorum: the no-term-inflation property ----
-    //
-    // openraft 0.9 has no pre-vote, so the only
-    // thing stopping an isolated leader/candidate from inflating its term
-    // while partitioned is CheckQuorum: when `has_quorum_decision` returns
-    // false the governor calls `runtime_config().elect(false)`, disabling
-    // elections. These tests pin the decision that drives that call. (The
-    // end-to-end "term stays put while the node is partitioned" behaviour is
-    // openraft's contract given elect(false) and is exercised by the chaos
-    // suite; here we prove WE correctly tell openraft to stop electing.)
-
-    const QUORUM_TIMEOUT: u64 = crate::config::constants::QUORUM_TIMEOUT_MS;
+    const QUORUM_TIMEOUT: Duration =
+        Duration::from_millis(crate::config::constants::QUORUM_TIMEOUT_MS);
 
     #[test]
-    fn term_does_not_inflate_isolated_leader_loses_quorum() {
-        // Leader, multi-voter, last quorum ack is older than the timeout:
-        // quorum lost → elections must be disabled (no term inflation).
-        assert!(
-            !Governor::has_quorum_decision(true, true, 3, Some(QUORUM_TIMEOUT)),
-            "leader with stale quorum ack must report no quorum"
-        );
-        assert!(
-            !Governor::has_quorum_decision(true, true, 3, Some(QUORUM_TIMEOUT + 5_000)),
-            "leader long past quorum timeout must report no quorum"
-        );
-        // Never heard from a quorum since becoming leader → no quorum.
-        assert!(
-            !Governor::has_quorum_decision(true, true, 3, None),
-            "leader with no quorum-ack yet must report no quorum"
-        );
+    fn a_leader_without_a_recent_quorum_ack_has_no_quorum() {
+        for age in [None, Some(QUORUM_TIMEOUT), Some(QUORUM_TIMEOUT * 6)] {
+            assert!(!Governor::has_quorum_decision(true, true, 3, age));
+        }
     }
 
     #[test]
-    fn term_inflation_allowed_when_quorum_is_healthy() {
-        // Fresh quorum ack → quorum held → elections stay enabled.
-        assert!(Governor::has_quorum_decision(true, true, 3, Some(0)));
-        assert!(Governor::has_quorum_decision(
-            true,
-            true,
-            3,
-            Some(QUORUM_TIMEOUT - 1)
-        ));
+    fn a_leader_with_a_recent_quorum_ack_has_quorum() {
+        for age in [Duration::ZERO, QUORUM_TIMEOUT / 2] {
+            assert!(Governor::has_quorum_decision(true, true, 3, Some(age)));
+        }
     }
 
     #[test]
@@ -2757,127 +2192,12 @@ mod tests {
         // A follower "has quorum" iff it can see a leader; quorum-ack age is
         // irrelevant for non-leaders.
         assert!(Governor::has_quorum_decision(false, true, 3, None));
-        assert!(!Governor::has_quorum_decision(false, false, 3, Some(0)));
-    }
-
-    // ---- Leaderless-recovery watchdog: rank-ordered, election-timeout-scaled ----
-
-    /// H16: a voter that boots with no leader has `elect(false)` applied on
-    /// its first tick, so openraft's own timers are off; unless the watchdog
-    /// measures from boot, a whole-cluster restart whose first election
-    /// splits never campaigns again.
-    #[test]
-    fn a_voter_that_boots_leaderless_is_watched_from_its_first_instant() {
-        let boot = Instant::now();
-        let runtime = GovernorRunState::at_boot(boot, 7, false);
-        assert_eq!(runtime.leaderless_since, Some(boot));
-        assert_eq!(
-            GovernorRunState::at_boot(boot, 7, true).leaderless_since,
-            None
-        );
-    }
-
-    #[test]
-    fn leaderless_threshold_orders_by_rank() {
-        let et = 1_000u64; // election timeout (ms)
-        let t0 = Governor::leaderless_threshold(0, et);
-        let t1 = Governor::leaderless_threshold(1, et);
-        let t2 = Governor::leaderless_threshold(2, et);
-
-        // Lowest rank fires first; each successive rank strictly later.
-        assert!(t0 < t1, "rank 0 must fire before rank 1");
-        assert!(t1 < t2, "rank 1 must fire before rank 2");
-
-        // Concrete values at the default election timeout: the staggered
-        // 5 s / 13 s / 21 s schedule the watchdog is tuned for.
-        assert_eq!(t0, Duration::from_secs(5));
-        assert_eq!(t1, Duration::from_secs(13));
-        assert_eq!(t2, Duration::from_secs(21));
-    }
-
-    #[test]
-    fn leaderless_fires_stay_a_stagger_apart_in_every_round() {
-        // The property the old flat cooldown did not have. Rank ordering only
-        // separates first attempts; what has to hold is that no two voters ever
-        // force an election within a stagger of each other, however many rounds
-        // the cluster stays leaderless.
-        let et = 1_000u64;
-        let stagger = Duration::from_millis(
-            u64::from(crate::config::constants::LEADERLESS_RECOVERY_STAGGER_TIMEOUTS) * et,
-        );
-        for voters in 1..=7u32 {
-            let cooldown = Governor::leaderless_cooldown(voters, et);
-            let mut fires: Vec<(u32, Duration)> = Vec::new();
-            for rank in 0..voters {
-                for round in 0..4u32 {
-                    fires.push((
-                        rank,
-                        Governor::leaderless_threshold(rank, et) + cooldown * round,
-                    ));
-                }
-            }
-            fires.sort_by_key(|&(_, at)| at);
-            for pair in fires.windows(2) {
-                let (Some(&(first_rank, first_at)), Some(&(next_rank, next_at))) =
-                    (pair.first(), pair.get(1))
-                else {
-                    continue;
-                };
-                if first_rank == next_rank {
-                    continue;
-                }
-                // Sorted, so this never saturates; `checked_sub` only to keep
-                // the clippy lint that bans bare Duration subtraction happy.
-                let gap = next_at.saturating_sub(first_at);
-                assert!(
-                    gap >= stagger,
-                    "voters={voters}: rank {next_rank} fires at {next_at:?}, only \
-                     {gap:?} after rank {first_rank} at {first_at:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn leaderless_cooldown_outlasts_the_last_ranks_first_attempt() {
-        // The concrete regression: three voters, rank 0 re-firing at 20s when
-        // rank 2 had not yet had its 21s turn.
-        let et = 1_000u64;
-        let cooldown = Governor::leaderless_cooldown(3, et);
-        let rank0_second = Governor::leaderless_threshold(0, et) + cooldown;
-        let rank2_first = Governor::leaderless_threshold(2, et);
-        assert!(
-            rank0_second > rank2_first,
-            "rank 0 re-fires at {rank0_second:?}, preempting rank 2 at {rank2_first:?}"
-        );
-    }
-
-    #[test]
-    fn leaderless_threshold_scales_with_election_timeout() {
-        // Halving the election timeout halves every window — the windows are
-        // expressed in election-timeout units, not absolute ms.
-        let rank = 2u32;
-        let slow = Governor::leaderless_threshold(rank, 1_000);
-        let fast = Governor::leaderless_threshold(rank, 500);
-        assert_eq!(slow, fast * 2);
-    }
-
-    // ---- Election gate memo: level-triggered first tick ----
-
-    #[test]
-    fn fence_gate_applies_on_first_tick_regardless_of_state() {
-        // A node booting without quorum must still get `elect(false)`; one
-        // booting with quorum re-applies the (default) `elect(true)`.
-        assert!(Governor::fence_gate_needs_apply(None, true));
-        assert!(Governor::fence_gate_needs_apply(None, false));
-    }
-
-    #[test]
-    fn fence_gate_edge_triggered_after_first_tick() {
-        assert!(!Governor::fence_gate_needs_apply(Some(true), true));
-        assert!(!Governor::fence_gate_needs_apply(Some(false), false));
-        assert!(Governor::fence_gate_needs_apply(Some(true), false));
-        assert!(Governor::fence_gate_needs_apply(Some(false), true));
+        assert!(!Governor::has_quorum_decision(
+            false,
+            false,
+            3,
+            Some(Duration::ZERO)
+        ));
     }
 
     // ---- Hold-down anchor lifecycle ----
@@ -2940,8 +2260,8 @@ mod tests {
         // The RW-1 shape, in one node's decisions — the same behaviour
         // `tla/lease_fencing.inv-anchor-not-restamped.cfg` makes TLC produce.
         // Node 3 sees the leader vanish at term 4 and stamps its anchor, its
-        // term-5 candidacy does not win, and the leaderless watchdog's term-6
-        // attempt does, a full lease later. The deposed leader's last quorum
+        // term-5 candidacy does not win, and its term-6 attempt does, a full
+        // lease later. The deposed leader's last quorum
         // ack is bounded by the vote that unseated it, not by node 3's first
         // observation, so promoting on the term-4 anchor leaves both writable
         // until the deposed leader's quorum-loss self-fence catches up.
@@ -3048,11 +2368,11 @@ mod tests {
             ],
         };
 
-        let stored = local_to_stored_membership(&local);
+        let stored = local_to_stored_membership(&local).unwrap();
         // Joint config survives as two distinct voter sets; node 4 (outside
         // every config) remains a learner instead of being promoted.
         assert_eq!(stored.membership().get_joint_config().len(), 2);
-        let learners: Vec<NodeId> = stored.membership().learner_ids().collect();
+        let learners: Vec<NodeId> = stored.membership().non_write_voter_ids().collect();
         assert_eq!(learners, vec![4]);
         assert_eq!(stored.log_id().map(|l| l.index), Some(7));
 
@@ -3264,7 +2584,7 @@ mod tests {
     fn store_at_seven_and_meta_at_99() -> (
         tempfile::TempDir,
         StateMachineStore,
-        OpenRaftSnapshotMeta<NodeId, BasicNode>,
+        SnapshotMetaOf<TypeConfig>,
     ) {
         use std::sync::atomic::AtomicU64;
 
@@ -3287,13 +2607,12 @@ mod tests {
             storage,
             applied_end: Arc::new(AtomicU64::new(8)),
         };
-        let meta = OpenRaftSnapshotMeta::<NodeId, BasicNode> {
-            last_log_id: Some(LogId::new(CommittedLeaderId::new(1, 1), 99)),
-            last_membership: StoredMembership::new(
+        let meta = SnapshotMetaOf::<TypeConfig> {
+            last_log_id: Some(make_log_id(1, 1, 99)),
+            last_membership: StoredMembershipOf::<TypeConfig>::new(
                 None,
-                openraft::Membership::new(vec![(1..=5).collect()], None),
+                Membership::new_with_defaults(vec![(1..=5).collect()], []),
             ),
-            snapshot_id: "position-invariant".to_owned(),
         };
         (dir, sm, meta)
     }
@@ -3333,7 +2652,7 @@ mod tests {
     #[tokio::test]
     async fn an_install_moves_state_and_position_together() {
         let (_dir, mut sm, meta) = store_at_seven_and_meta_at_99();
-        sm.install_snapshot(&meta, Box::new(Cursor::new(five_nodes_at(99))))
+        sm.install_snapshot(&meta, Cursor::new(five_nodes_at(99)))
             .await
             .unwrap();
         assert_eq!(sm.state.read().nodes.len(), 5);
@@ -3366,12 +2685,15 @@ mod tests {
         };
         sm.install_snapshot(
             &meta,
-            Box::new(Cursor::new(postcard::to_allocvec(&old_leader).unwrap())),
+            Cursor::new(postcard::to_allocvec(&old_leader).unwrap()),
         )
         .await
         .unwrap();
         assert_eq!(sm.state.read().nodes.len(), 5);
         assert!(sm.state.read().reflects(99));
+        // The next boot reads the same bytes back.
+        let (restored, _) = load_snapshot_state(&sm.storage).unwrap();
+        assert_eq!(restored.nodes.len(), 5);
     }
 
     /// Snapshot data behind its metadata would silently drop the entries in
@@ -3380,7 +2702,7 @@ mod tests {
     async fn an_install_refuses_data_behind_its_metadata() {
         let (_dir, mut sm, meta) = store_at_seven_and_meta_at_99();
         let refused = sm
-            .install_snapshot(&meta, Box::new(Cursor::new(five_nodes_at(50))))
+            .install_snapshot(&meta, Cursor::new(five_nodes_at(50)))
             .await;
         assert!(refused.is_err());
         assert_eq!(sm.state.read().nodes.len(), 3);
@@ -3388,6 +2710,65 @@ mod tests {
             sm.storage.load_last_applied().unwrap().last_applied_index,
             Some(7)
         );
+    }
+
+    /// A stopped core never votes again and never learns of a new leader, so
+    /// the governor must not run on over its last metrics.
+    #[tokio::test]
+    async fn a_governor_ends_when_its_raft_core_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut governor = lone_governor(dir.path(), shutdown_rx).await;
+        governor.raft().shutdown().await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), governor.run()).await;
+        assert!(matches!(ended, Ok(Err(_))), "{ended:?}");
+    }
+
+    /// A leader giving leadership away still has its quorum, and its clients
+    /// must wait for the next leader rather than be severed.
+    #[tokio::test]
+    async fn a_leader_handing_over_fences_its_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let governor = lone_governor(dir.path(), shutdown_rx).await;
+        governor.update_lease_state(true, true, Duration::ZERO);
+        governor.update_fencing_state(Some(1), true, 1);
+        assert!(!governor.fence_tx.borrow().fenced);
+
+        let _handing_over =
+            super::super::lease::HandOver::begin(&governor.lease, &governor.fence_tx);
+        assert!(governor.fence_tx.borrow().fenced);
+        governor.update_lease_state(true, true, Duration::ZERO);
+        governor.update_fencing_state(Some(1), true, 1);
+        assert!(
+            governor.fence_tx.borrow().fenced,
+            "a quorum ack reopened it"
+        );
+    }
+
+    async fn lone_governor(dir: &std::path::Path, shutdown_rx: watch::Receiver<bool>) -> Governor {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        Governor::new_with_tls(
+            1,
+            addr,
+            addr,
+            addr,
+            addr,
+            Vec::new(),
+            RedbLogStorage::new(dir.join("raft.db")).unwrap(),
+            watch::channel(None).0,
+            watch::channel(FenceState::unfenced()).0,
+            shutdown_rx,
+            1_000,
+            250,
+            Arc::new(RwLock::new(crate::governor::lease::LeaseState::new())),
+            None,
+            no_local_wal(),
+            "blue",
+            None,
+        )
+        .await
+        .unwrap()
     }
 
     /// With no snapshot, the rebuild replays the whole applied log prefix.
@@ -3446,16 +2827,17 @@ mod tests {
         ]
     }
 
-    fn normal_entries(commands: &[ClusterCommand]) -> Vec<Entry<TypeConfig>> {
-        (1..)
-            .zip(commands)
-            .map(|(index, command)| Entry {
+    /// `commands` as the committed batch openraft hands to `apply`.
+    fn normal_entries(
+        commands: Vec<ClusterCommand>,
+    ) -> impl Stream<Item = io::Result<EntryResponder<TypeConfig>>> + Unpin {
+        futures_util::stream::iter((1..).zip(commands).map(|(index, command)| {
+            let entry = EntryOf::<TypeConfig> {
                 log_id: make_log_id(1, 1, index),
-                payload: EntryPayload::Normal(ClusterRequest {
-                    command: command.clone(),
-                }),
-            })
-            .collect()
+                payload: EntryPayload::Normal(ClusterRequest { command }),
+            };
+            Ok((entry, None))
+        }))
     }
 
     /// A store that has applied `arm_then_abort` while the batch's durable
@@ -3465,7 +2847,7 @@ mod tests {
         let storage = RedbLogStorage::new(dir.path().join("raft.db")).unwrap();
         let mut sm = StateMachineStore::new(Arc::new(RwLock::new(ClusterState::new())), storage);
         sm.applied_state().await.unwrap();
-        sm.apply(normal_entries(&arm_then_abort())).await.unwrap();
+        sm.apply(normal_entries(arm_then_abort())).await.unwrap();
         assert_eq!(
             sm.state.read().cutover.epoch,
             1,
@@ -3501,7 +2883,7 @@ mod tests {
             .await
             .unwrap();
         follower
-            .apply(normal_entries(&arm_then_abort()))
+            .apply(normal_entries(arm_then_abort()))
             .await
             .unwrap();
 
@@ -3547,21 +2929,6 @@ mod tests {
         assert_eq!(
             state.cutover.epoch, epoch,
             "boot replay re-applied entries the snapshot already reflected"
-        );
-    }
-
-    #[test]
-    fn leaderless_stagger_exceeds_one_election_attempt() {
-        // The per-rank stagger must exceed openraft's worst-case election
-        // window (2 * election_timeout) so two ranks' forced elections can't
-        // collide in the same term — the collision the watchdog exists to
-        // avoid. `t1 - t0` is exactly one STAGGER window.
-        let et = 1_000u64;
-        let gap = Governor::leaderless_threshold(1, et)
-            .saturating_sub(Governor::leaderless_threshold(0, et));
-        assert!(
-            gap > Duration::from_millis(2 * et),
-            "per-rank stagger ({gap:?}) must exceed 2x election timeout"
         );
     }
 }

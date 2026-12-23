@@ -323,7 +323,7 @@ pub(super) async fn get_cutover_status(
 /// timing out the write future would report failure on an entry that could
 /// still commit, which for a cutover authority record is a split-brain risk.
 fn can_commit_locally(state: &ManagementApiState) -> Result<(), String> {
-    let leader = state.raft.metrics().borrow().current_leader;
+    let leader = state.leader();
     let has_quorum = state.fence_tx.borrow().has_quorum;
     commit_precondition(leader == Some(state.node_id), has_quorum, leader)
 }

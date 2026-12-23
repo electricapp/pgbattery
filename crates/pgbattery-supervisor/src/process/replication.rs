@@ -184,6 +184,14 @@ impl Supervisor {
         // Defense-in-depth: validate identifier even though node_id is a u64
         validate_pg_identifier(&slot_name)?;
 
+        // PostgreSQL never revives a slot it invalidated, and refuses every
+        // connection that names it, the clone that would repair its standby
+        // included.
+        self.execute_sql(&format!(
+            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
+             WHERE slot_name = '{slot_name}' AND wal_status = 'lost' AND NOT active;"
+        ))
+        .await?;
         if self.replication_slot_exists(&slot_name).await? {
             tracing::debug!(slot = %slot_name, "Replication slot already exists");
             return Ok(());
@@ -223,13 +231,17 @@ impl Supervisor {
         }
     }
 
-    /// List existing physical replication slots.
+    /// List the physical replication slots a standby can still stream from:
+    /// one invalidated past `max_slot_wal_keep_size` is absent.
     ///
     /// # Errors
     /// Returns an error if the `pg_replication_slots` query fails.
     pub async fn list_physical_replication_slots(&self) -> Result<HashSet<String>> {
         let output = self
-            .execute_sql("SELECT slot_name FROM pg_replication_slots WHERE slot_type = 'physical';")
+            .execute_sql(
+                "SELECT slot_name FROM pg_replication_slots \
+                 WHERE slot_type = 'physical' AND wal_status IS DISTINCT FROM 'lost';",
+            )
             .await?;
 
         Ok(output

@@ -714,9 +714,8 @@ async fn rejoin_standbys(
 
 /// Explicit `--abort`: clear an upgrade left frozen by a dead orchestrator.
 ///
-/// The record refuses it once the primary has served, because a stopped
-/// standby's data may then be a major the primary no longer runs; resume by
-/// rejoining those standbys instead.
+/// Refused once the primary has swapped, because the stopped standbys then
+/// hold a major it no longer runs; resume by rejoining them instead.
 async fn run_abort(params: PostgresUpgradeParams) -> Result<()> {
     let (client, entry, _) =
         cluster_client_and_entry(params.node.clone(), params.config_path.as_deref()).await?;
@@ -728,27 +727,21 @@ async fn run_abort(params: PostgresUpgradeParams) -> Result<()> {
 }
 
 /// The standbys a `--resume` rejoins: those the committed record still lists.
-/// Before SERVE the record is frozen and the way out is `--abort`, which
-/// releases them on the major they already run.
 fn resume_targets<'a>(
     record: &PgUpgradeState,
     nodes: &'a [crate::cluster::client::NodeInfo],
-) -> Result<Vec<&'a crate::cluster::client::NodeInfo>> {
-    if record.frozen {
-        bail!(
-            "The upgrade has not served its primary yet; finish it with --abort, \
-             which releases the stopped standbys on their current major"
-        );
-    }
-    Ok(nodes
+) -> Vec<&'a crate::cluster::client::NodeInfo> {
+    nodes
         .iter()
         .filter(|n| record.awaiting_rejoin.contains(&n.node_id))
-        .collect())
+        .collect()
 }
 
 /// `--resume`: finish an upgrade whose orchestrator died after the primary
-/// served. Each standby the record still lists is rejoined to the primary's
-/// major exactly as the apply would have, then the verification gate runs.
+/// swapped. A record still frozen is released first, which the leader refuses
+/// for a primary that never did (`--abort` is that one's way out). Then each
+/// standby the record lists is rejoined to the primary's major exactly as the
+/// apply would have, and the verification gate runs.
 async fn run_resume(params: PostgresUpgradeParams) -> Result<()> {
     let (client, entry, _) =
         cluster_client_and_entry(params.node.clone(), params.config_path.as_deref()).await?;
@@ -759,7 +752,10 @@ async fn run_resume(params: PostgresUpgradeParams) -> Result<()> {
         bail!("No cluster leader to read the upgrade record from");
     };
     let record = client.get_upgrade_record(&leader_mgmt).await?;
-    let standbys = resume_targets(&record, &membership.nodes)?;
+    if record.frozen {
+        serve_swapped_primary(&client, &membership.nodes, &leader_mgmt).await?;
+    }
+    let standbys = resume_targets(&record, &membership.nodes);
     if standbys.is_empty() {
         info!("No standby awaits rejoin; nothing to resume");
         return Ok(());
@@ -889,7 +885,7 @@ async fn abort_after_serving_primary(
         tracing::error!(
             error = %e,
             "Cluster left FROZEN; once a primary serves, run \
-             `pgbattery upgrade postgres --abort`"
+             `pgbattery upgrade postgres` with --resume if it swapped, --abort if not"
         );
     }
 }
@@ -1024,8 +1020,7 @@ pub(crate) async fn cluster_client_and_entry(
     node: Option<String>,
     config_path: Option<&str>,
 ) -> Result<(ClusterClient, String, Option<Config>)> {
-    // Apply / standby re-basebackup can take minutes; 10s HTTP timeouts made
-    // successful primary upgrades look like "Failed to contact" on rejoin.
+    // The calls whose work grows with the database set their own.
     const UPGRADE_HTTP_TIMEOUT_SECS: u64 = 600;
     let config = try_load_config(config_path)?;
     let explicit_addr = node.as_deref().is_some_and(is_explicit_addr);
@@ -3477,21 +3472,12 @@ backup_dir = \"/var/backups/pgbattery\"
             frozen: false,
             awaiting_rejoin: vec![3],
         };
-        let targets = resume_targets(&served, &nodes).unwrap();
+        let targets = resume_targets(&served, &nodes);
         assert_eq!(
             targets.iter().map(|n| n.node_id).collect::<Vec<_>>(),
             vec![3]
         );
-        let frozen = PgUpgradeState {
-            frozen: true,
-            awaiting_rejoin: vec![2, 3],
-        };
-        assert!(resume_targets(&frozen, &nodes).is_err());
-        assert!(
-            resume_targets(&PgUpgradeState::default(), &nodes)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(resume_targets(&PgUpgradeState::default(), &nodes).is_empty());
     }
 
     /// A standby rejoin wipes PGDATA and basebackups from the primary, so

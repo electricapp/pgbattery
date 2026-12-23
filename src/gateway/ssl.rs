@@ -67,11 +67,11 @@ impl TlsConfig {
                 // 1.2 removes the legacy cipher suites (RSA key transport, CBC
                 // modes, renegotiation) entirely. This rejects pre-1.3 clients,
                 // which is acceptable here by design.
-                let config =
-                    ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                        .with_no_client_auth()
-                        .with_single_cert(certs, key)
-                        .map_err(|e| Error::Tls(format!("Failed to build server config: {e}")))?;
+                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                let config = ServerConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .and_then(|config| config.with_no_client_auth().with_single_cert(certs, key))
+                    .map_err(|e| Error::Tls(format!("Failed to build server config: {e}")))?;
 
                 Some(TlsAcceptor::from(Arc::new(config)))
             }

@@ -86,10 +86,11 @@ node into destroying real data. Clearing it is then the operator's call:
 rm -rf /var/lib/postgresql/data/* /var/lib/postgresql/raft/*
 ```
 
-The same path covers a node whose Raft store is lost while its data directory
-survives — a torn `raft.db`, or a wiped state volume. It holds no Raft state, so
-it joins as new; before the lineage gate existed, the emptiness check refused it
-on every start and the node was unrecoverable without manual intervention.
+The same path covers a node whose Raft store is lost while the cluster still
+lists it: a torn `raft.db`, or a wiped state volume. It needs no operator. If it
+was a voter, the leader makes it a learner until it holds the log again, then
+promotes it, so for that time the cluster has one voter less. One of two voters
+returns as the voter it was: without it the other can commit nothing.
 
 The cost is a full basebackup rather than catch-up from the WAL the node already
 holds. Reattaching that WAL would additionally need the node proven no further

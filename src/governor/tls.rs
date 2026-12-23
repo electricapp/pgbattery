@@ -85,9 +85,13 @@ impl RaftTlsConfig {
         let root_store = Self::build_root_store(ca_path)?;
 
         // Build server config with mTLS - verify client certificates against our CA
-        let client_verifier = WebPkiClientVerifier::builder(Arc::new(root_store.clone()))
-            .build()
-            .map_err(|e| Error::Tls(format!("Failed to build client cert verifier: {e}")))?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let client_verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store.clone()),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(|e| Error::Tls(format!("Failed to build client cert verifier: {e}")))?;
 
         // Pin TLS 1.3 — Raft RPC is an internal control-plane channel
         // between our own nodes, so we have no compatibility reason to
@@ -95,18 +99,24 @@ impl RaftTlsConfig {
         // (RSA key transport, CBC modes, renegotiation) and is the only
         // version we want a wire-protocol attacker to be allowed to
         // negotiate against the cluster.
-        let server_config =
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_client_cert_verifier(client_verifier)
-                .with_single_cert(certs.clone(), key.clone_key())
-                .map_err(|e| Error::Tls(format!("Failed to build Raft TLS server config: {e}")))?;
+        let server_config = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .and_then(|config| {
+                config
+                    .with_client_cert_verifier(client_verifier)
+                    .with_single_cert(certs.clone(), key.clone_key())
+            })
+            .map_err(|e| Error::Tls(format!("Failed to build Raft TLS server config: {e}")))?;
 
         // Build client config (for connecting to peers) — same TLS 1.3 floor.
-        let client_config =
-            ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_root_certificates(root_store)
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| Error::Tls(format!("Failed to build Raft TLS client config: {e}")))?;
+        let client_config = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .and_then(|config| {
+                config
+                    .with_root_certificates(root_store)
+                    .with_client_auth_cert(certs, key)
+            })
+            .map_err(|e| Error::Tls(format!("Failed to build Raft TLS client config: {e}")))?;
 
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
         let connector = TlsConnector::from(Arc::new(client_config));
