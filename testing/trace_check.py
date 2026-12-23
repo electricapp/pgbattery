@@ -1,4 +1,4 @@
-"""Check a recorded run against `tla/lease_fencing.tla` and `tla/raft_lsn.tla`.
+"""Check a recorded run against `lease_fencing`, `raft_lsn` and `sync_return` in `tla/`.
 
 The binary records the transitions the specs model (`SpecEvent`,
 `src/observability/spec_trace.rs`) into each node's debug-event buffer. This
@@ -75,7 +75,7 @@ class _Vote(BaseModel):
     granted: bool
     candidate_wal: _WalEnd | None
     voter_wal: Literal["empty", "unknown"] | _VoterWalAt
-    threshold: int
+    may_lack: int
 
 
 class _Promotion(BaseModel):
@@ -185,7 +185,7 @@ class VoteStep:
     candidate_wal: WalPos | None
     voter_wal: WalPos | None
     voter_empty: bool
-    threshold: int
+    may_lack: int
 
 
 @dataclass(frozen=True)
@@ -325,7 +325,7 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
                         else _pos(vote.candidate_wal),
                         voter_wal=own,
                         voter_empty=empty,
-                        threshold=vote.threshold,
+                        may_lack=vote.may_lack,
                     )
                 )
             case _Promotion(left=left, onto=onto):
@@ -430,9 +430,9 @@ ONE_WRITE_AUTHORITY: Final[Rule] = Rule(
 )
 VOTE_LSN_ACCEPTABLE: Final[Rule] = Rule(
     "vote-lsn-acceptable",
-    ("raft_lsn.IsLSNAcceptable",),
+    ("raft_lsn.IsLSNAcceptable", "sync_return.Grants"),
     "a granted vote's candidate ends on a later timeline than the voter's WAL, or on the same "
-    "one within the threshold of it",
+    "one short of it by no more than the candidate may lack",
 )
 ONE_VOTE_PER_TERM: Final[Rule] = Rule(
     "one-vote-per-term",
@@ -769,9 +769,9 @@ def _lsn_problem(vote: VoteStep) -> str | None:
             f"granted candidate {vote.candidate} on timeline {theirs.timeline}, "
             f"earlier than its own {own.timeline}"
         )
-    if theirs.timeline == own.timeline and theirs.lsn + vote.threshold < own.lsn:
+    if theirs.timeline == own.timeline and theirs.lsn + vote.may_lack < own.lsn:
         return (
-            f"granted candidate {vote.candidate} at {theirs.lsn} + {vote.threshold} "
+            f"granted candidate {vote.candidate} at {theirs.lsn} + {vote.may_lack} "
             f"below its own {own.lsn}"
         )
     return None
@@ -908,13 +908,13 @@ def drift_double_vote(trace: Trace, bounds: Bounds) -> Trace:
 
 
 def drift_vote_past_wal_gate(trace: Trace, bounds: Bounds) -> Trace:
-    """A voter grants a candidate further behind than the threshold allows."""
+    """A voter grants a candidate that lacks more than it may."""
     node, vote = _granted(trace)
     candidate = vote.candidate_wal or WalPos(1, 0)
     behind = replace(
         vote,
         candidate_wal=candidate,
-        voter_wal=WalPos(candidate.timeline, candidate.lsn + vote.threshold + 1),
+        voter_wal=WalPos(candidate.timeline, candidate.lsn + vote.may_lack + 1),
         voter_empty=False,
     )
     votes = tuple(behind if v == vote else v for v in node.votes)

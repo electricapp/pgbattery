@@ -79,6 +79,24 @@ const SYNC_RESTORED_UNKNOWN_TO_ITS_STANDBY: Script = Script {
         (5_000, Fault::SlowDisk(3), 8_000),
         (5_400, Fault::Crash(1), 12_000),
     ],
+    then_loses_leader: false,
+};
+
+/// Under async the leader dies with writes nobody else has, and is back just
+/// as its successor is lost. It holds the most WAL and the shorter Raft log, so
+/// it may not lead, and its vote has to let the other survivor.
+const OLD_PRIMARY_RETURNS_AS_ITS_SUCCESSOR_GOES: Script = Script {
+    timings: Timings {
+        election_ms: 1_000,
+        heartbeat_ms: 250,
+        disconnect_ms: 2_000,
+    },
+    faults: &[
+        (100, Fault::Reset(1, 2), 1),
+        (100, Fault::Reset(1, 3), 1),
+        (4_000, Fault::Crash(1), 4_700),
+    ],
+    then_loses_leader: true,
 };
 
 /// What one seed came to.
@@ -309,11 +327,24 @@ fn every_sabotage_is_caught() {
 }
 
 #[test]
-#[ignore = "fails: a voter whose log lags the return to sync still allows a candidate async's 16 MB"]
 fn a_write_acknowledged_as_sync_returns_survives_the_leader() {
     for seed in 0..20 {
         let plan = Plan::Scripted(&SYNC_RESTORED_UNKNOWN_TO_ITS_STANDBY);
         let verdict = verdict(seed, World::new(seed, plan, None));
         assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
+    }
+}
+
+/// Why a candidate may lack anything at all under async: with no allowance
+/// these two survivors refuse each other until the third node is back.
+#[test]
+fn an_old_primary_does_not_stop_the_election_after_its_successor() {
+    for seed in 0..20 {
+        let plan = Plan::Scripted(&OLD_PRIMARY_RETURNS_AS_ITS_SUCCESSOR_GOES);
+        let verdict = verdict(seed, World::new(seed, plan, None));
+        assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
+        assert_eq!(verdict.tally.losses, 1, "seed {seed}\n{}", verdict.history);
+        let stalemates = verdict.tally.stalemates;
+        assert_eq!(stalemates, 0, "seed {seed}\n{}", verdict.history);
     }
 }

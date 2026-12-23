@@ -106,42 +106,23 @@ pub const QUORUM_TIMEOUT_MS: u64 = 1_000;
 /// Maximum Raft message size (64MB)
 pub const MAX_RAFT_MESSAGE_SIZE: u64 = 64 * 1024 * 1024;
 
-/// LSN catchup threshold for promotion under SYNC replication mode.
+/// How far a sampled position may trail and count as caught up under sync.
 ///
-/// One `PostgreSQL` WAL block (8 KiB). Under `FIRST k (...)` sync
-/// replication, the leader's last-acked LSN equals the slowest sync
-/// replica's LSN by construction — there can be at most ~one in-flight
-/// WAL block of divergence between them. A larger threshold would let an
-/// async-lagged replica win an election while a sync replica with the
-/// actual acked data is still recoverable, silently losing every write
-/// committed in the lag window.
-///
-/// Trade-off vs liveness: a sync replica that's momentarily 9 KiB behind
-/// (e.g. network blip during fsync) would be refused promotion. In
-/// practice this is rare because the leader BLOCKS commits until sync
-/// ack, so the sync replica's LSN tracks the leader's continuously. The
-/// brief "leader wrote WAL but sync hasn't seen it" window is bounded by
-/// one WAL block; the 8 KiB tolerance covers it without opening data-loss
-/// space.
+/// One `PostgreSQL` WAL block, for what the leader wrote and its sync standby
+/// has yet to report. No election allows it.
 pub const LSN_CATCHUP_THRESHOLD_BYTES_SYNC: u64 = 8_192;
 
-/// LSN catchup threshold for promotion under ASYNC replication mode.
+/// The published RPO of a committed async fallback, 16 MB.
 ///
-/// 16 MB. With no sync replica, the cluster has a published RPO equal to
-/// the maximum replication lag we'd accept (`MAX_REPLICATION_LAG_BYTES`).
-/// Within 16 MB of a voter's WAL is the boundary at which a replica is
-/// "fresh enough" to win its vote under a fully-async durability contract.
-/// Tighter here would deadlock async clusters under transient lag; looser
-/// would silently extend the published RPO.
+/// How far a sampled position may trail, and how much of a voter's WAL a
+/// candidate may lack. Tighter would leave survivors that streamed to different
+/// points unable to elect either; looser would extend the published RPO.
 pub const LSN_CATCHUP_THRESHOLD_BYTES_ASYNC: u64 = 16_000_000;
 
-/// Pick the catch-up threshold matching the local node's current sync
-/// replication mode.
+/// How far a sampled position may trail under each replication mode.
 ///
-/// The local view is the best we have — a voter that
-/// thinks sync is on will reject more strictly than one that thinks it's
-/// off, and rejection is final on that voter (the candidate still needs
-/// a majority to be elected, so the strictest voter sets the floor).
+/// Advice for a transfer, a learner promotion or a yield; an election compares
+/// live positions instead (`ClusterState::candidate_may_lack_bytes`).
 #[must_use]
 pub const fn lsn_catchup_threshold_for(sync_active: bool) -> u64 {
     if sync_active {

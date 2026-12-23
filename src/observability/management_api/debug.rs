@@ -83,14 +83,14 @@ pub(super) struct StateResponse {
     /// promotion through immediately. Exposed so the lifecycle can be asserted
     /// rather than inferred from whether a hold-down happened to fire.
     pub failover_anchor_age_ms: Option<u64>,
-    /// Replicated `ClusterState::sync_replication_active` — the flag every
-    /// voter's election gate reads to pick the LSN catch-up threshold. `None`
-    /// means no `SetSyncMode` has been observed, which selects the tight one.
+    /// Replicated `ClusterState::sync_replication_active`: what a candidate
+    /// may be missing and a rewind may discard. `None` means no `SetSyncMode`
+    /// has been observed, which allows neither.
     ///
     /// Exposed because the disagreement that matters is with the leader's live
     /// `synchronous_standby_names`, and only one side of it was readable from
-    /// outside. `false` here alongside a non-empty GUC on the leader is the
-    /// loose threshold being applied while sync replication is in force.
+    /// outside. `false` here alongside a non-empty GUC on the leader is async's
+    /// allowance still standing while sync replication is in force.
     pub sync_replication_active: Option<bool>,
 }
 

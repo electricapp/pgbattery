@@ -17,6 +17,18 @@ An acknowledged write (connection received success response) must survive every
 supported fault (leader crash, network partition, rolling restart) and appear
 exactly once in the final database state.
 
+The promise holds while sync is the committed mode. From the commit of
+`SetSyncMode{active: false}` to the commit of the return, async is in force: the
+leader acknowledges what no standby has, and a failover may lose it. Up to
+16 MB of WAL is discarded (the async RPO); a former primary holding more
+refuses to discard it and stays out.
+
+An acknowledgement counts as sync from the commit of the return, not from the
+standby list that goes in just before it. A write acknowledged between the two
+is on enough standbys, but until the commit a candidate that lacks it may still
+win (L3). An acknowledgement does not say which mode it was given under, so
+without knowing the committed mode a client can rely on the async promise only.
+
 **Violation**: data loss or duplicate write after failover.
 
 **Tests**: `acked-write-durability`, `failover-commit-boundary`, I1/I2/I3 in
@@ -100,8 +112,10 @@ than silently dropped from the analysis.
 
 A candidate behind a voter's WAL must not get that voter's vote: under sync by
 any byte, under a committed async fallback by more than the async RPO (16 MB).
-Both positions are read at vote time. Under sync the sync set meets every
-majority, so a candidate missing an acknowledged write cannot be elected.
+The candidate says which holds, from all of its own log: one that can win holds
+the return to sync, which a voter may not have heard of yet. Both positions are
+read at vote time. Under sync the sync set meets every majority, so a candidate
+missing an acknowledged write cannot be elected.
 
 **Violation**: new leader elected with stale WAL, causing unrecoverable
 data loss on promotion.
@@ -109,7 +123,10 @@ data loss on promotion.
 **Tests**: unit and property tests in `governor/network.rs`
 (`under_sync_a_candidate_one_byte_behind_is_refused`,
 `the_standby_holding_the_most_wal_wins_once_the_leader_is_gone`,
-`the_threshold_boundary_is_inclusive`, `more_wal_never_loses_a_vote`).
+`the_threshold_boundary_is_inclusive`, `more_wal_never_loses_a_vote`) and in
+`governor/candidacy.rs` (`a_return_to_sync_counts_before_it_is_applied`). The
+return from async to sync is `tla/sync_return.tla` and, in the simulation,
+`a_write_acknowledged_as_sync_returns_survives_the_leader`.
 `testing/torn_raft.py` covers the storage side of the same property: a node
 whose `raft.db` was torn must tolerate the damage cleanly or refuse to start,
 never come back voting on a store nothing vouched for.

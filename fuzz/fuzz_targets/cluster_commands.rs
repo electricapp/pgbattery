@@ -91,6 +91,6 @@ fuzz_target!(|data: &[u8]| {
         "a retired LSN maximum was recorded"
     );
     if state.sync_replication_active != Some(false) {
-        assert_eq!(state.vote_lsn_threshold_bytes(), 0);
+        assert_eq!(state.candidate_may_lack_bytes(&[]), 0);
     }
 });

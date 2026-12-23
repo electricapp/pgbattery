@@ -525,6 +525,7 @@ fn sample_frames() -> BytesMut {
             last_log_id: Some(log_id(9)),
             leadership_transfer_from: Some(leader),
         },
+        may_lack: 16_000_000,
         candidate_wal: Some(WalEnd {
             timeline: 5,
             lsn: 0x600_0028,

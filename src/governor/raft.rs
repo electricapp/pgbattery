@@ -34,7 +34,8 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::network::{RaftRpcClient, RpcType, SnapshotFrame, VoteFrame};
+use super::candidacy::Candidacy;
+use super::network::{RaftRpcClient, RpcType, SnapshotFrame};
 use super::state_machine::{
     ClusterCommand, ClusterState, CommandOutcome, NodeId, NodeInfo, NodeRole,
 };
@@ -285,9 +286,10 @@ impl Governor {
         let state_machine = StateMachineStore::new(state.clone(), storage.clone());
         let log_storage = LogStorageAdapter::new(storage.clone());
 
-        // Votes it sends carry this node's own WAL position, read live.
+        let candidacy = Candidacy::new(local_wal, Arc::clone(&state), storage.clone());
         let heartbeat = Duration::from_millis(heartbeat_interval_ms);
-        let network_factory = NetworkFactory::new(peers.clone(), heartbeat, rpc_client, local_wal);
+        let network_factory =
+            NetworkFactory::new(peers.clone(), heartbeat, rpc_client, Arc::new(candidacy));
 
         // Build the Raft node
         let raft =
@@ -1428,8 +1430,7 @@ pub struct NetworkFactory {
     rpc_client: RaftRpcClient,
     /// Configured heartbeat interval, the floor of [`unreachable_backoff`].
     heartbeat: Duration,
-    /// This node's own WAL, which every vote it sends carries.
-    local_wal: Arc<super::network::LocalWal>,
+    candidacy: Arc<Candidacy>,
 }
 
 impl NetworkFactory {
@@ -1438,13 +1439,13 @@ impl NetworkFactory {
         peers: Vec<PeerConfig>,
         heartbeat: Duration,
         rpc_client: RaftRpcClient,
-        local_wal: Arc<super::network::LocalWal>,
+        candidacy: Arc<Candidacy>,
     ) -> Self {
         Self {
             peers,
             rpc_client,
             heartbeat,
-            local_wal,
+            candidacy,
         }
     }
 }
@@ -1471,7 +1472,7 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
             rpc_client: self.rpc_client.clone(),
             conn: None,
             heartbeat: self.heartbeat,
-            local_wal: Arc::clone(&self.local_wal),
+            candidacy: Arc::clone(&self.candidacy),
         })
     }
 }
@@ -1496,8 +1497,8 @@ pub struct NetworkConnection {
     conn: Option<super::network::PeerConnection>,
     /// Configured heartbeat interval, the floor of [`unreachable_backoff`].
     heartbeat: Duration,
-    /// This node's own WAL, for the votes this connection carries.
-    local_wal: Arc<super::network::LocalWal>,
+    /// For the votes this connection carries.
+    candidacy: Arc<Candidacy>,
 }
 
 impl NetworkConnection {
@@ -1529,18 +1530,13 @@ impl NetworkConnection {
             })
     }
 
-    /// Ask for a vote, or whether one would be granted, with this node's WAL
-    /// position as of now.
+    /// Ask for a vote, or whether one would be granted.
     async fn ask_vote(
         &mut self,
         rpc: RpcType,
         request: VoteRequest<TypeConfig>,
     ) -> std::result::Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let candidate_wal = self.local_wal.read().await.position();
-        let frame = VoteFrame {
-            request,
-            candidate_wal,
-        };
+        let frame = self.candidacy.frame(request).await;
         Ok(self.call(rpc, &frame).await?)
     }
 }
@@ -1939,6 +1935,13 @@ mod tests {
         ))
     }
 
+    /// A candidate with neither WAL nor a log.
+    fn with_nothing_to_show() -> Arc<Candidacy> {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RedbLogStorage::new(dir.path().join("raft.db")).unwrap();
+        Arc::new(Candidacy::new(no_local_wal(), Arc::default(), log))
+    }
+
     /// A `NetworkConnection` aimed at a port nothing is listening on.
     async fn connection_to_a_closed_port() -> NetworkConnection {
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1949,7 +1952,7 @@ mod tests {
             rpc_client: RaftRpcClient::new(None),
             conn: None,
             heartbeat: Duration::from_millis(250),
-            local_wal: no_local_wal(),
+            candidacy: with_nothing_to_show(),
         }
     }
 
@@ -2001,7 +2004,7 @@ mod tests {
             rpc_client: RaftRpcClient::new(None),
             conn: None,
             heartbeat: Duration::from_millis(250),
-            local_wal: no_local_wal(),
+            candidacy: with_nothing_to_show(),
         };
         let voted = conn
             .vote(

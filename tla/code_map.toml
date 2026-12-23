@@ -25,7 +25,12 @@
 [raft_lsn]
 "config/constants.rs" = ["LSN_CATCHUP_THRESHOLD_BYTES_ASYNC"]
 "governor/network.rs" = ["LocalWal", "VoteFrame", "vote_lsn_gate"]
-"governor/state_machine.rs" = ["vote_lsn_threshold_bytes"]
+"governor/state_machine.rs" = ["candidate_may_lack_bytes"]
+
+[sync_return]
+"governor/network.rs" = ["LocalWal", "vote_lsn_gate"]
+"governor/reconciler/replication.rs" = ["required_sync_standbys"]
+"governor/state_machine.rs" = ["applied_index", "candidate_may_lack_bytes"]
 
 [timeline_verification]
 "crates/pgbattery-supervisor/src/process/controldata.rs" = [

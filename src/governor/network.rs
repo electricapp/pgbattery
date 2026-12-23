@@ -20,7 +20,6 @@ use openraft::raft::{
     AppendEntriesRequest, StreamAppendResult, TransferLeaderRequest, VoteRequest, VoteResponse,
 };
 use openraft::storage::Snapshot;
-use parking_lot::RwLock;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -30,7 +29,7 @@ use tokio_rustls::TlsConnector;
 
 use super::pg_control::VoteSession;
 use super::raft::{Raft, TypeConfig};
-use super::state_machine::{ClusterState, NodeId};
+use super::state_machine::NodeId;
 use super::tls::RaftTlsConfig;
 use crate::error::{Error, Result};
 use crate::observability::spec_trace::{self, SpecEvent, VoterWal};
@@ -321,8 +320,6 @@ impl TryFrom<u8> for RpcType {
 /// What answering a peer reads.
 pub(super) struct RpcService {
     pub(super) raft: Arc<Raft>,
-    /// Committed state, whose sync mode sets the vote gate's threshold.
-    pub(super) cluster_state: Arc<RwLock<ClusterState>>,
     /// This node's own WAL position, read live for each vote request.
     pub(super) local_wal: Arc<LocalWal>,
 }
@@ -353,7 +350,6 @@ impl RaftRpcServer {
     pub async fn new_with_tls(
         addr: SocketAddr,
         raft: Arc<Raft>,
-        cluster_state: Arc<RwLock<ClusterState>>,
         local_wal: Arc<LocalWal>,
         tls_config: Option<RaftTlsConfig>,
         shutdown_rx: watch::Receiver<bool>,
@@ -377,11 +373,7 @@ impl RaftRpcServer {
 
         Ok(Self {
             listener,
-            service: Arc::new(RpcService {
-                raft,
-                cluster_state,
-                local_wal,
-            }),
+            service: Arc::new(RpcService { raft, local_wal }),
             tls_config,
             shutdown_rx,
         })
@@ -583,11 +575,14 @@ where
     }
 }
 
-/// A vote or pre-vote as it travels: openraft's request plus where the
-/// candidate's WAL ends.
+/// A vote or pre-vote as it travels: openraft's request plus what the
+/// candidate holds.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct VoteFrame {
     pub(super) request: VoteRequest<TypeConfig>,
+    /// How many bytes of the voter's WAL the candidate may lack
+    /// ([`super::candidacy::Candidacy`]).
+    pub(super) may_lack: u64,
     /// Where the candidate's WAL ended when it asked ([`LocalWal::read`]);
     /// `None` when it could not say.
     pub(super) candidate_wal: Option<WalEnd>,
@@ -623,17 +618,19 @@ pub enum OwnWal {
 /// timeline holds past that fork was never acknowledged, however far its LSN
 /// runs (a deposed primary's unreplicated tail, or a shutdown checkpoint in a
 /// fresh segment). On one timeline the candidate must reach the voter's
-/// position, within `threshold`.
+/// position, short of it by no more than `may_lack`.
 ///
 /// Under sync replication the sync set intersects every majority, so some
 /// voter in any electing majority holds every acknowledged write, and the
 /// winner holds it too. Both positions are read at vote time, so a leader's
-/// last report frozen at its death plays no part. A voter that cannot place
-/// its own WAL refuses: it may be the one holding the writes.
+/// last report frozen at its death plays no part. The candidate says what it
+/// may lack: the voter's own log may lag the return to sync whose first writes
+/// it holds. A voter that cannot place its own WAL refuses: it may be the one
+/// holding the writes.
 pub(crate) const fn vote_lsn_gate(
     candidate: Option<WalEnd>,
     voter: OwnWal,
-    threshold: u64,
+    may_lack: u64,
 ) -> std::result::Result<(), &'static str> {
     match (voter, candidate) {
         (OwnWal::Empty, _) => Ok(()),
@@ -644,10 +641,10 @@ pub(crate) const fn vote_lsn_gate(
                 Ok(())
             } else if theirs.timeline < own.timeline {
                 Err("the candidate's WAL ends on an earlier timeline than this voter's")
-            } else if theirs.lsn.saturating_add(threshold) >= own.lsn {
+            } else if theirs.lsn.saturating_add(may_lack) >= own.lsn {
                 Ok(())
             } else {
-                Err("the candidate is behind this voter's WAL beyond the threshold")
+                Err("the candidate lacks more of this voter's WAL than it may")
             }
         }
     }
@@ -808,14 +805,14 @@ impl RpcService {
     ) -> Result<VoteResponse<TypeConfig>> {
         let VoteFrame {
             request,
+            may_lack,
             candidate_wal,
         } = frame;
         let candidate = request.vote.leader_id().node_id;
         let term = request.vote.leader_id().term;
         let own = self.local_wal.read().await;
-        let threshold = self.cluster_state.read().vote_lsn_threshold_bytes();
 
-        let resp = match vote_lsn_gate(candidate_wal, own, threshold) {
+        let resp = match vote_lsn_gate(candidate_wal, own, may_lack) {
             Ok(()) if rpc == RpcType::PreVote => {
                 self.raft.pre_vote(request).await.map_err(raft_err)?
             }
@@ -826,7 +823,7 @@ impl RpcService {
                     ?rpc,
                     ?candidate_wal,
                     ?own,
-                    threshold,
+                    may_lack,
                     reason,
                     "Rejecting a candidate behind this voter's WAL"
                 );
@@ -843,7 +840,7 @@ impl RpcService {
                 granted: resp.vote_granted,
                 candidate_wal,
                 voter_wal: own.traced(),
-                threshold,
+                may_lack,
             });
         }
         Ok(resp)

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
+use super::storage::{LogEntry, LogEntryPayload};
+
 /// Node identifier type.
 pub type NodeId = u64;
 
@@ -59,12 +61,13 @@ pub struct ClusterState {
     /// underlying `PostgreSQL` GUC transitions, then replicated to every
     /// follower through normal Raft apply. Read only through
     /// [`ClusterState::lsn_catchup_threshold_bytes`],
-    /// [`ClusterState::vote_lsn_threshold_bytes`] and
+    /// [`ClusterState::candidate_may_lack_bytes`] and
     /// [`ClusterState::follow_terms`], which each apply the fail-safe rule.
     ///
-    /// Apply lag is safe-by-construction: a follower that hasn't yet seen the
-    /// leader's transition to async still uses the tight threshold, which can
-    /// only be stricter than necessary.
+    /// Apply lag is safe on the way to async and not on the way back: a node
+    /// yet to apply the return to sync still reads async, while the leader
+    /// already acknowledges under sync. So no voter judges a candidate by its
+    /// own copy ([`ClusterState::candidate_may_lack_bytes`]).
     #[serde(default)]
     pub sync_replication_active: Option<bool>,
 
@@ -1025,15 +1028,23 @@ impl ClusterState {
         crate::config::constants::lsn_catchup_threshold_for(use_tight)
     }
 
-    /// How far a candidate may trail a voter's live WAL and still get its vote.
+    /// How much of a voter's WAL this node may lack when it asks for a vote:
+    /// the published RPO while async is in force, else nothing. `unapplied` is
+    /// the rest of its log.
     ///
-    /// Zero unless async is committed: both positions are live, so there is
-    /// no sampling slack to allow for, and any slack between two standbys is
-    /// acknowledged commits the sync one holds and the candidate lacks. Under
-    /// a committed async fallback, the published RPO bound.
+    /// Only the candidate can say which it is. One that can win holds every
+    /// committed entry, a return to sync among them, whether or not it has
+    /// applied it; a voter may lack that entry and already hold writes
+    /// acknowledged after it.
     #[must_use]
-    pub fn vote_lsn_threshold_bytes(&self) -> u64 {
-        if self.sync_replication_active == Some(false) {
+    pub fn candidate_may_lack_bytes(&self, unapplied: &[LogEntry]) -> u64 {
+        let returns_to_sync = unapplied.iter().any(|entry| {
+            matches!(
+                entry.payload,
+                LogEntryPayload::Normal(ClusterCommand::SetSyncMode { active: true })
+            )
+        });
+        if self.sync_replication_active == Some(false) && !returns_to_sync {
             crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC
         } else {
             0
@@ -1947,21 +1958,6 @@ mod tests {
 
         state.apply(ClusterCommand::SetSyncMode { active: false });
         assert_eq!(state.sync_replication_active, Some(false));
-    }
-
-    /// Only a committed async fallback loosens the vote: an unknown mode (just
-    /// after a restart) votes as strictly as sync.
-    #[test]
-    fn the_vote_allows_slack_only_under_committed_async() {
-        let mut state = at_current_level();
-        assert_eq!(state.vote_lsn_threshold_bytes(), 0);
-        state.apply(ClusterCommand::SetSyncMode { active: true });
-        assert_eq!(state.vote_lsn_threshold_bytes(), 0);
-        state.apply(ClusterCommand::SetSyncMode { active: false });
-        assert_eq!(
-            state.vote_lsn_threshold_bytes(),
-            crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC
-        );
     }
 
     #[test]

@@ -677,7 +677,6 @@ impl App {
         let rpc_server = RaftRpcServer::new_with_tls(
             self.config.raft_addr,
             raft.clone(),
-            cluster_state.clone(),
             Arc::clone(&local_wal),
             raft_tls_config,
             shutdown_rx.clone(),

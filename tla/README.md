@@ -8,7 +8,7 @@
 
 # for humans.
 
-> **Validation.** `make check` (below) runs all four specs through TLC and fails
+> **Validation.** `make check` (below) runs every spec through TLC and fails
 > on any violation, then runs the counterexample models and fails if any of them
 > _passes_. The model checker (`tla2tools.jar`) is pinned by version + SHA-256 in
 > the `Makefile`, so every run — local or CI — uses an identical, verified
@@ -42,8 +42,8 @@ spec has no large config.
 `<spec>.alt-<name>.cfg` is a third kind, and the distinction from `large` is the
 point: it is the same spec at another setting **the binary can be running**, not
 a wider bound on the same one. `raft_lsn.alt-loose-lsn-gate.cfg` exists because
-`lsn_catchup_threshold_bytes()` picks between two thresholds by replication mode
-and a single `LSNLagThreshold` stands for whichever is active, so one model
+`candidate_may_lack_bytes()` is zero or the async RPO by replication mode and a
+single `LSNLagThreshold` stands for whichever is active, so one model
 checks one of the two gates that ship. These run in `check-specs` beside
 `<spec>.cfg`, so a PR passes both; they are optional, because most specs have a
 single interesting point in their constant space.
@@ -54,14 +54,14 @@ header, the invariant TLC then has to report. A run that succeeds is the failure
 and so is one that fails for a different reason — a parse error or a violated
 `ASSUME` is not a counterexample. This is the same rule the Python harnesses live
 under: an assertion nobody has watched fail is an assertion whose passing means
-nothing. All four specs have one, and `make check-counterexamples` fails when a
-spec does not — a target that silently checked three of four would read as
-coverage the next time somebody added a spec.
+nothing. Every spec has one, and `make check-counterexamples` fails when a spec
+does not — a target that silently skipped one would read as coverage.
 
 | Spec                    | Mechanism disabled                                       | Invariant that must then break  |
 | ----------------------- | -------------------------------------------------------- | ------------------------------- |
 | `lease_fencing`         | hold-down anchored at the campaign it wins               | `AtMostOneWriteAuthority`       |
 | `raft_lsn`              | one vote per term                                        | `ElectionSafety`                |
+| `sync_return`           | the candidate, not the voter, says async is in force     | `AckedSurvives`                 |
 | `timeline_verification` | pg_rewind's divergence gate                              | `TimelineMonotonic`             |
 | `cutover_authority`     | green refuses to self-elect while blue unreachable       | `FailClosedWhenBlueUnreachable` |
 | `cutover_authority`     | arming requires holding authority (`inv-green-self-arm`) | `AtMostOneWriteAuthority`       |
@@ -75,6 +75,7 @@ so the mechanism is disabled only where a counterexample is the expected result.
 | --------------------------- | ------------------------------------------------------------------------ |
 | `lease_fencing.tla`         | At most one node holds **write authority** across leadership transfer    |
 | `raft_lsn.tla`              | Election safety + the LSN gate never deadlocks elections                 |
+| `sync_return.tla`           | A write acknowledged after async ends survives the leader's death        |
 | `timeline_verification.tla` | PostgreSQL timelines stay bounded and never decrease across promotions   |
 | `cutover_authority.tla`     | Track C: ≤1 `(epoch, cluster)` writable; green never self-elects (U1/U4) |
 
@@ -142,6 +143,22 @@ the donor does not hold authority, so it still cannot arm.
   voter after it voted. Stopping that is the lease fence's job
   (`lease_fencing.tla`).
 
+**`sync_return.tla`**
+
+- `WinnerHoldsCommitted` — whoever takes over holds every committed log entry,
+  the return to sync among them, applied or not.
+- `AckedSurvives` — it also holds every write acknowledged while sync was the
+  committed mode. One failover, with the mode changes in the Raft log and each
+  node applying them at its own pace.
+- Checked at three nodes and, in `sync_return.alt-five-nodes.cfg`, at five,
+  where a write waits for two standbys and an election needs three votes.
+- The candidate says whether async's allowance holds, from all of its own log.
+  `sync_return.inv-voter-trusts-its-own-mode.cfg` asks the voter instead, and
+  TLC must find the write that is lost while a voter has yet to apply the return
+  to sync.
+- Does **not** claim a survivor can always win. One may hold the longer Raft log
+  and the other more WAL, and then another node's return decides.
+
 **`timeline_verification.tla`** — passes (3,208 distinct states)
 
 - `TypeOK` + `TimelineMonotonic` — timelines stay bounded and a promotion only ever
@@ -164,6 +181,7 @@ the lint fails if any spec is cited by no rule.
 | Spec                        | Rules                       | Live run                                                                 |
 | --------------------------- | --------------------------- | ------------------------------------------------------------------------ |
 | `lease_fencing`, `raft_lsn` | `testing/trace_check.py`    | `trace-validation`: a failover past a partitioned, running leader        |
+| `sync_return`               | `testing/trace_check.py`    | the vote in the same run                                                 |
 | `timeline_verification`     | `testing/trace_timeline.py` | the same run                                                             |
 | `cutover_authority`         | `testing/trace_cutover.py`  | `bluegreen-cutover`, `bluegreen-cutover-cli`, `bluegreen-rollback-drill` |
 

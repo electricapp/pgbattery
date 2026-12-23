@@ -99,7 +99,7 @@ Know which layer covers a change before adding another. For counts: `./testing/c
 | Storage conformance     | openraft's own `Suite` in `storage.rs`    | Log/SM stores + crash-recovery / durability-pin                                |
 | In-process elections    | `src/governor/cluster_tests.rs`           | Pre-vote + WAL gate, transfer, isolation: 3 Raft nodes over the real transport |
 | Simulation              | `src/governor/simulation/`                | Seeded failovers: production governor and reconciler; model net, disk and PG   |
-| TLA+                    | `tla/` (`make check`)                     | `lease_fencing`, `raft_lsn`, `timeline_verification`, `cutover_authority`      |
+| TLA+                    | `tla/` (`make check`)                     | One spec per safety argument; `tla/README.md` lists what each proves           |
 | Fuzzing                 | `fuzz/`                                   | PG wire, query analysis, Raft RPC, snapshot decode, LSN parse                  |
 | Docker HA matrix        | `testing/ci_runner.py` + `ci_matrix.yaml` | Real 3-node faults; cases cite contract IDs                                    |
 | Transactional anomaly   | `linearizability_register.py` + Elle      | Strict serializability + in-tree WGL                                           |
@@ -121,7 +121,7 @@ Python harnesses use `#!/usr/bin/env -S uv run --project testing python` (`testi
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
 | `ha-ci.yml`                                            | harness lint + self-tests, `ha-sequential`, `ha-parallel`, `ha-controlplane-pr`, `ha-assert-sanity`, `join-edges` | `ha-controlplane-nightly` 04:15 UTC |
 | `elle.yml`                                             | `kill` smoke (~90 s)                                                                                              | full attack matrix, 03:00 UTC       |
-| `tla.yml`                                              | all 4 specs                                                                                                       | larger bounds, 03:40 UTC            |
+| `tla.yml`                                              | every spec                                                                                                        | larger bounds, 03:40 UTC            |
 | `correctness-lite.yml`, `fuzz.yml`, `supply-chain.yml` | see workflow                                                                                                      | —                                   |
 
 `ci.yml`'s `simulation` job sweeps seeds no run before it had; a failure prints the seed, the shortest schedule that still fails, and the command that replays each. Locally `PGBATTERY_SIM_SEED=<first> PGBATTERY_SIM_RUNS=<n> cargo test --lib simulation::no_seed -- --nocapture`; a single run prints its whole history. The other variables are in `src/governor/simulation/mod.rs`.

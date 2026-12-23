@@ -41,14 +41,19 @@
  *
  * 2. LSN LAG THRESHOLD (single, abstracted):
  *    Spec: one LSNLagThreshold constant.
- *    Reality: state_machine.rs vote_lsn_threshold_bytes() is zero unless the
- *      committed sync mode says async, then the published async RPO in
- *      config/constants.rs (LSN_CATCHUP_THRESHOLD_BYTES_ASYNC). An unknown
- *      mode votes as strictly as sync.
+ *    Reality: state_machine.rs candidate_may_lack_bytes() is zero unless the
+ *      candidate has applied async and nothing in the rest of its log returns
+ *      to sync, then the published async RPO in config/constants.rs
+ *      (LSN_CATCHUP_THRESHOLD_BYTES_ASYNC). The vote carries it beside the
+ *      candidate's position.
  *    One constant abstracts whichever mode is active, so the model is checked
  *      at both ends: raft_lsn.cfg is the tight one and
  *      raft_lsn.alt-loose-lsn-gate.cfg the loose one, and `make check` runs
  *      both.
+ *    That the candidate's answer can be trusted rests on this: a candidate
+ *      that can win holds every committed entry, the return to sync among
+ *      them, applied or not, at any cluster size. This spec has no log to say
+ *      it of; sync_return.tla has, as WinnerHoldsCommitted.
  *
  * 3. UNREADABLE POSITIONS: not modeled. In the code a voter that cannot read
  *    its own WAL refuses, one with no data directory grants, and a candidate

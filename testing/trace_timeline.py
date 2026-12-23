@@ -126,7 +126,7 @@ def drift_wal_returns_to_an_earlier_timeline(trace: tc.Trace, bounds: tc.Bounds)
         candidate_wal=None,
         voter_wal=tc.WalPos(onto - 1, 0),
         voter_empty=False,
-        threshold=0,
+        may_lack=0,
     )
     return tc.with_node(trace, replace(node, last_seq=seq, votes=(*node.votes, vote)))
 

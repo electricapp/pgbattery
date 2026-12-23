@@ -1,12 +1,11 @@
 #!/usr/bin/env -S uv run --project testing python
 """RW-11: the replicated sync mode must not be looser than the live GUC.
 
-Every voter's election gate picks its LSN catch-up threshold from the
-replicated `ClusterState::sync_replication_active`, while the durability it is
-supposed to describe is the leader's live `synchronous_standby_names`. When the
-flag says async and the GUC says sync, the gate admits a candidate up to the
-loose threshold behind — orders of magnitude further than the tight one — while
-sync replication was acknowledging writes that candidate does not hold.
+What a candidate may lack and a rewind may discard come from the replicated
+`ClusterState::sync_replication_active`, while the durability it is supposed to
+describe is the leader's live `synchronous_standby_names`. When the flag says
+async and the GUC says sync, both allow the async RPO while sync replication is
+acknowledging writes.
 
 The disagreement is one-directional by design. `check_and_update_sync_standbys`
 commits the flag from the GUC it just set rather than from PostgreSQL
@@ -16,8 +15,7 @@ the gate. So:
   flag true, GUC empty      tighter than reality. Safe, and the deliberate
                             ordering; not a finding
   flag false, GUC non-empty looser than reality. This is RW-11
-  flag None, either way     no transition observed, which selects the tight
-                            threshold; safe
+  flag None, either way     no transition observed, which allows nothing; safe
 
 What bounds it is `REPLICA_CHECK_INTERVAL_MS`: the flag is re-committed on the
 next reconcile after a transition, and `last_committed_sync_mode` resets to
@@ -116,7 +114,7 @@ def selected_phases(raw: str) -> tuple[Phase, ...]:
 
 
 class SyncModeViolation(RuntimeError):
-    """The election gate ran loose while sync replication was in force."""
+    """The committed mode allowed async's RPO while sync replication was in force."""
 
 
 class OracleNotProven(RuntimeError):
@@ -547,8 +545,8 @@ def main(
 
     if not report(rows):
         console.print(
-            "[red]RW-11 VIOLATED[/]: the election gate used the loose LSN threshold while "
-            "sync replication was in force, for longer than a re-commit can explain."
+            "[red]RW-11 VIOLATED[/]: the committed mode allowed async's RPO while sync "
+            "replication was in force, for longer than a re-commit can explain."
         )
         raise typer.Exit(code=1)
 

@@ -213,7 +213,7 @@ brew install uv                                       # or: pipx install uv
 - `testing/linearizability_register.py` — transactional anomaly checking via [Elle](https://github.com/jepsen-io/elle) (list-append / rw-register) plus an in-tree per-key linearizability checker.
 - `testing/correctness_lite.py` — durability and split-brain history invariants.
 - `testing/dual_writability_prober.py` — continuous direct oracle for contract L1 (at most one node accepting writes).
-- `tla/` — four TLA+ specs (`make -C tla check`).
+- `tla/` — TLA+ specs (`make -C tla check`).
 - CI workflows in `.github/workflows/`: `ha-ci.yml` (push/PR/nightly), `elle.yml` (PR smoke, nightly matrix), `correctness-lite.yml` and `fuzz.yml` (weekly), `tla.yml`.
 
 ## Reliability Status

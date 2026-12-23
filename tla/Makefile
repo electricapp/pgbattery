@@ -34,7 +34,7 @@ TOOLS_DIR := .tools
 JAR       := $(TOOLS_DIR)/tla2tools.jar
 STATES    := $(TOOLS_DIR)/states
 
-SPECS := lease_fencing raft_lsn timeline_verification cutover_authority
+SPECS := lease_fencing raft_lsn sync_return timeline_verification cutover_authority
 
 # Models that MUST fail. Each `<spec>.inv-<name>.cfg` disables one mechanism the
 # spec's safety argument rests on and names, in an `EXPECT-VIOLATION:` header,
@@ -98,8 +98,8 @@ check-specs: tools
 # measurement that justified the choice.
 #
 # A spec with no large config is an error, not a skip: the whole point of this
-# target is that it covers every spec, and silently checking three of four
-# would read as coverage the next time somebody adds one.
+# target is that it covers every spec, and silently skipping one would read as
+# coverage.
 check-large: tools
 	@if [ -z "$(TIMEOUT_BIN)" ]; then \
 	  echo "no timeout(1) on PATH. Install GNU coreutils (brew install coreutils)."; exit 2; \

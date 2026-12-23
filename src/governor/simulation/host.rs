@@ -405,7 +405,6 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
             seat.net.listen(raft_addr(node), clock),
             RpcService {
                 raft: Arc::clone(&raft),
-                cluster_state: Arc::clone(&cluster_state),
                 local_wal: Arc::clone(&local_wal),
             },
         ),

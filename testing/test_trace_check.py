@@ -68,7 +68,7 @@ class Run:
         granted: bool = True,
         candidate_lsn: int | None = 500,
         voter_wal: object = None,
-        threshold: int = 0,
+        may_lack: int = 0,
         candidate_timeline: int = 1,
     ) -> int:
         return self.add(
@@ -82,7 +82,7 @@ class Run:
             if candidate_lsn is None
             else {"timeline": candidate_timeline, "lsn": candidate_lsn},
             voter_wal={"at": {"timeline": 1, "lsn": 500}} if voter_wal is None else voter_wal,
-            threshold=threshold,
+            may_lack=may_lack,
         )
 
     def trace(self, evicted: frozenset[tuple[int, int]] = frozenset()) -> tc.Trace:
@@ -288,11 +288,11 @@ class VoteTest(unittest.TestCase):
         run.vote(3, 10, term=2, candidate=2, voter_wal="unknown")
         self.assertNotEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
 
-    def test_the_threshold_admits_a_candidate_behind_by_it(self) -> None:
+    def test_a_candidate_may_lack_what_it_says_and_no_more(self) -> None:
         run = Run()
-        run.vote(3, 10, term=2, candidate=2, candidate_lsn=400, threshold=100)
+        run.vote(3, 10, term=2, candidate=2, candidate_lsn=400, may_lack=100)
         self.assertEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
-        run.vote(3, 20, term=3, candidate=2, candidate_lsn=399, threshold=100)
+        run.vote(3, 20, term=3, candidate=2, candidate_lsn=399, may_lack=100)
         self.assertNotEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
 
     def test_timelines_order_before_positions(self) -> None:

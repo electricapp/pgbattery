@@ -66,16 +66,10 @@ impl Node {
         .await
         .unwrap();
         let raft = Arc::new(governor.raft().clone());
-        let server = RaftRpcServer::new_with_tls(
-            addr,
-            Arc::clone(&raft),
-            governor.cluster_state_ref(),
-            local_wal,
-            None,
-            shutdown_rx,
-        )
-        .await
-        .unwrap();
+        let server =
+            RaftRpcServer::new_with_tls(addr, Arc::clone(&raft), local_wal, None, shutdown_rx)
+                .await
+                .unwrap();
         tokio::spawn(server.run());
         Self {
             id,

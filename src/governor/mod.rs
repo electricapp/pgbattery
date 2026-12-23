@@ -7,6 +7,7 @@
 //! - Dynamic quorum replication management
 //! - LSN-aware elections: each vote compares WAL positions read at vote time
 
+pub mod candidacy;
 pub(crate) mod core;
 pub mod fence;
 pub mod lease;

@@ -44,7 +44,8 @@ pub enum SpecEvent {
         granted: bool,
         candidate_wal: Option<WalEnd>,
         voter_wal: VoterWal,
-        threshold: u64,
+        /// How far the candidate may be behind the voter.
+        may_lack: u64,
     },
     /// This node promoted: the timeline its control file named before, and
     /// the one its server then wrote on (`None` when that read failed).
@@ -134,7 +135,7 @@ mod tests {
                 timeline: 1,
                 lsn: 90,
             }),
-            threshold: 0,
+            may_lack: 0,
         })
         .unwrap();
         assert_eq!(
@@ -142,7 +143,7 @@ mod tests {
             serde_json::json!({
                 "kind": "vote", "term": 4, "candidate": 2, "granted": true,
                 "candidate_wal": {"timeline": 2, "lsn": 100},
-                "voter_wal": {"at": {"timeline": 1, "lsn": 90}}, "threshold": 0,
+                "voter_wal": {"at": {"timeline": 1, "lsn": 90}}, "may_lack": 0,
             })
         );
         let writes = serde_json::to_value(SpecEvent::Writes {

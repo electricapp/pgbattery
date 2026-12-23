@@ -74,6 +74,8 @@ pub(super) struct Script {
     pub timings: Timings,
     /// When after the cluster first serves, what, and for how long, in ms.
     pub faults: &'static [(u64, Fault, u64)],
+    /// Whoever leads once those are over is lost for good.
+    pub then_loses_leader: bool,
 }
 
 /// The configured timings schedules differ in.
@@ -191,9 +193,10 @@ impl World {
         self.net.heal_all(self.now);
         self.history.fault(self.now, "over");
 
-        let drawn = matches!(self.plan, Plan::Drawn { .. });
-        if drawn && self.history.violation().is_none() && self.rng.random_bool(0.5) {
-            self.lose_one_for_good();
+        if self.history.violation().is_none()
+            && let Some(lost) = self.last_loss()
+        {
+            self.lose_for_good(lost);
         }
         if !self.runs_until(RECOVERY_BOUND, |world| world.hosts.iter().any(Host::serves)) {
             self.verdict("V1", "no writable leader within 30 s of the last fault");
@@ -206,11 +209,19 @@ impl World {
         }
     }
 
+    /// Which node the end of the schedule takes, if any.
+    fn last_loss(&mut self) -> Option<NodeId> {
+        match &self.plan {
+            Plan::Drawn { .. } => self.rng.random_bool(0.5).then(|| self.victim()),
+            Plan::Scripted(script) if script.then_loses_leader => self.leader(),
+            Plan::Scripted(_) => None,
+        }
+    }
+
     /// The last fault takes a node that does not come back, at whatever point
     /// the two others are. One of them has to serve, unless each holds what the
     /// other lacks: then neither may lead, and only the lost node can end it.
-    fn lose_one_for_good(&mut self) {
-        let lost = self.victim();
+    fn lose_for_good(&mut self, lost: NodeId) {
         let now = self.now;
         self.host(lost).crash(now);
         self.history.tally(|t| t.losses += 1);
@@ -342,10 +353,14 @@ impl World {
         &mut self.hosts[index]
     }
 
+    fn leader(&self) -> Option<NodeId> {
+        let mut hosts = self.hosts.iter().zip(MEMBERS);
+        hosts.find(|(host, _)| host.leads()).map(|(_, node)| node)
+    }
+
     /// Mostly the leader, whose loss is what failover is about.
     fn victim(&mut self) -> NodeId {
-        let leader = self.hosts.iter().zip(MEMBERS).find(|(h, _)| h.leads());
-        match leader.map(|(_, node)| node) {
+        match self.leader() {
             Some(leader) if self.rng.random_bool(0.6) => leader,
             _ => MEMBERS[self.rng.random_range(0..MEMBERS.len())],
         }

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --project testing python
 """Self-tests for the RW-11 sync-mode checker.
 
-The checker decides whether the election gate ran looser than the durability
+The checker decides whether the committed mode was looser than the durability
 actually in force. Every rule it applies is driven to both answers here, because
 one that has only ever seen healthy input is one nobody has watched fail.
 

@@ -89,7 +89,7 @@ fuzz_target!(|data: &[u8]| {
 
     // Whatever a snapshot says, the vote is exact unless async is committed,
     // and only a positively committed async mode loosens it.
-    let vote = state.vote_lsn_threshold_bytes();
+    let vote = state.candidate_may_lack_bytes(&[]);
     if state.sync_replication_active == Some(false) {
         assert!(vote > 0, "a committed async fallback votes with no slack");
     } else {
