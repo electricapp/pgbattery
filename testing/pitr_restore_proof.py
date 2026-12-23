@@ -214,9 +214,10 @@ rm -f {scratch_in}/data/standby.signal
         f"test -f {scratch_in}/data/recovery.signal",
     )
 
-    # Start throwaway postmaster; wait for ready; assert markers; write; stop.
-    # `pg_ctl -l` sends the reason it refused to start to pg.log, so a failure
-    # here must report that file rather than "could not start server".
+    # Start throwaway postmaster; wait until recovery has ended; assert markers;
+    # write; stop. It accepts connections before that, when it is read-only and
+    # may not have replayed the last marker. `pg_ctl -l` sends the reason it
+    # refused to start to pg.log, so a failure here must report that file.
     start = compose_exec(
         node,
         "sh",
@@ -225,10 +226,13 @@ rm -f {scratch_in}/data/standby.signal
 set -e
 {pg_bin}/pg_ctl -D {scratch_in}/data -l {scratch_in}/pg.log start
 for i in $(seq 1 60); do
-  {pg_bin}/pg_isready -h 127.0.0.1 -p {SCRATCH_PORT} -U {PG_USER} && break
+  open=$({pg_bin}/psql -h 127.0.0.1 -p {SCRATCH_PORT} -U {PG_USER} -tAc \\
+    'SELECT NOT pg_is_in_recovery()' || true)
+  [ "$open" = t ] && exit 0
   sleep 1
 done
-{pg_bin}/pg_isready -h 127.0.0.1 -p {SCRATCH_PORT} -U {PG_USER}
+echo "recovery did not end within 60s" >&2
+exit 1
 """,
         check=False,
     )
