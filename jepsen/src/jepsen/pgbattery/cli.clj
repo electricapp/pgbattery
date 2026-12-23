@@ -42,7 +42,7 @@
     :parse-fn cli/parse-comma-kws
     :validate [(partial every? (set pg-nemesis/partition-targets)) (cli/one-of pg-nemesis/partition-targets)]]
 
-   [nil "--schedule NAME" "random, or lapses: with partition and kill, cut the primary off until its lease lapses, heal, and kill it."
+   [nil "--schedule NAME" "random, or lapses: cut the primary off until its lease lapses and heal (partition), then kill it (kill)."
     :default  :random
     :parse-fn keyword
     :validate [#{:random :lapses} "random or lapses"]]

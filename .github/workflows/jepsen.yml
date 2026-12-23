@@ -84,6 +84,18 @@ jobs:
             command: test
             args: -w register --nemesis partition,kill,pause
             time_limit: 300
+          # The schedules that gateways have relayed lost or stale reads under.
+          - name: monotonic, a leader cut off with a follower
+            command: test
+            args: >-
+              -w monotonic --nemesis partition --partition-targets majority
+              --nemesis-interval 12 --rate 400
+            time_limit: 300
+          - name: monotonic, a lease that lapses and returns
+            command: test
+            args: >-
+              -w monotonic --nemesis partition,kill --schedule lapses --rate 400
+            time_limit: 600
           # Mistakes the tests must catch, by the name of the model they break.
           - name: catches commits that wait for no standby
             command: test

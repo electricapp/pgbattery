@@ -139,18 +139,22 @@
   "Cuts the primary off for about as long as its lease lasts without a quorum,
   heals the network, and kills it at once. The lease comes back with no
   election, over a primary whose standbys may not have heard from it yet, and
-  whatever it answered from then on has to outlive it."
-  []
+  whatever it answered from then on has to outlive it. With only one of the two
+  faults, the lapse or the failover alone."
+  [faults]
   (repeatedly
     (fn []
-      [{:type :info, :f :start-partition, :value :primaries}
-       (gen/sleep (rand/double 1.5))
-       {:type :info, :f :stop-partition}
-       (gen/sleep (rand/double 0.5))
-       {:type :info, :f :kill, :value :primaries}
-       (gen/sleep 6)
-       {:type :info, :f :start, :value :all}
-       (gen/sleep 10)])))
+      (concat
+        (when (:partition faults)
+          [{:type :info, :f :start-partition, :value :primaries}
+           (gen/sleep (rand/double 1.5))
+           {:type :info, :f :stop-partition}])
+        (when (:kill faults)
+          [(gen/sleep (rand/double 0.5))
+           {:type :info, :f :kill, :value :primaries}
+           (gen/sleep 6)
+           {:type :info, :f :start, :value :all}])
+        [(gen/sleep 10)]))))
 
 (defn package
   "The combined nemesis package for the test's faults, on Jepsen's random
@@ -165,4 +169,4 @@
                      :pause     {:targets [:primaries :one :minority :majority]}
                      :clock     {:targets [:primaries :one :minority :majority]}})
                   :nemesis (partial witnessed db))
-    (= :lapses schedule) (assoc :generator (lapses))))
+    (= :lapses schedule) (assoc :generator (lapses (set faults)))))

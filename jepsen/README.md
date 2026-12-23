@@ -71,11 +71,11 @@ An anomaly the control shows too is PostgreSQL's. One it does not show is ours.
 Every workload above is valid against the control at SERIALIZABLE, and the
 control also shows that the checkers can tell the levels apart:
 
-| Isolation       | Held to                   | `append` on one PostgreSQL 18                                 |
-| --------------- | ------------------------- | ------------------------------------------------------------- |
-| SERIALIZABLE    | strict serializability    | valid                                                         |
-| REPEATABLE READ | strong snapshot isolation | valid; held to strict serializability, G2-item                |
-| READ COMMITTED  | strong read committed     | G-single-item, G2-item, lost update when held to serializable |
+| Isolation       | Held to                   | `append` on one PostgreSQL 18                                                                                   |
+| --------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| SERIALIZABLE    | strict serializability    | valid                                                                                                           |
+| REPEATABLE READ | strong snapshot isolation | valid; held to strict serializability, G2-item                                                                  |
+| READ COMMITTED  | strong read committed     | unknown, Elle's search times out; held to strict serializability, G-single-item, G2-item, lost update, internal |
 
 `--isolation` picks the level and the model it is held to;
 `--consistency-model` overrides the model.
@@ -91,6 +91,11 @@ strobes. Each disruption completes with the nodes on which it was _seen_ to take
 effect, asked of the nodes: no process left, every process stopped, no answer
 from a banned peer and packets counted by the rule that dropped them, a clock
 moved by what was asked.
+
+`--schedule lapses` replaces Jepsen's random order by one it seldom draws: cut
+the primary off for about as long as its lease lasts without a quorum, heal, and
+kill it within half a second. Its lease comes back with no election, over
+commits its fence released to readers before any standby had them.
 
 Containers share their host's clock, so `--nemesis clock` needs
 `bin/nodes up --vm`, and says so.
