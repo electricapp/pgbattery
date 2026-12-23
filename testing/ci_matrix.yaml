@@ -1991,8 +1991,12 @@
         },
         {
           "type": "cmd",
-          "comment": "three background batch inserts (1000 rows each) then kill pgbattery after 1s overlap",
-          "cmd": "docker compose exec -T node1 sh -lc \"psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \\\"INSERT INTO ci_concurrent_writes(worker_id,seq) SELECT 1,g FROM generate_series(1,1000) AS g\\\" 2>/dev/null & psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \\\"INSERT INTO ci_concurrent_writes(worker_id,seq) SELECT 2,g FROM generate_series(1,1000) AS g\\\" 2>/dev/null & psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \\\"INSERT INTO ci_concurrent_writes(worker_id,seq) SELECT 3,g FROM generate_series(1,1000) AS g\\\" 2>/dev/null & sleep 1; pkill -9 pgbattery; wait 2>/dev/null; true\""
+          "comment": "Three batches that take 10 s each, by a pause per row. Go on once all three are writing and node2 already holds some of their rows, which nothing has committed.",
+          "cmd": "for w in 1 2 3; do docker compose exec -d node1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \"INSERT INTO ci_concurrent_writes(worker_id, seq) SELECT $w, g + length(pg_sleep(0.01)::text) FROM generate_series(1, 1000) g\" || exit 1; done; ask() { docker compose exec -T $1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -tAc \"$2\"; }; for i in $(seq 1 50); do W=$(ask node1 \"SELECT count(*) FROM pg_stat_activity WHERE backend_xid IS NOT NULL AND query LIKE 'INSERT INTO ci_concurrent_writes%'\"); B=$(ask node2 \"SELECT pg_relation_size('ci_concurrent_writes')\"); echo \"batches writing: $W, their bytes on node2: $B\"; [ \"$W\" = 3 ] && [ \"${B:-0}\" -gt 0 ] && exit 0; sleep 0.1; done; exit 1"
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker compose exec -T node1 pkill -9 pgbattery"
         },
         {
           "type": "wait_cluster",
