@@ -24,6 +24,7 @@ use crate::commands::doctor::{AFTER_UPGRADE, BEFORE_UPGRADE, await_doctor_strict
 use crate::config::Config;
 use crate::governor::state_machine::PgUpgradeState;
 use crate::observability::management_api::UpgradeRecordStep;
+use crate::supervisor::data_dir;
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_CONFIG_PATH: &str = "pgbattery.toml";
@@ -2998,20 +2999,7 @@ pub async fn run_standby_rebasebackup(
         .map_err(|e| anyhow::anyhow!("stop before rebasebackup: {e}"))?;
 
     let data = supervisor.data_dir().to_path_buf();
-    if data.exists() {
-        // Keep the directory (volume mount); clear contents.
-        for entry in fs::read_dir(&data)? {
-            let entry = entry?;
-            let p = entry.path();
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(&p)?;
-            } else {
-                fs::remove_file(&p)?;
-            }
-        }
-    } else {
-        fs::create_dir_all(&data)?;
-    }
+    let incoming = data_dir::begin(&data).await?;
 
     supervisor.retarget_paths(new_bindir.to_path_buf(), data.clone());
 
@@ -3054,7 +3042,7 @@ pub async fn run_standby_rebasebackup(
             "-U",
             pg_user,
             "-D",
-            &data.display().to_string(),
+            &incoming.display().to_string(),
             "-Fp",
             "-Xs",
             "-P",
@@ -3072,6 +3060,7 @@ pub async fn run_standby_rebasebackup(
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    data_dir::finish(&data).await?;
 
     supervisor
         .start()
