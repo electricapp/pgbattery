@@ -2498,11 +2498,11 @@ def run(
             "above were checked against windows that may contain no fault:\n  "
             + "\n  ".join(fault_errors)
         )
-        console.print(f"Replay this run with:\n  {replay}")
+        console.print(f"Replay: {replay}", soft_wrap=True)
         raise typer.Exit(code=2)
 
     if violations:
-        console.print(f"\nReplay this run with:\n  {replay}")
+        console.print(f"\nReplay: {replay}", soft_wrap=True)
     raise typer.Exit(code=0 if not violations else 1)
 
 

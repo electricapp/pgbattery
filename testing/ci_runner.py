@@ -4062,7 +4062,15 @@ class CIRunner:
                 cleanup_failures=cleanup_failures,
             )
         )
-        return passed and not cleanup_failures
+        if passed and not cleanup_failures:
+            return True
+        # Unwrapped, because red_nightly.py copies the line out of the job's log.
+        self.console.print(
+            f"Replay: ./testing/ci_runner.py --suite {self.suite_name} --case {case_id}",
+            soft_wrap=True,
+            highlight=False,
+        )
+        return False
 
     # -- Summary & top-level execution ---------------------------------------
 

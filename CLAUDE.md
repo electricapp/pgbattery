@@ -125,6 +125,8 @@ Python harnesses use `#!/usr/bin/env -S uv run --project testing python` (`testi
 
 Local: `./testing/ci_runner.py --suite <suite> [--case <id>]`, `testing/run_elle_matrix.sh [attack...]`, `cd tla && make check` (`make check-large` for nightly models).
 
+`red-nightly.yml` keeps one open issue (label `red-nightly`) per workflow whose newest scheduled run is not green, with the failing jobs and replay commands, and closes it on the next green one. `lint_matrix.py` fails if a workflow with a `schedule:` is not on its list. A harness announces its command as one `Replay: <command>` line, which `testing/red_nightly.py` copies from the job log.
+
 ### Known-incomplete harnesses
 
 Skeletons that raise rather than silently pass:

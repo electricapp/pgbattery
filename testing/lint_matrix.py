@@ -54,6 +54,7 @@ from rich.console import Console
 from rich.table import Table
 
 import fault_primitives as fp
+import scheduled_workflows
 import topology
 import trace_check
 
@@ -1176,6 +1177,13 @@ def check_preflight_mirrors_ci() -> None:
         raise AssertionError(" | ".join(problems))
 
 
+def check_scheduled_workflows_are_watched() -> None:
+    """Verify a red run of every scheduled workflow opens an issue."""
+    sources = {path.name: path.read_text(encoding="utf-8") for path in WORKFLOW_DIR.glob("*.y*ml")}
+    if problems := scheduled_workflows.coverage_problems(sources):
+        raise AssertionError(" | ".join(problems))
+
+
 def check_case_cross_references_resolve() -> None:
     """Verify every file a case names is in the repository.
 
@@ -1872,6 +1880,7 @@ def lint() -> None:
     check("Workflow matrix is derived from the suite", check_workflow_matrix_is_derived)
     check("Case cross-references name real files", check_case_cross_references_resolve)
     check("preflight.sh mirrors the CI gates", check_preflight_mirrors_ci)
+    check("Red scheduled runs open an issue", check_scheduled_workflows_are_watched)
     check("Harness derives cluster ports", check_harness_derives_cluster_ports)
     check("Python Finals state their type", check_finals_state_their_type)
     check("Derived Rust constants resolve", check_derived_rust_constants_resolve)

@@ -350,11 +350,12 @@ multi-week.
       independently.
       _Effort_ XL
 
-- [ ] **Make a red nightly impossible to miss.** Elle's nightly matrix failed
-      on most nights for three weeks, finding lost acknowledged writes, and
-      nothing outside the Actions tab said so. A scheduled run that fails
-      should open or update one issue naming the workflow, the failing jobs
-      and the replay command, and close it on the next green.
+- [ ] **Prove the red-nightly issue live.** `red-nightly.yml` keeps one issue
+      per scheduled workflow whose newest scheduled run is not green, and only
+      its unit tests have exercised it: it runs from `main` alone. Take a
+      workflow whose newest scheduled run is green. `gh run rerun <id>`, then
+      `gh run cancel <id>`, must open its issue; `gh run rerun <id>`, left to
+      finish, must close it.
       **Done when** a deliberately failed scheduled run opens the issue and
       the following green run closes it.
       _Effort_ S

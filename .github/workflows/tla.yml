@@ -1,4 +1,5 @@
-name: TLA+
+# No `+` in the name: red-nightly.yml's `workflows` filter reads it as a pattern.
+name: TLA specs
 
 # Machine-checks the formal specs in tla/. Reproducible: the model checker
 # (tla2tools.jar) is pinned by version + SHA-256 in tla/Makefile, and CI runs

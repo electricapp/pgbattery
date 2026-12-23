@@ -1,5 +1,5 @@
 #!/usr/bin/env -S uv run --project testing python
-"""Self-tests for the harness lint's documentation checks.
+"""Self-tests for the harness lint's documentation and workflow checks.
 
 Run with:
     uv run --project testing python testing/test_lint_matrix.py
@@ -14,7 +14,53 @@ from unittest import mock
 
 import fault_primitives as fp
 import lint_matrix as lm
+import scheduled_workflows as sw
 import trace_check as tc
+
+
+class ScheduledWorkflowTest(unittest.TestCase):
+    """A scheduled workflow nobody watches must fail the lint."""
+
+    WATCHER = "on:\n  workflow_run:\n    workflows: [Nightly]\n    types: [completed]\n"
+    NIGHTLY = 'name: Nightly\non:\n  push:\n  schedule:\n    - cron: "0 3 * * *"\n'
+
+    def problems(self, watcher: str = WATCHER, **workflows: str) -> list[str]:
+        files = {f"{stem}.yml": source for stem, source in workflows.items()}
+        return sw.coverage_problems({sw.WATCHER: watcher, **files})
+
+    def test_the_workflows_as_committed_are_watched(self) -> None:
+        lm.check_scheduled_workflows_are_watched()
+
+    def test_a_watched_schedule_and_an_unscheduled_workflow_pass(self) -> None:
+        push_only = "name: Push only\non: push\n"
+        self.assertEqual(self.problems(nightly=self.NIGHTLY, push=push_only), [])
+
+    def test_a_schedule_the_watcher_does_not_list_is_caught(self) -> None:
+        weekly = self.NIGHTLY.replace("Nightly", "Weekly")
+        found = self.problems(nightly=self.NIGHTLY, weekly=weekly)
+        self.assertEqual(
+            found, ["weekly.yml runs on a schedule but red-nightly.yml does not list 'Weekly'"]
+        )
+
+    def test_a_scheduled_workflow_without_a_name_is_caught(self) -> None:
+        nameless = self.NIGHTLY.replace("name: Nightly\n", "")
+        self.assertEqual(len(self.problems(nightly=self.NIGHTLY, nameless=nameless)), 1)
+
+    def test_a_name_the_filter_reads_as_a_pattern_is_caught(self) -> None:
+        watcher = self.WATCHER.replace("Nightly", "TLA+")
+        found = self.problems(watcher, tla=self.NIGHTLY.replace("Nightly", "TLA+"))
+        self.assertEqual(
+            found, ["tla.yml is named 'TLA+', which the workflows filter reads as a pattern"]
+        )
+
+    def test_a_listed_workflow_that_lost_its_schedule_or_name_is_caught(self) -> None:
+        found = self.problems(nightly="name: Nightly\non: push\n")
+        self.assertEqual(
+            found, ["red-nightly.yml lists 'Nightly', which names no scheduled workflow"]
+        )
+
+    def test_a_missing_watcher_is_caught(self) -> None:
+        self.assertEqual(len(sw.coverage_problems({"nightly.yml": self.NIGHTLY})), 1)
 
 
 class ProseFileReferenceTest(unittest.TestCase):

@@ -1,0 +1,59 @@
+name: Red nightly
+
+# Keeps one open issue per scheduled workflow whose newest scheduled run is not
+# green, and closes it on the next green one. The rules are in
+# testing/red_nightly.py.
+on:
+  workflow_run:
+    # Every workflow with a `schedule:` trigger; `lint_matrix.py` fails when one
+    # is missing here.
+    workflows:
+      - Correctness Lite
+      - Durability
+      - Elle Consistency Check
+      - Fuzz
+      - HA CI
+      - Supply chain
+      - TLA specs
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "A completed scheduled run; its workflow is judged by its newest one"
+        required: true
+        type: string
+
+# One writer per workflow, so two runs cannot both open its issue. The event is
+# part of the group because GitHub drops a group's pending run for a newer one,
+# and a push that finishes must not drop a nightly.
+concurrency:
+  group: red-nightly-${{ github.event.workflow_run.workflow_id || inputs.run_id }}-${{ github.event.workflow_run.event || 'manual' }}
+  cancel-in-progress: false
+
+# Deny-all by default; each job re-grants only the scopes it needs.
+permissions: {}
+
+jobs:
+  issue:
+    name: Open or close the issue
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Bring the issue in line with the newest scheduled run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        run: uv run --project testing python testing/red_nightly.py --run-id "$RUN_ID"
