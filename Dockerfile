@@ -85,6 +85,12 @@ RUN command -v tc && command -v iptables
 RUN ln -sf /usr/lib/*/faketime/libfaketime.so.1 /usr/local/lib/libfaketime.so.1 && \
     test -e /usr/local/lib/libfaketime.so.1
 
+# By default a process and its children share one libfaketime lock, taken in
+# every stat(). SIGKILL one of them inside it, and every other blocks there for
+# good: killing pg_upgrade froze pgbattery. Offsets need nothing shared.
+ENV FAKETIME_DISABLE_SHM=1
+RUN LD_PRELOAD=/usr/local/lib/libfaketime.so.1 sh -c '! env | grep FAKETIME_SHARED'
+
 RUN echo "* soft nofile 65536" >> /etc/security/limits.conf && \
     echo "* hard nofile 65536" >> /etc/security/limits.conf
 
