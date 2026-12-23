@@ -19,6 +19,7 @@ Run with:
 
 from __future__ import annotations
 
+import subprocess
 import unittest
 from unittest import mock
 
@@ -110,6 +111,36 @@ def make_round(seq: int, *probes: NodeProbe, started_ns: int | None = None) -> P
 # ─────────────────────────────────────────────────────────────────────────────
 # The four canonical round shapes
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+class FaultInjectionTests(unittest.TestCase):
+    """The fault lands on a cluster seen writable, or the run says it did not."""
+
+    def prober(self, one_writable: bool) -> dwp.DualWritabilityProber:
+        prober = dwp.DualWritabilityProber(dwp.ProberConfig(round_period_s=0.001))
+        prober._workers = [mock.Mock()]
+        first = accepted(1) if one_writable else rejected(1)
+        prober.probe_round = (  # type: ignore[method-assign]
+            lambda seq: make_round(seq, first, rejected(2), rejected(3))
+        )
+        return prober
+
+    def test_the_fault_waits_for_a_writable_cluster(self) -> None:
+        report = self.prober(one_writable=True).run_across("true", 0.05)
+        self.assertGreaterEqual(report.total_rounds, dwp.BASELINE_ROUNDS)
+
+    def test_a_cluster_never_writable_gets_no_fault(self) -> None:
+        with (
+            mock.patch.object(dwp, "BASELINE_TIMEOUT_S", 0.1),
+            mock.patch.object(subprocess, "Popen") as injected,
+            self.assertRaisesRegex(ProberError, "no fault injected"),
+        ):
+            self.prober(one_writable=False).run_across("true", 0.05)
+        injected.assert_not_called()
+
+    def test_a_fault_that_fails_is_not_a_pass(self) -> None:
+        with self.assertRaisesRegex(ProberError, "rc=3"):
+            self.prober(one_writable=True).run_across("exit 3", 0.05)
 
 
 class RoundVerdictTests(unittest.TestCase):
@@ -448,6 +479,17 @@ class ObservabilityGateTests(unittest.TestCase):
             any("exactly-one-writable" in r for r in report.inconclusive_reasons),
             report.inconclusive_reasons,
         )
+
+    def test_a_slow_disk_is_not_a_missing_writer(self) -> None:
+        """A nightly on a healthy cluster: 271 commits in time, 30 that took
+        longer than the attempt deadline, and no other answer."""
+        late = indeterminate(1, reason="attempt_timeout", sqlstate=None)
+        rounds = [
+            make_round(seq, late if seq % 10 == 0 else accepted(1), rejected(2), rejected(3))
+            for seq in range(300)
+        ]
+        report = analyze(rounds, min_single_acceptance_rate=0.95)
+        self.assertEqual(report.verdict, Verdict.PASS, report.inconclusive_reasons)
 
     def test_healthy_run_satisfies_the_single_acceptance_gate(self) -> None:
         rounds = [make_round(seq, accepted(1), rejected(2), rejected(3)) for seq in range(10)]

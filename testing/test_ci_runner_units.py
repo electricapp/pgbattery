@@ -164,8 +164,12 @@ class ClusterStartRunner(StubRunner):
             }
         )
 
+    restart_counts = "/pgbattery-node1-1 0\n/pgbattery-node2-1 0\n"
+
     def _run_shell(self, *_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(args="", returncode=0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            args="", returncode=0, stdout=self.restart_counts, stderr=""
+        )
 
 
 class AbortingSuiteRunner(ClusterStartRunner):
@@ -181,6 +185,7 @@ class AbortingSuiteRunner(ClusterStartRunner):
         self.suite_config = self.matrix.suites[self.suite_name]
         self.selected_case_ids = ["first", "second", "third", "fourth"]
         self.ran: list[str] = []
+        self.started: list[str] = []
 
     def _run_case(self, case_id: str) -> bool:
         self.ran.append(case_id)
@@ -194,7 +199,7 @@ class AbortingSuiteRunner(ClusterStartRunner):
         return True
 
     def _start_cluster(self, label: str) -> None:
-        return None
+        self.started.append(label)
 
     def _stop_cluster(self, label: str) -> None:
         return None
@@ -1253,12 +1258,61 @@ def _transfer_replies(runner: StubRunner, replies: list[tuple[int, str]]) -> lis
     with (
         mock.patch.object(runner, "_get_leader_id", return_value=1),
         mock.patch.object(runner, "_http_request", side_effect=http),
+        mock.patch.object(runner, "_await_streaming") as former_leader,
         mock.patch("time.sleep"),
     ):
         runner._execute_transfer_leadership(
             {"type": "transfer_leadership", "target_node_id": 2}, log
         )
+    former_leader.assert_called_once_with("node1", log)
     return seen
+
+
+def test_a_transfer_ends_when_the_old_leader_follows() -> None:
+    """Until then it is being rewound and cannot vote, so a fault on another
+    node in the next step takes the cluster down."""
+    runner = make_runner()
+    log = runner.artifact_dir / "former.log"
+    down = ci_runner.ProbeResult(exit_code=2, stdout="", stderr="connection refused")
+    rewinding = ci_runner.ProbeResult(exit_code=0, stdout="f\n", stderr="")
+    following = ci_runner.ProbeResult(exit_code=0, stdout="t\n", stderr="")
+    with (
+        mock.patch.object(runner, "_probe", side_effect=[down, rewinding, following]) as probe,
+        mock.patch("time.sleep"),
+    ):
+        runner._await_streaming("node1", log)
+    assert probe.call_count == 3
+
+    with (
+        mock.patch.object(runner, "_probe", return_value=rewinding),
+        mock.patch.object(ci_runner, "FORMER_LEADER_TIMEOUT_SEC", 0),
+    ):
+        assert_raises(
+            ci_runner.RunnerError,
+            lambda: runner._await_streaming("node1", log),
+            "did not follow the new leader",
+        )
+
+
+def test_a_wait_right_after_a_kill_does_not_pass_on_the_old_metrics() -> None:
+    """The leader republishes once a second, so for up to that long its metrics
+    describe the cluster as it was before the fault. PostgreSQL's view is live."""
+    runner = make_runner()
+    before_the_kill = {
+        "pgbattery_replica_is_sync": [2.0, 1.0],
+        "pgbattery_healthy_replicas": [2.0],
+    }
+    with (
+        mock.patch.object(runner, "_get_cluster_nodes", return_value=[mock.Mock()] * 3),
+        mock.patch.object(runner, "_get_self_claimed_leaders", return_value={1: 1, 2: 1, 3: 1}),
+        mock.patch.object(
+            runner, "_fetch_metric_values", side_effect=lambda _id, name: before_the_kill[name]
+        ),
+        mock.patch.object(runner, "_streaming_standbys", side_effect=[1, 1, 2]) as streaming,
+        mock.patch("time.sleep"),
+    ):
+        runner._wait_for_cluster(3, 1, timeout_sec=30, require_replication_health=True)
+    assert streaming.call_count == 3
 
 
 def test_a_target_that_is_not_ready_yet_is_retried() -> None:
@@ -2112,6 +2166,23 @@ def test_a_started_cluster_is_waited_on_for_replication_health() -> None:
     )
 
 
+def test_a_cluster_that_needed_a_restart_to_form_is_refused() -> None:
+    """The end state is the same, so only the restart count tells a join that
+    timed out and succeeded on its second process."""
+    for counts, reason in (
+        ("/pgbattery-node1-1 0\n/pgbattery-node2-1 1\n", "pgbattery-node2-1 (1x)"),
+        ("", "no container restart counts"),
+    ):
+        runner = ClusterStartRunner(Path(tempfile.mkdtemp(prefix="ci-runner-restart-")))
+        runner.restart_counts = counts
+        try:
+            runner._start_cluster("unit")
+        except ci_runner.RunnerError as exc:
+            assert reason in str(exc)
+        else:
+            raise AssertionError(f"accepted a cluster with restart counts {counts!r}")
+
+
 def test_a_writable_probe_that_hangs_is_retried_not_propagated() -> None:
     """A commit that cannot reach its synchronous standby blocks rather than
     erroring, so the probe hangs and is killed at its per-attempt budget. That
@@ -2163,14 +2234,25 @@ def test_cases_a_suite_abort_skipped_are_named_in_the_summary() -> None:
         assert "NOT RUN" in entry.detail, entry.detail
 
 
+def test_a_failed_case_does_not_hide_the_ones_after_it() -> None:
+    """They run on a cluster the failed one never touched."""
+    runner = AbortingSuiteRunner(Path(tempfile.mkdtemp(prefix="ci-runner-goes-on-")))
+    exit_code = runner.run()
+
+    assert exit_code == 1
+    assert runner.ran == ["first", "second", "third", "fourth"], runner.ran
+    assert runner.started == ["ha-controlplane-pr", "after-second"], runner.started
+
+
 def test_an_aborted_suite_run_reports_the_cases_it_never_reached() -> None:
     """The wiring, not just the helper: a run that stops early must leave the
     skipped cases in its own summary, or the omission reads as coverage."""
     runner = AbortingSuiteRunner(Path(tempfile.mkdtemp(prefix="ci-runner-abort-")))
+    runner.keep_cluster_on_failure = True
     exit_code = runner.run()
 
     assert exit_code == 1
-    assert runner.ran == ["first", "second"], f"kept going after a failure: {runner.ran}"
+    assert runner.ran == ["first", "second"], f"kept going on a kept cluster: {runner.ran}"
     reported = {entry.case_id: entry for entry in runner.summary}
     for case_id in ("third", "fourth"):
         assert case_id in reported, f"{case_id} never ran and is absent from the summary"

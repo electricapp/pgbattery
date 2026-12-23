@@ -75,11 +75,17 @@ and again inside `testing/wal_enospc.py`'s full-disk window.
 
 ### L2 — Lease-Fenced Write Rejection (FATAL)
 
-During quorum loss, no write whose entire lifespan falls inside the quorum-loss
-window may be acknowledged. The lease mechanism must block writes when the
-leader cannot confirm quorum.
+With synchronous replication in force, no write whose entire lifespan falls
+inside a quorum-loss window may be acknowledged: it waits for a standby that is
+gone, and the lease then fences the leader.
 
-**Violation**: acked write during majority loss window.
+In a committed async fallback a write waits for nobody, so the leader may
+acknowledge until its lease runs out, one lease after it last heard a quorum.
+Those writes carry the async mode's loss bound (L3), like every other one it
+acknowledges. After that lease, none may be acknowledged in either mode.
+
+**Violation**: with sync in force, an acked write inside a majority-loss window;
+in async fallback, one acked more than a lease into it.
 
 **Tests**: `majority-loss`, `async-degraded-durability`, I5 in
 `correctness-lite-invariants`.
@@ -133,7 +139,7 @@ rejoin the cluster without operator intervention.
 
 **Violation**: node never rejoins after corruption or extended partition.
 
-**Tests**: `diverged-node-rejoin`, `wal-hole-resync`, `wal-hole-resync-across-timeline`, `storage-fault-recovery`.
+**Tests**: `diverged-node-rejoin`, `rewind-past-recycled-wal`, `wal-hole-resync`, `wal-hole-resync-across-timeline`, `storage-fault-recovery`.
 
 ---
 
@@ -294,7 +300,7 @@ oracle data it must reject, proving the oracle can fail.
 | L3                                | FATAL    | unit: `the_threshold_boundary_is_inclusive`, `testing/torn_raft.py` — a torn `raft.db` must tolerate or refuse, never vote on a store nothing vouched for                                | unit: `test_emergency_fence_without_confirmation_flags_l3`, LSN-gate proptest, `testing/torn_raft.py` run with the store mangled past repair                                                                                                            |
 | Linearizability (single-register) | FATAL    | `linearizability-register`                                                                                                                                                               | `testing/test_checker_sanity.py` — every `assert_flagged` case                                                                                                                                                                                          |
 | V1                                | SLO      | `ha-sequential` wait budgets, `ha-controlplane-pr`                                                                                                                                       | —                                                                                                                                                                                                                                                       |
-| V2                                | SLO      | `diverged-node-rejoin`, `wal-hole-resync`, `wal-hole-resync-across-timeline`, `storage-fault-recovery`                                                                                   | `assert-sanity-diverged`                                                                                                                                                                                                                                |
+| V2                                | SLO      | `diverged-node-rejoin`, `rewind-past-recycled-wal`, `wal-hole-resync`, `wal-hole-resync-across-timeline`, `storage-fault-recovery`                                                       | `assert-sanity-diverged`                                                                                                                                                                                                                                |
 | S1                                | FATAL    | `failover-commit-boundary`, `prepared-transaction-semantics`                                                                                                                             | `assert-sanity-commit-boundary`                                                                                                                                                                                                                         |
 | S2                                | SLO      | `gateway-connection-survival`, `session-semantics-contract`                                                                                                                              | `assert-sanity-gateway-migration`                                                                                                                                                                                                                       |
 | R1                                | FATAL    | `replication-slot-no-leak`                                                                                                                                                               | `assert-sanity-slot-leak`                                                                                                                                                                                                                               |

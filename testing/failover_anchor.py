@@ -20,17 +20,14 @@ Three properties:
             ancient at the next failover
   bounded   an anchor observed during a failover is younger than the failover
             it belongs to, never inherited from an earlier one
-  restamped a node whose election keeps failing re-anchors on every new term
-            (`restamp` below), because the instant the hold-down has to
-            bound is when a majority moved past the deposed leader's term, not
-            when this node first saw the leader go
+  isolated  a stranded follower keeps its term (`isolated` below), so nobody
+            re-anchors on its account and its return deposes no leader
 """
 
 from __future__ import annotations
 
 import subprocess
 import time
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -68,59 +65,32 @@ class Sample:
     at: float
 
 
-@dataclass
-class RestampRun:
-    """One stranded-follower window, and what its anchor did across it."""
+@dataclass(frozen=True)
+class IsolatedRun:
+    """One stranded-follower window."""
 
     target: str
-    window_s: float
-    samples: list[Sample] = field(default_factory=list)
-
-    @property
-    def ages(self) -> list[int | None]:
-        return [s.anchor_age_ms for s in self.samples]
-
-    @property
-    def observed(self) -> int:
-        return sum(1 for a in self.ages if a is not None)
-
-    @property
-    def resets(self) -> int:
-        return anchor_resets(self.ages)
-
-    @property
-    def transitions(self) -> list[str]:
-        """One line per change in (leader, anchor present), for the record.
-
-        The verdict is a count; this is what produced it. A run whose anchor
-        went backwards because it was *cleared* and stamped afresh looks
-        identical to one that re-stamped on a term until you can see whether a
-        leader reappeared in between.
-        """
-        out: list[str] = []
-        previous: tuple[int | None, bool] | None = None
-        for s in self.samples:
-            key = (s.leader_id, s.anchor_age_ms is not None)
-            if key != previous:
-                age = "none" if s.anchor_age_ms is None else f"{s.anchor_age_ms} ms"
-                out.append(f"leader={s.leader_id} anchor={age}")
-                previous = key
-        return out
-
-    @property
-    def oldest_ms(self) -> int:
-        return max((a for a in self.ages if a is not None), default=0)
+    lost_leader: bool
+    """The stranded node came to report no leader: the cut took effect."""
+    terms: list[int]
+    """Its term, before the cut and throughout it."""
+    leader_before: str
+    leader_after: str | None
 
     @property
     def verdict(self) -> str:
-        if self.observed == 0:
-            return "SKIP: the stranded node never stamped an anchor, so nothing was tested"
-        if self.resets == 0:
+        if not self.lost_leader:
+            return f"FAIL: {self.target} never lost its leader, so the cut did nothing"
+        if len(self.terms) < 2:
+            return f"FAIL: {self.target}'s term was not readable across the cut"
+        if max(self.terms) > self.terms[0]:
+            return f"FAIL: {self.target} raised its term from {self.terms[0]} to {max(self.terms)}"
+        if self.leader_after != self.leader_before:
             return (
-                f"FAIL: the anchor only ever aged, to {self.oldest_ms} ms — "
-                "stamped once at the first sight of leaderlessness, not per term"
+                f"FAIL: {self.leader_before} led before the cut and "
+                f"{self.leader_after} after {self.target} returned"
             )
-        return f"PASS: {self.resets} re-stamps, oldest {self.oldest_ms} ms"
+        return f"PASS: {self.target} stayed at term {self.terms[0]}"
 
     @property
     def ok(self) -> bool:
@@ -235,42 +205,15 @@ def stale_anchors(samples: list[Sample], lease_ms: int) -> list[tuple[str, int]]
     ]
 
 
-def anchor_resets(ages: Sequence[int | None]) -> int:
-    """How many times the anchor age went backwards across a sample series.
-
-    An anchor stamped once grows monotonically for the whole leaderless window.
-    Each decrease is a re-stamp, and a re-stamp is the observable that says the
-    hold-down measures the newest term rather than the first sight of
-    leaderlessness. The defect this catches has the opposite signature: an
-    anchor that only ever ages.
-
-    A gap (the node did not answer) breaks the chain rather than counting as a
-    decrease, and so does a clear: those are `should_clear_stale_failover_anchor`,
-    a different mechanism, and counting them here would let this pass without
-    a single term-driven re-stamp.
-    """
-    resets = 0
-    previous: int | None = None
-    for age in ages:
-        if age is None:
-            previous = None
-            continue
-        if previous is not None and age < previous:
-            resets += 1
-        previous = age
-    return resets
+def read_term(node: str) -> int | None:
+    term = fp.read_metric(node, "pgbattery_raft_term")
+    return None if term is None else int(term)
 
 
-def run_restamp(token: str, timings: fp.SystemTimings, window_s: float) -> RestampRun:
-    """Strand one follower's Raft port and watch its anchor across retries.
+def run_isolated(token: str, window_s: float) -> IsolatedRun:
+    """Drop one follower's Raft port for `window_s`, then let it back.
 
-    A node cut off from its peers campaigns, fails, and is force-triggered again
-    by the leaderless watchdog every few seconds — the same shape as an election
-    that splits or is dropped in a real partition, and the shape under which an
-    anchor stamped once has counted out long before the node could win.
-
-    Only the Raft port is dropped, so `/debug/state` stays reachable from the
-    host and the anchor can be read throughout.
+    Only the Raft port is dropped, so the node stays readable from the host.
     """
     settled = await_settled(token, RECOVERY_TIMEOUT_S)
     leader = next((s.node for s in settled if s.is_leader), None)
@@ -280,18 +223,25 @@ def run_restamp(token: str, timings: fp.SystemTimings, window_s: float) -> Resta
     if target is None:
         raise AnchorError("no follower to strand")
 
+    terms = [read_term(target)]
+    lost_leader = False
     peers = [n for n in fp.NODES if n != target]
-    run = RestampRun(target=target, window_s=window_s)
     with fp.partition_channel(target, peers, fp.Channel.RAFT):
         deadline = time.monotonic() + window_s
         while time.monotonic() < deadline:
             sample = read_state(target, token)
-            if sample is not None:
-                run.samples.append(sample)
+            lost_leader |= sample is not None and sample.leader_id is None
+            terms.append(read_term(target))
             time.sleep(SAMPLE_INTERVAL_S)
 
-    await_settled(token, RECOVERY_TIMEOUT_S)
-    return run
+    returned = await_settled(token, RECOVERY_TIMEOUT_S)
+    return IsolatedRun(
+        target=target,
+        lost_leader=lost_leader,
+        terms=[term for term in terms if term is not None],
+        leader_before=leader,
+        leader_after=next((s.node for s in returned if s.is_leader), None),
+    )
 
 
 def run_round(index: int, token: str, timings: fp.SystemTimings) -> Round:
@@ -375,41 +325,19 @@ def run(
 
 
 @app.command()
-def restamp(
-    window_s: float = typer.Option(45.0, "--window", help="Seconds to keep the follower stranded."),
+def isolated(
+    window_s: float = typer.Option(20.0, "--window", help="Seconds to keep the follower stranded."),
     token: str = typer.Option(
         ..., "--token", envvar="PGBATTERY_MANAGEMENT_API_TOKEN", help="Management API token."
     ),
 ) -> None:
-    """An election that keeps failing must re-anchor on every new term."""
-    timings = fp.read_system_timings()
-    console.print(
-        f"[bold]hold-down anchor per term[/] — lease {timings.lease_duration_ms} ms, "
-        f"{window_s:.0f} s stranded"
-    )
-
+    """A stranded follower must keep its term and depose nobody on its return."""
+    console.print(f"[bold]isolated follower[/] — {window_s:.0f} s stranded")
     try:
-        run = run_restamp(token, timings, window_s)
+        run = run_isolated(token, window_s)
     except (AnchorError, fp.FaultError) as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(code=1) from None
-
-    table = Table(title="Hold-down anchor across failed elections")
-    table.add_column("Stranded")
-    table.add_column("Samples", justify="right")
-    table.add_column("Anchors seen", justify="right")
-    table.add_column("Re-stamps", justify="right")
-    table.add_column("Oldest ms", justify="right")
-    table.add_row(
-        run.target,
-        str(len(run.samples)),
-        str(run.observed),
-        str(run.resets),
-        str(run.oldest_ms),
-    )
-    console.print(table)
-    for line in run.transitions:
-        console.print(f"  {line}")
     console.print(run.verdict if run.ok else f"[red]{run.verdict}[/]")
     if not run.ok:
         raise typer.Exit(code=1)

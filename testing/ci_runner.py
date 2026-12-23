@@ -914,6 +914,24 @@ def parse_container_runstate(output: str) -> ContainerRunState | None:
     return None
 
 
+FORMER_LEADER_TIMEOUT_SEC: Final[int] = 60
+"""A rewind takes a second or two; a rebuild of these small clusters ten."""
+
+
+def containers_restarted(output: str) -> list[str]:
+    """The containers with a restart, from ``docker inspect`` lines of
+    ``name count``.
+
+    Raises:
+        RunnerError: If no line is one: nothing counted is not "no restarts".
+    """
+    counts = [line.split() for line in output.splitlines()]
+    counts = [parts for parts in counts if len(parts) == 2 and parts[1].isdigit()]
+    if not counts:
+        raise RunnerError(f"no container restart counts in: {output!r}")
+    return [f"{name.lstrip('/')} ({count}x)" for name, count in counts if count != "0"]
+
+
 _SERVICE_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -2060,6 +2078,13 @@ class CIRunner:
                     and views_ok
                     and repl_ok
                 )
+                if converged and require_replication_health and quorum_leader is not None:
+                    # The metrics are the leader's last pass, up to a second
+                    # old: right after a kill they still describe the cluster
+                    # as it was before it.
+                    streaming = self._streaming_standbys(quorum_leader)
+                    converged = streaming >= live - 1
+                    repl_detail += f" streaming_now={streaming}/{live - 1}"
                 if converged:
                     if stable_since is None:
                         stable_since = time.time()
@@ -2098,6 +2123,17 @@ class CIRunner:
                 last_error = str(exc)
             time.sleep(2)
         raise RunnerError(f"Timed out waiting for cluster convergence: {last_error}")
+
+    def _streaming_standbys(self, leader_id: int) -> int:
+        """How many members the leader's PostgreSQL is streaming to right now."""
+        answer = self._probe(
+            f"{container_exec_prefix(self.node_map[leader_id].name)} psql -h 127.0.0.1 -p 5434 "
+            '-U postgres -tAc "SELECT count(*) FROM pg_stat_replication '
+            "WHERE state = 'streaming' AND application_name LIKE 'pgbattery_node_%'\"",
+            self.system_dir / "streaming-standbys.log",
+        )
+        count = answer.stdout.strip()
+        return int(count) if answer.exit_code == 0 and count.isdigit() else 0
 
     # -- Metrics helpers -----------------------------------------------------
 
@@ -2354,7 +2390,42 @@ class CIRunner:
             require_all_voters=True,
             require_replication_health=True,
         )
+        self._refuse_restarts_while_forming(label)
         self._collect_snapshot(f"{label}-cluster-started")
+
+    def _refuse_restarts_while_forming(self, label: str) -> None:
+        """Fail a cluster that only formed because the runtime restarted a node.
+
+        The end state looks the same either way, so nothing else sees a join
+        that times out and succeeds on its second process.
+        """
+        counted = self._run_shell(
+            'docker inspect --format "{{.Name}} {{.RestartCount}}" $(docker compose ps -aq)',
+            self.system_dir / f"{utc_timestamp()}-{safe_name(label)}-restarts.log",
+            timeout_sec=60,
+            render=False,
+        )
+        restarted = containers_restarted(counted.stdout)
+        if restarted:
+            raise RunnerError(f"cluster formed only after restarting: {', '.join(restarted)}")
+
+    def _replace_cluster(self, failed_case: str) -> bool:
+        """Give the cases after a failed one a cluster it never touched.
+
+        Stopping there hid every later case, so a suite with several faults
+        reported whichever came first and looked like one that wandered.
+        Returns whether the suite can go on.
+        """
+        if self.keep_cluster_on_failure:
+            return False
+        self.log(f"[cluster] replacing after {failed_case}")
+        self._check_log_budget(failed_case)
+        try:
+            self._start_cluster(f"after-{failed_case}")
+        except RunnerError as exc:
+            self.log(f"[cluster] no replacement: {exc}")
+            return False
+        return True
 
     def _record_cases_not_reached(self, stopped_at: str) -> None:
         """Put the cases a suite abort skipped into the summary.
@@ -2546,6 +2617,29 @@ class CIRunner:
         # return success=false with "attempted" before the new leader is confirmed.
         # The subsequent wait_cluster step is the authoritative verification.
         self._parse_json(body, url)  # validate it is parseable JSON
+        self._await_streaming(self.node_map[leader_id].name, step_log)
+
+    def _await_streaming(self, service: str, step_log: Path) -> None:
+        """Wait until the leader that stepped down is a standby again.
+
+        Until then it is being rewound: it neither serves nor votes, so a step
+        that takes another node away takes the cluster down.
+        """
+        probe = (
+            f"{container_exec_prefix(service)} psql -h 127.0.0.1 -p 5434 -U postgres -tAc "
+            "\"SELECT EXISTS (SELECT FROM pg_stat_wal_receiver WHERE status = 'streaming')\""
+        )
+        deadline = time.monotonic() + FORMER_LEADER_TIMEOUT_SEC
+        while True:
+            answer = self._probe(probe, self._verify_log(step_log, "former-leader"))
+            if answer.exit_code == 0 and answer.stdout.strip() == "t":
+                return
+            if time.monotonic() >= deadline:
+                raise RunnerError(
+                    f"{service} did not follow the new leader within {FORMER_LEADER_TIMEOUT_SEC}s "
+                    f"of handing over: {answer.stdout.strip() or answer.stderr.strip()}"
+                )
+            time.sleep(0.5)
 
     def _execute_pgbench_step(self, step: dict[str, Any], step_log: Path) -> None:
         """Execute a ``pgbench`` step: initialise schema and run a TPS benchmark.
@@ -4036,13 +4130,11 @@ class CIRunner:
                             require_all_voters=True,
                             require_replication_health=True,
                         )
-                    if not self._run_case(case_id):
+                    passed = self._run_case(case_id)
+                    if passed or case_id == self.selected_case_ids[-1]:
+                        continue
+                    if not self._replace_cluster(case_id):
                         self._record_cases_not_reached(case_id)
-                        # The cluster is no longer in a state later cases can
-                        # start from, so the suite stops — but it says which
-                        # cases that cost, because a summary listing only what
-                        # ran reads as coverage of the whole suite. This one
-                        # hid half the nightly matrix for weeks.
                         break
             finally:
                 if cluster_started:

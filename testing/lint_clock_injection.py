@@ -18,7 +18,7 @@ guards is the set of modules where a clock read decides whether this node may
 accept writes:
 
     src/governor/lease.rs                     lease expiry
-    src/governor/raft.rs                      metrics watchdog fence, leaderless recovery
+    src/governor/raft.rs                      the promotion hold-down's anchor
     src/governor/fence.rs                     the lease fence
     src/governor/reconciler/mod.rs            write gate, async fallback grace
     src/governor/reconciler/follow.rs         promotion hold-down

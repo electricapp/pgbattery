@@ -405,6 +405,9 @@ def worker_loop(
     # Each worker rotates through gateway ports so we exercise routing during
     # failover. The leader port routes; followers reject.
     port_cycle_index = 0
+    # What this worker last knew each key to hold. A CAS expects it, so some
+    # commit and some lose a race; a random guess would never commit.
+    known: dict[int, int] = {}
     while not stop_event.is_set():
         port = GATEWAY_PORTS[port_cycle_index % len(GATEWAY_PORTS)]
         port_cycle_index += 1
@@ -423,6 +426,8 @@ def worker_loop(
             value, completed = do_read(port, key)
             op.return_ts = time.monotonic() if completed else None
             op.result = value
+            if value is not None:
+                known[key] = value
         elif choice < 0.80:
             new_val = rng.randint(1, 1_000_000)
             op.kind = "write"
@@ -434,7 +439,7 @@ def worker_loop(
                 op.return_ts = time.monotonic()
                 op.result = outcome
         else:
-            old_val = rng.randint(0, 1_000_000)
+            old_val = known.get(key, 0)
             new_val = rng.randint(1, 1_000_000)
             op.kind = "cas"
             op.cas_old = old_val
@@ -445,4 +450,6 @@ def worker_loop(
             else:
                 op.return_ts = time.monotonic()
                 op.result = outcome
+        if op.result is True:
+            known[key] = new_val
         history.append(op)

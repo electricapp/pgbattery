@@ -35,6 +35,7 @@ import contextlib
 import json
 import os
 import random
+import shlex
 import subprocess
 import threading
 import time
@@ -92,11 +93,9 @@ CONVERGENCE_BUDGET_S: Final[float] = 30.0
 """How long the nodes may name different leaders before it stops being a
 failover in progress.
 
-An election that openraft's own timers do not settle is driven by the
-leaderless watchdog, whose last rank fires at 21 election timeouts (21 s at the
-1 s default), plus the election window and the lease grant. A disagreement
-shorter than that is a cluster converging; one longer is a cluster that has
-stopped."""
+An attempt takes a follower's lease plus an election timeout, 4 s at the
+defaults, so this is several failed attempts. A disagreement shorter than that
+is a cluster converging; one longer is a cluster that has stopped."""
 
 BANK_LEDGER_TABLE: Final[str] = "bank_ledger"
 """Table recording one row per *applied* transfer, keyed by transfer id."""
@@ -419,6 +418,11 @@ class History:
     worth a new entry in INDETERMINATE_PATTERNS or SERVER_REJECTION_PATTERNS.
     """
 
+    gateway: int = 0
+    """Index of the gateway the next write tries first: the last one that
+    answered. Starting every write at the same one costs a timeout per write
+    for as long as that is the node cut off."""
+
     contention: ContentionRun | None = None
     """What step 9 observed, or `None` if it never ran."""
 
@@ -660,6 +664,32 @@ def wait_cluster_healthy(timeout: int = 60) -> bool:
     return False
 
 
+SYNC_IN_FORCE_SQL: Final[str] = (
+    "SELECT current_setting('synchronous_standby_names') <> '' "
+    "AND EXISTS (SELECT 1 FROM pg_stat_replication WHERE sync_state = 'sync')"
+)
+
+
+def await_sync_in_force(timeout_s: float) -> str | None:
+    """The node that takes writes, once each one waits for a standby.
+
+    I5 holds only then. In a committed async fallback the leader needs nobody,
+    and may acknowledge until its lease runs out.
+    """
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        holder = fp.find_lease_holder()
+        if holder is not None:
+            rc, out, _ = docker_compose(
+                f"exec -T {holder} psql -h 127.0.0.1 -p {fp.PG_INTERNAL_PORT} -U postgres "
+                f"-Atc {shlex.quote(SYNC_IN_FORCE_SQL)}"
+            )
+            if rc == 0 and out.strip() == "t":
+                return holder
+        time.sleep(1.0)
+    return None
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Core: write attempt + snapshot read
 # ─────────────────────────────────────────────────────────────────────────────
@@ -687,9 +717,10 @@ def try_insert(value: int, history: History) -> str:
         )
         return outcome
 
-    last_port = GATEWAY_PORTS[-1]
-    for port in GATEWAY_PORTS:
-        last_port = port
+    first = history.gateway
+    ports = [*GATEWAY_PORTS[first:], *GATEWAY_PORTS[:first]]
+    for port in ports:
+        history.gateway = GATEWAY_PORTS.index(port)
         cmd = f'psql -h localhost -p {port} -U postgres -c "{sql}" 2>&1'
         try:
             r = subprocess.run(
@@ -700,6 +731,7 @@ def try_insert(value: int, history: History) -> str:
                 timeout=PSQL_TIMEOUT,
             )
         except subprocess.TimeoutExpired:
+            history.gateway = (history.gateway + 1) % len(GATEWAY_PORTS)
             return record("indeterminate", port)
         cls = classify_attempt(r.returncode, r.stdout + r.stderr)
         if cls.reason == "unclassified":
@@ -711,7 +743,7 @@ def try_insert(value: int, history: History) -> str:
         if cls.outcome == ATTEMPT_REJECTED:
             return record("errored", port)  # the server itself refused; no port will differ
 
-    return record("errored", last_port)
+    return record("errored", ports[-1])
 
 
 def do_inserts(n: int, history: History, console: Console) -> None:
@@ -1317,8 +1349,11 @@ def step_network_partition_leader(history: History, console: Console) -> None:
 def step_majority_loss(history: History, console: Console) -> None:
     """Step 5: Kill 2 of 3 nodes (quorum loss), insert 20 values, recover."""
     console.print("[bold]Step 5:[/] kill 2 of 3 nodes (majority loss)")
-    leader, _ = find_leader()
-    victims = [n for n in NODES if n != leader][:2] if leader else NODES[:2]
+    leader = await_sync_in_force(timeout_s=90.0)
+    if leader is None:
+        _record_fault_error("step_majority_loss", "sync replication never came into force")
+        return
+    victims = [n for n in NODES if n != leader]
     console.print(f"  killing {victims}")
     fw = history.open_fault("quorum_loss", f"killed {victims}")
     for v in victims:

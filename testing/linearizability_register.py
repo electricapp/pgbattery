@@ -5,10 +5,9 @@ Complements `correctness_lite.py` (durability / split-brain): this checks
 real-time ordering of concurrent read/write/CAS against a sequential register
 spec. Cross-key invariants are out of scope (use correctness_lite bank).
 
-WGL is exponential in overlap. `WGL_OPS_PER_KEY_CAP` windows long histories;
-`WGL_MAX_EXPLORED_STATES` bounds search. Budget exhaustion → `UNCHECKED`, exit
-2 (`INCONCLUSIVE`), never exit 0. Prefer `--check weak` or a smaller workload
-over widening past decidability.
+WGL is exponential in overlap, and `WGL_MAX_EXPLORED_STATES` bounds the search.
+Budget exhaustion → `UNCHECKED`, exit 2 (`INCONCLUSIVE`), never exit 0. Prefer
+`--check weak` or a smaller workload over widening past decidability.
 
 Indeterminate ops are pending (both commit/not considered); definite rejection
 is a no-op. Algorithm: Wing-Gong-Lowe register specialisation (real-time plus

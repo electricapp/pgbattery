@@ -122,6 +122,34 @@ def captured_setup_sql(fn_name: str, num_keys: int) -> str:
     return seen[0]
 
 
+class TestCompareAndSwap(unittest.TestCase):
+    def test_a_swap_expects_what_the_worker_last_saw(self) -> None:
+        """Alone, a worker knows every value, so every swap commits. A guessed
+        expectation never does, and the CAS half of the check goes untested."""
+        register: dict[int, int] = {}
+        outcomes: list[bool] = []
+        stop = threading.Event()
+
+        def read(port: int, key: int) -> tuple[int | None, bool]:
+            return register.get(key, 0), True
+
+        def write(port: int, key: int, val: int) -> bool | None:
+            register[key] = val
+            return True
+
+        def swap(port: int, key: int, old: int, new: int) -> bool | None:
+            outcomes.append(register.get(key, 0) == old)
+            if outcomes[-1]:
+                register[key] = new
+            if len(outcomes) == 50:
+                stop.set()
+            return outcomes[-1]
+
+        with mock.patch.multiple(workload, do_read=read, do_write=write, do_cas=swap):
+            workload.worker_loop(0, History(), stop, random.Random(1), WorkloadConfig())
+        self.assertEqual(outcomes, [True] * 50)
+
+
 class TestNoConfigGlobalsRemain(unittest.TestCase):
     """The direct guard: a module global is a stale value waiting for a split."""
 

@@ -518,6 +518,8 @@ class ProbeReport:
     """Role the probes connected as. A run as the superuser and one as a
     fenced app role are different evidence, and a result file that does not
     say which cannot be read back."""
+    answered_single_rounds: int = 0
+    """Rounds every node answered, exactly one of them by taking the write."""
 
     @property
     def indeterminate_rate(self) -> float:
@@ -527,10 +529,15 @@ class ProbeReport:
 
     @property
     def single_acceptance_rate(self) -> float:
-        """Fraction of rounds that saw exactly one writable node."""
-        if self.total_rounds == 0:
-            return 0.0
-        return self.rounds_by_acceptance_count.get(1, 0) / self.total_rounds
+        """Of the rounds every node answered, the fraction with exactly one
+        writable.
+
+        A commit that outlasts the attempt deadline waits for two disks, and
+        says nothing of who is writable. How much went unanswered is
+        `indeterminate_rate`'s to judge.
+        """
+        answered = self.total_rounds - self.reduced_observability_rounds
+        return self.answered_single_rounds / answered if answered else 0.0
 
     @property
     def observed_rounds_per_second(self) -> float:
@@ -701,6 +708,9 @@ def analyze(
         max_indeterminate_rate=max_indeterminate_rate,
         min_single_acceptance_rate=min_single_acceptance_rate,
         pg_user=pg_user,
+        answered_single_rounds=sum(
+            r.acceptance_count == 1 and not r.reduced_observability for r in rounds
+        ),
     )
 
 
@@ -1509,6 +1519,41 @@ class DualWritabilityProber:
         self._stop.wait(duration_s)
         return self.stop()
 
+    def run_across(self, fault: str, duration_s: float) -> ProbeReport:
+        """Run the shell command `fault` against a cluster seen writable, and
+        probe for `duration_s` from there.
+
+        On an observation, not a timer: a fault that races the setup lands
+        before the first round on a slow machine, and one that never lands
+        leaves a healthy cluster to pass.
+
+        Raises:
+            ProberError: The cluster was never steadily writable, or the
+                command failed.
+        """
+        self.start()
+        deadline = time.monotonic() + BASELINE_TIMEOUT_S
+        while not steadily_writable(self.snapshot()):
+            if time.monotonic() > deadline:
+                raise ProberError(
+                    f"no fault injected: never saw {BASELINE_ROUNDS} rounds in a row with "
+                    f"exactly one writable node within {BASELINE_TIMEOUT_S:.0f}s"
+                )
+            self._stop.wait(self.config.round_period_s)
+        with subprocess.Popen(
+            fault, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        ) as injected:
+            self._stop.wait(duration_s)
+            report = self.stop()
+            try:
+                output, _ = injected.communicate(timeout=FAULT_TIMEOUT_S)
+            except subprocess.TimeoutExpired as exc:
+                injected.kill()
+                raise ProberError(f"the fault never finished: {fault}") from exc
+        if injected.returncode != 0:
+            raise ProberError(f"the fault failed (rc={injected.returncode}): {output.strip()}")
+        return report
+
     def snapshot(self) -> tuple[ProbeRound, ...]:
         """Rounds recorded so far. Safe to call while probing."""
         with self._rounds_lock:
@@ -1527,6 +1572,20 @@ class DualWritabilityProber:
             min_single_acceptance_rate=self.config.min_single_acceptance_rate,
             pg_user=self.config.pg_user,
         )
+
+
+BASELINE_ROUNDS: Final[int] = 40
+"""Two seconds at the default round period: longer than any gap between rounds
+a settled cluster shows."""
+
+BASELINE_TIMEOUT_S: Final[float] = 60.0
+FAULT_TIMEOUT_S: Final[float] = 60.0
+
+
+def steadily_writable(rounds: Sequence[ProbeRound]) -> bool:
+    """Whether the last `BASELINE_ROUNDS` rounds each saw one writable node."""
+    last = rounds[-BASELINE_ROUNDS:]
+    return len(last) == BASELINE_ROUNDS and all(r.acceptance_count == 1 for r in last)
 
 
 @contextlib.contextmanager
@@ -1703,6 +1762,12 @@ def run(
         "interpreter directly: the uv shebang wrapper forwards SIGINT to the "
         "child and does not forward SIGTERM.",
     ),
+    inject: str = typer.Option(
+        "",
+        "--inject",
+        help="Shell command that injects the fault. Runs once the cluster is seen "
+        "steadily writable; --duration counts from there. Exit 2 if it fails.",
+    ),
     round_ms: float = typer.Option(
         DEFAULT_ROUND_PERIOD_S * 1000,
         "--round-ms",
@@ -1737,8 +1802,8 @@ def run(
     min_single_acceptance_rate: float = typer.Option(
         0.0,
         "--min-single-acceptance-rate",
-        help="Exit 3 (INCONCLUSIVE) if fewer than this fraction of rounds saw "
-        "exactly one writable node. Use ~0.95 for a healthy-cluster sanity run; "
+        help="Exit 3 (INCONCLUSIVE) if fewer than this fraction of the rounds every "
+        "node answered saw exactly one writable node. Use ~0.95 for a healthy-cluster sanity run; "
         "leave at 0 when faults are being injected.",
     ),
     topology: str = typer.Option(
@@ -1813,9 +1878,15 @@ def run(
                 signal.signal(signal.SIGTERM, previous)
             console.print("[dim]stop requested[/]")
             report = prober.stop()
+        elif inject:
+            console.print(f"[dim]probing for {duration:.0f}s across: {inject}[/]")
+            report = prober.run_across(inject, duration)
         else:
             console.print(f"[dim]probing for {duration:.0f}s[/]")
             report = prober.run_for(duration)
+    except ProberError as exc:
+        console.print(f"[bold red]INFRASTRUCTURE ERROR:[/] {exc}")
+        raise typer.Exit(code=EXIT_INFRA) from exc
     finally:
         prober.close()
 

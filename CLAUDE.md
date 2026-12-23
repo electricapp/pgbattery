@@ -92,22 +92,23 @@ scripts/dev-image.sh && ./testing/ci_runner.py --suite ha-parallel --case <id> -
 
 Know which layer covers a change before adding another. For counts: `./testing/ci_runner.py --list`, `cargo test --workspace`.
 
-| Layer                   | Where                                      | What it checks                                                                 |
-| ----------------------- | ------------------------------------------ | ------------------------------------------------------------------------------ |
-| Rust unit tests         | inline `mod tests`                         | Pure decision functions (`process/`, gateway handlers, `state_machine.rs`)     |
-| Property tests          | `proptest!`                                | LSN election/promotion gate, `rewind_divergence_decision`, sync-standby quorum |
-| Storage conformance     | `openraft::testing::Suite` in `storage.rs` | Log/SM stores + crash-recovery / durability-pin                                |
-| TLA+                    | `tla/` (`make check`)                      | `lease_fencing`, `raft_lsn`, `timeline_verification`, `cutover_authority`      |
-| Fuzzing                 | `fuzz/`                                    | PG wire, query analysis, Raft RPC, snapshot decode, LSN parse                  |
-| Docker HA matrix        | `testing/ci_runner.py` + `ci_matrix.yaml`  | Real 3-node faults; cases cite contract IDs                                    |
-| Transactional anomaly   | `linearizability_register.py` + Elle       | Strict serializability + in-tree WGL                                           |
-| Durability/split-brain  | `correctness_lite.py`                      | History invariants + log-grep                                                  |
-| Single-writer oracle    | `dual_writability_prober.py`               | L1 via concurrent writes to all internal PG ports                              |
-| Dirty crash             | `durability_crash.py`                      | W1/R2 on LazyFS; `cluster-crash` is the R2 test                                |
-| Torn writes (PG / redb) | `torn_write.py` / `torn_raft.py`           | Half-written pages/segments/`raft.db` never silent                             |
-| Disk exhaustion         | `wal_enospc.py`                            | W1 at WAL segment alloc + concurrent L1                                        |
-| Join/rejoin edges       | `join_edges.py`                            | Clone/slot/learner/wiped-bootstrap edges                                       |
-| Harness self-tests      | `testing/test_*.py`                        | Checkers/oracles/faults can fail                                               |
+| Layer                   | Where                                     | What it checks                                                                 |
+| ----------------------- | ----------------------------------------- | ------------------------------------------------------------------------------ |
+| Rust unit tests         | inline `mod tests`                        | Pure decision functions (`process/`, gateway handlers, `state_machine.rs`)     |
+| Property tests          | `proptest!`                               | LSN election/promotion gate, `rewind_divergence_decision`, sync-standby quorum |
+| Storage conformance     | openraft's own `Suite` in `storage.rs`    | Log/SM stores + crash-recovery / durability-pin                                |
+| In-process elections    | `src/governor/cluster_tests.rs`           | Pre-vote + WAL gate, transfer, isolation: 3 Raft nodes over the real transport |
+| TLA+                    | `tla/` (`make check`)                     | `lease_fencing`, `raft_lsn`, `timeline_verification`, `cutover_authority`      |
+| Fuzzing                 | `fuzz/`                                   | PG wire, query analysis, Raft RPC, snapshot decode, LSN parse                  |
+| Docker HA matrix        | `testing/ci_runner.py` + `ci_matrix.yaml` | Real 3-node faults; cases cite contract IDs                                    |
+| Transactional anomaly   | `linearizability_register.py` + Elle      | Strict serializability + in-tree WGL                                           |
+| Durability/split-brain  | `correctness_lite.py`                     | History invariants + log-grep                                                  |
+| Single-writer oracle    | `dual_writability_prober.py`              | L1 via concurrent writes to all internal PG ports                              |
+| Dirty crash             | `durability_crash.py`                     | W1/R2 on LazyFS; `cluster-crash` is the R2 test                                |
+| Torn writes (PG / redb) | `torn_write.py` / `torn_raft.py`          | Half-written pages/segments/`raft.db` never silent                             |
+| Disk exhaustion         | `wal_enospc.py`                           | W1 at WAL segment alloc + concurrent L1                                        |
+| Join/rejoin edges       | `join_edges.py`                           | Clone/slot/learner/wiped-node edges; every voter holds the Raft log            |
+| Harness self-tests      | `testing/test_*.py`                       | Checkers/oracles/faults can fail                                               |
 
 Contracts: `docs/CONTRACTS.md` (W1–W3, L1–L3, V1–V2, S1–S2, R1–R2). FATAL = release-blocking.
 
@@ -128,7 +129,7 @@ Local: `./testing/ci_runner.py --suite <suite> [--case <id>]`, `testing/run_elle
 
 Skeletons that raise rather than silently pass:
 
-- `testing/five_node_suite.py` — phases 1–2 green on `docker-compose.5node.yml` (quorum, partition shapes, RW-1 asymmetric). Not implemented: membership chaos, 2-sync/2-async, Elle at five nodes. Promotes learners before asserts (openraft 0.9 can leave join-race losers as learners).
+- `testing/five_node_suite.py` — phases 1–2 green on `docker-compose.5node.yml` (quorum, partition shapes, RW-1 asymmetric). Not implemented: membership chaos, 2-sync/2-async, Elle at five nodes. Promotes learners before asserts (joins that race can leave the losers as learners).
 - `fsync_drop` / `bit_flip` in `linearizability_register.py` — need LazyFS / dm-flakey image work; excluded from `ALL_ATTACKS` / `chaos_storm`.
 
 Default-matrix faults are **clean** (SIGKILL, stop, disconnect, SIGSTOP) — host page cache intact. Dirty-crash / torn-write suites use `docker-compose.lazyfs.yml` (separate LazyFS for PGDATA and Raft). Details and fault-effect rules: `HARDENING.md`.

@@ -84,10 +84,19 @@ class MemberIdTests(unittest.TestCase):
         )
         self.assertEqual(api_models.parse(api_models.Members, body).node_ids, {1, 2, 3})
 
-    def test_an_unreadable_membership_is_empty_rather_than_wrong(self) -> None:
-        """`run_learner_crash` compares membership before and after. An
-        unreadable answer must not look like a set that happens to match."""
-        self.assertIsNone(api_models.parse_or_none(api_models.Members, "<html>502</html>"))
+    def test_a_node_that_cannot_say_is_not_a_cluster_without_members(self) -> None:
+        """Read as an empty set, it is a changed membership to one case and
+        "no phantom member" to another."""
+        no_answer = (7, "")
+        not_json = (0, "<html>502</html>")
+        no_log_yet = (0, '{"success": true, "message": "0 members in cluster", "members": []}')
+        for answer in (no_answer, not_json, no_log_yet):
+            with (
+                self.subTest(answer),
+                mock.patch.object(je, "_sh", return_value=answer),
+                self.assertRaises(je.EdgeError),
+            ):
+                je.member_ids("node2")
 
 
 class SlotBudgetTests(unittest.TestCase):
@@ -123,8 +132,25 @@ class ResultTests(unittest.TestCase):
                 "orphan-slot",
                 "learner-crash",
                 "bootstrap-wiped",
+                "voter-emptied",
+                "stale-lock",
             },
         )
+
+
+class HollowTests(unittest.TestCase):
+    """A voter with no Raft log serves and is listed like any other."""
+
+    def test_a_node_behind_the_leaders_log_is_hollow(self) -> None:
+        index: dict[str, float | None] = {"node1": 15.0, "node2": 15.0, "node3": 0.0}
+        self.assertEqual(je.hollow(index, "node1"), ["node3"])
+
+    def test_an_unreadable_index_is_not_a_full_log(self) -> None:
+        self.assertEqual(je.hollow({"node1": 15.0, "node2": None}, "node1"), ["node2"])
+        self.assertEqual(je.hollow({"node1": None, "node2": 15.0}, "node1"), ["node1"])
+
+    def test_equal_logs_are_not_hollow(self) -> None:
+        self.assertEqual(je.hollow({"node1": 15.0, "node2": 16.0}, "node1"), [])
 
 
 class CloneInterruptedTests(unittest.TestCase):

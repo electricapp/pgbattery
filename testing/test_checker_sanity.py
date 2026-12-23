@@ -20,6 +20,8 @@ Run with:
 
 from __future__ import annotations
 
+import itertools
+import random
 import unittest
 from collections.abc import Callable
 from inspect import signature
@@ -320,6 +322,89 @@ class ValidHistoryTests(CheckerCase):
         self.assert_accepted(_is_linearizable, ops, "rejected read")
 
 
+class LongHistoryTests(CheckerCase):
+    """Every operation counts, however long the run."""
+
+    PAIRS: Final[int] = 1_500
+
+    def _pairs(self, *, write_takes: float) -> list[Op]:
+        """Writes, each read back from 1 s after it was sent."""
+        ops: list[Op] = []
+        for i in range(self.PAIRS):
+            at = 10.0 * (i + 1)
+            ops.append(_write(2 * i, at, at + write_takes, i + 1))
+            ops.append(_read(2 * i + 1, at + 1.0, at + 4.0, i + 1))
+        return ops
+
+    def test_a_write_in_flight_anywhere_is_accounted_for(self) -> None:
+        ops = self._pairs(write_takes=5.0)
+        self.assert_accepted(_is_linearizable, ops, "long history")
+        self.assert_accepted(_is_linearizable, [_read(-1, 1.0, 2.0, 0), *ops], "shifted by one")
+
+    def test_a_stale_read_at_either_end_is_flagged(self) -> None:
+        end = 10.0 * (self.PAIRS + 2)
+        for where, stale in (
+            ("start", _read(-1, 26.0, 27.0, 1)),
+            ("end", _read(-1, end, end + 1.0, self.PAIRS - 1)),
+        ):
+            with self.subTest(where):
+                self.assert_flagged(_is_linearizable, [*self._pairs(write_takes=0.5), stale], where)
+
+    def test_writes_nobody_heard_of_do_not_hide_a_stale_read(self) -> None:
+        """Each may or may not have landed; tried both ways that is 2^60 orders."""
+        lost = [_write(100 + i, 1.0, None, 1_000 + i, result=None) for i in range(60)]
+        stale = [_write(1, 1.0, 2.0, 1), _write(2, 3.0, 4.0, 2), _read(3, 5.0, 6.0, 1)]
+        self.assert_flagged(_is_linearizable, [*lost, *stale], "stale read among lost writes")
+
+
+def _some_order_explains(ops: list[Op]) -> bool:
+    """The definition itself: try every order, and every fate of a lost op."""
+    answered = [op for op in ops if op.result is not None and op.result is not False]
+    lost = [op for op in ops if op.result is None and op.kind != "read"]
+    for landed in itertools.chain.from_iterable(
+        itertools.combinations(lost, n) for n in range(len(lost) + 1)
+    ):
+        for order in itertools.permutations([*answered, *landed]):
+            if any(
+                later.return_ts is not None and later.return_ts < earlier.invoke_ts
+                for earlier, later in itertools.combinations(order, 2)
+            ):
+                continue
+            value: int | None = 0
+            for op in order:
+                if op.kind != "write" and value != (op.result if op.kind == "read" else op.cas_old):
+                    break
+                value = value if op.kind == "read" else op.write_val
+            else:
+                return True
+    return False
+
+
+class BruteForceTests(unittest.TestCase):
+    def test_the_search_agrees_with_trying_every_order(self) -> None:
+        rng = random.Random(7)
+        verdicts = {True: 0, False: 0}
+        for _ in range(3_000):
+            ops: list[Op] = []
+            for op_id in range(5):
+                at = rng.randint(0, 8)
+                until = at + rng.randint(0, 5)
+                value, other = rng.randint(0, 3), rng.randint(0, 3)
+                fate = rng.choice((True, True, None, False))
+                ends = None if fate is None else until
+                kind = rng.choice((_read, _read, _write, _cas))
+                if kind is _read:
+                    ops.append(_read(op_id, at, until, value))
+                elif kind is _write:
+                    ops.append(_write(op_id, at, ends, value, result=fate))
+                else:
+                    ops.append(_cas(op_id, at, ends, other, value, result=fate))
+            expected = _some_order_explains(ops)
+            verdicts[expected] += 1
+            self.assertIs(_is_linearizable(ops)[0], expected, ops)
+        self.assertGreater(min(verdicts.values()), 300, f"one-sided sample: {verdicts}")
+
+
 class GatewayRotationTests(unittest.TestCase):
     """A worker pinned to a dead gateway must move.
 
@@ -405,12 +490,8 @@ class StormSettleTests(unittest.TestCase):
 
 
 class StateBudgetTests(unittest.TestCase):
-    """WGL is exponential in concurrency, and `WGL_OPS_PER_KEY_CAP` does not
-    bound it -- it caps op count, which is the wrong variable. A 45 s / 6-worker
-    / 8-key kill run put ~1,450 ops on each key, well under the 2,000 cap, and
-    5 of 8 keys were still searching after 30 s. Unbounded, that is a hang; CI
-    kills it and the run reads as an infra flake rather than as an unchecked
-    history.
+    """WGL is exponential in concurrency. Unbounded, that is a hang; CI kills it
+    and the run reads as an infra flake rather than as an unchecked history.
     """
 
     @staticmethod

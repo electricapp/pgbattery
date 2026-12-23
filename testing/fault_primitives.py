@@ -713,8 +713,6 @@ class SystemTimings:
     election_timeout_ms: int
     heartbeat_interval_ms: int
     quorum_timeout_ms: int
-    metrics_watchdog_timeout_ms: int
-    leadership_transfer_lease_safety_ms: int
     slot_ensure_interval_ms: int
     replica_check_interval_ms: int
     """How often the reconciler levels the sync list. Also the
@@ -757,8 +755,6 @@ class SystemTimings:
             "election_timeout_source": self.election_timeout_source,
             "heartbeat_interval_ms": self.heartbeat_interval_ms,
             "quorum_timeout_ms": self.quorum_timeout_ms,
-            "metrics_watchdog_timeout_ms": self.metrics_watchdog_timeout_ms,
-            "leadership_transfer_lease_safety_ms": self.leadership_transfer_lease_safety_ms,
             "promotion_holddown_ms": self.promotion_holddown_ms,
             "worst_case_election_ms": self.worst_case_election_ms,
         }
@@ -885,10 +881,6 @@ def read_system_timings(repo_root: Path | None = None) -> SystemTimings:
         election_timeout_ms=election_ms,
         heartbeat_interval_ms=heartbeat_ms,
         quorum_timeout_ms=parse_rust_u64_const(constants, "QUORUM_TIMEOUT_MS"),
-        metrics_watchdog_timeout_ms=parse_rust_u64_const(constants, "METRICS_WATCHDOG_TIMEOUT_MS"),
-        leadership_transfer_lease_safety_ms=parse_rust_u64_const(
-            constants, "LEADERSHIP_TRANSFER_LEASE_SAFETY_MS"
-        ),
         slot_ensure_interval_ms=parse_rust_u64_const(
             constants, "REPLICATION_SLOT_ENSURE_INTERVAL_SECS"
         )
@@ -983,30 +975,6 @@ def netem_add_cmd(
     if len(parts) == 1:
         raise ValueError("netem needs at least one of delay_ms / loss_pct")
     return " ".join(parts)
-
-
-_ROOT_QDISC_LOCKS: Final[dict[tuple[str, str], threading.Lock]] = {}
-_ROOT_QDISC_REGISTRY_LOCK: Final[threading.Lock] = threading.Lock()
-
-ROOT_QDISC_WAIT_S: Final[float] = 60.0
-"""How long a netem fault waits for the device. Longer than any window the
-attacks hold (the longest is ~10 s), so queuing behind a real one succeeds and
-only a nested or leaked window reaches the bound."""
-
-
-def root_qdisc_lock(container: str, dev: str = NET_DEVICE) -> threading.Lock:
-    """The lock that stands in for tc's one-root-qdisc-per-device rule.
-
-    tc permits one root qdisc per device, so two netem faults on one container
-    cannot overlap — the second `add` fails with "Exclusivity flag on". A
-    concurrent caller (`chaos_storm` runs each fault in its own thread) waits
-    for the device instead, which is the only faithful reading of "both at
-    once" when the device says no. Keyed per (container, dev), so faults on
-    different nodes still overlap.
-    """
-    key = (container, dev)
-    with _ROOT_QDISC_REGISTRY_LOCK:
-        return _ROOT_QDISC_LOCKS.setdefault(key, threading.Lock())
 
 
 def netem_del_cmd(dev: str = NET_DEVICE) -> str:
@@ -2425,12 +2393,16 @@ def network_detached(
 
 
 NETWORK_FAULT_TURN_TIMEOUT_S: Final[float] = 120.0
-"""How long a detach waits for another driver's detach of the same node."""
+"""How long a network fault waits for another one on the same node."""
 
 
 @contextmanager
-def _network_fault_turn(service: str) -> Iterator[None]:
-    """Exclusive turn at detaching `service`, held for the whole window.
+def _network_fault_turn(service: str, *, shared: bool = False) -> Iterator[None]:
+    """A turn at `service`'s network interface, held for the whole window.
+
+    A detach destroys the interface and every tc rule on it, and tc takes one
+    root qdisc per interface, so those faults hold it alone. Ingress filters
+    sit side by side: they share it.
 
     An ``flock`` on a file per compose project and node, so threads (one open
     per caller) and separate processes exclude each other alike.
@@ -2441,13 +2413,14 @@ def _network_fault_turn(service: str) -> Iterator[None]:
         deadline = time.monotonic() + NETWORK_FAULT_TURN_TIMEOUT_S
         while True:
             try:
-                fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                fcntl.flock(turn, mode | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise FaultPreconditionError(
-                        f"another driver held {service} detached for over "
-                        f"{NETWORK_FAULT_TURN_TIMEOUT_S:.0f}s"
+                        f"another network fault held {service}'s interface for over "
+                        f"{NETWORK_FAULT_TURN_TIMEOUT_S:g}s"
                     ) from None
                 time.sleep(0.05)
         try:
@@ -2496,18 +2469,7 @@ def partition_lossy(
     _resolve_ip(container)
     _resolve_ip(peer)
 
-    # Held for the whole window, not just the add: the device is occupied until
-    # the heal removes the qdisc. See `root_qdisc_lock`. Bounded, because the
-    # lock is not reentrant: nesting two windows on one container on one thread
-    # would otherwise hang instead of failing the way tc used to.
-    device = root_qdisc_lock(container, dev)
-    if not device.acquire(timeout=ROOT_QDISC_WAIT_S):
-        raise FaultPreconditionError(
-            f"partition_lossy({container}): dev {dev}'s root qdisc was still held after "
-            f"{ROOT_QDISC_WAIT_S:g}s. Another netem window on this container has not "
-            "closed — nested windows on one thread cannot both hold the device."
-        )
-    try:
+    with _network_fault_turn(container):
         yield from _partition_lossy_locked(
             container,
             drop_pct,
@@ -2516,8 +2478,6 @@ def partition_lossy(
             dev=dev,
             peer=peer,
         )
-    finally:
-        device.release()
 
 
 def _partition_lossy_locked(
@@ -2644,6 +2604,21 @@ def partition_asymmetric(
             the surviving direction is not delivering, or an unrelated peer
             became unreachable.
     """
+    with ExitStack() as held:
+        if direction is Direction.INBOUND:
+            for node in sorted((from_container, to_container)):
+                held.enter_context(_network_fault_turn(node, shared=True))
+        else:
+            held.enter_context(_network_fault_turn(from_container))
+        yield from _partition_asymmetric_held(
+            from_container, to_container, direction=direction, dev=dev
+        )
+
+
+def _partition_asymmetric_held(
+    from_container: str, to_container: str, *, direction: Direction, dev: str
+) -> Iterator[AsymmetricHandle]:
+    """`partition_asymmetric`'s body, run with both interfaces held."""
     from_ip = _resolve_ip(from_container)
     to_ip = _resolve_ip(to_container)
     inbound = direction is Direction.INBOUND
@@ -3744,9 +3719,8 @@ def clock_skew_at_lease_boundary(
     target = container
     if target is None:
         # Wait for the winner, bounded by the whole failover rather than by the
-        # hold-down: openraft's election can take up to two election timeouts on
-        # top of the leaderless watchdog, and the hold-down only starts once the
-        # winner's reconcile loop runs.
+        # hold-down: the election comes first, and the hold-down only starts once
+        # the winner's reconcile loop runs.
         winner, _ = _wait_for(
             find_raft_leader_by_metric,
             timeout_s=timeout_s,

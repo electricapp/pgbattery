@@ -52,6 +52,40 @@ class SettledTests(unittest.TestCase):
         self.assertFalse(fa.cluster_settled([sample("node1", 1, None), sample("node2", 1, None)]))
 
 
+class IsolatedVerdictTests(unittest.TestCase):
+    def isolated(
+        self,
+        *,
+        lost_leader: bool = True,
+        terms: tuple[int, ...] = (4, 4, 4),
+        leader_after: str | None = "node1",
+    ) -> fa.IsolatedRun:
+        return fa.IsolatedRun(
+            target="node2",
+            lost_leader=lost_leader,
+            terms=list(terms),
+            leader_before="node1",
+            leader_after=leader_after,
+        )
+
+    def test_a_kept_term_and_leader_pass(self) -> None:
+        self.assertTrue(self.isolated().ok)
+
+    def test_a_raised_term_fails(self) -> None:
+        run = self.isolated(terms=(4, 5, 7))
+        self.assertFalse(run.ok)
+        self.assertIn("from 4 to 7", run.verdict)
+
+    def test_a_deposed_leader_fails(self) -> None:
+        self.assertFalse(self.isolated(leader_after="node3").ok)
+
+    def test_a_cut_that_did_nothing_fails(self) -> None:
+        self.assertFalse(self.isolated(lost_leader=False).ok)
+
+    def test_an_unreadable_term_fails(self) -> None:
+        self.assertFalse(self.isolated(terms=(4,)).ok)
+
+
 class RoundVerdictTests(unittest.TestCase):
     def test_a_surviving_anchor_fails_the_round(self) -> None:
         rnd = fa.Round(index=0, killed="node1", settled_with_anchor=[("node2", 90_000)])

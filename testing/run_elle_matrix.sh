@@ -213,7 +213,6 @@ TIMEOUT="${ELLE_TIMEOUT:-600}"
 #   lease duration        2 s                        src/governor/lease.rs:22
 #   election timeout      1 s, openraft window [1,2] src/config/constants.rs:72
 #   quorum detection      1 s                        src/config/constants.rs:100
-#   leaderless watchdog   (5 + 8*rank) timeouts      src/config/constants.rs:134,144
 #   replica disconnect    30 s                       src/config/constants.rs:62
 #   LSN staleness         30 s                       src/config/constants.rs:214
 #
@@ -221,11 +220,9 @@ TIMEOUT="${ELLE_TIMEOUT:-600}"
 #   than any recovery path: the second fault lands while write authority is
 #   still moving, so the cluster is provably NOT recovered. This is the
 #   overlapping-stress pair, and the densest boundary the matrix produces.
-# RECOVER_GAP — worst-case leadership recovery when openraft's own timers do
-#   not converge and the leaderless watchdog has to drive it: rank-1 fires at
-#   (5 + 8) = 13 election timeouts = 13 s, plus the election window (2 s) plus
-#   the lease grant (2 s) = 17 s, rounded up to 20 s. A fault this far after
-#   the previous one hits a genuinely recovered cluster.
+# RECOVER_GAP — three election attempts at a lease (2 s) plus the election
+#   window (2 s) each, the hold-down (2 s) and a promotion, rounded up. A
+#   fault this far after the previous one hits a recovered cluster.
 # SYNC_DROP_GAP — 34 s, past REPLICA_DISCONNECT_TIMEOUT_MS (30 s). A node
 #   still down from the previous fault has by now been dropped from
 #   synchronous_standby_names, so this wave lands on a cluster that has

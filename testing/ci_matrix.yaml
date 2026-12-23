@@ -66,7 +66,8 @@
         "follower-gateway-deposed-primary",
         "trace-validation",
         "vote-rejection-progresses",
-        "rewind-refused-on-data-loss-risk"
+        "rewind-refused-on-data-loss-risk",
+        "rewind-past-recycled-wal"
       ]
     },
     "ha-controlplane-pr": {
@@ -383,7 +384,7 @@
       "contracts": [
         "V1"
       ],
-      "description": "Chain five leadership transfers across all voters with concurrent writes.  Exercises the lease-drain + catch-up-tolerance + transfer-mutex fixes: previously, the second transfer would wedge the cluster leaderless because openraft's CheckQuorum kept followers loyal to the old leader and the target burned its term for nothing.  Now each transfer is bracketed by a >lease-duration heartbeat pause and a target-catch-up check, so all five should land.",
+      "description": "Chain five leadership transfers across all voters with concurrent writes. Voters compare WAL, so each transfer closes writes and drains the target before handing over; one that skips the drain loses the election it starts.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -510,7 +511,7 @@
         "W1",
         "V1"
       ],
-      "description": "Reproduces the leaderless-wedge bug: SIGSTOP the leader so quorum is impossible while node1 (sync replica) is killed; SIGCONT, restart node1, and verify the cluster recovers a leader within the leaderless-recovery-watchdog budget. Without the watchdog this cluster stays leaderless for minutes \u2014 openraft 0.9 has no PreVote, so persisted-but-undelivered T+1 votes wedge the term. With the watchdog (Governor::run_leaderless_watchdog) each voter force-triggers an election after a staggered threshold (8s + (node_id-1)*2s) to advance the term. Recovery budget = max stagger + safety = ~30s. The data oracle additionally requires the 100 rows acked before the wedge to be readable exactly once on whichever node ends up leading: recovering a leader by promoting a node that lost acked writes is not a recovery. No post-recovery write batch here \u2014 this case deliberately stops at leader recovery with a trailing replica still catching up, so a commit would block on sync replication.",
+      "description": "SIGSTOP the leader so quorum is impossible while node1 (sync replica) is killed; SIGCONT, restart node1, and verify the cluster elects a leader once a majority is back. The data oracle additionally requires the 100 rows acked before the wedge to be readable exactly once on whichever node ends up leading: recovering a leader by promoting a node that lost acked writes is not a recovery. No post-recovery write batch here \u2014 this case deliberately stops at leader recovery with a trailing replica still catching up, so a commit would block on sync replication.",
       "actions": [
         {
           "type": "record_leader",
@@ -556,7 +557,7 @@
           "leaders": 1,
           "timeout_sec": 60,
           "require_replication_health": false,
-          "comment": "60s covers a second pass over the watchdog schedule, which is the real worst case and not what the old 30s was derived from. First pass is 5s/13s/21s by rank; a node whose attempt lands while it is still restarting simply loses its turn, and its next slot is one full cycle (voters * stagger = 24s) later \u2014 29s for rank 0. The old budget fitted the first pass plus the rank-0 re-fire at 20s, and that 20s only existed because the flat cooldown was preempting rank 2 (see Governor::leaderless_cooldown). Without the watchdog this never recovers at all. Test goal is leader recovery, not full replica catch-up \u2014 the restarted node may still be Async at the deadline."
+          "comment": "Test goal is leader recovery, not full replica catch-up \u2014 the restarted node may still be Async at the deadline."
         }
       ],
       "assertions": [
@@ -819,7 +820,7 @@
         "W2",
         "V1"
       ],
-      "description": "Kill the leader THREE times in close succession under sustained concurrent write load. Each kill happens BEFORE the previous killed node has fully completed pg_basebackup. The interleaving leaves only one voter healthy at the moment of kill #3 \u2192 no quorum \u2192 the cluster's only path back is the leaderless watchdog forcing an election once the recovering nodes' Raft comes back. Without the widened watchdog stagger, multiple voters' forced elections collide (term tangle) and the cluster stays wedged for minutes. With fix: lowest-id voter elects cleanly and cluster recovers within 90s. Two data oracles run on top of that liveness check, because this is the heaviest fault pressure in the matrix and it must yield a correctness signal, not just a heartbeat: the 100 rows acked before the cascade must be present exactly once on the recovered leader, and every 200-row worker batch that materialised at all must be complete \u2014 a batch is one statement, hence one transaction, so 1..199 rows is a lost-atomicity violation and >200 is a duplicate replay. Whether a given batch was acked is genuinely indeterminate here, so per-batch atomicity is the strongest non-flaky property available (same precedent as concurrent-writes-failover).",
+      "description": "Kill the leader THREE times in close succession under sustained concurrent write load. Each kill happens BEFORE the previous killed node has fully completed pg_basebackup. The interleaving leaves only one voter healthy at the moment of kill #3 \u2192 no quorum \u2192 the cluster's only path back is an election once the recovering nodes' Raft comes back, within 90s. Two data oracles run on top of that liveness check, because this is the heaviest fault pressure in the matrix and it must yield a correctness signal, not just a heartbeat: the 100 rows acked before the cascade must be present exactly once on the recovered leader, and every 200-row worker batch that materialised at all must be complete \u2014 a batch is one statement, hence one transaction, so 1..199 rows is a lost-atomicity violation and >200 is a duplicate replay. Whether a given batch was acked is genuinely indeterminate here, so per-batch atomicity is the strongest non-flaky property available (same precedent as concurrent-writes-failover).",
       "actions": [
         {
           "type": "sql",
@@ -892,7 +893,7 @@
         },
         {
           "type": "cmd",
-          "comment": "bring back everything; the watchdog now needs to recover from arbitrary chaos state",
+          "comment": "bring back everything; the cluster now recovers from arbitrary chaos state",
           "cmd": "for n in 1 2 3; do docker compose start node$n 2>&1 > /dev/null; done; wait 2>/dev/null; true"
         },
         {
@@ -1916,7 +1917,7 @@
         },
         {
           "type": "wait_cluster",
-          "comment": "Verify the partition triggered a failover: node1 is severed, so a new leader must be elected among the 2 reachable nodes. We do NOT assert replication health here \u2014 that is impossible to satisfy mid-partition: the new leader keeps the severed node1 in pg_stat_replication (as a lagging/async standby) until wal_sender_timeout (~60s) elapses, so a strict '0 async replicas / exactly 1 healthy replica' check races that timeout and flakes. require_replication_health=false checks only topology + that leadership moved off node1; the post-heal wait below re-asserts full health once node1 rejoins.",
+          "comment": "Verify the partition triggered a failover: node1 is severed, so a new leader must be elected among the 2 reachable nodes. We do NOT assert replication health here \u2014 that is impossible to satisfy mid-partition: the new leader keeps the severed node1 in pg_stat_replication (as a lagging/async standby) until wal_sender_timeout elapses, so a strict '0 async replicas / exactly 1 healthy replica' check races that timeout and flakes. require_replication_health=false checks only topology + that leadership moved off node1; the post-heal wait below re-asserts full health once node1 rejoins.",
           "nodes": 3,
           "live_nodes": 2,
           "leaders": 1,
@@ -1945,7 +1946,7 @@
         },
         {
           "type": "sleep",
-          "comment": "After partition heal, openraft 0.9 keeps replication-to-rejoined-node on a backoff for several seconds before sending heartbeats reliably. Without this settling window, the next test's leadership transfer can land while node1's RaftMetrics::replication[1].matched is still None and the cluster trips the catch-up gate.",
+          "comment": "After a partition heals, replication to the rejoined node stays on its backoff for up to four heartbeats; the next case may transfer leadership to it.",
           "seconds": 5
         }
       ],
@@ -2362,7 +2363,7 @@
         },
         {
           "type": "wait_cluster",
-          "comment": "require_replication_health must be off while the partition is still up. It defaults ON for a 3-node/1-leader wait, and it cannot be satisfied mid-partition: the new leader keeps the isolated node1 in pg_stat_replication as a lagging/async standby until wal_sender_timeout (~60s) elapses, so the strict '1 Sync + 1 Potential, 0 Async' shape races that timeout. Only topology plus 'leadership moved off node1' is checked here; the post-heal wait below re-asserts full health.",
+          "comment": "require_replication_health must be off while the partition is still up. It defaults ON for a 3-node/1-leader wait, and it cannot be satisfied mid-partition: the new leader keeps the isolated node1 in pg_stat_replication as a lagging/async standby until wal_sender_timeout elapses, so the strict '1 Sync + 1 Potential, 0 Async' shape races that timeout. Only topology plus 'leadership moved off node1' is checked here; the post-heal wait below re-asserts full health.",
           "nodes": 3,
           "leaders": 1,
           "leader_not_var": "leader_before",
@@ -2443,8 +2444,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Arm the skew 3s into the prober window and probe for 30s total. Backgrounding the injector (with its output redirected so it does not hold the step's stdout pipe open) and keeping the prober in the FOREGROUND makes the prober's exit code the assertion \u2014 each cmd step is its own shell, so a backgrounded prober's status could not be recovered by a later step. 3s of pre-skew baseline proves the prober sees exactly one writable node before the fault; the remaining 27s covers step-down, election, promotion, and fencing with ~13x the 2s lease as margin.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-leader-clock-skew && ( sleep 3; docker compose exec -T node1 sh -c \"echo '+300s' > /tmp/faketime\" ) >/tmp/ci_leader_skew_inject.log 2>&1 & ./testing/dual_writability_prober.py --duration 30 --json testing/artifacts/dual-writability-leader-clock-skew/result.json"
+          "comment": "The prober skews the clock itself, once it has seen exactly one writable node for 2s, and its exit code is the assertion. The 27s from there cover step-down, election, promotion, and fencing with ~13x the 2s lease as margin.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-leader-clock-skew && ./testing/dual_writability_prober.py --inject 'docker compose exec -T node1 sh -c \"echo +300s > /tmp/faketime\"' --duration 27 --json testing/artifacts/dual-writability-leader-clock-skew/result.json"
         },
         {
           "type": "clock_heal",
@@ -3322,6 +3323,85 @@
       ]
     },
     {
+      "id": "rewind-past-recycled-wal",
+      "contracts": [
+        "V2"
+      ],
+      "description": "A deposed primary that no longer holds its own WAL back to the last checkpoint before the fork. pg_rewind can never succeed there, so the node has to be cloned from the leader; retrying the rewind loops for ever, and every loop writes another segment. Happens to any node that writes more than wal_keep_size past that checkpoint.",
+      "actions": [
+        {
+          "type": "transfer_leadership",
+          "target_node_id": 1
+        },
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "leader_equals": 1,
+          "timeout_sec": 60,
+          "min_healthy_replicas": 2
+        },
+        {
+          "type": "cmd",
+          "comment": "Put the last checkpoint before the fork in a segment nothing holds: no retention, and both slots past it. The checkpoint's segment is kept in /tmp to be looked for later.",
+          "cmd": "P='psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -v ON_ERROR_STOP=1'; docker compose exec -T node1 $P -c 'ALTER SYSTEM SET wal_keep_size = 0' -c 'SELECT pg_reload_conf()' -c 'CHECKPOINT' && docker compose exec -T node1 $P -tAc 'SELECT redo_wal_file FROM pg_control_checkpoint()' > /tmp/ci_rewind_segment && docker compose exec -T node1 $P -c 'SELECT pg_switch_wal()' && for i in $(seq 1 60); do [ \"$(docker compose exec -T node1 $P -tAc 'SELECT bool_and(restart_lsn >= pg_current_wal_lsn()) FROM pg_replication_slots')\" = t ] && exit 0; sleep 0.5; done; echo 'the slots never passed the switch'; exit 1"
+        },
+        {
+          "type": "record_leader",
+          "var": "leader_before"
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker network disconnect \"${COMPOSE_PROJECT_NAME:-pgbattery}_raft_net\" \"${COMPOSE_PROJECT_NAME:-pgbattery}-node1-1\""
+        },
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "live_nodes": 2,
+          "leaders": 1,
+          "leader_not_var": "leader_before",
+          "require_replication_health": false,
+          "timeout_sec": 60
+        },
+        {
+          "type": "cmd",
+          "comment": "Have the cut-off primary recycle that segment, and prove it is gone: with it there, an ordinary rewind would pass this case. Asked again because the node fences itself meanwhile, which ends every session.",
+          "cmd": "P='psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -v ON_ERROR_STOP=1'; SEG=$(tr -d '[:space:]' < /tmp/ci_rewind_segment); for i in $(seq 1 30); do docker compose exec -T node1 $P -c 'SELECT pg_switch_wal()' -c CHECKPOINT > /dev/null; [ \"$(docker compose exec -T node1 $P -tAc \"SELECT count(*) FROM pg_ls_waldir() WHERE name = '$SEG'\")\" = 0 ] && exit 0; sleep 1; done; echo \"$SEG is still there\"; exit 1"
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker network connect --ip 172.28.0.11 \"${COMPOSE_PROJECT_NAME:-pgbattery}_raft_net\" \"${COMPOSE_PROJECT_NAME:-pgbattery}-node1-1\" && docker compose restart node1"
+        },
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "timeout_sec": 120,
+          "min_healthy_replicas": 2
+        }
+      ],
+      "assertions": [
+        {
+          "type": "metric_equals",
+          "comment": "It came back by that road and no other.",
+          "node_id": 1,
+          "metric": "pgbattery_pg_rewind_local_wal_gone",
+          "value": 1
+        },
+        {
+          "type": "cluster_topology",
+          "nodes": 3,
+          "leaders": 1
+        }
+      ],
+      "cleanup": [
+        {
+          "type": "cmd",
+          "cmd": "for n in node1 node2 node3; do docker compose exec -T $n psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \"ALTER SYSTEM RESET wal_keep_size\" -c \"SELECT pg_reload_conf()\" || exit 1; done"
+        }
+      ]
+    },
+    {
       "id": "wal-hole-resync",
       "contracts": [
         "V2"
@@ -3408,8 +3488,8 @@
         },
         {
           "type": "cmd",
-          "comment": "restore the retention the fault removed, so later cases in a reused cluster run against the managed configuration",
-          "cmd": "docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \"ALTER SYSTEM RESET wal_keep_size\" -c \"SELECT pg_reload_conf()\""
+          "comment": "Restore the retention the fault removed, on every node: a standby cloned meanwhile took the setting along with the data directory, and a node that keeps no WAL can not be rewound later.",
+          "cmd": "for n in node1 node2 node3; do docker compose exec -T $n psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \"ALTER SYSTEM RESET wal_keep_size\" -c \"SELECT pg_reload_conf()\" || exit 1; done"
         },
         {
           "type": "wait_cluster",
@@ -3513,8 +3593,8 @@
         },
         {
           "type": "cmd",
-          "comment": "restore the retention the fault removed, so later cases in a reused cluster run against the managed configuration",
-          "cmd": "docker compose exec -T node2 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \"ALTER SYSTEM RESET wal_keep_size\" -c \"SELECT pg_reload_conf()\""
+          "comment": "Restore the retention the fault removed, on every node: a standby cloned meanwhile took the setting along with the data directory, and a node that keeps no WAL can not be rewound later.",
+          "cmd": "for n in node1 node2 node3; do docker compose exec -T $n psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \"ALTER SYSTEM RESET wal_keep_size\" -c \"SELECT pg_reload_conf()\" || exit 1; done"
         },
         {
           "type": "wait_cluster",
@@ -4153,8 +4233,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Restart the LEADER 3s into the prober window so the skewed node2 has to participate in (and may win) the election. 35s of probing covers graceful stop, election, promotion, node1's restart and rejoin.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-skew-plus-restart && ( sleep 3; docker compose restart node1 ) >/tmp/ci_skew_restart_inject.log 2>&1 & ./testing/dual_writability_prober.py --duration 35 --json testing/artifacts/dual-writability-skew-plus-restart/result.json"
+          "comment": "Restart the LEADER under the prober so the skewed node2 has to participate in (and may win) the election. 32s of probing from there covers graceful stop, election, promotion, node1's restart and rejoin.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-skew-plus-restart && ./testing/dual_writability_prober.py --inject 'docker compose restart node1' --duration 32 --json testing/artifacts/dual-writability-skew-plus-restart/result.json"
         },
         {
           "type": "wait_cluster",
@@ -4464,7 +4544,7 @@
     {
       "id": "failover-anchor-lifecycle",
       "contracts": ["L1"],
-      "description": "RW-8: the promotion hold-down measures from the lease's failover anchor, so a missed clear reads as an ancient anchor and lets a promotion through while the deposed leader may still hold write authority. Drives leadership churn and samples every node's anchor age from /debug/state: no anchor may survive a settled cluster, and one seen mid-failover must be younger than that failover. Then strands a follower so its elections keep failing and requires it to re-stamp on every new term. Refuses a run that never observed an anchor, since a settled cluster with nothing to clear proves nothing.",
+      "description": "RW-8: the promotion hold-down measures from the lease's failover anchor, so a missed clear reads as an ancient anchor and lets a promotion through while the deposed leader may still hold write authority. Drives leadership churn and samples every node's anchor age from /debug/state: no anchor may survive a settled cluster, and one seen mid-failover must be younger than that failover. Then strands a follower and requires it to keep its term and to depose nobody on its return. Refuses a run that never observed an anchor, since a settled cluster with nothing to clear proves nothing.",
       "actions": [
         {
           "type": "wait_cluster",
@@ -4487,7 +4567,7 @@
         },
         {
           "type": "cmd",
-          "cmd": "testing/failover_anchor.py restamp",
+          "cmd": "testing/failover_anchor.py isolated",
           "timeout_sec": 600
         }
       ],
@@ -4646,7 +4726,7 @@
         "L3",
         "V1"
       ],
-      "description": "Regression coverage for the vote-rejection-as-Protocol-error bug. The LSN-gate in network.rs used to return Err(Protocol) when rejecting a vote; openraft callers treated that as a transport error and retried forever, while the rejecting side had committed to a no. Post-fix, a rejection emits a proper VoteResponse{vote_granted=false} and the candidate can step down / let another node win. This test rapidly cycles leadership several times: under the pre-fix bug, any LSN-gate rejection would deadlock the cycle. Under the post-fix code, even if some votes are rejected, the cluster keeps making progress.",
+      "description": "A vote the WAL gate refuses must read as a refusal, never as a transport error a candidate retries forever. Cycles leadership rapidly: some votes are refused, and the cluster must keep electing.",
       "actions": [
         {
           "type": "record_leader",
@@ -4858,8 +4938,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Kill the leader 2s into the ramp (so the ramp is already climbing when the anchor is stamped ~1s later) and probe for 40s in the foreground. The prober's exit code IS the L1 assertion. 40s exceeds the 20s ramp, so the ramp has provably exited before clock_heal below, which would otherwise be overwritten by a later ramp write. Indeterminate budget: node1 is deliberately dead for ~38 of 40s, which alone is 38/40 of its 1/3 share = 0.32 of all probes, close enough to the prober's 0.4 default to be worth raising; 0.45 leaves room for the winner's brief unavailability during promotion while still failing a run that was blind on two nodes.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-promotion-holddown && ( sleep 2; docker compose kill node1 ) >/tmp/ci_holddown_inject.log 2>&1 & ./testing/dual_writability_prober.py --duration 40 --max-indeterminate-rate 0.45 --json testing/artifacts/dual-writability-promotion-holddown/result.json"
+          "comment": "Kill the leader once the prober has seen one writable node for 2s (so the ramp is already climbing when the anchor is stamped ~1s later) and probe for 38s from there. The prober's exit code IS the L1 assertion. 38s exceeds the 20s ramp, so the ramp has provably exited before clock_heal below, which would otherwise be overwritten by a later ramp write. Indeterminate budget: node1 is deliberately dead for ~38 of 40s, which alone is 38/40 of its 1/3 share = 0.32 of all probes, close enough to the prober's 0.4 default to be worth raising; 0.45 leaves room for the winner's brief unavailability during promotion while still failing a run that was blind on two nodes.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-promotion-holddown && ./testing/dual_writability_prober.py --inject 'docker compose kill node1' --duration 38 --max-indeterminate-rate 0.45 --json testing/artifacts/dual-writability-promotion-holddown/result.json"
         },
         {
           "type": "clock_heal",
@@ -4981,7 +5061,7 @@
         {
           "type": "cmd",
           "comment": "Kill the leader 3s into the prober window; the first 3s are a baseline that proves the prober sees exactly one writable node before the fault.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-leader-kill && ( sleep 3; docker compose kill node1 ) >/tmp/ci_dwp_kill_inject.log 2>&1 & ./testing/dual_writability_prober.py --duration 30 --max-indeterminate-rate 0.45 --json testing/artifacts/dual-writability-leader-kill/result.json"
+          "cmd": "mkdir -p testing/artifacts/dual-writability-leader-kill && ./testing/dual_writability_prober.py --inject 'docker compose kill node1' --duration 27 --max-indeterminate-rate 0.45 --json testing/artifacts/dual-writability-leader-kill/result.json"
         },
         {
           "type": "cmd",
@@ -5058,8 +5138,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Sever node1 3s into a 35s prober window. 35s covers the followers' election timeout, promotion, and the isolated leader's own lease expiry and self-fencing with wide margin.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-network-partition && ( sleep 3; docker network disconnect \"${COMPOSE_PROJECT_NAME:-pgbattery}_raft_net\" \"${COMPOSE_PROJECT_NAME:-pgbattery}-node1-1\" ) >/tmp/ci_dwp_partition_inject.log 2>&1 & ./testing/dual_writability_prober.py --duration 35 --transport docker-exec --json testing/artifacts/dual-writability-network-partition/result.json"
+          "comment": "Sever node1 once the prober has seen one writable node for 2s; it exits 2 if the cut fails. 32s from there cover the followers' election timeout, promotion, and the isolated leader's own lease expiry and self-fencing with wide margin.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-network-partition && ./testing/dual_writability_prober.py --inject 'docker network disconnect \"${COMPOSE_PROJECT_NAME:-pgbattery}_raft_net\" \"${COMPOSE_PROJECT_NAME:-pgbattery}-node1-1\"' --duration 32 --transport docker-exec --json testing/artifacts/dual-writability-network-partition/result.json"
         },
         {
           "type": "cmd",
@@ -5141,8 +5221,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Lose quorum at t+3s, hold it lost for 10s (5 lease durations, so node1's fence has provably landed), restore at t+13s, and keep probing to t+35s across the un-fence race.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-quorum-loss && ( sleep 3; docker compose stop node2 node3; sleep 10; docker compose start node2 node3 ) >/tmp/ci_dwp_quorum_inject.log 2>&1 & ./testing/dual_writability_prober.py --duration 35 --max-indeterminate-rate 0.5 --json testing/artifacts/dual-writability-quorum-loss/result.json"
+          "comment": "Once the prober has seen one writable node for 2s: lose quorum, hold it lost for 10s (5 lease durations, so node1's fence has provably landed), restore it, and keep probing across the un-fence race.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-quorum-loss && ./testing/dual_writability_prober.py --inject 'docker compose stop node2 node3 && sleep 10 && docker compose start node2 node3' --duration 32 --max-indeterminate-rate 0.5 --json testing/artifacts/dual-writability-quorum-loss/result.json"
         },
         {
           "type": "wait_cluster",

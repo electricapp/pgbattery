@@ -179,6 +179,23 @@ class TryInsertTaxonomyTests(unittest.TestCase):
         self.assertEqual(outcome, "errored")
         self.assertEqual(run.call_count, len(cl.GATEWAY_PORTS))
 
+    def test_whichever_gateway_is_cut_off_costs_one_timeout(self) -> None:
+        """Always starting at the first one cost a timeout per write when that
+        was the node cut off, and nothing when it was another."""
+        ok = mock.Mock(returncode=0, stdout="INSERT 0 1", stderr="")
+        for cut_off in cl.GATEWAY_PORTS:
+
+            def psql(cmd: str, *_: object, dead: int = cut_off, **__: object) -> mock.Mock:
+                if f"-p {dead} " in cmd:
+                    raise subprocess.TimeoutExpired(cmd, 5)
+                return ok
+
+            history = cl.History()
+            with mock.patch.object(subprocess, "run", side_effect=psql):
+                outcomes = [cl.try_insert(v, history) for v in range(10)]
+            with self.subTest(cut_off=cut_off):
+                self.assertLessEqual(outcomes.count("indeterminate"), 1)
+
 
 class IncrementTaxonomyTests(unittest.TestCase):
     def test_unrecognized_error_is_indeterminate(self) -> None:

@@ -41,22 +41,25 @@ There are two versions of this. The second is worse, and it is not theoretical.
 confirmed instance below was found by adding effect verification (or by
 auditing the oracle), never by the test itself going red:
 
-| What                                                                                                                                                        | Consequence                                                                                                              |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `iptables` was never installed in the runtime image                                                                                                         | all three nightly asymmetric-partition cases injected nothing; their `iptables -D ... \|\| true` cleanup no-opped too    |
-| every fault `exec` ran as unprivileged `postgres` (the image ends `USER postgres`; `NET_ADMIN` is granted to the container, not to an unprivileged process) | `tc netem` could never inject latency — `RTNETLINK answers: Operation not permitted`                                     |
-| `elle.yml` set a per-run `COMPOSE_PROJECT_NAME` while the harness addressed docker objects literally                                                        | `partition` and `flap_partition` were no-ops in CI                                                                       |
-| `correctness_lite.py` had the same literal names under `correctness-lite.yml`'s per-run project                                                             | the partition fault window was empty, making I5 vacuous for it                                                           |
-| `transfer_leader_after` read the API token from a `.env` CI never wrote                                                                                     | `transfer` posted unauthenticated and transferred nothing                                                                |
-| a LazyFS fault worker was parked before its read loop, and writing to the control FIFO succeeds whether or not anything is reading                          | every `lazyfs::` command was accepted and never executed                                                                 |
-| libfaketime moves `CLOCK_MONOTONIC` with `CLOCK_REALTIME` on amd64, and not on arm64                                                                        | the lease clock moved with the injected wall-clock skew, so every clock-skew case on CI tested the opposite of its claim |
-| `*.bin` in `.gitignore` swallowed the Raft frame goldens                                                                                                    | two always-on frame-compat tests panicked on a clean checkout; they had only ever run against the author's working tree  |
-| the four Track C chaos cases carried `expect_exit: null` and printed instead of asserting                                                                   | each accepted any outcome, including a harness crash, while the checklist ticked them as done                            |
-| a Track C sequence check called `setval(pg_get_serial_sequence(...))` on a plain `bigint` column                                                            | the function returned NULL, the `WHERE ... IS NOT NULL` guard made it a no-op, and U3 passed having advanced nothing     |
-| the bluegreen boot-fence probe ran before the app role existed on green, and read every psql failure as "fenced"                                            | "green is fenced read-only from boot" printed on `role does not exist`; the headline U1 boot check could not fail        |
-| the mid-freeze chaos case killed hardcoded `node1` — the container hosting the writer's only gateway — and asserted zero acks                               | zero acks was guaranteed by the writer's own gateway dying; a cluster dual-accepting through the survivors passed        |
-| two Track B W1 ledgers compared row COUNTS against the acked count                                                                                          | a write committed-but-unacked on the writer's own error path offset a genuinely lost acked key                           |
-| `@app.command()` decorated the `_unfreeze` helper in the pg-major proof, not `main`                                                                         | invoking the proof performed a silent unfreeze and exited 0; the proof body had never run                                |
+| What                                                                                                                                                        | Consequence                                                                                                               |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `iptables` was never installed in the runtime image                                                                                                         | all three nightly asymmetric-partition cases injected nothing; their `iptables -D ... \|\| true` cleanup no-opped too     |
+| every fault `exec` ran as unprivileged `postgres` (the image ends `USER postgres`; `NET_ADMIN` is granted to the container, not to an unprivileged process) | `tc netem` could never inject latency — `RTNETLINK answers: Operation not permitted`                                      |
+| `elle.yml` set a per-run `COMPOSE_PROJECT_NAME` while the harness addressed docker objects literally                                                        | `partition` and `flap_partition` were no-ops in CI                                                                        |
+| `correctness_lite.py` had the same literal names under `correctness-lite.yml`'s per-run project                                                             | the partition fault window was empty, making I5 vacuous for it                                                            |
+| `transfer_leader_after` read the API token from a `.env` CI never wrote                                                                                     | `transfer` posted unauthenticated and transferred nothing                                                                 |
+| a LazyFS fault worker was parked before its read loop, and writing to the control FIFO succeeds whether or not anything is reading                          | every `lazyfs::` command was accepted and never executed                                                                  |
+| LazyFS listed a directory by telling the kernel every file in it was 0 bytes long, until the next stat                                                      | a base backup listing `pg_wal` made the WAL senders read nothing: the dirty-crash suite failed before injecting any fault |
+| the linearizability checker read only 2,000 operations of a longer history, from a guessed starting value                                                   | a stale read outside them was "linearizable", and a write in flight at their edge was a violation                         |
+| the register workload's compare-and-swaps expected a random value out of a million                                                                          | none ever committed, so nothing checked one                                                                               |
+| libfaketime moves `CLOCK_MONOTONIC` with `CLOCK_REALTIME` on amd64, and not on arm64                                                                        | the lease clock moved with the injected wall-clock skew, so every clock-skew case on CI tested the opposite of its claim  |
+| `*.bin` in `.gitignore` swallowed the Raft frame goldens                                                                                                    | two always-on frame-compat tests panicked on a clean checkout; they had only ever run against the author's working tree   |
+| the four Track C chaos cases carried `expect_exit: null` and printed instead of asserting                                                                   | each accepted any outcome, including a harness crash, while the checklist ticked them as done                             |
+| a Track C sequence check called `setval(pg_get_serial_sequence(...))` on a plain `bigint` column                                                            | the function returned NULL, the `WHERE ... IS NOT NULL` guard made it a no-op, and U3 passed having advanced nothing      |
+| the bluegreen boot-fence probe ran before the app role existed on green, and read every psql failure as "fenced"                                            | "green is fenced read-only from boot" printed on `role does not exist`; the headline U1 boot check could not fail         |
+| the mid-freeze chaos case killed hardcoded `node1` — the container hosting the writer's only gateway — and asserted zero acks                               | zero acks was guaranteed by the writer's own gateway dying; a cluster dual-accepting through the survivors passed         |
+| two Track B W1 ledgers compared row COUNTS against the acked count                                                                                          | a write committed-but-unacked on the writer's own error path offset a genuinely lost acked key                            |
+| `@app.command()` decorated the `_unfreeze` helper in the pg-major proof, not `main`                                                                         | invoking the proof performed a silent unfreeze and exited 0; the proof body had never run                                 |
 
 The lesson is the durable part: **a fault must verify its own effect and fail
 loudly, and the harness must not assume its environment.** Every one of these
@@ -153,8 +156,8 @@ measured span.
 
 What remains here is timing: fault timing in the older suites is hand-tuned
 sleeps rather than values derived from the lease and election constants, so the
-boundary regime where openraft-0.9-without-pre-vote pathologies live is never
-swept deliberately.
+boundary regime around the lease and the election timeout is never swept
+deliberately.
 
 ### Class C — the schedule cannot be explored
 
@@ -185,8 +188,8 @@ itself stops existing.
 | RW-6  | Follower gateway routing writes to a deposed primary during the Raft detection interval, stopped only by the old leader's own lease                                    | W1       | `follower_gateway_routing.py` (`follower-gateway-deposed-primary`) cuts the leader's Raft port both ways with its PostgreSQL reachable, writes through every follower gateway, and asserts from each row's accepting server and commit time that no deposed-side write follows the new primary's first |
 | RW-7  | A node restored from an old backup, Raft directory intact, standing for election after a long leaderless window                                                        | L3       | Every voter compares the candidate's WAL with its own, both read at vote time (`network::vote_lsn_gate`); nothing ages. Unit and property tests in `network.rs`                                                                                                                                        |
 | RW-8  | Failover-anchor lifecycle under coalesced watch transitions: a missed clear or missed re-stamp makes the hold-down read an ancient anchor                              | L1       | `failover_anchor.py` (`failover-anchor-lifecycle`, nightly) drives the live lifecycle and asserts on the anchor's age from `/debug/state`; `trace-validation` checks every write-gate open against its anchor and against the instant its node first saw the term                                      |
-| RW-9  | `demote()` holding the supervisor mutex across stop, rewind and recovery, stalling the lease tick, health watchdog and LSN reporting behind it                         | L1       | The lease fence runs on its own PostgreSQL session; `governor::fence::spawn` is handed that session and the lease, never the supervisor mutex                                                                                                                                                          |
-| RW-10 | Join and rejoin edges: a clone source deposed mid-copy, orphan slots pinning WAL, a learner dying mid-join, a wiped bootstrap node impersonating the cluster           | R1, V2   | `join_edges.py`, five cases, run in CI                                                                                                                                                                                                                                                                 |
+| RW-9  | `demote()` holding the supervisor mutex across stop, rewind and recovery, stalling the lease tick, health watchdog and LSN reporting behind it                         | L1       | The lease fence runs on its own PostgreSQL session; `governor::fence::run` is handed that session and the lease, never the supervisor mutex                                                                                                                                                            |
+| RW-10 | Join and rejoin edges: a clone source deposed mid-copy, orphan slots pinning WAL, a learner dying mid-join, a wiped bootstrap node impersonating the cluster           | R1, V2   | `join_edges.py`, seven cases, run in CI                                                                                                                                                                                                                                                                |
 | RW-11 | `SetSyncMode` replicated state disagreeing with the live GUC across a leader change, so the election gate uses the loose async threshold while sync is actually active | W1, L3   | `sync_mode_agreement.py` measures how long the replicated flag runs looser than the leader's live GUC, against a budget derived from the reconcile that closes it                                                                                                                                      |
 
 ## Tier 4 — Deterministic simulation
@@ -253,7 +256,7 @@ changes.
 - **`trust` auth on the internal port.** The fencing perimeter assumes only the
   gateway and cluster peers reach PostgreSQL directly. This is a deployment
   requirement, not a guarantee the binary enforces.
-- **Async fallback trades RPO for availability.** With no healthy standby for the
+- **Async fallback trades RPO for availability.** With no standby streaming for the
   disconnect timeout, the leader drops to asynchronous replication and the
   published RPO becomes non-zero. Measured rather than asserted: `rewind_loss.py`
   forces the fallback and counts the survivors.
@@ -268,10 +271,6 @@ changes.
   vote**, since it may hold the acknowledged writes. Boot starts PostgreSQL
   before Raft, so this is a hung or crashed server, and a cluster that has lost
   a leader and has such a voter in every majority waits for it.
-- **openraft 0.9 has no pre-vote**, so a flapping partitioned node inflates terms
-  and can disrupt a healthy leader. `CheckQuorum` is the only guard. The
-  flap-partition nemesis exists but is checked for convergence, not for
-  disruption cost.
 - **A function body that leaves session state is migrated.** `SELECT my_func()`
   parses to a `SelectStmt`, which has its own `classify_statement` arm, so a
   function that creates a temp table or takes a session advisory lock is
@@ -361,7 +360,7 @@ multi-week.
 
 - [ ] **Derive the older suites' fault timing from the lease and election
       constants** instead of hand-tuned sleeps (Class B), and sweep the
-      boundary regime where openraft-without-pre-vote pathologies live.
+      boundary regime around them.
       **Done when** no fault offset in `ci_matrix.yaml` or the harnesses is a
       literal, and a sweep case places faults at each boundary.
       _Effort_ M

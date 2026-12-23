@@ -26,7 +26,7 @@ import threading
 import tomllib
 import unittest
 from collections.abc import Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import TypeVar
 from unittest import mock
@@ -83,7 +83,6 @@ from fault_primitives import (
     partition_lossy,
     ps_cmd,
     read_system_timings,
-    root_qdisc_lock,
     scrub,
     select_pg_processes,
     set_command_runner,
@@ -285,8 +284,6 @@ class SystemTimingsTests(unittest.TestCase):
         self.assertEqual(self.timings.election_timeout_ms, 1000)
         self.assertEqual(self.timings.heartbeat_interval_ms, 250)
         self.assertEqual(self.timings.quorum_timeout_ms, 1000)
-        self.assertEqual(self.timings.metrics_watchdog_timeout_ms, 1500)
-        self.assertEqual(self.timings.leadership_transfer_lease_safety_ms, 100)
 
     def test_election_timeout_comes_from_the_running_config(self) -> None:
         # config/node1.toml pins what the compose cluster actually runs, so it
@@ -824,14 +821,23 @@ class PartitionLossyTests(RunnerFixture):
         self.assertIn("Exclusivity flag on", str(caught.exception))
         self.assertIn("already owns dev eth0 root", str(caught.exception))
 
-    def test_the_same_device_hands_back_the_same_lock(self) -> None:
-        """One root qdisc per device means one lock per device, not per call."""
-        self.assertIs(root_qdisc_lock("node2"), root_qdisc_lock("node2"))
-
-    def test_a_different_node_is_a_different_device(self) -> None:
-        """Serialising every node against every other would throw away most of
-        what a storm is for — faults on separate nodes really do overlap."""
-        self.assertIsNot(root_qdisc_lock("node2"), root_qdisc_lock("node3"))
+    def test_only_faults_that_can_share_an_interface_overlap_on_it(self) -> None:
+        """Faults on separate nodes always overlap: that is what a storm is
+        for. On one node ingress filters do, and nothing else does."""
+        turn = fp._network_fault_turn
+        with (
+            mock.patch.object(fp, "NETWORK_FAULT_TURN_TIMEOUT_S", 0.05),
+            turn("node2", shared=True),
+            turn("node2", shared=True),
+            turn("node3"),
+        ):
+            for node, shared in (("node2", False), ("node3", True), ("node3", False)):
+                with (
+                    self.subTest(node=node, shared=shared),
+                    self.assertRaises(FaultPreconditionError),
+                    turn(node, shared=shared),
+                ):
+                    self.fail("took an interface another fault holds")
 
     def test_partition_lossy_waits_for_the_device_instead_of_colliding(self) -> None:
         """The chaos_storm regression: two netem faults drawn onto one node.
@@ -850,9 +856,9 @@ class PartitionLossyTests(RunnerFixture):
                 ]
             )
         )
-        device = root_qdisc_lock("node2")
         finished = threading.Event()
-        self.assertTrue(device.acquire(timeout=1.0), "device lock was already held")
+        device = ExitStack()
+        device.enter_context(fp._network_fault_turn("node2"))
 
         def second_fault() -> None:
             # This scripting cannot produce an observable latency rise, so the
@@ -874,7 +880,7 @@ class PartitionLossyTests(RunnerFixture):
             )
             self.assertEqual(runner.calls, [], "the second fault ran tc before it owned the device")
         finally:
-            device.release()
+            device.close()
         worker.join(timeout=5.0)
         self.assertTrue(finished.is_set(), "the second fault never ran after the device freed")
         self.assertTrue(
@@ -887,16 +893,14 @@ class PartitionLossyTests(RunnerFixture):
         forever. tc used to reject that case immediately; the bound keeps it a
         failure rather than turning it into a hung run."""
         self.install(ScriptedRunner([]))
-        device = root_qdisc_lock("node2")
-        self.assertTrue(device.acquire(timeout=1.0), "device lock was already held")
-        self.addCleanup(device.release)
         with (
-            mock.patch.object(fp, "ROOT_QDISC_WAIT_S", 0.05),
+            fp._network_fault_turn("node2"),
+            mock.patch.object(fp, "NETWORK_FAULT_TURN_TIMEOUT_S", 0.05),
             self.assertRaises(FaultPreconditionError) as caught,
             partition_lossy("node2", drop_pct=0.0, latency_ms=200),
         ):
             self.fail("body must not run")
-        self.assertIn("root qdisc was still held", str(caught.exception))
+        self.assertIn("held node2's interface", str(caught.exception))
 
     def test_red_when_the_delay_is_not_observable_end_to_end(self) -> None:
         self.install(

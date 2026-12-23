@@ -183,11 +183,10 @@ def members() -> dict[int, str]:
 def ensure_all_voters(timeout_s: float = 240.0) -> None:
     """Promote every learner to voter, one at a time, and verify it took.
 
-    Compose starts all five joins at once, and openraft 0.9 will not run
-    multi-step joint consensus in parallel: the losers of that race stay
-    learners. A learner is not a voter, so killing one costs no quorum — which
-    silently turns "kill 2 of 5" into "kill 2 bystanders" and makes every
-    quorum assertion below meaningless while still passing.
+    Compose starts all five joins at once, and openraft runs one membership
+    change at a time: the losers of that race stay learners. Killing a learner
+    costs no quorum, so "kill 2 of 5" would pass every quorum assertion below
+    while testing nothing.
 
     That is exactly how the first run of this suite reported a bogus L1
     violation: the voter set was {1,4,5}, so two dead learners plus one dead
