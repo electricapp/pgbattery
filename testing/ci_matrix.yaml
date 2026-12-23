@@ -3347,21 +3347,13 @@
           "cmd": "P='psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -v ON_ERROR_STOP=1'; docker compose exec -T node1 $P -c 'ALTER SYSTEM SET wal_keep_size = 0' -c 'SELECT pg_reload_conf()' -c 'CHECKPOINT' && docker compose exec -T node1 $P -tAc 'SELECT redo_wal_file FROM pg_control_checkpoint()' > /tmp/ci_rewind_segment && docker compose exec -T node1 $P -c 'SELECT pg_switch_wal()' && for i in $(seq 1 60); do [ \"$(docker compose exec -T node1 $P -tAc 'SELECT bool_and(restart_lsn >= pg_current_wal_lsn()) FROM pg_replication_slots')\" = t ] && exit 0; sleep 0.5; done; echo 'the slots never passed the switch'; exit 1"
         },
         {
-          "type": "record_leader",
-          "var": "leader_before"
-        },
-        {
           "type": "cmd",
           "cmd": "docker network disconnect \"${COMPOSE_PROJECT_NAME:-pgbattery}_raft_net\" \"${COMPOSE_PROJECT_NAME:-pgbattery}-node1-1\""
         },
         {
-          "type": "wait_cluster",
-          "nodes": 3,
-          "live_nodes": 2,
-          "leaders": 1,
-          "leader_not_var": "leader_before",
-          "require_replication_health": false,
-          "timeout_sec": 60
+          "type": "cmd",
+          "comment": "The fork is where the new leader's PostgreSQL promotes, about 2 s after it wins the election. Until then it still takes WAL from node1 when the network returns, which would move the fork past node1's newest checkpoint.",
+          "cmd": "for i in $(seq 1 120); do for n in node2 node3; do [ \"$(docker compose exec -T $n psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -tAc 'SELECT pg_is_in_recovery()')\" = f ] && exit 0; done; sleep 0.5; done; echo 'neither survivor promoted'; exit 1"
         },
         {
           "type": "cmd",
