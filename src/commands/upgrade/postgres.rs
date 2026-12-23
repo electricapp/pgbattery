@@ -20,7 +20,7 @@ use tokio::process::Command;
 use tracing::info;
 
 use crate::cluster::ClusterClient;
-use crate::commands::doctor::require_doctor_strict;
+use crate::commands::doctor::{AFTER_UPGRADE, BEFORE_UPGRADE, await_doctor_strict};
 use crate::config::Config;
 use crate::governor::state_machine::PgUpgradeState;
 use crate::observability::management_api::UpgradeRecordStep;
@@ -321,9 +321,7 @@ pub async fn run_postgres_upgrade(params: PostgresUpgradeParams) -> Result<()> {
     require_backup_when_no_rollback(params.accept_no_rollback, params.allow_no_backup)?;
 
     let discover = params.node.clone();
-    require_doctor_strict(discover.clone(), params.config_path.clone())
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    await_doctor_strict(discover.clone(), params.config_path.clone(), BEFORE_UPGRADE).await?;
 
     let (client, entry, _config) =
         cluster_client_and_entry(params.node.clone(), params.config_path.as_deref()).await?;
@@ -488,12 +486,13 @@ async fn verify_post_upgrade(
     to_major: u32,
     config_path: Option<&str>,
 ) -> Result<()> {
-    require_doctor_strict(
+    await_doctor_strict(
         Some(leader_mgmt.to_string()),
         config_path.map(str::to_string),
+        AFTER_UPGRADE,
     )
     .await
-    .map_err(|e| anyhow::anyhow!("post-upgrade doctor --strict: {e}"))?;
+    .context("after the upgrade")?;
 
     for n in nodes {
         if n.node_id
@@ -639,7 +638,13 @@ async fn run_rollback(params: PostgresUpgradeParams) -> Result<()> {
     serve_swapped_primary(&client, nodes, &leader_mgmt).await?;
     let from_major = resp.from_major;
     rejoin_standbys(&client, nodes, &leader_mgmt, &standbys, from_major).await?;
-    require_doctor_strict(Some(leader_mgmt.clone()), params.config_path.clone()).await?;
+    await_doctor_strict(
+        Some(leader_mgmt.clone()),
+        params.config_path.clone(),
+        AFTER_UPGRADE,
+    )
+    .await
+    .context("after the rollback")?;
     info!(from_major, "Rollback complete; cluster on old major");
     Ok(())
 }

@@ -115,8 +115,8 @@ The same checks run before every roll. The command refuses unless:
   starting version and the target (an interrupted roll).
 - The target is in the running major or the next one. A jump of two majors, or
   to an older major, is refused.
-- `pgbattery doctor --strict` passes. It fails unless the leader's synchronous
-  standbys meet the required count.
+- `pgbattery doctor --strict` passes within 30 seconds. It fails unless the
+  leader's synchronous standbys meet the required count.
 - The entry node's backup inventory holds a backup less than 24 hours old, or
   `--allow-no-backup` is given.
 
@@ -321,7 +321,7 @@ pgbattery upgrade postgres --to 18 --check --node node1:9091
 
 The preflight freezes and stops nothing. It refuses unless:
 
-- `pgbattery doctor --strict` passes.
+- `pgbattery doctor --strict` passes within 30 seconds.
 - Every node's `pg_bin_dirs` has an entry for the target major with an
   executable `postgres` that reports that major.
 - On the primary:
@@ -363,8 +363,8 @@ The apply runs the whole preflight again, then:
    then commits the release. Clients resume.
 4. Rebuilds each standby from the new primary, one at a time, waiting up to 3
    minutes for each to be synchronous before starting the next.
-5. Verification gate: `doctor --strict` passes, every standby is synchronous,
-   and every node reports the target major.
+5. Verification gate: `doctor --strict` passes within 5 minutes, every standby
+   is synchronous, and every node reports the target major.
 
 The old data directory stays on the leader until `--confirm`.
 
@@ -413,7 +413,7 @@ data directory under the old binaries, and proves the old cluster accepts a
 write and reads its catalogs. The new data directory is moved aside as
 `<name>_<major>.discarded.<unix-seconds>` and kept until you delete it. Clients
 are released, each standby is rebuilt from the old-major primary, and
-`doctor --strict` must pass.
+`doctor --strict` must pass within 5 minutes.
 
 Writes accepted on the new major are discarded. The leader compares the new
 server's WAL flush position with the watermark recorded at the release; if WAL

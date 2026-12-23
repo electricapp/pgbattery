@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-use crate::commands::doctor::require_doctor_strict;
+use crate::commands::doctor::{BEFORE_UPGRADE, await_doctor_strict};
 use crate::commands::upgrade::ddl_freeze::schema_digests_agree;
 use crate::commands::upgrade::postgres::{
     PostgresUpgradeParams, cluster_client_and_entry, missing_extension_controls,
@@ -123,9 +123,12 @@ async fn dispatch(params: BlueGreenParams) -> Result<()> {
         );
     }
 
-    require_doctor_strict(params.node.clone(), params.config_path.clone())
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    await_doctor_strict(
+        params.node.clone(),
+        params.config_path.clone(),
+        BEFORE_UPGRADE,
+    )
+    .await?;
 
     let (client, entry, _config) =
         cluster_client_and_entry(params.node.clone(), params.config_path.as_deref()).await?;

@@ -142,34 +142,18 @@ pub async fn run_doctor(
     Ok(())
 }
 
-/// Fail closed when `doctor --strict` would exit non-zero.
-///
-/// Covers connectivity, quorum, SYNC replication (warn→fail under strict),
-/// and the other doctor gates. Used by `upgrade --cluster --check`.
-///
-/// # Errors
-/// Returns when discovery fails or any check is fail/warn.
-pub(crate) async fn require_doctor_strict(
-    discover: Option<String>,
-    config_path: Option<String>,
-) -> Result<()> {
-    let report = collect_doctor_report(None, discover, false, false, config_path).await?;
-    let violations = strict_gate_violations(&report.checks);
-    if violations.is_empty() {
-        return Ok(());
-    }
-    bail!(
-        "Refusing cluster upgrade: doctor --strict is not green \
-         ({} gating checks). {}",
-        violations.len(),
-        violations.join("; ")
-    );
-}
+/// How long an upgrade about to start waits for the cluster to be healthy.
+pub(crate) const BEFORE_UPGRADE: Duration = Duration::from_secs(30);
 
-/// Wait for `doctor --strict` to go green, for a caller whose own action
-/// disturbed the cluster. After a roll's leadership transfer the new leader's
-/// `PostgreSQL` stays a standby through the promotion hold-down, so one sample
-/// there reads a gap the roll caused as a degraded cluster.
+/// How long an upgrade waits after its own restarts and transfers: a standby
+/// has to rejoin, and a new leader to sit out its promotion hold-down.
+pub(crate) const AFTER_UPGRADE: Duration = Duration::from_mins(5);
+
+/// Wait for `doctor --strict` to go green, except for the checks that do not
+/// gate an upgrade ([`strict_gate_violations`]).
+///
+/// Waited for, not sampled: the gauges are up to a second old, and a healthy
+/// standby is one WAL segment behind for a moment after a segment switch.
 ///
 /// # Errors
 /// Returns the last gating checks (or probe failure) once `budget` runs out.
@@ -177,7 +161,6 @@ pub(crate) async fn await_doctor_strict(
     discover: Option<String>,
     config_path: Option<String>,
     budget: Duration,
-    interval: Duration,
 ) -> Result<()> {
     retry_until_green(
         || {
@@ -190,7 +173,7 @@ pub(crate) async fn await_doctor_strict(
             }
         },
         budget,
-        interval,
+        Duration::from_secs(1),
     )
     .await
 }
@@ -1086,6 +1069,42 @@ mod tests {
             "{}",
             check.message
         );
+    }
+
+    /// The leader publishes a standby's lag once a second. Read just after the
+    /// standby reconnects, it says what the standby had yet to be sent.
+    #[tokio::test]
+    async fn a_lag_that_is_gone_a_moment_later_refuses_no_upgrade() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let nodes = format!(r#"{{"nodes":[{{"metrics_addr":"{addr}"}}]}}"#);
+        let scrapes = std::sync::atomic::AtomicU32::new(0);
+        let metrics = move || {
+            let first = scrapes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+            let lag = if first { 16_784_128 } else { 0 };
+            std::future::ready(format!(
+                "pgbattery_raft_is_leader 1\npgbattery_raft_has_quorum 1\n\
+                 pgbattery_sync_standbys_confirmed 1\npgbattery_sync_standbys_required 1\n\
+                 pgbattery_replica_lag_bytes{{node=\"3\"}} {lag}\n"
+            ))
+        };
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/cluster/nodes",
+                axum::routing::get(move || std::future::ready(nodes.clone())),
+            )
+            .route(
+                "/metrics",
+                axum::routing::get({
+                    let metrics = std::sync::Arc::new(metrics);
+                    move || metrics()
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        await_doctor_strict(Some(addr), None, BEFORE_UPGRADE)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

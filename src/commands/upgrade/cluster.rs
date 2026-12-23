@@ -301,11 +301,11 @@ pub(crate) async fn run_cluster_version_preflight(
     let current = starting_version_for_roll(&versions, target)?;
     require_adjacent_major_jump(&current, target)?;
 
-    // doctor --strict (includes SYNC as warn→fail). Discover via the same
-    // entry management address we already reached.
-    super::super::doctor::require_doctor_strict(
+    // Discovered through the management address already reached.
+    super::super::doctor::await_doctor_strict(
         Some(entry.clone()),
         config_path.map(str::to_string),
+        super::super::doctor::BEFORE_UPGRADE,
     )
     .await?;
 
@@ -514,14 +514,11 @@ pub(crate) async fn run_cluster_upgrade(params: ClusterUpgradeParams<'_>) -> Res
         wait_for_streaming(&client, &new_leader_mgmt, leader_id).await?;
     }
 
-    // Postflight: doctor + every node on target. Waited for, not sampled: the
-    // transfer above leaves the new leader unpromoted through the hold-down,
-    // and no standby is `sync` until it is.
+    // Postflight: doctor + every node on target.
     super::super::doctor::await_doctor_strict(
         Some(entry.clone()),
         params.config_path.map(str::to_string),
-        SYNC_WAIT_TIMEOUT,
-        NODE_POLL_INTERVAL,
+        super::super::doctor::AFTER_UPGRADE,
     )
     .await
     .map_err(|e| {
