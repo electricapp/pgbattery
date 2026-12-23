@@ -2206,6 +2206,11 @@
         },
         {
           "type": "cmd",
+          "comment": "A crashed PostgreSQL exits, and the node stands for election again. What still restarts one at its address is an upgrade's swap; this has a crash do it.",
+          "cmd": "docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET restart_after_crash = on' -c 'SELECT pg_reload_conf()'"
+        },
+        {
+          "type": "cmd",
           "comment": "Crash-restart node1's PostgreSQL in place: a dead checkpointer makes the postmaster end every backend and reinitialize, keeping its address.",
           "cmd": "docker compose exec -T node1 pkill -9 -f 'postgres: checkpointer'"
         },
@@ -2254,6 +2259,10 @@
           "comment": "A case that failed early leaves its sessions waiting.",
           "cmd": "docker compose exec -T node2 touch /tmp/ci_gw_go",
           "expect_exit": null
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM RESET restart_after_crash' -c 'SELECT pg_reload_conf()'"
         }
       ]
     },
