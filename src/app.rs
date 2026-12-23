@@ -20,7 +20,8 @@ use crate::config::Config;
 use crate::config::constants;
 use crate::gateway::Gateway;
 use crate::governor::Governor;
-use crate::governor::network::{LocalWal, RaftRpcServer};
+use crate::governor::core::{Core, spawn_component};
+use crate::governor::network::{LocalWal, RaftRpcClient, RaftRpcServer};
 use crate::governor::raft::{FenceState, Raft};
 use crate::governor::reconciler;
 use crate::governor::state_machine::NodeId;
@@ -507,7 +508,7 @@ impl App {
         raft_tls_config: Option<&RaftTlsConfig>,
         local_wal: Arc<LocalWal>,
     ) -> Result<Governor> {
-        Governor::new_with_tls(
+        Governor::new(
             self.config.node_id,
             self.config.get_advertise_raft_addr(),
             self.config.get_advertise_pg_addr(),
@@ -521,7 +522,7 @@ impl App {
             self.config.election_timeout_ms,
             self.config.heartbeat_interval_ms,
             lease_state,
-            raft_tls_config,
+            RaftRpcClient::new(raft_tls_config),
             local_wal,
             &self.config.cluster_id,
             self.config.awaits_write_authority_from.as_deref(),
@@ -643,7 +644,7 @@ impl App {
         input: DataNodeSpawnInputs,
     ) -> Result<Vec<JoinHandle<()>>> {
         let DataNodeSpawnInputs {
-            mut governor,
+            governor,
             raft,
             cluster_state,
             postgres_manager,
@@ -671,8 +672,6 @@ impl App {
             (&shutdown_tx, &shutdown_rx),
             Arc::clone(&wal_positions),
         )?;
-        // Its own session, taken once: the fence never waits on the
-        // supervisor lock after this.
         let fence_session = postgres_manager.lock().await.fence_session();
 
         let rpc_server = RaftRpcServer::new_with_tls(
@@ -704,27 +703,20 @@ impl App {
         );
         let management_addr = self.config.get_mgmt_addr();
 
-        Ok(vec![
-            Self::spawn_component(
-                "governor",
-                &shutdown_tx,
-                async move { governor.run().await },
-            ),
-            Self::spawn_component("gateway", &shutdown_tx, async move { gateway.run().await }),
-            Self::spawn_component("reconciler", &shutdown_tx, async move {
-                reconciler.run().await;
-                Ok::<(), std::convert::Infallible>(())
-            }),
-            Self::spawn_component("raft-rpc", &shutdown_tx, rpc_server.run()),
-            Self::spawn_component(
+        let core = Core {
+            governor,
+            reconciler,
+            fence_session,
+            lease: lease_state,
+            rpc_server: rpc_server.run(),
+        };
+        let mut components = core.spawn(&shutdown_tx, shutdown_rx.clone());
+        components.extend([
+            spawn_component("gateway", &shutdown_tx, async move { gateway.run().await }),
+            spawn_component(
                 "management-api",
                 &shutdown_tx,
                 start_management_api(management_addr, mgmt_state, management_shutdown_rx),
-            ),
-            Self::spawn_component(
-                "lease-fence",
-                &shutdown_tx,
-                crate::governor::fence::run(fence_session, lease_state, shutdown_rx.clone()),
             ),
             Self::spawn_transition_observer(
                 self.config.node_id,
@@ -733,7 +725,8 @@ impl App {
                 observer_fence_rx,
                 shutdown_rx,
             ),
-        ])
+        ]);
+        Ok(components)
     }
 
     /// The node reconciler, wired to this node's handles and clients.
@@ -757,7 +750,7 @@ impl App {
         ),
         (shutdown_tx, shutdown_rx): (&watch::Sender<bool>, &watch::Receiver<bool>),
         wal_positions: SharedWalPositions,
-    ) -> Result<reconciler::Driver> {
+    ) -> Result<reconciler::Driver<Supervisor, reconciler::HttpManagement>> {
         let token = self
             .config
             .management_api_token
@@ -794,11 +787,13 @@ impl App {
             fence_rx: fence_rx.clone(),
             shutdown_rx: shutdown_rx.clone(),
             shutdown_tx: shutdown_tx.clone(),
-            report_client,
-            yield_client,
-            // The bind address can be a wildcard, so the yield's self-call is
-            // aimed at loopback on the same port.
-            mgmt_port: self.config.get_mgmt_addr().port(),
+            management: reconciler::HttpManagement {
+                report_client,
+                yield_client,
+                // The bind address can be a wildcard, so the yield's self-call
+                // is aimed at loopback on the same port.
+                mgmt_port: self.config.get_mgmt_addr().port(),
+            },
         })
     }
 
@@ -873,29 +868,6 @@ impl App {
         } else {
             Ok(None)
         }
-    }
-
-    /// Spawn a component this node cannot run without: however it ends, by
-    /// return, error or panic, the node shuts down with it. A node that lost
-    /// its lease fence, reconciler or Raft core still answers, and wrongly.
-    fn spawn_component<F, E>(
-        name: &'static str,
-        shutdown_tx: &watch::Sender<bool>,
-        fut: F,
-    ) -> JoinHandle<()>
-    where
-        F: Future<Output = std::result::Result<(), E>> + Send + 'static,
-        E: std::fmt::Display + Send + 'static,
-    {
-        let shutdown_tx = shutdown_tx.clone();
-        tokio::spawn(async move {
-            match tokio::spawn(fut).await {
-                Ok(Ok(())) => info!(component = name, "Component ended"),
-                Ok(Err(e)) => error!(error = %e, component = name, "Component failed"),
-                Err(e) => error!(error = %e, component = name, "Component panicked"),
-            }
-            shutdown_tx.send_replace(true);
-        })
     }
 
     /// Assemble the state the management API serves from.
@@ -2137,6 +2109,7 @@ mod tests {
     /// rather than assumed.
     mod transition_observer {
         use crate::app::App;
+        use crate::governor::core::spawn_component;
         use crate::governor::raft::FenceState;
         use crate::observability::debug_events::DebugEventBuffer;
         use std::net::SocketAddr;
@@ -2176,9 +2149,7 @@ mod tests {
                     assert!(!panics, "lease fence bug");
                     std::task::Poll::Ready(Err::<(), _>("raft core stopped"))
                 });
-                App::spawn_component("test", &shutdown_tx, ends)
-                    .await
-                    .unwrap();
+                spawn_component("test", &shutdown_tx, ends).await.unwrap();
                 assert!(*shutdown_rx.borrow(), "outlived it (panics: {panics})");
             }
         }

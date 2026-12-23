@@ -54,6 +54,7 @@ openraft::declare_raft_types!(
         R = ClusterResponse,
         NodeId = NodeId,
         Node = BasicNode,
+        AsyncRuntime = super::RaftRuntime,
 );
 
 /// This cluster's Raft instance.
@@ -203,15 +204,15 @@ impl GovernorRunState {
 }
 
 impl Governor {
-    /// Create a new Governor instance with optional TLS.
+    /// Create a new Governor instance.
     ///
     /// # Errors
     /// Returns an error if Raft storage initialization or network setup fails.
     #[allow(
         clippy::too_many_arguments,
-        reason = "wires together node identity, addresses, peers, and TLS at construction"
+        reason = "wires together node identity, addresses, peers, and channels at construction"
     )]
-    pub async fn new_with_tls(
+    pub async fn new(
         node_id: NodeId,
         raft_addr: SocketAddr,
         pg_addr: SocketAddr,
@@ -225,7 +226,7 @@ impl Governor {
         election_timeout_ms: u64,
         heartbeat_interval_ms: u64,
         lease: super::SharedLeaseState,
-        tls_config: Option<&super::tls::RaftTlsConfig>,
+        rpc_client: RaftRpcClient,
         local_wal: Arc<super::network::LocalWal>,
         cluster_id: &str,
         awaits_authority_from: Option<&str>,
@@ -284,10 +285,9 @@ impl Governor {
         let state_machine = StateMachineStore::new(state.clone(), storage.clone());
         let log_storage = LogStorageAdapter::new(storage.clone());
 
-        // Create network factory (with optional TLS). Votes it sends carry
-        // this node's own WAL position, read live.
+        // Votes it sends carry this node's own WAL position, read live.
         let heartbeat = Duration::from_millis(heartbeat_interval_ms);
-        let network_factory = NetworkFactory::new(peers.clone(), heartbeat, tls_config, local_wal);
+        let network_factory = NetworkFactory::new(peers.clone(), heartbeat, rpc_client, local_wal);
 
         // Build the Raft node
         let raft =
@@ -1433,17 +1433,16 @@ pub struct NetworkFactory {
 }
 
 impl NetworkFactory {
-    /// Create a network factory, with TLS when `tls_config` is given.
     #[must_use]
-    pub fn new(
+    pub const fn new(
         peers: Vec<PeerConfig>,
         heartbeat: Duration,
-        tls_config: Option<&super::tls::RaftTlsConfig>,
+        rpc_client: RaftRpcClient,
         local_wal: Arc<super::network::LocalWal>,
     ) -> Self {
         Self {
             peers,
-            rpc_client: tls_config.map_or_else(RaftRpcClient::new, RaftRpcClient::with_tls),
+            rpc_client,
             heartbeat,
             local_wal,
         }
@@ -1676,7 +1675,8 @@ fn voter_set_matches(
     count == current.len()
 }
 
-/// Run a redb transaction on the blocking pool; resolves once it has committed.
+/// Run a redb transaction off the async threads; resolves once it has
+/// committed.
 ///
 /// redb panics on a damaged structure, so a panic here is reported as a
 /// corrupt store.
@@ -1685,17 +1685,23 @@ where
     F: FnOnce(&RedbLogStorage) -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    let path = storage.path_handle();
-    let storage = storage.clone();
-    match tokio::task::spawn_blocking(move || op(&storage)).await {
-        Ok(result) => result,
-        Err(e) if e.is_panic() => Err(RedbLogStorage::panic_corruption_error(
-            &path,
-            &panic_payload_text(e.into_panic().as_ref()),
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    let store = storage.clone();
+    storage.disk().run(Box::new(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&store)));
+        // A dropped receiver is a caller that stopped waiting; the
+        // transaction stands.
+        drop(done.send(outcome));
+    }));
+    match outcome.await {
+        Ok(Ok(result)) => result,
+        Ok(Err(panic)) => Err(RedbLogStorage::panic_corruption_error(
+            &storage.path_handle(),
+            &panic_payload_text(panic.as_ref()),
         )),
-        Err(e) => Err(Error::Storage(format!(
-            "storage task failed to complete: {e}"
-        ))),
+        Err(_) => Err(Error::Storage(
+            "storage task ended without an outcome".to_string(),
+        )),
     }
 }
 
@@ -1940,7 +1946,7 @@ mod tests {
         drop(probe);
         NetworkConnection {
             target_addr: Some(addr),
-            rpc_client: RaftRpcClient::new(),
+            rpc_client: RaftRpcClient::new(None),
             conn: None,
             heartbeat: Duration::from_millis(250),
             local_wal: no_local_wal(),
@@ -1992,7 +1998,7 @@ mod tests {
     async fn a_peer_with_no_address_is_unreachable_rather_than_retried_at_once() {
         let mut conn = NetworkConnection {
             target_addr: None,
-            rpc_client: RaftRpcClient::new(),
+            rpc_client: RaftRpcClient::new(None),
             conn: None,
             heartbeat: Duration::from_millis(250),
             local_wal: no_local_wal(),
@@ -2760,7 +2766,7 @@ mod tests {
 
     async fn lone_governor(dir: &std::path::Path, shutdown_rx: watch::Receiver<bool>) -> Governor {
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        Governor::new_with_tls(
+        Governor::new(
             1,
             addr,
             addr,
@@ -2774,7 +2780,7 @@ mod tests {
             1_000,
             250,
             Arc::new(RwLock::new(crate::governor::lease::LeaseState::new())),
-            None,
+            RaftRpcClient::new(None),
             no_local_wal(),
             "blue",
             None,

@@ -20,10 +20,12 @@
 //! real path byte-identical to what it was before the seam existed.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
-use pgbattery_core::{NodeId, Result};
+use futures_util::future::BoxFuture;
+use pgbattery_core::{NodeId, Result, WalEnd};
 
-use crate::supervisor::{Followed, PgWriteState, TimelineInfo};
+use crate::supervisor::{Followed, PgWriteState, RunningWal, TimelineInfo};
 
 /// The `PostgreSQL` operations the orchestration layer performs.
 ///
@@ -130,6 +132,14 @@ pub trait PgControl: Send + Sync {
         wanted: &crate::governor::reconciler::WantedClientFence,
         cluster_id: &str,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Whether the server takes a fresh connection and answers within
+    /// `budget`. Runs after the lock this was called under is released.
+    fn answers(&self, budget: Duration) -> impl Future<Output = bool> + Send + 'static;
+
+    fn server_version_num(&self) -> impl Future<Output = Result<u32>> + Send;
+
+    fn stop(&mut self) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// The write path the lease loop fences, on a session of its own.
@@ -160,6 +170,49 @@ impl PgFence for crate::supervisor::FenceSession {
 
     async fn terminate_client_backends(&self) -> Result<String> {
         Self::terminate_client_backends(self).await
+    }
+}
+
+/// What a vote reads of this node's own `PostgreSQL`, on a session of its own:
+/// it must not wait on the supervisor lock a demote holds for minutes.
+///
+/// Boxed futures, unlike its neighbours: [`super::network::LocalWal`] is held
+/// by every peer connection, and a type parameter would reach all of Raft.
+pub trait VoteSession: std::fmt::Debug + Send + Sync {
+    /// Where the running server's WAL ends.
+    fn wal_end(&self) -> BoxFuture<'_, Result<RunningWal>>;
+
+    fn has_data_directory(&self) -> bool;
+
+    /// Where the WAL ends while no server runs, if the last one stopped cleanly.
+    fn stopped_wal_end(&self) -> BoxFuture<'_, Result<Option<WalEnd>>>;
+
+    /// Role, read-only default and sync delivery in one round trip.
+    fn write_state(&self) -> BoxFuture<'_, Result<PgWriteState>>;
+
+    /// Whether `node`'s standby has flushed everything this primary has.
+    fn standby_holds_all_wal(&self, node: NodeId) -> BoxFuture<'_, Result<bool>>;
+}
+
+impl VoteSession for crate::supervisor::FenceSession {
+    fn wal_end(&self) -> BoxFuture<'_, Result<RunningWal>> {
+        Box::pin(Self::wal_end(self))
+    }
+
+    fn has_data_directory(&self) -> bool {
+        Self::has_data_directory(self)
+    }
+
+    fn stopped_wal_end(&self) -> BoxFuture<'_, Result<Option<WalEnd>>> {
+        Box::pin(Self::stopped_wal_end(self))
+    }
+
+    fn write_state(&self) -> BoxFuture<'_, Result<PgWriteState>> {
+        Box::pin(Self::probe(self))
+    }
+
+    fn standby_holds_all_wal(&self, node: NodeId) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(Self::standby_holds_all_wal(self, node))
     }
 }
 
@@ -275,6 +328,19 @@ impl PgControl for crate::supervisor::Supervisor {
         cluster_id: &str,
     ) -> anyhow::Result<()> {
         crate::governor::reconciler::level_client_fence(self, wanted, cluster_id).await
+    }
+
+    fn answers(&self, budget: Duration) -> impl Future<Output = bool> + Send + 'static {
+        let probe = self.liveness_probe();
+        async move { probe.answers(budget).await }
+    }
+
+    async fn server_version_num(&self) -> Result<u32> {
+        Self::server_version_num(self).await
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        Self::stop(self).await
     }
 }
 
@@ -675,5 +741,19 @@ impl PgControl for ModelPg {
     async fn list_physical_replication_slots(&self) -> Result<std::collections::HashSet<String>> {
         self.note("list_physical_replication_slots");
         Ok(self.current_slots())
+    }
+
+    fn answers(&self, _budget: Duration) -> impl Future<Output = bool> + Send + 'static {
+        std::future::ready(self.has_postmaster)
+    }
+
+    async fn server_version_num(&self) -> Result<u32> {
+        Ok(180_000)
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        self.note("stop");
+        self.has_postmaster = false;
+        Ok(())
     }
 }

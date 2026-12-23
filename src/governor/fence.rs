@@ -66,6 +66,7 @@ pub(crate) async fn run<F: PgFence>(
     tracing::info!("Lease fence started");
     loop {
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     tracing::info!("Lease fence shutting down");

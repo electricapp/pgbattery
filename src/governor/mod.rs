@@ -7,6 +7,7 @@
 //! - Dynamic quorum replication management
 //! - LSN-aware elections: each vote compares WAL positions read at vote time
 
+pub(crate) mod core;
 pub mod fence;
 pub mod lease;
 pub mod membership;
@@ -19,7 +20,14 @@ pub mod reconciler;
 pub mod state_machine;
 pub mod storage;
 pub mod tls;
+pub(crate) mod transfer;
 pub mod wal_positions;
+
+/// What openraft runs on. Test builds seed the draws tokio's cannot.
+#[cfg(not(test))]
+pub use openraft_rt_tokio::TokioRuntime as RaftRuntime;
+#[cfg(test)]
+pub use simulation::RaftRuntime;
 
 #[cfg(test)]
 #[allow(
@@ -29,6 +37,15 @@ pub mod wal_positions;
 mod cluster_tests;
 #[cfg(test)]
 mod compat_fixtures;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::significant_drop_tightening,
+    reason = "test code: a panic is the failure signal, and one thread takes every lock"
+)]
+mod simulation;
 
 pub use lease::{
     DEFAULT_LEASE_DURATION, LEASE_CHECK_INTERVAL, SharedLeaseState, new_shared_lease,

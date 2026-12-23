@@ -87,11 +87,12 @@ clap_mangen = "=0.3.4"
 
 # Protocol Parsing
 bytes = "1"
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 pg_query = "18"
 
 # Consensus
-openraft = { version = "0.10", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
+openraft = { version = "0.10", default-features = false, features = ["serde", "type-alias"] }
+openraft-rt-tokio = "0.10"
 
 # Storage (Pure Rust, ACID)
 redb = "5"
@@ -170,6 +171,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 semver = "1"
 
 [dev-dependencies]
+# The simulation (`governor::simulation`): a seeded generator, and a watch
+# channel that wakes its waiters in the order they came.
+rand = "0.10"
+openraft-rt-sim = "0.10"
 tokio-test = "0.4"
 tempfile = "3"
 # Property-based tests over the pure safety-decision functions (LSN election

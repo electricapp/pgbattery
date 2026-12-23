@@ -385,6 +385,40 @@ jobs:
           PGPASSWORD: oracle
         run: cargo test --locked --lib session_state_oracle -- --nocapture
 
+  # Whole failovers from a seed, thousands a minute. Every run takes seeds no
+  # run before it had; a failure prints the seed and the command that replays
+  # it on any machine.
+  simulation:
+    name: Deterministic Simulation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/
+          key: ${{ runner.os }}-simulation-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Sweep new seeds
+        env:
+          PGBATTERY_SIM_SEED: ${{ github.run_number }}000000
+          PGBATTERY_SIM_RUNS: "5000"
+        run: cargo test --profile ci --locked --lib simulation::no_seed -- --nocapture
+
   docker:
     name: Docker Build
     runs-on: ubuntu-latest

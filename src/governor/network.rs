@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, BytesMut};
+use futures_util::future::BoxFuture;
 use openraft::alias::{SnapshotMetaOf, VoteOf};
 use openraft::async_runtime::WatchReceiver as _;
 use openraft::raft::{
@@ -27,6 +28,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 
+use super::pg_control::VoteSession;
 use super::raft::{Raft, TypeConfig};
 use super::state_machine::{ClusterState, NodeId};
 use super::tls::RaftTlsConfig;
@@ -317,12 +319,12 @@ impl TryFrom<u8> for RpcType {
 }
 
 /// What answering a peer reads.
-struct RpcService {
-    raft: Arc<Raft>,
+pub(super) struct RpcService {
+    pub(super) raft: Arc<Raft>,
     /// Committed state, whose sync mode sets the vote gate's threshold.
-    cluster_state: Arc<RwLock<ClusterState>>,
+    pub(super) cluster_state: Arc<RwLock<ClusterState>>,
     /// This node's own WAL position, read live for each vote request.
-    local_wal: Arc<LocalWal>,
+    pub(super) local_wal: Arc<LocalWal>,
 }
 
 /// Raft RPC server that listens for incoming requests.
@@ -475,7 +477,11 @@ impl RaftRpcServer {
 ///
 /// The wait for a frame is bounded by [`SERVER_IDLE_TIMEOUT`], each read or
 /// write inside one by [`RPC_IO_TIMEOUT`].
-async fn serve_peer<S>(mut stream: S, peer_addr: SocketAddr, service: &RpcService) -> Result<()>
+pub(super) async fn serve_peer<S>(
+    mut stream: S,
+    peer_addr: SocketAddr,
+    service: &RpcService,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -671,7 +677,7 @@ impl OwnWal {
 /// minutes.
 #[derive(Debug)]
 pub struct LocalWal {
-    session: crate::supervisor::FenceSession,
+    session: Box<dyn VoteSession>,
 }
 
 impl LocalWal {
@@ -682,8 +688,10 @@ impl LocalWal {
     const DRAIN_POLL: Duration = Duration::from_millis(20);
 
     #[must_use]
-    pub const fn new(session: crate::supervisor::FenceSession) -> Self {
-        Self { session }
+    pub fn new(session: impl VoteSession + 'static) -> Self {
+        Self {
+            session: Box::new(session),
+        }
     }
 
     /// Where this node's WAL ends, or why that cannot be said.
@@ -721,7 +729,7 @@ impl LocalWal {
     /// A standby, or a server that is not running, writes nothing.
     pub async fn drained_to(&self, target: NodeId) {
         loop {
-            match self.session.probe().await {
+            match self.session.write_state().await {
                 Err(Error::PostgresNotReady(_)) => return,
                 Ok(state) if state.in_recovery => return,
                 Ok(state)
@@ -852,7 +860,7 @@ impl RpcService {
 /// holding this connection is only cleared on a real error.
 #[derive(Debug)]
 pub struct PeerConnection {
-    stream: PeerStream,
+    stream: Box<dyn PeerStream>,
     addr: SocketAddr,
     /// Correlation ID assigned to the next request. Monotonic per
     /// connection; any inbound frame with a lower ID is a straggler response
@@ -861,18 +869,17 @@ pub struct PeerConnection {
     io: FramedIo,
 }
 
-enum PeerStream {
-    Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+/// The byte stream an RPC connection runs over.
+pub(super) trait PeerStream:
+    AsyncRead + AsyncWrite + std::fmt::Debug + Unpin + Send + Sync
+{
 }
 
-impl std::fmt::Debug for PeerStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Plain(_) => f.write_str("PeerStream::Plain"),
-            Self::Tls(_) => f.write_str("PeerStream::Tls"),
-        }
-    }
+impl<S: AsyncRead + AsyncWrite + std::fmt::Debug + Unpin + Send + Sync> PeerStream for S {}
+
+/// Opens the stream to a peer.
+pub(super) trait Dial: std::fmt::Debug + Send + Sync {
+    fn dial(&self, peer: SocketAddr) -> BoxFuture<'_, Result<Box<dyn PeerStream>>>;
 }
 
 impl PeerConnection {
@@ -891,19 +898,16 @@ impl PeerConnection {
         let expected = rpc_type.response()?;
         let corr_id = self.next_corr_id;
         self.next_corr_id += 1;
-        let addr = self.addr;
-        match &mut self.stream {
-            PeerStream::Plain(stream) => {
-                self.io
-                    .exchange_frames(stream, rpc_type, corr_id, msg, expected, addr)
-                    .await
-            }
-            PeerStream::Tls(stream) => {
-                self.io
-                    .exchange_frames(stream.as_mut(), rpc_type, corr_id, msg, expected, addr)
-                    .await
-            }
-        }
+        self.io
+            .exchange_frames(
+                &mut self.stream,
+                rpc_type,
+                corr_id,
+                msg,
+                expected,
+                self.addr,
+            )
+            .await
     }
 }
 
@@ -1039,38 +1043,27 @@ impl FramedIo {
 
 /// Raft RPC client for sending requests to other nodes.
 ///
-/// Supports optional TLS for secure inter-node communication. Callers hold
-/// one [`PeerConnection`] slot per peer; the typed request methods reuse it
-/// and transparently reconnect once when a cached connection turns out to be
-/// stale (peer restarted, idle-reaped by the server, half-closed socket).
-#[derive(Clone)]
+/// Callers hold one [`PeerConnection`] slot per peer; the typed request
+/// methods reuse it and transparently reconnect once when a cached connection
+/// turns out to be stale (peer restarted, idle-reaped by the server,
+/// half-closed socket).
+#[derive(Debug, Clone)]
 pub struct RaftRpcClient {
-    /// Optional TLS connector for secure connections
-    tls_connector: Option<TlsConnector>,
-}
-
-impl std::fmt::Debug for RaftRpcClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RaftRpcClient")
-            .field("tls_enabled", &self.tls_connector.is_some())
-            .finish()
-    }
+    dial: Arc<dyn Dial>,
 }
 
 impl RaftRpcClient {
-    /// Create a new RPC client without TLS.
+    /// A client over TCP, and TLS when `tls_config` is given.
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            tls_connector: None,
-        }
+    pub fn new(tls_config: Option<&RaftTlsConfig>) -> Self {
+        Self::over(TcpDial {
+            tls_connector: tls_config.map(|tls| tls.connector.clone()),
+        })
     }
 
-    /// Create a new RPC client with TLS.
-    #[must_use]
-    pub fn with_tls(tls_config: &RaftTlsConfig) -> Self {
+    pub(super) fn over(dial: impl Dial + 'static) -> Self {
         Self {
-            tls_connector: Some(tls_config.connector.clone()),
+            dial: Arc::new(dial),
         }
     }
 
@@ -1117,7 +1110,12 @@ impl RaftRpcClient {
 
         // Slot-first so a cancellation mid-exchange keeps the fresh
         // connection too.
-        *conn = Some(self.connect(addr).await?);
+        *conn = Some(PeerConnection {
+            stream: self.dial.dial(addr).await?,
+            addr,
+            next_corr_id: 0,
+            io: FramedIo::default(),
+        });
         let Some(fresh) = conn.as_mut() else {
             return Err(Error::Protocol(
                 "connection slot unexpectedly empty".to_string(),
@@ -1131,9 +1129,29 @@ impl RaftRpcClient {
             }
         }
     }
+}
 
-    /// Establish a new connection (TCP + optional TLS handshake) to a peer.
-    async fn connect(&self, addr: SocketAddr) -> Result<PeerConnection> {
+/// Peers over TCP, with a TLS handshake when a connector is configured.
+struct TcpDial {
+    tls_connector: Option<TlsConnector>,
+}
+
+impl std::fmt::Debug for TcpDial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpDial")
+            .field("tls_enabled", &self.tls_connector.is_some())
+            .finish()
+    }
+}
+
+impl Dial for TcpDial {
+    fn dial(&self, peer: SocketAddr) -> BoxFuture<'_, Result<Box<dyn PeerStream>>> {
+        Box::pin(self.connect(peer))
+    }
+}
+
+impl TcpDial {
+    async fn connect(&self, addr: SocketAddr) -> Result<Box<dyn PeerStream>> {
         let stream = match tokio::time::timeout(RPC_IO_TIMEOUT, TcpStream::connect(addr)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(Error::Connect { addr, source: e }),
@@ -1143,7 +1161,7 @@ impl RaftRpcClient {
         // Disable Nagle for low-latency RPC
         stream.set_nodelay(true)?;
 
-        let stream = if let Some(connector) = &self.tls_connector {
+        if let Some(connector) = &self.tls_connector {
             // Peer addresses arrive as parsed `SocketAddr` literals (PeerConfig
             // requires `SocketAddr` at config-parse time — see config/types.rs).
             // We therefore verify against the IP SAN on the peer cert; this is
@@ -1166,23 +1184,10 @@ impl RaftRpcClient {
                     Ok(Err(e)) => return Err(Error::Tls(format!("TLS handshake failed: {e}"))),
                     Err(_) => return Err(Error::ConnectionTimeout(addr)),
                 };
-            PeerStream::Tls(Box::new(tls_stream))
+            Ok(Box::new(tls_stream))
         } else {
-            PeerStream::Plain(stream)
-        };
-
-        Ok(PeerConnection {
-            stream,
-            addr,
-            next_corr_id: 0,
-            io: FramedIo::default(),
-        })
-    }
-}
-
-impl Default for RaftRpcClient {
-    fn default() -> Self {
-        Self::new()
+            Ok(Box::new(stream))
+        }
     }
 }
 

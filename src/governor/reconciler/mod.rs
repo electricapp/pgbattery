@@ -12,8 +12,10 @@
 //! waits on this lock.
 
 pub(crate) mod follow;
+mod management;
 mod replication;
 
+pub(crate) use management::{HttpManagement, Management};
 pub use replication::{ReplicaHealth, ReplicaStatus};
 
 use std::collections::HashSet;
@@ -827,23 +829,18 @@ fn publish_sync_durability(confirmed: Option<usize>, required: usize) {
 }
 
 /// Everything the loop around the passes needs.
-pub(crate) struct Driver {
+pub(crate) struct Driver<P, M> {
     pub reconciler: NodeReconciler,
-    pub postgres: Arc<tokio::sync::Mutex<Supervisor>>,
+    pub postgres: Arc<tokio::sync::Mutex<P>>,
     pub raft: Arc<Raft>,
     pub leader_rx: watch::Receiver<Option<SocketAddr>>,
     pub fence_rx: watch::Receiver<FenceState>,
     pub shutdown_rx: watch::Receiver<bool>,
     pub shutdown_tx: watch::Sender<bool>,
-    /// For LSN reports to the leader; a 2 s budget.
-    pub report_client: reqwest::Client,
-    /// For the yield, which waits for the handover inside the endpoint.
-    pub yield_client: reqwest::Client,
-    /// This node's management API port, which the yield calls on loopback.
-    pub mgmt_port: u16,
+    pub management: M,
 }
 
-impl std::fmt::Debug for Driver {
+impl<P, M> std::fmt::Debug for Driver<P, M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Driver")
             .field("reconciler", &self.reconciler)
@@ -851,7 +848,7 @@ impl std::fmt::Debug for Driver {
     }
 }
 
-impl Driver {
+impl<P: PgControl, M: Management> Driver<P, M> {
     /// Run passes until shutdown: every `PASS_INTERVAL`, on every leader or
     /// fence change, and every `OPENING_INTERVAL` while a primary waits to
     /// open writes.
@@ -867,10 +864,11 @@ impl Driver {
         loop {
             // A closed channel is a governor that is gone.
             let ending = tokio::select! {
-                () = tokio::time::sleep(wait) => false,
+                biased;
+                _ = self.shutdown_rx.changed() => *self.shutdown_rx.borrow(),
                 changed = self.leader_rx.changed() => changed.is_err(),
                 changed = self.fence_rx.changed() => changed.is_err(),
-                _ = self.shutdown_rx.changed() => *self.shutdown_rx.borrow(),
+                () = tokio::time::sleep(wait) => false,
             };
             if ending {
                 self.stop_postgres().await;
@@ -886,7 +884,7 @@ impl Driver {
                     &self.reconciler.client_fence,
                 );
                 let outcome = self.reconciler.pass(&mut *pg, &view).await;
-                let target = outcome.running.then(|| pg.liveness_probe());
+                let target = outcome.running.then(|| pg.answers(PG_PROBE_TIMEOUT));
                 (outcome, target)
             };
             if outcome.died {
@@ -981,57 +979,16 @@ impl Driver {
             | Effect::ClaimTimeline { .. }
             | Effect::NameCluster => {}
             Effect::ReportLsn { lsn, to } => {
-                if self.report_lsn_to_leader(to, lsn).await {
+                let node_id = self.reconciler.node_id;
+                if self.management.report_lsn(to, node_id, lsn).await {
                     let now = self.reconciler.lease.read().now();
                     self.reconciler.lsn.reported(lsn, to, now);
                 }
             }
-            Effect::Yield { target } => {
-                // Detached: the endpoint waits for the handover, and passes go on.
-                let client = self.yield_client.clone();
-                let url = format!(
-                    "http://127.0.0.1:{}/api/v1/cluster/transfer-leadership/{target}",
-                    self.mgmt_port
-                );
-                tokio::spawn(async move {
-                    match client.post(&url).send().await {
-                        Ok(r) if r.status().is_success() => {
-                            info!(target, "Leadership yield accepted");
-                            metrics::counter!("pgbattery_leadership_yields_accepted").increment(1);
-                        }
-                        Ok(r) => {
-                            warn!(target, status = %r.status(), "Leadership yield refused — retrying after the cooldown");
-                        }
-                        Err(e) => {
-                            warn!(target, error = %e, "Leadership yield could not be requested");
-                        }
-                    }
-                });
-            }
+            // Detached: the endpoint waits for the handover, and passes go on.
+            Effect::Yield { target } => drop(tokio::spawn(self.management.yield_to(target))),
         }
         false
-    }
-
-    async fn report_lsn_to_leader(&self, mgmt_addr: SocketAddr, lsn_bytes: u64) -> bool {
-        let url = format!("http://{mgmt_addr}/api/v1/cluster/report-lsn");
-        let payload = crate::observability::management_api::ReportLsnRequest {
-            node_id: self.reconciler.node_id,
-            lsn_bytes,
-        };
-        match self
-            .report_client
-            .post(&url)
-            .json(&payload)
-            .timeout(EFFECT_DEADLINE)
-            .send()
-            .await
-        {
-            Ok(resp) => resp.status().is_success(),
-            Err(e) => {
-                debug!(error = %e, "Failed to report LSN to leader (may be transient)");
-                false
-            }
-        }
     }
 
     /// `SELECT 1` over a fresh one-shot connection, outside the supervisor
@@ -1040,10 +997,10 @@ impl Driver {
     /// the cluster fails over. Returns whether the probe succeeded.
     async fn probe_liveness(
         &self,
-        probe: crate::supervisor::LivenessProbe,
+        probe: impl Future<Output = bool> + Send,
         failures: &mut u32,
     ) -> bool {
-        if probe.answers(PG_PROBE_TIMEOUT).await {
+        if probe.await {
             *failures = 0;
             return true;
         }

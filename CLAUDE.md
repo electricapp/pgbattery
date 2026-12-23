@@ -98,6 +98,7 @@ Know which layer covers a change before adding another. For counts: `./testing/c
 | Property tests          | `proptest!`                               | LSN election/promotion gate, `rewind_divergence_decision`, sync-standby quorum |
 | Storage conformance     | openraft's own `Suite` in `storage.rs`    | Log/SM stores + crash-recovery / durability-pin                                |
 | In-process elections    | `src/governor/cluster_tests.rs`           | Pre-vote + WAL gate, transfer, isolation: 3 Raft nodes over the real transport |
+| Simulation              | `src/governor/simulation/`                | Seeded failovers: production governor and reconciler; model net, disk and PG   |
 | TLA+                    | `tla/` (`make check`)                     | `lease_fencing`, `raft_lsn`, `timeline_verification`, `cutover_authority`      |
 | Fuzzing                 | `fuzz/`                                   | PG wire, query analysis, Raft RPC, snapshot decode, LSN parse                  |
 | Docker HA matrix        | `testing/ci_runner.py` + `ci_matrix.yaml` | Real 3-node faults; cases cite contract IDs                                    |
@@ -122,6 +123,8 @@ Python harnesses use `#!/usr/bin/env -S uv run --project testing python` (`testi
 | `elle.yml`                                             | `kill` smoke (~90 s)                                                                                              | full attack matrix, 03:00 UTC       |
 | `tla.yml`                                              | all 4 specs                                                                                                       | larger bounds, 03:40 UTC            |
 | `correctness-lite.yml`, `fuzz.yml`, `supply-chain.yml` | see workflow                                                                                                      | —                                   |
+
+`ci.yml`'s `simulation` job sweeps seeds no run before it had; a failure prints the seed, the shortest schedule that still fails, and the command that replays each. Locally `PGBATTERY_SIM_SEED=<first> PGBATTERY_SIM_RUNS=<n> cargo test --lib simulation::no_seed -- --nocapture`; a single run prints its whole history. The other variables are in `src/governor/simulation/mod.rs`.
 
 Local: `./testing/ci_runner.py --suite <suite> [--case <id>]`, `testing/run_elle_matrix.sh [attack...]`, `cd tla && make check` (`make check-large` for nightly models).
 

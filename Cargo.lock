@@ -2811,7 +2811,6 @@ dependencies = [
  "maplit",
  "openraft-macros",
  "openraft-rt",
- "openraft-rt-tokio",
  "peel-off",
  "quorum-set",
  "rand 0.10.5",
@@ -2845,6 +2844,19 @@ dependencies = [
  "openraft-macros",
  "pin-project-lite",
  "rand 0.10.5",
+]
+
+[[package]]
+name = "openraft-rt-sim"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bb131b4ada22f77692356310c3824c79ef808533a51aafe7afc60a4eb6c3e5c"
+dependencies = [
+ "openraft-rt",
+ "openraft-rt-tokio",
+ "pin-project-lite",
+ "rand 0.10.5",
+ "tokio",
 ]
 
 [[package]]
@@ -3113,12 +3125,15 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "openraft",
+ "openraft-rt-sim",
+ "openraft-rt-tokio",
  "parking_lot 0.13.0",
  "pg_query",
  "pgbattery-core",
  "pgbattery-supervisor",
  "postcard",
  "proptest",
+ "rand 0.10.5",
  "redb",
  "regex",
  "reqwest",

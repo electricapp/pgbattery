@@ -14,7 +14,7 @@ use tokio::sync::watch;
 
 use super::lease::LeaseState;
 use super::membership::{admit, promote};
-use super::network::{LocalWal, RaftRpcServer};
+use super::network::{LocalWal, RaftRpcClient, RaftRpcServer};
 use super::raft::{FenceState, Governor, Raft, known_leader};
 use super::state_machine::NodeId;
 use super::storage::RedbLogStorage;
@@ -44,7 +44,7 @@ impl Node {
         })
         .await
         .unwrap();
-        let governor = Governor::new_with_tls(
+        let governor = Governor::new(
             id,
             addr,
             addr,
@@ -58,7 +58,7 @@ impl Node {
             ELECTION_TIMEOUT_MS,
             HEARTBEAT_MS,
             Arc::new(RwLock::new(LeaseState::new())),
-            None,
+            RaftRpcClient::new(None),
             Arc::clone(&local_wal),
             "blue",
             None,

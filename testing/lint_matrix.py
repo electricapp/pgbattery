@@ -1079,6 +1079,7 @@ PREFLIGHT_CANNOT_RUN: Final[dict[str, str]] = {
     "ci.yml:bench": "compiles the benchmark harness only; nothing a code edit breaks silently",
     "ci.yml:build": "release artifact build; the ci profile already compiles everything",
     "ci.yml:docker": "builds the image, which every harness run does anyway",
+    "ci.yml:simulation": "the same test in an optimized build; `cargo test` runs its first seeds",
     "ci.yml:session-state-oracle": (
         "needs a live PostgreSQL, which CI gets from a service container and a "
         "developer machine may not have; run it by hand with PGBATTERY_ORACLE_PSQL"
@@ -1430,6 +1431,9 @@ def declared_types(sources: Iterable[Path]) -> dict[str, Path]:
             stripped = without_visibility(line)
             for keyword in keywords:
                 if not stripped.startswith(keyword):
+                    continue
+                # An indented alias is a trait impl's associated type.
+                if keyword == "type " and line[0].isspace():
                     continue
                 name = stripped[len(keyword) :].strip()
                 for terminator in ("<", "{", "(", ";", ":", "=", " "):

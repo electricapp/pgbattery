@@ -1,0 +1,319 @@
+//! Deterministic simulation of a three-node cluster.
+//!
+//! Each host runs the production governor, reconciler, lease fence, vote gate
+//! and RPC framing on a runtime of its own with a paused clock. The network,
+//! the disk under the Raft store and `PostgreSQL` are models, and one seed
+//! decides everything they do: every delay, every fault and when it lands.
+//!
+//! Hosts run one at a time, a step each. No message arrives sooner than a step
+//! is long, so none can be late for a host that has already run.
+//!
+//! Every step is held to the contracts of `docs/CONTRACTS.md`: L1 (one node
+//! with a valid lease over a writable primary), L2 (a lapsed lease closes
+//! writes), L3 (a primary that opens holds every acknowledged write), R2 (a
+//! standby holds what is acknowledged under sync), and at the end W1, W2, V1
+//! and V2.
+//!
+//! What a run reads from its environment:
+//!
+//! - `PGBATTERY_SIM_SEED`: the first seed, 0 by default.
+//! - `PGBATTERY_SIM_RUNS`: how many seeds. A single one prints its history.
+//! - `PGBATTERY_SIM_SKIP`: faults of a single seed to leave out, by number.
+//!   A failure prints the ones its violation does without.
+//! - `PGBATTERY_SIM_ARCHIVING`: 1 for servers that archive their WAL.
+//!
+//! ```text
+//! PGBATTERY_SIM_SEED=7 PGBATTERY_SIM_RUNS=1 cargo test --lib simulation::no_seed -- --nocapture
+//! ```
+
+mod history;
+mod host;
+mod net;
+mod postgres;
+mod runtime;
+mod schedule;
+mod wal;
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+pub use runtime::SeededRuntime as RaftRuntime;
+
+use history::Tally;
+use schedule::{Fault, MAX_STRIKES, Plan, Script, Timings, World};
+
+/// How far every host runs before the next one does.
+const STEP: Duration = net::Net::MIN_LATENCY;
+
+/// A bug put in on purpose, at the seam nearest the code that prevents it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sabotage {
+    /// A leader renews its lease without hearing from a quorum.
+    LeaseIgnoresQuorum,
+    /// Voters grant a candidate whatever WAL it holds.
+    VotesIgnoreWal,
+    /// The fence reports writes closed and leaves them open.
+    FenceClosesNothing,
+    /// `PostgreSQL` acknowledges a commit before any standby has it.
+    CommitWaitsForNobody,
+    /// The sync list is reported set and never is.
+    SyncListNeverLands,
+}
+
+/// The leader returns to sync, and dies before its standby has heard.
+///
+/// Both standbys lose their streams, so the leader commits async. Node 3
+/// streams again first and is the sync standby, but its Raft store is slow:
+/// the leader commits sync with node 2, acknowledges writes only node 3 has,
+/// and is gone. Node 3 still believes async when node 2 asks for its vote.
+const SYNC_RESTORED_UNKNOWN_TO_ITS_STANDBY: Script = Script {
+    timings: Timings {
+        election_ms: 1_000,
+        heartbeat_ms: 250,
+        disconnect_ms: 2_000,
+    },
+    faults: &[
+        (100, Fault::Reset(1, 3), 1),
+        (2_500, Fault::Reset(1, 2), 1),
+        (5_000, Fault::SlowDisk(3), 8_000),
+        (5_400, Fault::Crash(1), 12_000),
+    ],
+};
+
+/// What one seed came to.
+struct Verdict {
+    seed: u64,
+    violation: Option<String>,
+    history: String,
+    summary: String,
+    tally: Tally,
+}
+
+impl Verdict {
+    /// Whether the first contract broken was `contract`; any, for "".
+    fn breaks(&self, contract: &str) -> bool {
+        let violation = self.violation.as_deref();
+        violation.is_some_and(|violation| violation.contains(contract))
+    }
+}
+
+/// A drawn schedule, without the faults in `skipped`.
+fn run(seed: u64, skipped: &BTreeSet<u64>, sabotage: Option<Sabotage>) -> Verdict {
+    let except = skipped.clone();
+    verdict(seed, World::new(seed, Plan::Drawn { except }, sabotage))
+}
+
+fn verdict(seed: u64, world: World) -> Verdict {
+    let history = world.run();
+    Verdict {
+        seed,
+        violation: history.violation(),
+        history: history.text(),
+        summary: history.summary(),
+        tally: history.counts(),
+    }
+}
+
+/// Leave out every fault without which `failed` still breaks its contract.
+fn minimise(failed: &Verdict) -> (BTreeSet<u64>, Verdict) {
+    let contract = |verdict: &Verdict| {
+        let violation = verdict.violation.as_deref()?;
+        violation
+            .split_once(':')
+            .map(|(contract, _)| contract.to_string())
+    };
+    let mut skipped = BTreeSet::new();
+    let mut shortest = run(failed.seed, &skipped, None);
+    for number in 0..MAX_STRIKES {
+        skipped.insert(number);
+        let without = run(failed.seed, &skipped, None);
+        if contract(&without) == contract(failed) {
+            shortest = without;
+        } else {
+            skipped.remove(&number);
+        }
+    }
+    (skipped, shortest)
+}
+
+fn replay_command(seed: u64, skipped: &BTreeSet<u64>) -> String {
+    let mut variables = vec![format!("PGBATTERY_SIM_SEED={seed} PGBATTERY_SIM_RUNS=1")];
+    if !skipped.is_empty() {
+        let skipped: Vec<String> = skipped.iter().map(ToString::to_string).collect();
+        variables.push(format!("PGBATTERY_SIM_SKIP={}", skipped.join(",")));
+    }
+    if archiving() {
+        variables.push("PGBATTERY_SIM_ARCHIVING=1".to_string());
+    }
+    let variables = variables.join(" ");
+    format!("{variables} cargo test --lib simulation::no_seed -- --nocapture")
+}
+
+fn archiving() -> bool {
+    from_env("PGBATTERY_SIM_ARCHIVING", 0) == 1
+}
+
+fn from_env(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |value| {
+        value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}={value} is not a number"))
+    })
+}
+
+fn skipped_from_env() -> BTreeSet<u64> {
+    let listed = std::env::var("PGBATTERY_SIM_SKIP").unwrap_or_default();
+    let numbers = listed.split(',').filter(|number| !number.is_empty());
+    numbers.map(|number| number.parse().unwrap()).collect()
+}
+
+/// Run `runs` seeds from `first` on every core, stopping at the first that
+/// breaks `contract`. Returns the verdicts in seed order.
+fn sweep(first: u64, runs: u64, contract: &str, sabotage: Option<Sabotage>) -> Vec<Verdict> {
+    let next = AtomicU64::new(first);
+    let stop = AtomicU64::new(first + runs);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut verdicts: Vec<Verdict> = std::thread::scope(|scope| {
+        let worker = || {
+            let mut verdicts = Vec::new();
+            loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= stop.load(Ordering::Relaxed) {
+                    return verdicts;
+                }
+                let verdict = run(seed, &BTreeSet::new(), sabotage);
+                if verdict.breaks(contract) {
+                    // Lower seeds still run, so the lowest failure is found.
+                    stop.fetch_min(seed, Ordering::Relaxed);
+                }
+                verdicts.push(verdict);
+            }
+        };
+        #[allow(
+            clippy::needless_collect,
+            reason = "every worker starts before the first is waited for"
+        )]
+        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(worker)).collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    verdicts.sort_by_key(|verdict| verdict.seed);
+    verdicts
+}
+
+/// The lowest seed under which `sabotage` breaks `contract`.
+fn first_caught(runs: u64, contract: &str, sabotage: Sabotage) -> Option<Verdict> {
+    let mut verdicts = sweep(0, runs, contract, Some(sabotage)).into_iter();
+    verdicts.find(|verdict| verdict.breaks(contract))
+}
+
+#[test]
+fn no_seed_breaks_a_contract() {
+    let first = from_env("PGBATTERY_SIM_SEED", 0);
+    let runs = from_env("PGBATTERY_SIM_RUNS", 60);
+    if runs == 1 {
+        let skipped = skipped_from_env();
+        let verdict = run(first, &skipped, None);
+        println!("{}", verdict.history);
+        assert_eq!(verdict.violation, None, "seed {first} without {skipped:?}");
+        return;
+    }
+    let began = Instant::now();
+    let verdicts = sweep(first, runs, "", None);
+    let took = began.elapsed();
+    if let Some(failed) = verdicts.iter().find(|verdict| verdict.violation.is_some()) {
+        let (skipped, shortest) = minimise(failed);
+        panic!(
+            "seed {}: {}\n\n{}\nreplay with:\n  {}\nor, as shown, without the faults it does not \
+             need:\n  {}",
+            failed.seed,
+            failed.violation.as_deref().unwrap_or_default(),
+            shortest.summary,
+            replay_command(failed.seed, &BTreeSet::new()),
+            replay_command(failed.seed, &skipped),
+        );
+    }
+    let per_minute = f64::from(u32::try_from(runs).unwrap()) * 60.0 / took.as_secs_f64();
+    println!("{runs} schedules from seed {first} in {took:.1?}, {per_minute:.0} a minute");
+    if runs >= 60 {
+        assert_faults_bit(&verdicts);
+    }
+}
+
+/// A sweep whose faults never landed proves nothing.
+fn assert_faults_bit(verdicts: &[Verdict]) {
+    let total = |count: fn(&Tally) -> usize| -> usize {
+        verdicts.iter().map(|verdict| count(&verdict.tally)).sum()
+    };
+    let effects = [
+        ("failovers", total(|t| t.promotions)),
+        ("rewinds", total(|t| t.rewinds)),
+        ("crashes", total(|t| t.crashes)),
+        ("suspensions", total(|t| t.pauses)),
+        ("cuts", total(|t| t.cuts)),
+        ("segments held by a cut", total(|t| t.held_segments)),
+        ("broken connections", total(|t| t.resets)),
+        ("transfers", total(|t| t.transfers)),
+        ("lapsed leases fenced", total(|t| t.fences)),
+        ("writes acknowledged under sync", total(|t| t.acked)),
+        ("writes acknowledged under async", total(|t| t.acked_async)),
+        ("nodes lost for good", total(|t| t.losses)),
+    ];
+    println!("{effects:?}");
+    let lost = total(|t| t.lost_async);
+    println!(
+        "{} stalemates, {lost} async writes lost",
+        total(|t| t.stalemates)
+    );
+    for (effect, count) in effects {
+        assert!(count > 0, "no seed produced any {effect}");
+    }
+}
+
+/// The property every replay rests on: a seed run alone goes as it went in a
+/// sweep, among other seeds on other threads.
+#[test]
+fn one_seed_is_one_history() {
+    let swept = sweep(0, 12, "", None);
+    for verdict in &swept {
+        let (once, again) = (
+            &verdict.history,
+            run(verdict.seed, &BTreeSet::new(), None).history,
+        );
+        let parting = once.lines().zip(again.lines()).find(|(a, b)| a != b);
+        assert_eq!(parting, None, "seed {} ran two ways", verdict.seed);
+        assert_eq!(*once, again, "seed {} ran longer once", verdict.seed);
+    }
+    assert_ne!(swept[0].history, swept[1].history);
+}
+
+/// Every oracle can fail: each bug breaks the contract that forbids it.
+#[test]
+fn every_sabotage_is_caught() {
+    for (sabotage, contract) in [
+        (Sabotage::LeaseIgnoresQuorum, "L1"),
+        (Sabotage::FenceClosesNothing, "L2"),
+        (Sabotage::VotesIgnoreWal, "L3"),
+        (Sabotage::CommitWaitsForNobody, "R2"),
+        (Sabotage::SyncListNeverLands, "V1"),
+    ] {
+        let Some(caught) = first_caught(200, contract, sabotage) else {
+            panic!("200 seeds of {sabotage:?} did not break {contract}");
+        };
+        let violation = caught.violation.unwrap_or_default();
+        println!("{sabotage:?}: seed {}, {violation}", caught.seed);
+    }
+}
+
+#[test]
+#[ignore = "fails: a voter whose log lags the return to sync still allows a candidate async's 16 MB"]
+fn a_write_acknowledged_as_sync_returns_survives_the_leader() {
+    for seed in 0..20 {
+        let plan = Plan::Scripted(&SYNC_RESTORED_UNKNOWN_TO_ITS_STANDBY);
+        let verdict = verdict(seed, World::new(seed, plan, None));
+        assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
+    }
+}

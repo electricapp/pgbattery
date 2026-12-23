@@ -162,12 +162,13 @@ deliberately.
 
 ### Class C — the schedule cannot be explored
 
-There is no deterministic simulation, and a failure is only half replayable.
+The simulation (Tier 4) sweeps orderings of the governor and the reconciler, and
+replays any of them. Nothing does for what it models: the supervisor, the
+gateway, and a real PostgreSQL.
 
-Each integration case takes minutes and explores exactly one OS-chosen
-interleaving, chosen for it rather than by it — the unit tests fix the ordering
-they assert, so nothing sweeps the orderings nobody thought to write down. Replay
-is half solved: every harness that draws randomly records its seed and prints the
+There, each integration case takes minutes and explores exactly one OS-chosen
+interleaving, chosen for it rather than by it, and a failure is only half
+replayable: every harness that draws randomly records its seed and prints the
 command that repeats it, so the harness's own choices come back, while the
 cluster's timing does not — the same faults land at the same offsets against a
 system free to schedule them differently.
@@ -196,20 +197,27 @@ itself stops existing.
 ## Tier 4 — Deterministic simulation
 
 The main test this project is moving to, in the style of TigerBeetle's
-simulator: every ordering and every fault comes from a seed. It buys
-reproducibility and schedule coverage that Docker structurally cannot.
+simulator. The Docker suites remain as checks of the real servers and shrink as
+the simulation covers what they were written for.
 
-The seams exist: `LeaseState` reads time through an injectable `Clock`,
-`src/governor/network.rs` is the transport seam, and `PgControl` makes
-the node reconciler's pass and the lease fence drivable against a model
-PostgreSQL with no database at all.
+`src/governor/simulation/` runs three nodes from one seed: the production
+governor, reconciler, lease fence, vote gate, RPC framing and hand-over, over a
+model network, Raft disk and PostgreSQL. It picks the orderings every other
+test fixes (Class C), and a failing seed replays byte for byte.
 
-PostgreSQL is not ours to simulate, so the simulation runs against a model of
-it and is only as true as that model. A conformance test holds the model to a
-real server, and Jepsen runs on the real thing (Tier 6).
+What it models instead of running, so cannot find a bug in:
 
-The Docker suites remain as checks of the real servers and shrink as the
-simulation covers what they were written for.
+- **PostgreSQL**, which is not ours to simulate. The simulation is only as true
+  as its model, so a conformance test is to hold that to a real server, and
+  Jepsen runs on the real thing (Tier 6).
+- **The supervisor crate.** Demoting, rewinding and promoting are written again
+  in `simulation/postgres.rs` as the model's own decisions, not
+  `process/follow.rs` and `process/rewind.rs`, which read a live server.
+- **The gateway.** Clients write to every node directly, which finds a second
+  primary and says nothing about parking or migrating a session.
+- **Joining, membership changes and node start-up**, which go through the
+  management API's HTTP server and the data directory's files. The founding
+  three members never change.
 
 ## Tier 5 — Connect the specs to the binary
 
@@ -300,11 +308,11 @@ The roadmap is done when:
    `torn_write.py`, `torn_raft.py` and `wal_enospc.py` all run against
    `docker-compose.lazyfs.yml`, and each refuses a green until its inversion has
    gone red.
-3. Any failure found in CI can be replayed from a seed. **Half met.** Every
-   harness that draws randomly draws from one seeded generator and records the
-   seed; what is not reproducible is the cluster's own timing, so a replay drives
-   the same faults against a system that may schedule them differently. Closing
-   it outright needs a deterministic runtime.
+3. Any failure found in CI can be replayed from a seed. **Half met.** The
+   simulation replays byte for byte. Every other harness that draws randomly
+   draws from one seeded generator and records the seed; what is not
+   reproducible there is the cluster's own timing, so a replay drives the same
+   faults against a system that may schedule them differently.
 4. Every risk window is either covered by a test, closed by design, or listed in
    Accepted risks with a rationale. **Met.**
 5. The specs are checked against traces from the running binary. **Met.**
@@ -315,7 +323,7 @@ The roadmap is done when:
    no rule cites a spec. An event the ring evicted makes an instance
    unverifiable, never violated.
 
-So the distance to zero is criterion 3: a deterministic runtime.
+So the distance to zero is criterion 3, for the suites that run real servers.
 
 ## Execution plan
 
@@ -338,11 +346,6 @@ Rules that apply to every task, so they are not repeated per line:
   where the account of the work goes.
 
 Tasks carry no size estimate: every one of them is in scope now.
-
-- [ ] **Run the governor and `app.rs` orchestration in the simulation** with a
-      seeded network and clock: delay, reorder, drop, partition, clock advance.
-      **Done when** a seed reproduces a failover schedule end to end and the
-      suite runs thousands per minute in CI.
 
 - [ ] **Check strict serializability in the simulation.** Clients read and run
       multi-key transactions, and every history is checked against real time.

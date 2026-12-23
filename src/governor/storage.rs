@@ -190,12 +190,28 @@ pub(crate) fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String
         .unwrap_or_else(|| "panic carried no message".to_owned())
 }
 
-/// Redb-based Raft log storage.
+/// Where redb transactions run: each fsyncs, so never on an async thread.
+pub(crate) trait Disk: std::fmt::Debug + Send + Sync {
+    fn run(&self, transaction: Box<dyn FnOnce() + Send>);
+}
+
+/// Tokio's blocking pool.
 #[derive(Debug)]
+struct BlockingPool;
+
+impl Disk for BlockingPool {
+    fn run(&self, transaction: Box<dyn FnOnce() + Send>) {
+        drop(tokio::task::spawn_blocking(transaction));
+    }
+}
+
+/// Redb-based Raft log storage.
+#[derive(Debug, Clone)]
 pub struct RedbLogStorage {
     db: Arc<Database>,
     /// Backing file, kept so failures far from `new` can still name it.
     path: Arc<Path>,
+    disk: Arc<dyn Disk>,
 }
 
 impl RedbLogStorage {
@@ -251,6 +267,21 @@ impl RedbLogStorage {
         Ok(Self {
             db: Arc::new(db),
             path: Arc::from(path_buf),
+            disk: Arc::new(BlockingPool),
+        })
+    }
+
+    /// An empty store in memory, whose transactions run on `disk`.
+    #[cfg(test)]
+    pub(crate) fn in_memory(disk: impl Disk + 'static) -> Result<Self> {
+        let db = redb::Builder::new()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        Self::init_tables(&db)?;
+        Ok(Self {
+            db: Arc::new(db),
+            path: Arc::from(Path::new("memory")),
+            disk: Arc::new(disk),
         })
     }
 
@@ -271,7 +302,11 @@ impl RedbLogStorage {
                     Error::Storage(format!("Failed to create database: {e}"))
                 }
             })?;
+        Self::init_tables(&db)?;
+        Ok(db)
+    }
 
+    fn init_tables(db: &Database) -> Result<()> {
         let write_txn = db
             .begin_write()
             .map_err(|e| Error::Storage(format!("Failed to begin write: {e}")))?;
@@ -292,9 +327,7 @@ impl RedbLogStorage {
 
         write_txn
             .commit()
-            .map_err(|e| Error::Storage(format!("Failed to commit: {e}")))?;
-
-        Ok(db)
+            .map_err(|e| Error::Storage(format!("Failed to commit: {e}")))
     }
 
     /// Read or stamp `schema_version`; refuse newer stores. Called inside the
@@ -338,6 +371,10 @@ impl RedbLogStorage {
     /// takes one per operation.
     pub(crate) fn path_handle(&self) -> Arc<Path> {
         Arc::clone(&self.path)
+    }
+
+    pub(crate) fn disk(&self) -> &dyn Disk {
+        &*self.disk
     }
 
     /// Borrow the open redb handle (compat fixtures).
@@ -1070,15 +1107,6 @@ impl RedbLogStorage {
             }
         };
         Ok((last_applied, membership))
-    }
-}
-
-impl Clone for RedbLogStorage {
-    fn clone(&self) -> Self {
-        Self {
-            db: self.db.clone(),
-            path: self.path.clone(),
-        }
     }
 }
 

@@ -25,14 +25,13 @@ use tracing::{debug, error, info, warn};
 use crate::cluster::{AdvertisedAddresses, FinalizeUpgradeResponse, JoinRequest, MemberRole};
 use crate::config::constants::{
     ELECT_READINESS_CLIENT_TIMEOUT_SECS, ELECT_READINESS_SUPERVISOR_WAIT_SECS,
-    LEADERSHIP_TRANSFER_DRAIN_MS, LEADERSHIP_TRANSFER_WAIT_MS, LSN_CATCHUP_THRESHOLD_BYTES_ASYNC,
-    MEMBERSHIP_APPLY_TIMEOUT_SECS,
+    LEADERSHIP_TRANSFER_DRAIN_MS, LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, MEMBERSHIP_APPLY_TIMEOUT_SECS,
 };
-use crate::governor::lease::HandOver;
 use crate::governor::membership::{self, Standing};
 use crate::governor::propose::{ProposeError, propose};
 use crate::governor::raft::Raft;
 use crate::governor::state_machine::NodeId;
+use crate::governor::transfer::{StillLeading, hand_leadership_to};
 
 use super::ManagementApiState;
 
@@ -995,41 +994,31 @@ pub(super) async fn transfer_leadership(
         );
     }
 
-    let _handing_over = HandOver::begin(&state.lease, &state.fence_tx);
-    let drained = tokio::time::timeout(
-        Duration::from_millis(LEADERSHIP_TRANSFER_DRAIN_MS),
-        state.local_wal.drained_to(target_node_id),
+    let handed_over = hand_leadership_to(
+        target_node_id,
+        term,
+        &state.raft,
+        &state.lease,
+        &state.fence_tx,
+        &state.local_wal,
     )
     .await;
-    if drained.is_err() {
-        return transfer_refused(
+    match handed_over {
+        Ok(new_leader) => transfer_outcome(target_node_id, new_leader),
+        Err(StillLeading::NotDrained) => transfer_refused(
             &state,
             StatusCode::CONFLICT,
             format!(
                 "Target node {target_node_id} did not flush the last of this node's WAL within \
                  {LEADERSHIP_TRANSFER_DRAIN_MS} ms; retry after replication converges"
             ),
-        );
-    }
-
-    if let Err(e) = state.raft.trigger().transfer_leader(target_node_id).await {
-        return transfer_refused(
+        ),
+        Err(StillLeading::Raft(e)) => transfer_refused(
             &state,
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Raft could not start the transfer: {e}"),
-        );
+        ),
     }
-    let new_leader = state
-        .raft
-        .wait(Some(Duration::from_millis(LEADERSHIP_TRANSFER_WAIT_MS)))
-        .metrics(
-            |m| m.current_term > term && m.current_leader.is_some(),
-            "a leader in a later term",
-        )
-        .await
-        .ok()
-        .and_then(|m| m.current_leader);
-    transfer_outcome(target_node_id, new_leader)
 }
 
 /// `success` means the requested target leads; any other outcome names the
