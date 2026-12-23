@@ -121,6 +121,7 @@ that model broken.
   partitions, a standby cut off from its primary answers with the past, and Elle
   reports G-single-item-realtime.
 
-`test/histories/` holds two histories of a real violation, a follower's gateway
-that went on reading from a deposed leader, and the unit tests hold the checkers
-to them: `lein test`.
+`test/histories/` holds histories of two real violations: a follower's gateway
+that went on reading from a deposed leader, and a value read from a leader whose
+lease had come back, then lost with it. The unit tests hold the checkers to
+them: `lein test`.

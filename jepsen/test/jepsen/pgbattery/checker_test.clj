@@ -140,6 +140,17 @@
         "broken in real time alone: the history is still serializable")
     (is (contains? (:also-not r) :strong-serializable))))
 
+(deftest a-value-read-and-then-lost
+  ; Five nodes on a build whose gateways followed the lease and whose write gate
+  ; only counted sync standbys. n3's lease lapsed and came back, it showed the
+  ; commits its fence had released, and was killed; n1 never had them.
+  (let [r     (check (workload/monotonic-checker) (recorded "monotonic-lost-read"))
+        first (first (:first r))]
+    (is (false? (:valid? r)))
+    (is (= {"10.77.0.11" 6} (:stale-by-server r)))
+    (is (= ["10.77.0.13" [0 753]] ((juxt :server :value) (:after first))))
+    (is (= ["10.77.0.11" [0 752]] ((juxt :server :value) (:saw first))))))
+
 (defn server-error
   [severity sqlstate]
   (PSQLException. (ServerErrorMessage. (str "S" severity (char 0) "C" sqlstate (char 0)))))
