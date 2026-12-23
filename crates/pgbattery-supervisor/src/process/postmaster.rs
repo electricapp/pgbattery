@@ -372,6 +372,7 @@ impl Supervisor {
             .arg(&self.config.pg_data_dir)
             .arg("--encoding=UTF8")
             .arg("--locale=C")
+            .arg("--data-checksums")
             .arg("--auth=trust")
             .arg("--auth-host=trust")
             .arg("--auth-local=trust")
