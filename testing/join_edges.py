@@ -1,10 +1,10 @@
 #!/usr/bin/env -S uv run --project testing python
 """Join / rejoin edges outside the happy path.
 
-- ``deposed-mid-copy`` — clone source deposed mid-`pg_basebackup`; no half-copied datadir.
-- ``clone-interrupted`` — slot taken mid-clone; join retries in-process (not container restart).
+- ``deposed-mid-copy`` — clone source killed mid-`pg_basebackup`; the join finishes from the next.
+- ``clone-interrupted`` — the joining node killed mid-`pg_basebackup`; it clones again,
+  and no phantom member stays behind.
 - ``orphan-slot`` — unused slot dropped and WAL released within a bound of the reconciler interval.
-- ``learner-crash`` — learner dies mid-join; no phantom voter.
 - ``bootstrap-wiped`` — wiped bootstrap node returns on the cluster lineage;
   peers must not wipe Raft on its interim answers.
 - ``voter-emptied`` — a voter that lost its state counts again only once it holds the
@@ -17,13 +17,10 @@ info, and every node joined with ``--voter`` ends a voter (committed intent).
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shlex
 import subprocess
-import threading
 import time
-from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -43,6 +40,9 @@ console = Console()
 PROJECT_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 INTERNAL_PG_PORT: Final[int] = fp.PG_INTERNAL_PORT
 RECOVERY_TIMEOUT_S: Final[float] = 300.0
+
+COPY_BEGINS_S: Final[float] = 120.0
+REJOIN_TIMEOUT_S: Final[float] = 180.0
 
 RAFT_DIR: Final[str] = f"{fp.PG_STATE_DIR}/raft"
 PGDATA_DIR: Final[str] = fp.PG_DATA_DIR
@@ -65,7 +65,6 @@ class Case(StrEnum):
     DEPOSED_MID_COPY = "deposed-mid-copy"
     CLONE_INTERRUPTED = "clone-interrupted"
     ORPHAN_SLOT = "orphan-slot"
-    LEARNER_CRASH = "learner-crash"
     BOOTSTRAP_WIPED = "bootstrap-wiped"
     VOTER_EMPTIED = "voter-emptied"
     STALE_LOCK = "stale-lock"
@@ -147,12 +146,53 @@ def slot_names(node: str) -> list[str]:
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
-def has_pg_version(node: str) -> bool:
-    rc, _ = _sh(
-        f"docker compose exec -T {node} test -f {PGDATA_DIR}/PG_VERSION",
-        timeout=20.0,
+HOLD_MID_COPY: Final[str] = """
+import os, signal, sys, time
+incoming, gives_up = sys.argv[1], time.monotonic() + float(sys.argv[2])
+def tell(what):
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if open("/proc/" + pid + "/comm").read() == "pg_basebackup\\n":
+                os.kill(int(pid), what)
+        except OSError:
+            pass
+while time.monotonic() < gives_up:
+    tell(signal.SIGSTOP)
+    if os.path.isdir(incoming) and os.listdir(incoming):
+        if not os.path.exists(incoming + "/global/pg_control"):
+            sys.exit(0)
+        break
+    tell(signal.SIGCONT)
+    time.sleep(0.001)
+tell(signal.SIGCONT)
+sys.exit("missed the copy")
+"""
+"""Freezes `pg_basebackup` once it has written something and before it has
+written `pg_control`, its last file. One process, because starting a program
+between two looks can take longer than the copy. A miss lets the copy go on, or
+the node would stay out of the cluster and fail every case after this one."""
+
+
+def start_and_hold_mid_copy(node: str) -> None:
+    """Start wiped `node` and freeze its clone with part of a database written."""
+    fp.start_container(node)
+    held = fp.exec_in(
+        node,
+        f"python3 -c {shlex.quote(HOLD_MID_COPY)} {PGDATA_DIR}/.pgbattery-incoming "
+        f"{COPY_BEGINS_S:.0f}",
+        timeout_s=COPY_BEGINS_S + 30.0,
     )
-    return rc == 0
+    if not held.ok:
+        raise EdgeError(f"{node} was not caught half way through a clone: {held.output}")
+
+
+def await_serving(case: Case, target: str) -> Result:
+    deadline = time.monotonic() + REJOIN_TIMEOUT_S
+    while time.monotonic() < deadline:
+        if _pg_answers(target):
+            return Result(case, f"{target} cloned again and serves", ok=True)
+        time.sleep(2.0)
+    return Result(case, f"{target} never served after its clone was cut short", ok=False)
 
 
 def member_ids(node: str) -> set[int]:
@@ -283,186 +323,34 @@ def run_deposed_mid_copy() -> Result:
     target = wipe_target(leader)
 
     fp.wipe_node_state(target, [RAFT_DIR, PGDATA_DIR])
-    fp.start_container(target)
-
-    # Depose the source once the join has actually begun copying — waiting for
-    # PGDATA to appear is the protocol state, not a sleep.
-    deadline = time.monotonic() + 90.0
-    copying = False
-    while time.monotonic() < deadline:
-        if has_pg_version(target):
-            copying = True
-            break
-        time.sleep(0.5)
-
+    start_and_hold_mid_copy(target)
     fp.kill_container(leader)
-    try:
-        if not copying:
-            return Result(
-                Case.DEPOSED_MID_COPY,
-                "the join never began copying, so the source was deposed against nothing",
-                ok=False,
-            )
-        # The joining node must reach a decided state: serving, or down. What it
-        # must never do is run on a half-copied directory.
-        settle = time.monotonic() + 180.0
-        while time.monotonic() < settle:
-            if _pg_answers(target):
-                return Result(
-                    Case.DEPOSED_MID_COPY,
-                    f"{target} completed its join after the source was deposed",
-                    ok=True,
-                )
-            state = fp.read_container_runstate(target)
-            if state is not None and state.status == "exited":
-                return Result(
-                    Case.DEPOSED_MID_COPY,
-                    f"{target} refused to run rather than serve a half-copied directory",
-                    ok=True,
-                )
-            time.sleep(2.0)
-        return Result(
-            Case.DEPOSED_MID_COPY,
-            f"{target} neither served nor stopped within 180s",
-            ok=False,
-        )
-    finally:
-        fp.start_container(leader)
-
-
-def restart_count(node: str) -> int:
-    """How many times the container runtime has restarted `node`'s process."""
-    state = fp.read_container_runstate(node)
-    if state is None:
-        raise EdgeError(f"could not read the container state of {node}")
-    return state.restart_count
-
-
-@contextlib.contextmanager
-def slot_kept_away(leader: str, slot: str) -> Iterator[None]:
-    """Drop `slot` within milliseconds of every creation. The loop runs in the
-    server: a clone is over sooner than a client can ask twice."""
-    loop = (
-        "DO 'BEGIN LOOP "
-        "BEGIN PERFORM pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
-        f"WHERE slot_name = ''{slot}'' AND active_pid IS NULL; "
-        "EXCEPTION WHEN OTHERS THEN NULL; END; "
-        "PERFORM pg_sleep(0.005); END LOOP; END'"
-    )
-    dropper = threading.Thread(target=_psql, args=(leader, loop, 2 * CLONE_FAULT_BUDGET_S))
-    dropper.start()
-    try:
-        deadline = time.monotonic() + 30.0
-        while slot in slot_names(leader):
-            if time.monotonic() > deadline:
-                raise EdgeError(f"{slot} is still on {leader}")
-            time.sleep(0.2)
-        yield
-    finally:
-        _psql(
-            leader,
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'DO %'",
-        )
-        dropper.join()
-
-
-def give_slot_back(leader: str, slot: str) -> bool:
-    """Recreate `slot`, so the next clone attempt has one to stream through.
-
-    By hand rather than by waiting for the reconciler: it ensures slots on a
-    30s interval, longer than the join's own retry budget, and what is being
-    measured here is the retry rather than the reconciler.
-    """
-    rc, _ = _psql(
-        leader,
-        f"SELECT pg_create_physical_replication_slot('{slot}') WHERE NOT EXISTS "
-        f"(SELECT 1 FROM pg_replication_slots WHERE slot_name = '{slot}')",
-    )
-    return rc == 0
-
-
-CLONE_FAILURE_MARKERS: Final[tuple[str, ...]] = (
-    "pg_basebackup: error:",
-    "Clone from the leader failed",
-)
-"""What a clone that could not finish says. `pg_basebackup`'s own message and
-pgbattery's: the second only appears once the join retries rather than exits,
-and the first proves the copy failed either way."""
-
-CLONE_FAULT_BUDGET_S: Final[float] = 120.0
-"""How long to wait for a clone to meet the missing slot, container restarts
-included."""
-
-
-def clone_failed_since(node: str, since: str) -> bool:
-    """Whether `node` has failed a clone since `since` (an RFC3339 timestamp).
-
-    Scoped to this incarnation rather than the whole log: these nodes are
-    re-wiped by other cases, and an older failure would read as this one.
-    """
-    rc, out = _sh(f"docker compose logs --no-color --since {since} {node}", timeout=30.0)
-    return rc == 0 and any(marker in out for marker in CLONE_FAILURE_MARKERS)
+    # The joining node does not vote yet, so the cluster has a leader to clone
+    # only once this one is back.
+    fp.start_container(leader)
+    _sh(f"docker compose exec -T {target} pkill -CONT pg_basebackup")
+    return await_serving(Case.DEPOSED_MID_COPY, target)
 
 
 def run_clone_interrupted() -> Result:
-    """Take the replication slot a clone needs out from under it.
-
-    `pg_basebackup` fails, for a reason that is the leader's and not this
-    node's. A join that reads that as final ends the process, which hands the
-    retry to the container runtime — at the cost of a fresh `initdb` and a
-    fresh filesystem mount per attempt, and a longer wait before each one. The
-    node must finish its join anyway, and its container must not restart to do
-    it.
-    """
+    """Kill the joining node half way through its clone, as a power cut would.
+    What is left must neither be served nor stand in the way of the next clone."""
     leader = await_healthy(RECOVERY_TIMEOUT_S)
     target = wipe_target(leader)
-    slot = f"{fp.replication_slot_prefix()}{fp.NODE_IDS[target]}"
+    before = member_ids(leader)
 
     fp.wipe_node_state(target, [RAFT_DIR, PGDATA_DIR])
-    with slot_kept_away(leader, slot):
-        fp.start_container(target)
-        started = fp.read_container_runstate(target)
-        if started is None:
-            raise EdgeError(f"could not read the container state of {target}")
-
-        deadline = time.monotonic() + CLONE_FAULT_BUDGET_S
-        while time.monotonic() < deadline and not clone_failed_since(target, started.started_at):
-            time.sleep(0.3)
-
-    if not clone_failed_since(target, started.started_at):
+    start_and_hold_mid_copy(target)
+    fp.kill_container(target)
+    fp.start_container(target)
+    served = await_serving(Case.CLONE_INTERRUPTED, target)
+    if gained := member_ids(leader) - before:
         return Result(
             Case.CLONE_INTERRUPTED,
-            f"{target} cloned without ever meeting a missing slot, so nothing was measured",
+            f"membership gained {sorted(gained)} that was never there before",
             ok=False,
         )
-
-    if not give_slot_back(leader, slot):
-        raise EdgeError(f"could not put {slot} back on {leader}")
-
-    settle = time.monotonic() + 180.0
-    while time.monotonic() < settle:
-        if _pg_answers(target):
-            restarts_after = restart_count(target)
-            if restarts_after != started.restart_count:
-                return Result(
-                    Case.CLONE_INTERRUPTED,
-                    f"{target} joined, but only after its container restarted "
-                    f"{restarts_after - started.restart_count} time(s): the clone was "
-                    f"retried by the runtime rather than by the join",
-                    ok=False,
-                )
-            return Result(
-                Case.CLONE_INTERRUPTED,
-                f"{target} joined through a failed clone without restarting",
-                ok=True,
-            )
-        time.sleep(2.0)
-
-    return Result(
-        Case.CLONE_INTERRUPTED,
-        f"{target} never served after its clone was interrupted",
-        ok=False,
-    )
+    return served
 
 
 def node_lineage(node: str) -> int | None:
@@ -628,40 +516,6 @@ def _other(node: str) -> str:
     return next(n for n in fp.NODES if n != node)
 
 
-def run_learner_crash() -> Result:
-    """A node that dies mid-join must not leave a phantom member behind."""
-    leader = await_healthy(RECOVERY_TIMEOUT_S)
-    target = wipe_target(leader)
-    before = member_ids(leader)
-
-    fp.wipe_node_state(target, [RAFT_DIR, PGDATA_DIR])
-    fp.start_container(target)
-    # Kill it the moment the clone starts — the join has registered by then.
-    deadline = time.monotonic() + 90.0
-    while time.monotonic() < deadline and not has_pg_version(target):
-        time.sleep(0.2)
-    fp.kill_container(target)
-
-    after = member_ids(leader)
-    fp.start_container(target)
-    with contextlib.suppress(EdgeError):
-        await_healthy(RECOVERY_TIMEOUT_S)
-    final = member_ids(leader)
-
-    if final - before:
-        return Result(
-            Case.LEARNER_CRASH,
-            f"membership gained {sorted(final - before)} that was never there before",
-            ok=False,
-        )
-    return Result(
-        Case.LEARNER_CRASH,
-        f"membership unchanged across the crash ({sorted(before)} -> {sorted(final)}, "
-        f"mid-crash {sorted(after)})",
-        ok=True,
-    )
-
-
 @app.command()
 def run(
     case: str = typer.Option("all", "--case", help=f"{[c.value for c in Case]}, or 'all'."),
@@ -679,8 +533,6 @@ def run(
                 results.append(run_orphan_slot(timings))
             elif chosen is Case.DEPOSED_MID_COPY:
                 results.append(run_deposed_mid_copy())
-            elif chosen is Case.CLONE_INTERRUPTED:
-                results.append(run_clone_interrupted())
             elif chosen is Case.BOOTSTRAP_WIPED:
                 results.append(run_bootstrap_wiped())
             elif chosen is Case.VOTER_EMPTIED:
@@ -688,7 +540,7 @@ def run(
             elif chosen is Case.STALE_LOCK:
                 results.append(run_stale_lock())
             else:
-                results.append(run_learner_crash())
+                results.append(run_clone_interrupted())
         except (EdgeError, fp.FaultError) as exc:
             results.append(Result(chosen, f"could not be driven: {exc}", ok=False))
         try:

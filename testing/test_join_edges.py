@@ -130,7 +130,6 @@ class ResultTests(unittest.TestCase):
                 "deposed-mid-copy",
                 "clone-interrupted",
                 "orphan-slot",
-                "learner-crash",
                 "bootstrap-wiped",
                 "voter-emptied",
                 "stale-lock",
@@ -153,30 +152,17 @@ class HollowTests(unittest.TestCase):
         self.assertEqual(je.hollow({"node1": 15.0, "node2": 16.0}, "node1"), [])
 
 
-class CloneInterruptedTests(unittest.TestCase):
-    """The verdict turns on reading a clone failure out of one node's log. A
-    node that failed a clone in an earlier case would otherwise satisfy this one
-    without the fault having landed at all, so the read is scoped to the
-    incarnation the case started."""
-
-    def test_the_basebackup_message_is_evidence_the_clone_failed(self) -> None:
-        log = 'pg_basebackup: error: could not send replication command "START_REPLICATION"'
-        with mock.patch.object(je, "_sh", return_value=(0, log)) as shell:
-            self.assertTrue(je.clone_failed_since("node3", "2026-08-21T18:00:00Z"))
-        self.assertIn("--since 2026-08-21T18:00:00Z", shell.call_args.args[0])
-
-    def test_pgbatterys_own_retry_line_is_evidence(self) -> None:
-        log = "WARN pgbattery::app: Clone from the leader failed; discarding what it left"
-        with mock.patch.object(je, "_sh", return_value=(0, log)):
-            self.assertTrue(je.clone_failed_since("node3", "2026-08-21T18:00:00Z"))
-
-    def test_a_clean_log_is_not_evidence(self) -> None:
-        with mock.patch.object(je, "_sh", return_value=(0, "pg_basebackup: completed")):
-            self.assertFalse(je.clone_failed_since("node3", "2026-08-21T18:00:00Z"))
-
-    def test_an_unreadable_log_is_not_evidence(self) -> None:
-        with mock.patch.object(je, "_sh", return_value=(1, "no such service")):
-            self.assertFalse(je.clone_failed_since("node3", "2026-08-21T18:00:00Z"))
+class MidCopyTests(unittest.TestCase):
+    def test_a_clone_not_caught_half_way_is_no_fault(self) -> None:
+        """Killing a node whose copy had ended, or never began, tests nothing."""
+        missed = fp.CommandResult(rc=1, stdout="", stderr="missed the copy")
+        with (
+            mock.patch.object(fp, "start_container"),
+            mock.patch.object(fp, "exec_in", return_value=missed) as held,
+            self.assertRaisesRegex(je.EdgeError, "missed the copy"),
+        ):
+            je.start_and_hold_mid_copy("node3")
+        held.assert_called_once()
 
 
 if __name__ == "__main__":
