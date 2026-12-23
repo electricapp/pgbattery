@@ -1076,6 +1076,17 @@ impl Supervisor {
     /// unreachable peer, a failed query, or the 1.5 s budget running out.
     /// Every caller is on a follower's reconciler pass.
     pub(super) async fn query_peer(&self, addr: SocketAddr, sql: &str) -> Option<String> {
+        self.query_peer_within(addr, sql, Duration::from_millis(1_500))
+            .await
+    }
+
+    /// [`Self::query_peer`] for a statement that takes longer.
+    pub(super) async fn query_peer_within(
+        &self,
+        addr: SocketAddr,
+        sql: &str,
+        budget: Duration,
+    ) -> Option<String> {
         let psql = self.config.pg_bin_dir.join("psql");
         let conninfo = format!(
             "host={} port={} user={} dbname=postgres connect_timeout=1",
@@ -1092,10 +1103,7 @@ impl Supervisor {
             .arg(&conninfo)
             .kill_on_drop(true)
             .output();
-        let output = tokio::time::timeout(Duration::from_millis(1_500), fut)
-            .await
-            .ok()?
-            .ok()?;
+        let output = tokio::time::timeout(budget, fut).await.ok()?.ok()?;
         if !output.status.success() {
             return None;
         }

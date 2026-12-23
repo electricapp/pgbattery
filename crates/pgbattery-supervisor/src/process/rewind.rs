@@ -23,6 +23,10 @@ use super::{FollowTerms, Supervisor, bounded_peer_conninfo, parse_lsn_local};
 /// without ever becoming the dominant bound under healthy conditions.
 const PG_REWIND_BUDGET: Duration = Duration::from_mins(5);
 
+/// How long the leader may take over a checkpoint asked of it. Asking also
+/// hurries one already running, which has at most `shared_buffers` to write.
+const SOURCE_CHECKPOINT_BUDGET: Duration = Duration::from_mins(1);
+
 /// How long to wait for a SIGKILL'd `pg_rewind` to be reaped after the budget
 /// elapses. SIGKILL is prompt; the bounded wait only guards against a child
 /// stuck in uninterruptible I/O so we never block the supervisor mutex past the
@@ -563,9 +567,24 @@ impl Supervisor {
 
             // Ask pg_rewind what the real run would discard before letting it:
             // the dry run touches nothing and names the fork.
-            let (status, output) = self
-                .run_pg_rewind_attempt(&pg_rewind, &source_connstr, budget_deadline, true)
-                .await?;
+            let ask =
+                || self.run_pg_rewind_attempt(&pg_rewind, &source_connstr, budget_deadline, true);
+            let (mut status, mut output) = ask().await?;
+            if String::from_utf8_lossy(&output).contains(REWIND_SAME_TIMELINE_MARKER) {
+                // Before 16, pg_rewind reads the leader's timeline from its last
+                // checkpoint, which until the first since its promotion ends is
+                // the old one. It then finds nothing to rewind in a node that
+                // did diverge.
+                self.query_peer_within(source_addr, "CHECKPOINT;", SOURCE_CHECKPOINT_BUDGET)
+                    .await
+                    .ok_or_else(|| {
+                        rewind_untouched(
+                            "the leader has not finished its first checkpoint since its \
+                             promotion, so pg_rewind cannot tell the timelines apart",
+                        )
+                    })?;
+                (status, output) = ask().await?;
+            }
             let output = String::from_utf8_lossy(&output);
             let unrewindable = !status.success() && local_wal_is_gone(&output);
             if !status.success() && !unrewindable {
