@@ -8,6 +8,7 @@
 **/target/
 
 tla/
+jepsen/
 .git/
 .github/
 *.log

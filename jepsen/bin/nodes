@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+#
+# The five Debian hosts Jepsen tests, as Incus instances on this Linux machine:
+# n1..n5, each with its own init, network stack and sshd. The machine itself is
+# Jepsen's control node.
+#
+#   bin/nodes up          create them as LXC containers
+#   bin/nodes up --vm     create them as virtual machines, each with its own
+#                         kernel and so its own clock, which `--nemesis clock`
+#                         needs
+#   bin/nodes down        delete them
+#
+# Needs incus and passwordless sudo. Prints the SSH key to give Jepsen.
+
+set -euo pipefail
+
+nodes=(n1 n2 n3 n4 n5)
+bridge=jepsenbr0
+subnet=10.77.0
+key="$HOME/.ssh/jepsen"
+
+retry() {
+  for attempt in 1 2 3 4 5; do
+    "$@" && return 0
+    sleep $((attempt * 5))
+  done
+  return 1
+}
+
+down() {
+  for node in "${nodes[@]}"; do
+    sudo incus delete --force "$node" 2>/dev/null || true
+  done
+  sudo incus network delete "$bridge" 2>/dev/null || true
+  sudo sed -i '/# jepsen$/d' /etc/hosts
+}
+
+up() {
+  down
+
+  if ! sudo incus storage show default >/dev/null 2>&1; then
+    sudo incus admin init --minimal
+  fi
+  sudo incus network create "$bridge" \
+    ipv4.address="$subnet.1/24" ipv4.nat=true ipv6.address=none
+  # Docker, where it is installed, drops every forwarded packet not its own.
+  for direction in -i -o; do
+    sudo iptables -C FORWARD "$direction" "$bridge" -j ACCEPT 2>/dev/null ||
+      sudo iptables -I FORWARD "$direction" "$bridge" -j ACCEPT
+  done
+
+  [ -f "$key" ] || ssh-keygen -q -t rsa -b 3072 -m PEM -N '' -f "$key"
+
+  # One host is prepared, and the rest are copies of it.
+  local first="${nodes[0]}"
+  retry sudo incus launch images:debian/13 "$first" --network "$bridge" "$@"
+  until sudo incus exec "$first" -- getent hosts deb.debian.org >/dev/null 2>&1; do sleep 1; done
+  retry sudo incus exec "$first" -- apt-get -qq update
+  retry sudo incus exec "$first" --env DEBIAN_FRONTEND=noninteractive -- \
+    apt-get -qq install -y openssh-server sudo >/dev/null
+  sudo incus exec "$first" -- mkdir -p -m 700 /root/.ssh
+  sudo incus file push --mode 600 --uid 0 --gid 0 "$key.pub" "$first/root/.ssh/authorized_keys"
+  # Two hosts with one machine id would share a DHCP lease; an empty one is
+  # filled in at boot.
+  sudo incus exec "$first" -- truncate -s 0 /etc/machine-id
+  sudo incus stop "$first"
+
+  local hosts='' i=0
+  for node in "${nodes[@]}"; do
+    i=$((i + 1))
+    [ "$node" = "$first" ] || sudo incus copy "$first" "$node"
+    sudo incus config device override "$node" eth0 ipv4.address="$subnet.1$i"
+    hosts+="$subnet.1$i $node # jepsen"$'\n'
+  done
+  for node in "${nodes[@]}"; do sudo incus start "$node"; done
+
+  printf '%s' "$hosts" | sudo tee -a /etc/hosts >/dev/null
+  for node in "${nodes[@]}"; do
+    until ssh -i "$key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o LogLevel=ERROR -o ConnectTimeout=2 "root@$node" true 2>/dev/null; do sleep 1; done
+    printf '%s' "$hosts" | sudo incus exec "$node" -- tee -a /etc/hosts >/dev/null
+  done
+  echo "$key"
+}
+
+case "${1:-}" in
+  up) up "${@:2}" ;;
+  down) down ;;
+  *)
+    sed -n '3,13p' "$0" >&2
+    exit 2
+    ;;
+esac
