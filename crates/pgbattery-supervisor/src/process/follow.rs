@@ -10,7 +10,7 @@ use tokio::fs;
 use tokio::process::Command;
 
 use super::config_files::{clear_dir_contents, with_auto_conf_setting};
-use super::rewind::{RewindOutcome, RewindRecovery, rewind_recovery};
+use super::rewind::{RewindOutcome, RewindRecovery, former_primary_rewound, rewind_recovery};
 use super::{
     PostmasterState, Supervisor, SupervisorConfig, bounded_peer_conninfo, parse_lsn_local,
 };
@@ -870,6 +870,7 @@ impl Supervisor {
         if let Err(e) = self
             .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.async_through)
             .await
+            .and_then(former_primary_rewound)
         {
             // Same recovery as the in-recovery path: a directory this leader
             // cannot be followed from in place is rebuilt from it, never left

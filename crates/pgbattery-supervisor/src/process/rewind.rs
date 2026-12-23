@@ -220,9 +220,26 @@ const FLUSH_WAL_SQL: &str = "SET synchronous_commit = local; \
      SELECT pg_logical_emit_message(true, 'pgbattery', 'rewound');";
 
 /// Whether `pg_rewind` could not read this node's own WAL back to the last
-/// checkpoint before the fork. A checkpoint recycled it, so no retry finds it.
+/// checkpoint before the fork: a checkpoint recycled it, or it is damaged. No
+/// retry reads it.
 fn local_wal_is_gone(stderr: &str) -> bool {
     stderr.contains("could not find previous WAL record")
+        || stderr.contains("could not read WAL record")
+}
+
+/// Whether a rewind left a former primary able to follow.
+///
+/// Its last record is the checkpoint it just stopped with, which the leader,
+/// forked by then, does not have. One whose WAL still ends before the fork had
+/// lost WAL it once sent, and wrote its own in that place. `pg_rewind` compares
+/// positions only, and sees nothing to discard.
+pub(super) fn former_primary_rewound(outcome: RewindOutcome) -> Result<RewindOutcome> {
+    match outcome {
+        RewindOutcome::OnLeaderHistory => Err(rewind_compromised(
+            "this former primary's WAL ends before the fork, so it lost some it had sent",
+        )),
+        RewindOutcome::Rewound | RewindOutcome::Reprovisioned => Ok(outcome),
+    }
 }
 
 /// A `pg_rewind` failure only a fresh clone recovers from: the copy phase may
