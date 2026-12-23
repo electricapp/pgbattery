@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import threading
 import tomllib
 import unittest
@@ -48,6 +49,7 @@ from fault_primitives import (
     NetemState,
     ProcessInfo,
     cluster_network,
+    compose_exec,
     compose_project,
     container_id,
     container_networks_cmd,
@@ -70,6 +72,7 @@ from fault_primitives import (
     parse_container_networks,
     parse_curl_seconds,
     parse_df,
+    parse_election_max_factor,
     parse_netem,
     parse_port_drop_packets,
     parse_port_drop_rule,
@@ -297,7 +300,15 @@ class SystemTimingsTests(unittest.TestCase):
         # aiming at a window that no longer exists.
         self.assertEqual(self.timings.promotion_holddown_ms, self.timings.lease_duration_ms)
         self.assertGreater(self.timings.lease_duration_ms, self.timings.election_timeout_ms)
-        self.assertEqual(self.timings.worst_case_election_ms, 2000)
+
+    def test_a_voter_campaigns_only_past_its_leaders_lease(self) -> None:
+        self.assertEqual(self.timings.election_timeout_max_ms, 2_000)
+        self.assertEqual(self.timings.earliest_campaign_ms, 3_000)
+        self.assertEqual(self.timings.latest_campaign_ms, 4_000)
+
+    def test_an_election_range_no_longer_a_multiple_is_refused(self) -> None:
+        with self.assertRaises(FaultPreconditionError):
+            parse_election_max_factor("election_timeout_max: longest_election_ms,")
 
     def test_missing_repo_root_raises(self) -> None:
         with self.assertRaises(FaultPreconditionError):
@@ -342,6 +353,19 @@ class AddressEncodingTests(unittest.TestCase):
 
     def test_priorities_are_deterministic(self) -> None:
         self.assertEqual(drop_prio_for("172.28.0.12"), drop_prio_for("172.28.0.12"))
+
+
+class ContainerScriptTests(unittest.TestCase):
+    def test_the_hosts_shell_expands_none_of_it(self) -> None:
+        """What the container's `sh -c` receives is the script as written."""
+        script = 'X=inside; echo "$X" "$(echo sub)" "`echo tick`" \'$X\'; printf %s \'a\\b\''
+        command = compose_exec("node1", script).removeprefix(
+            "docker compose exec -T --user root node1 "
+        )
+        shell = subprocess.run(
+            command, shell=True, capture_output=True, text=True, env={"X": "outside"}, check=True
+        )
+        self.assertEqual(shell.stdout, "inside sub tick $X\na\\b")
 
 
 class CommandConstructionTests(unittest.TestCase):

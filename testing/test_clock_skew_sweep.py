@@ -10,6 +10,7 @@ exactly the case it was written to add.
 
 from __future__ import annotations
 
+import dataclasses
 import unittest
 
 import clock_skew_sweep as css
@@ -17,18 +18,8 @@ import fault_primitives as fp
 
 
 def timings(*, lease_duration_ms: int = 2_000) -> fp.SystemTimings:
-    """A `SystemTimings` with only the fields this sweep reasons about set."""
-    return fp.SystemTimings(
-        lease_duration_ms=lease_duration_ms,
-        lease_check_interval_ms=100,
-        election_timeout_ms=1_000,
-        heartbeat_interval_ms=250,
-        quorum_timeout_ms=1_000,
-        slot_ensure_interval_ms=30_000,
-        replica_check_interval_ms=1_000,
-        replica_disconnect_timeout_ms=30_000,
-        election_timeout_source="constants.rs",
-    )
+    """The shipped timings under a chosen lease."""
+    return dataclasses.replace(fp.read_system_timings(), lease_duration_ms=lease_duration_ms)
 
 
 TIMINGS = timings()

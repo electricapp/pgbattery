@@ -349,6 +349,32 @@ class LeaseFencingTimingTest(unittest.TestCase):
         self.assertEqual(lm.tla_config_constants(text), {"HoldDown": 4})
 
 
+class StepTimingTest(unittest.TestCase):
+    def assert_refused(self, step: dict[str, str], why: str) -> None:
+        problems = lm.step_timing_problems(step)
+        self.assertTrue(any(why in p for p in problems), f"{step} -> {problems}")
+
+    def test_the_matrix_as_committed_passes(self) -> None:
+        lm.check_holds_and_waits_name_a_timer()
+
+    def test_a_sleep_is_refused(self) -> None:
+        self.assert_refused({"type": "sleep", "seconds": "5", "comment": "why"}, "no timer")
+
+    def test_a_hold_needs_a_span_and_a_reason(self) -> None:
+        self.assert_refused({"type": "hold", "for": "5", "comment": "why"}, "not a span")
+        self.assert_refused({"type": "hold", "for": "5 x leas", "comment": "why"}, "no timer")
+        self.assert_refused({"type": "hold", "comment": "why"}, "'for'")
+        self.assert_refused({"type": "hold", "for": "5 x lease"}, "comment")
+        hold = {"type": "hold", "for": "5 x lease", "comment": "why"}
+        self.assertEqual(lm.step_timing_problems(hold), [])
+
+    def test_a_wait_needs_a_span_and_repeats_no_fault(self) -> None:
+        probe = {"type": "cmd", "cmd": "curl x", "within": "5 x lease"}
+        self.assertEqual(lm.step_timing_problems(probe), [])
+        self.assert_refused({**probe, "within": "10"}, "'within'")
+        self.assert_refused({**probe, "cmd": "docker compose kill node1"}, "injects a fault")
+
+
 class TraceRuleTest(unittest.TestCase):
     def test_the_rules_as_committed_cite_real_definitions(self) -> None:
         lm.check_trace_rules_name_spec_definitions()

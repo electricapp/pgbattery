@@ -11,7 +11,8 @@ BEGIN
     IF autocommit_rows <> 1 THEN
         RAISE EXCEPTION 'autocommit row count mismatch: %', autocommit_rows;
     END IF;
-    IF txn_rows NOT IN (0, 1) THEN
-        RAISE EXCEPTION 'transaction row count invalid: %', txn_rows;
+    -- The leader died before this transaction asked to commit (S1).
+    IF txn_rows <> 0 THEN
+        RAISE EXCEPTION 'an open transaction was committed by the failover: % rows', txn_rows;
     END IF;
 END $$;

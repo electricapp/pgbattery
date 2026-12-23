@@ -48,6 +48,7 @@ from rich.console import Console
 from rich.table import Table
 
 import fault_primitives as fp
+from fault_timing import Span
 
 # ---------------------------------------------------------------------------
 # Step types
@@ -69,14 +70,23 @@ class StepType(StrEnum):
     is allowed to succeed; see :meth:`CIRunner._verify_fault_intent` and the
     ``_verify_*`` helpers.
 
+    There is no step that sleeps for a number of seconds. A fault is held for a
+    span of the system's own timers (``fault_timing.Span``, ``"2 x lease"``).
+    Any step may carry ``within``, a span too: the step is repeated until it
+    succeeds, and fails once that is spent. It is how a case waits.
+
     Attributes:
         CMD: Run an arbitrary shell command with optional exit-code and
             stdout/stderr assertions.
-        SLEEP: Pause execution for a fixed number of seconds.
+        HOLD: Leave the fault in place for the span ``for``. ``comment`` says
+            why that many of that timer. Waiting for something to happen is
+            ``within``, never a hold.
         WAIT_CLUSTER: Poll the management API until the cluster reaches the
             expected node count and leader count (or timeout).
         RECORD_LEADER: Snapshot the current leader ID into a context variable
             for later comparison.
+        RECORD_FOLLOWER: Snapshot the lowest node ID that is not the leader,
+            so a fault can name its target and be verified on it.
         CLUSTER_TOPOLOGY: Assert exact node and leader counts right now
             (no polling).
         LEADER_NOT: Assert the current leader differs from a previously
@@ -147,9 +157,10 @@ class StepType(StrEnum):
     """
 
     CMD = "cmd"
-    SLEEP = "sleep"
+    HOLD = "hold"
     WAIT_CLUSTER = "wait_cluster"
     RECORD_LEADER = "record_leader"
+    RECORD_FOLLOWER = "record_follower"
     CLUSTER_TOPOLOGY = "cluster_topology"
     LEADER_NOT = "leader_not"
     LEADER_EQUALS = "leader_equals"
@@ -1379,8 +1390,8 @@ class CIRunner:
     Template variables:
         Steps may contain ``{{ var }}`` placeholders that are resolved against
         ``self.context`` at execution time.  Variables are set by
-        ``record_leader``, ``capture_stdout``, ``capture_json``, and
-        ``basename`` steps.
+        ``record_leader``, ``record_follower``, ``capture_stdout``,
+        ``capture_json``, and ``basename`` steps.
     """
 
     TEMPLATE_PATTERN: re.Pattern[str] = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*}}")
@@ -3493,10 +3504,10 @@ class CIRunner:
                 if "capture_stderr" in step:
                     self.context[str(step["capture_stderr"])] = result.stderr.strip()
 
-            case StepType.SLEEP:
-                seconds = int(step["seconds"])
-                self._write_text(step_log, f"sleep {seconds}s")
-                time.sleep(seconds)
+            case StepType.HOLD:
+                span = Span.parse(str(step["for"]))
+                self._write_text(step_log, f"held {span.seconds():g}s: {span}")
+                time.sleep(span.seconds())
 
             case StepType.WAIT_CLUSTER:
                 expected_nodes = int(step.get("nodes", self.matrix.cluster.expected_nodes))
@@ -3564,6 +3575,14 @@ class CIRunner:
                 variable = str(step["var"])
                 self.context[variable] = self._get_leader_id()
                 self._write_text(step_log, f"{variable}={self.context[variable]}")
+
+            case StepType.RECORD_FOLLOWER:
+                variable = str(step["var"])
+                leader = self._get_leader_id()
+                if leader is None:
+                    raise RunnerError("record_follower needs a leader to tell followers from.")
+                self.context[variable] = min(set(self.node_map) - {leader})
+                self._write_text(step_log, f"{variable}={self.context[variable]} (leader={leader})")
 
             case StepType.CLUSTER_TOPOLOGY:
                 expected_nodes = int(step["nodes"])
@@ -3946,6 +3965,27 @@ class CIRunner:
 
     # -- Phase & case execution ----------------------------------------------
 
+    def _run_step(self, step: dict[str, Any], case_id: str, phase: str, index: int) -> None:
+        """Run a step, or, if it carries ``within``, repeat it until it succeeds."""
+        if "within" not in step:
+            self._execute_step(step, case_id, phase, index)
+            return
+        budget = Span.parse(str(step["within"]))
+        started = time.monotonic()
+        while True:
+            try:
+                self._execute_step(step, case_id, phase, index)
+            except RunnerError as exc:
+                elapsed = time.monotonic() - started
+                if elapsed >= budget.seconds() * self.verify_retry_scale:
+                    raise RunnerError(
+                        f"not within {budget.seconds():g}s ({budget}): {exc}"
+                    ) from exc
+                time.sleep(self.verify_poll_interval_sec / 2)
+                continue
+            self.log(f"    true after {time.monotonic() - started:.1f}s of {budget.seconds():g}s")
+            return
+
     def _execute_step_list(
         self,
         case_id: str,
@@ -3967,7 +4007,7 @@ class CIRunner:
             RunnerError: Propagated from the first failing step.
         """
         for index, step in enumerate(steps):
-            self._execute_step(step, case_id, phase, index)
+            self._run_step(step, case_id, phase, index)
 
     def _run_cleanup(self, case_id: str, steps: list[dict[str, Any]]) -> list[str]:
         """Attempt every cleanup step, collecting rather than propagating failures.
@@ -3988,7 +4028,7 @@ class CIRunner:
         failures: list[str] = []
         for index, step in enumerate(steps):
             try:
-                self._execute_step(step, case_id, "cleanup", index)
+                self._run_step(step, case_id, "cleanup", index)
             except Exception as exc:
                 step_type = str(step.get("type", "?"))
                 failures.append(f"cleanup step {index:02d} ({step_type}): {exc}")

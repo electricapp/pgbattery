@@ -362,7 +362,9 @@ def compose_exec(container: str, script: str, *, as_root: bool = True) -> str:
     have even though the capability is granted to the container.
     """
     user = "--user root " if as_root else ""
-    escaped = script.replace("\\", "\\\\").replace('"', '\\"')
+    # Everything the host's shell would act on inside double quotes: a `$(...)`
+    # is the container's to run.
+    escaped = re.sub(r'([\\"$`])', r"\\\1", script)
     return f'docker compose exec -T {user}{container} sh -c "{escaped}"'
 
 
@@ -725,6 +727,16 @@ class SystemTimings:
     asynchronous replication, which is what makes the replicated flag go
     `false` in the first place."""
 
+    election_timeout_max_ms: int
+    """Top of the range openraft draws an election timeout from, and the lease
+    each voter grants the leader it last heard."""
+
+    peer_liveness_ms: int
+    """``wal_sender_timeout``: how long a walsender waits on a silent standby."""
+
+    position_freshness_ms: int
+    """How long a node's reported WAL position counts in the leader's book."""
+
     election_timeout_source: str
     """``constants.rs`` or the config file that overrides it."""
 
@@ -736,9 +748,15 @@ class SystemTimings:
         return self.lease_duration_ms
 
     @property
-    def worst_case_election_ms(self) -> int:
-        """openraft picks its election timer from ``[timeout, 2 * timeout]``."""
-        return 2 * self.election_timeout_ms
+    def earliest_campaign_ms(self) -> int:
+        """Soonest a voter campaigns after it last heard its leader: openraft
+        waits out the leader's lease, then the shortest timeout it can draw."""
+        return self.election_timeout_max_ms + self.election_timeout_ms
+
+    @property
+    def latest_campaign_ms(self) -> int:
+        """Latest a voter first campaigns after it last heard its leader."""
+        return 2 * self.election_timeout_max_ms
 
     @property
     def max_stale_write_window_ms(self) -> int:
@@ -756,7 +774,9 @@ class SystemTimings:
             "heartbeat_interval_ms": self.heartbeat_interval_ms,
             "quorum_timeout_ms": self.quorum_timeout_ms,
             "promotion_holddown_ms": self.promotion_holddown_ms,
-            "worst_case_election_ms": self.worst_case_election_ms,
+            "earliest_campaign_ms": self.earliest_campaign_ms,
+            "latest_campaign_ms": self.latest_campaign_ms,
+            "peer_liveness_ms": self.peer_liveness_ms,
         }
 
 
@@ -835,24 +855,36 @@ def parse_rust_duration_const_ms(source: str, name: str) -> int:
     return round(int(match.group(2).replace("_", "")) * DURATION_UNIT_MS[match.group(1)])
 
 
+def parse_election_max_factor(source: str) -> int:
+    """How many election timeouts the governor allows openraft's longest draw."""
+    match = re.search(r"election_timeout_max:\s*election_timeout_ms\s*\*\s*([0-9_]+)", source)
+    if match is None:
+        raise FaultPreconditionError(
+            "the governor's election_timeout_max is not a multiple of election_timeout_ms; "
+            "the campaign window the harness derives from it must be fixed here"
+        )
+    return int(match.group(1).replace("_", ""))
+
+
 def read_system_timings(repo_root: Path | None = None) -> SystemTimings:
     """Read the live timing constants from the Rust source and node config.
 
-    ``src/governor/lease.rs`` owns the lease; ``src/config/constants.rs`` owns
-    the Raft and watchdog defaults. ``config/node1.toml`` pins
-    ``election_timeout_ms`` / ``heartbeat_interval_ms`` for the compose cluster,
-    and those are what actually run, so they win when present.
+    ``config/node1.toml`` pins ``election_timeout_ms`` /
+    ``heartbeat_interval_ms`` for the compose cluster, and those are what
+    actually run, so they win when present.
     """
     root = _repo_root(repo_root)
-    constants_path = root / "src" / "config" / "constants.rs"
-    lease_path = root / "src" / "governor" / "lease.rs"
-    for path in (constants_path, lease_path):
+
+    def rust(*parts: str) -> str:
+        path = root.joinpath(*parts)
         if not path.is_file():
             raise FaultPreconditionError(
                 f"{path} not found — pass repo_root= pointing at the pgbattery checkout."
             )
-    constants = constants_path.read_text(encoding="utf-8")
-    lease = lease_path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8")
+
+    constants = rust("src", "config", "constants.rs")
+    lease = rust("src", "governor", "lease.rs")
 
     election_ms = parse_rust_u64_const(constants, "DEFAULT_ELECTION_TIMEOUT_MS")
     heartbeat_ms = parse_rust_u64_const(constants, "DEFAULT_HEARTBEAT_INTERVAL_MS")
@@ -887,6 +919,15 @@ def read_system_timings(repo_root: Path | None = None) -> SystemTimings:
         * 1_000,
         replica_check_interval_ms=parse_rust_u64_const(constants, "REPLICA_CHECK_INTERVAL_MS"),
         replica_disconnect_timeout_ms=disconnect_ms,
+        election_timeout_max_ms=election_ms
+        * parse_election_max_factor(rust("src", "governor", "raft.rs")),
+        peer_liveness_ms=parse_rust_duration_const_ms(
+            rust("crates", "pgbattery-supervisor", "src", "process", "mod.rs"),
+            "PEER_LIVENESS_TIMEOUT",
+        ),
+        position_freshness_ms=parse_rust_duration_const_ms(
+            rust("src", "governor", "wal_positions.rs"), "POSITION_FRESHNESS"
+        ),
         election_timeout_source=election_source,
     )
 

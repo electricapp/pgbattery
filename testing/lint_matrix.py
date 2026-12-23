@@ -30,6 +30,7 @@ Checks:
     8. ``docs/contracts.yaml`` defines contract IDs / severities / inversions;
        ``docs/CONTRACTS.md`` headings stay in sync for prose contracts.
     9. Every case declares at least one contract ID from the registry.
+    10. No step holds a fault, or waits, for a literal number of seconds.
 
 Exit codes:
     0: All checks passed.
@@ -59,6 +60,7 @@ import topology
 import trace_check
 import trace_cutover
 import trace_timeline
+from fault_timing import Span, SpanError
 
 TESTING_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = TESTING_DIR.parent
@@ -1325,6 +1327,51 @@ def check_derived_rust_constants_resolve() -> None:
     fp.replication_slot_prefix()
 
 
+FAULT_COMMAND: Final[re.Pattern[str]] = re.compile(
+    r"docker compose (?:kill|stop|start|restart|pause|unpause)\b"
+    r"|docker network (?:dis)?connect\b|(?<![\w-])pkill\b|\biptables\s+-[AID]\b"
+)
+
+
+def step_timing_problems(step: Mapping[str, Any]) -> list[str]:
+    """What keeps a step's hold or wait from following the system's timers."""
+    kind = str(step.get("type"))
+    problems = []
+    if kind == "sleep":
+        problems.append("a sleep names no timer: hold a fault, or wait with 'within'")
+    if kind == "hold" and not step.get("comment"):
+        problems.append("a hold says in its comment why it is that long")
+    if "within" in step and FAULT_COMMAND.search(str(step.get("cmd", ""))):
+        problems.append("'within' repeats its command, and this one injects a fault")
+    spans = {"for": step.get("for", "")} if kind == "hold" else {}
+    if "within" in step:
+        spans["within"] = step["within"]
+    for name, text in spans.items():
+        try:
+            Span.parse(str(text))
+        except SpanError as exc:
+            problems.append(f"'{name}': {exc}")
+    return problems
+
+
+def check_holds_and_waits_name_a_timer() -> None:
+    """No step holds a fault, or waits, for a literal number of seconds.
+
+    A literal is right on the day it is tuned and straddles nothing once the
+    constant behind it moves.
+    """
+    cases = json.loads(MATRIX_PATH.read_text(encoding="utf-8"))["cases"]
+    problems = [
+        f"{case['id']} {phase}[{index}]: {problem}"
+        for case in cases
+        for phase in ("actions", "assertions", "cleanup")
+        for index, step in enumerate(case.get(phase) or [])
+        for problem in step_timing_problems(step)
+    ]
+    if problems:
+        raise AssertionError(" | ".join(problems))
+
+
 BARE_FINAL: Final[re.Pattern[str]] = re.compile(r"\s*\w+\s*:\s*Final\s*=")
 
 
@@ -1892,6 +1939,7 @@ def lint() -> None:
     check("Harness derives cluster ports", check_harness_derives_cluster_ports)
     check("Python Finals state their type", check_finals_state_their_type)
     check("Derived Rust constants resolve", check_derived_rust_constants_resolve)
+    check("Holds and waits name a system timer", check_holds_and_waits_name_a_timer)
     check("Docs name real files", check_prose_file_references_resolve)
     check("Doc reference exemptions still apply", check_prose_exemptions_are_still_needed)
     check("State machine doc names real types", check_state_machine_names_resolve)

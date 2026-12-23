@@ -155,10 +155,11 @@ away. The corollary is that a window seen in a single sample spans zero seconds
 by construction, so the verdict belongs on the upper bound rather than the
 measured span.
 
-What remains here is timing: fault timing in the older suites is hand-tuned
-sleeps rather than values derived from the lease and election constants, so the
-boundary regime around the lease and the election timeout is never swept
-deliberately.
+What remains here is timing. A matrix step holds or waits for a span of the
+system's own timers (`fault_timing.py`), never for a number of seconds. The
+Python harnesses and the commands inside matrix steps still pause for literal
+seconds, which stop straddling anything the day a constant moves. Landing faults
+on the timers' boundaries is the simulation's work (Tier 4).
 
 ### Class C — the schedule cannot be explored
 
@@ -400,11 +401,13 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** a deliberately failed scheduled run opens the issue and
       the following green run closes it.
 
-- [ ] **Derive the older suites' fault timing from the lease and election
-      constants** instead of hand-tuned sleeps (Class B), and sweep the
-      boundary regime around them.
-      **Done when** no fault offset in `ci_matrix.yaml` or the harnesses is a
-      literal, and a sweep case places faults at each boundary.
+- [ ] **Derive the Python harnesses' fault timing from the lease and election
+      constants** (Class B), and the pauses inside matrix commands. A voter
+      campaigns 3 to 4 s after it last heard its leader, so some holds fall
+      short of what they aim at: `freeze` lasts 3 s, and `cascade` kills again
+      after 1.5 s, before there is a next leader to kill.
+      **Done when** no fault offset in the harnesses, `run_elle_matrix.sh` or a
+      matrix command is a literal.
 
 - [ ] **Implement the `fsync_drop` and `bit_flip` attacks** in
       `linearizability_register.py` on the LazyFS or dm-flakey image, and add

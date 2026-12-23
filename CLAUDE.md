@@ -145,6 +145,7 @@ Full incident list and exit criteria live in `HARDENING.md`. Short version:
 
 - Assert the fault's **effect**, never that you requested it.
 - Derive container/network names from the compose project (`testing/topology.py` + `COMPOSE_FILE`); never hardcode.
+- A matrix step never sleeps for seconds: `hold` a fault for a span of the system's own timers (`testing/fault_timing.py`, `"2 x election_max"`), or repeat a look at the condition `within` one.
 - Prefer a loud `NotImplementedError` over a vacuous pass.
 
 ## Testing Philosophy

@@ -24,6 +24,9 @@ BEGIN
         IF NOT has_pk THEN
             RAISE EXCEPTION 'ci_ddl_atomic exists without its PRIMARY KEY: partial DDL committed';
         END IF;
+        IF NOT orphan_idx THEN
+            RAISE EXCEPTION 'ci_ddl_atomic exists without ci_ddl_idx: partial DDL committed';
+        END IF;
     ELSE
         IF orphan_idx THEN
             RAISE EXCEPTION 'ci_ddl_idx exists without its table: orphaned catalog entry';

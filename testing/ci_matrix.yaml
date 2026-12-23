@@ -243,21 +243,19 @@
       "contracts": [
         "V1"
       ],
-      "description": "Kill a follower and verify the leader stays stable and the cluster recovers.  The sleep between kill and wait_cluster guarantees the disruption actually registers (raft heartbeat timeout ~1s + Docker restart kick-off); without it, wait_cluster can observe a pre-kill healthy snapshot on its very first poll and report a false-positive 0.1s pass.  Target node is chosen at runtime so the test is deterministic regardless of which node is leader from prior cases.",
+      "description": "Kill a follower and verify the leader stays stable and the cluster recovers. The runner holds the kill to its effect, a new container incarnation, before the wait looks at the cluster, and the wait asks PostgreSQL which standbys stream now, so a snapshot from before the kill cannot satisfy it. Target node is chosen at runtime so the test is deterministic regardless of which node is leader from prior cases.",
       "actions": [
         {
           "type": "record_leader",
           "var": "leader_before"
         },
         {
-          "type": "cmd",
-          "comment": "pick a follower (any node that isn't the current leader) and kill its pgbattery",
-          "cmd": "LEADER=$(curl -s http://localhost:9081/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); TARGET=$([ \"$LEADER\" = 1 ] && echo node2 || echo node1); echo \"killing $TARGET (leader=$LEADER)\"; docker compose exec -T $TARGET pkill -9 pgbattery"
+          "type": "record_follower",
+          "var": "follower"
         },
         {
-          "type": "sleep",
-          "seconds": 3,
-          "comment": "let the kill propagate: raft marks the follower unreachable, Docker starts the container restart"
+          "type": "cmd",
+          "cmd": "docker compose exec -T node{{ follower }} pkill -9 pgbattery"
         },
         {
           "type": "wait_cluster",
@@ -285,8 +283,12 @@
         "W1",
         "V1"
       ],
-      "description": "SIGSTOP/SIGCONT node1's pgbattery to simulate a hang, and verify the cluster reconverges to exactly one leader with no data damage: the 100 rows acknowledged before the freeze are all still present exactly once, and the healed cluster commits a fresh batch. Reconvergence alone would also be reported by a cluster that promoted a replica missing the pre-freeze writes.",
+      "description": "SIGSTOP the leader's pgbattery to simulate a hang, wait for the others to elect past it, SIGCONT it, and verify the cluster reconverges to exactly one leader with no data damage: the 100 rows acknowledged before the freeze are all still present exactly once, and the healed cluster commits a fresh batch. Reconvergence alone would also be reported by a cluster that promoted a replica missing the pre-freeze writes.",
       "actions": [
+        {
+          "type": "record_leader",
+          "var": "leader_before"
+        },
         {
           "type": "sql",
           "comment": "100 acked rows before the freeze \u2014 all must survive it",
@@ -295,15 +297,21 @@
         },
         {
           "type": "cmd",
-          "cmd": "docker compose exec -T node1 pkill -STOP pgbattery"
+          "cmd": "docker compose exec -T node{{ leader_before }} pkill -STOP pgbattery"
         },
         {
-          "type": "sleep",
-          "seconds": 5
+          "type": "wait_cluster",
+          "comment": "The hang outlasted the leader's lease and an election: another node leads.",
+          "nodes": 3,
+          "live_nodes": 2,
+          "leaders": 1,
+          "leader_not_var": "leader_before",
+          "require_replication_health": false,
+          "timeout_sec": 60
         },
         {
           "type": "cmd",
-          "cmd": "docker compose exec -T node1 pkill -CONT pgbattery"
+          "cmd": "docker compose exec -T node{{ leader_before }} pkill -CONT pgbattery"
         },
         {
           "type": "wait_cluster",
@@ -476,14 +484,13 @@
           "var": "leader_before"
         },
         {
-          "type": "cmd",
-          "comment": "Kill PG on a known follower; tolerate exit 1 from pkill (no postgres present == already in restart cycle from a prior case, which is equally a 'pg-died' state from pgbattery's perspective). The cluster's reaction is what we test, not the kill mechanic.",
-          "cmd": "LEADER=$(curl -s http://localhost:9081/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); TARGET=$([ \"$LEADER\" = 2 ] && echo node3 || echo node2); echo \"killing pg on $TARGET (leader=$LEADER)\"; docker compose exec -T $TARGET pkill -9 postgres; true"
+          "type": "record_follower",
+          "var": "follower"
         },
         {
-          "type": "sleep",
-          "seconds": 3,
-          "comment": "give pgbattery time to notice PG died, exit non-zero, and for Docker to kick off the restart"
+          "type": "cmd",
+          "comment": "The runner waits for the container's incarnation to change: pgbattery noticed, exited, and Docker relaunched it.",
+          "cmd": "docker compose exec -T node{{ follower }} pkill -9 postgres"
         },
         {
           "type": "wait_cluster",
@@ -511,7 +518,7 @@
         "W1",
         "V1"
       ],
-      "description": "SIGSTOP the leader so quorum is impossible while node1 (sync replica) is killed; SIGCONT, restart node1, and verify the cluster elects a leader once a majority is back. The data oracle additionally requires the 100 rows acked before the wedge to be readable exactly once on whichever node ends up leading: recovering a leader by promoting a node that lost acked writes is not a recovery. No post-recovery write batch here \u2014 this case deliberately stops at leader recovery with a trailing replica still catching up, so a commit would block on sync replication.",
+      "description": "SIGSTOP the leader and kill a follower, so the one voter left campaigns without a quorum; SIGCONT, restart the follower, and verify the cluster elects a leader once a majority is back. The data oracle additionally requires the 100 rows acked before the wedge to be readable exactly once on whichever node ends up leading: recovering a leader by promoting a node that lost acked writes is not a recovery. No post-recovery write batch here \u2014 this case deliberately stops at leader recovery with a trailing replica still catching up, so a commit would block on sync replication.",
       "actions": [
         {
           "type": "record_leader",
@@ -524,32 +531,38 @@
           "node": "leader"
         },
         {
+          "type": "record_follower",
+          "var": "follower"
+        },
+        {
+          "type": "cmd",
+          "comment": "kill a non-leader voter; with the leader frozen next, quorum is impossible",
+          "cmd": "docker compose kill node{{ follower }}"
+        },
+        {
           "type": "cmd",
           "comment": "freeze the leader so it can't heartbeat",
-          "cmd": "LEADER=$(curl -s http://localhost:9081/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); echo \"freezing leader=$LEADER\"; docker compose exec -T node$LEADER pkill -STOP pgbattery"
+          "cmd": "docker compose exec -T node{{ leader_before }} pkill -STOP pgbattery"
         },
         {
-          "type": "sleep",
-          "seconds": 1
+          "type": "hold",
+          "for": "1 x election_max",
+          "comment": "The voter left alone has campaigned at least once, for nothing, before the others return."
         },
         {
           "type": "cmd",
-          "comment": "kill a non-leader voter while leader is frozen \u2014 quorum impossible",
-          "cmd": "LEADER=$(curl -s http://localhost:9082/api/v1/cluster/leader 2>/dev/null | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2 || curl -s http://localhost:9083/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); TARGET=$([ \"$LEADER\" = 1 ] && echo node2 || echo node1); echo \"killing $TARGET (leader was $LEADER)\"; docker compose kill $TARGET"
-        },
-        {
-          "type": "sleep",
-          "seconds": 3
+          "comment": "Leaderless: the voter left names no one.",
+          "cmd": "curl -s -m 2 http://localhost:$((9086 - {{ leader_before }} - {{ follower }}))/api/v1/cluster/leader | grep '\"leader_id\":null'"
         },
         {
           "type": "cmd",
           "comment": "wake the frozen leader after the chaos window",
-          "cmd": "for n in node1 node2 node3; do docker compose exec -T $n pkill -CONT pgbattery 2>/dev/null || true; done"
+          "cmd": "docker compose exec -T node{{ leader_before }} pkill -CONT pgbattery"
         },
         {
           "type": "cmd",
           "comment": "bring the killed node back",
-          "cmd": "docker compose start node1 || docker compose start node2 || true"
+          "cmd": "docker compose start node{{ follower }}"
         },
         {
           "type": "wait_cluster",
@@ -588,8 +601,9 @@
         },
         {
           "type": "cmd",
-          "comment": "kill PG 6 times in quick succession on a known follower; pkill returns 1 when PG is mid-restart between kills \u2014 that's fine, the goal is to trigger 6+ Docker restart attempts",
-          "cmd": "LEADER=$(curl -s http://localhost:9081/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); TARGET=$([ \"$LEADER\" = 2 ] && echo node3 || echo node2); echo \"hammering pg on $TARGET (leader=$LEADER)\"; for i in 1 2 3 4 5 6; do echo \"--- kill $i ---\"; docker compose exec -T $TARGET pkill -9 postgres 2>/dev/null || true; sleep 4; done"
+          "comment": "Kill PG on a follower until Docker has counted 6 restarts of its container, each one a node that exited because its PostgreSQL died. pkill finding nothing, or no container to exec into, is the time between two of them.",
+          "cmd": "LEADER={{ leader_before }}; TARGET=$([ \"$LEADER\" = 2 ] && echo node3 || echo node2); C=$(docker compose ps -aq $TARGET); count() { docker inspect -f '{{.RestartCount}}' $C; }; START=$(count); echo \"hammering pg on $TARGET (leader=$LEADER) from restart $START\"; until [ $(( $(count) - START )) -ge 6 ]; do docker compose exec -T $TARGET pkill -9 postgres >/dev/null 2>&1; sleep 0.5; done; echo \"now at restart $(count)\"",
+          "shell_timeout_sec": 180
         },
         {
           "type": "cmd",
@@ -737,7 +751,7 @@
         "L1",
         "V1"
       ],
-      "description": "Kill PG on the leader; immediately query the leader's management API. The /cluster/leader endpoint must NOT continue to report this dead node as leader after RaftCore has shut down. Leadership is read from RaftMetrics::current_leader (not a ClusterState field). We poll the leader's own mgmt port immediately after the kill; if it lies, this assertion fails.",
+      "description": "Kill PostgreSQL on the leader. The term it led must end, and its management API must stop naming it leader in that term. It may come back and win a later one, so the claim is judged with its term.",
       "actions": [
         {
           "type": "record_leader",
@@ -745,18 +759,18 @@
         },
         {
           "type": "cmd",
-          "comment": "kill PG on the current leader",
-          "cmd": "LEADER=$(curl -s http://localhost:9081/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); echo \"killing pg on leader node$LEADER\"; docker compose exec -T node$LEADER pkill -9 postgres"
-        },
-        {
-          "type": "sleep",
-          "seconds": 2,
-          "comment": "give pgbattery health-tick (500ms) time to notice + RaftCore time to shut down"
+          "cmd": "curl -s -m 2 http://localhost:$((9090 + {{ leader_before }}))/metrics | awk '/^pgbattery_raft_term/{printf \"%d\", $2}'",
+          "capture_stdout": "term_before"
         },
         {
           "type": "cmd",
-          "comment": "If the old-leader's mgmt port is still up (process not yet exited) AND still claims itself as leader, fail. We tolerate the port being down (container already restarting).",
-          "cmd": "LEADER=$leader_before; PORT=$((9080 + LEADER)); RESP=$(curl -s -m 2 http://localhost:$PORT/api/v1/cluster/leader 2>/dev/null || true); echo \"resp: $RESP\"; if echo \"$RESP\" | grep -q '\"leader_id\":'$LEADER; then echo 'FAIL: dead leader still claiming leadership'; exit 1; fi; echo 'OK: no stale leader claim'"
+          "cmd": "docker compose exec -T node{{ leader_before }} pkill -9 postgres"
+        },
+        {
+          "type": "cmd",
+          "comment": "A later term exists, and the old leader does not claim the one that ended.",
+          "within": "5 x lease",
+          "cmd": "term() { curl -s -m 2 http://localhost:$((9090 + $1))/metrics | awk '/^pgbattery_raft_term/{printf \"%d\", $2}'; }; OLD={{ term_before }}; NEWEST=$(for n in 1 2 3; do term $n; echo; done | sort -n | tail -1); CLAIM=$(curl -s -m 2 http://localhost:$((9080 + {{ leader_before }}))/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); ITS=$(term {{ leader_before }}); echo \"led term $OLD; newest term now $NEWEST; node{{ leader_before }} names '$CLAIM' in term '$ITS'\"; [ \"${NEWEST:-0}\" -gt \"$OLD\" ] && ! { [ \"$CLAIM\" = \"{{ leader_before }}\" ] && [ \"$ITS\" = \"$OLD\" ]; }"
         },
         {
           "type": "wait_cluster",
@@ -825,7 +839,7 @@
         "W2",
         "V1"
       ],
-      "description": "Kill the leader THREE times in close succession under sustained concurrent write load. Each kill happens BEFORE the previous killed node has fully completed pg_basebackup. The interleaving leaves only one voter healthy at the moment of kill #3 \u2192 no quorum \u2192 the cluster's only path back is an election once the recovering nodes' Raft comes back, within 90s. Two data oracles run on top of that liveness check, because this is the heaviest fault pressure in the matrix and it must yield a correctness signal, not just a heartbeat: the 100 rows acked before the cascade must be present exactly once on the recovered leader, and every 200-row worker batch that materialised at all must be complete \u2014 a batch is one statement, hence one transaction, so 1..199 rows is a lost-atomicity violation and >200 is a duplicate replay. Whether a given batch was acked is genuinely indeterminate here, so per-batch atomicity is the strongest non-flaky property available (same precedent as concurrent-writes-failover).",
+      "description": "Kill the leader THREE times in close succession under sustained concurrent write load. Each kill lands on the node that holds leadership, as soon as the previous victim's Raft is back and while its PostgreSQL is still recovering, so elections run among voters in mixed states of recovery and the cluster must come back to one leader within 90s. Two data oracles run on top of that liveness check, because this is the heaviest fault pressure in the matrix and it must yield a correctness signal, not just a heartbeat: the 100 rows acked before the cascade must be present exactly once on the recovered leader, and every 200-row worker batch that materialised at all must be complete \u2014 a batch is one statement, hence one transaction, so 1..199 rows is a lost-atomicity violation and >200 is a duplicate replay. Whether a given batch was acked is genuinely indeterminate here, so per-batch atomicity is the strongest non-flaky property available (same precedent as concurrent-writes-failover).",
       "actions": [
         {
           "type": "sql",
@@ -840,66 +854,80 @@
         },
         {
           "type": "cmd",
-          "comment": "Start sustained background write load via the gateway (3 parallel loopers). They keep firing until the gateway is unreachable.",
-          "cmd": "for w in 1 2 3; do (for i in $(seq 1 100); do timeout 3 psql -h 127.0.0.1 -p 5432 -U postgres -c \"INSERT INTO ci_concurrent_writes(worker_id,seq) SELECT $w, generate_series((($i-1)*200)+1, $i*200);\" 2>/dev/null; done) & done; echo started"
+          "comment": "Sustained write load through whichever gateway answers: 3 loopers that write until the flag file is gone. Their output is dropped, not inherited, or this step would wait for them.",
+          "cmd": "touch /tmp/ci_cascade_load; for w in 1 2 3; do (i=0; while [ -e /tmp/ci_cascade_load ]; do i=$((i+1)); timeout 3 psql 'host=127.0.0.1,127.0.0.1,127.0.0.1 port=5432,5433,5434 user=postgres' -c \"INSERT INTO ci_concurrent_writes(worker_id,seq) SELECT $w, generate_series((($i-1)*200)+1, $i*200);\"; sleep 0.2; done) >/dev/null 2>&1 & done; echo started"
         },
         {
-          "type": "sleep",
-          "seconds": 3,
-          "comment": "let WAL build up"
+          "type": "record_leader",
+          "var": "leader_1"
+        },
+        {
+          "type": "cmd",
+          "comment": "Every looper has a batch in.",
+          "within": "5 x lease",
+          "cmd": "W=$(docker compose exec -T node{{ leader_1 }} psql -h 127.0.0.1 -p 5434 -U postgres -tAc 'SELECT count(DISTINCT worker_id) FROM ci_concurrent_writes'); echo \"loopers writing: $W\"; [ \"$W\" = 3 ]"
         },
         {
           "type": "cmd",
           "comment": "kill #1",
-          "cmd": "L=$(for p in 9081 9082 9083; do curl -s -m 2 http://localhost:$p/api/v1/cluster/leader 2>/dev/null | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2 && break; done); echo \"kill #1: node$L\"; docker compose kill node$L"
+          "cmd": "docker compose kill node{{ leader_1 }}"
         },
         {
-          "type": "sleep",
-          "seconds": 4,
-          "comment": "election + restart kick-off"
+          "type": "wait_cluster",
+          "comment": "A new leader to kill.",
+          "nodes": 3,
+          "live_nodes": 2,
+          "leaders": 1,
+          "leader_not_var": "leader_1",
+          "require_replication_health": false,
+          "timeout_sec": 60
+        },
+        {
+          "type": "record_leader",
+          "var": "leader_2"
         },
         {
           "type": "cmd",
           "comment": "restart killed node",
-          "cmd": "for n in 1 2 3; do docker compose start node$n 2>&1 > /dev/null; done"
+          "cmd": "docker compose start node{{ leader_1 }}"
         },
         {
-          "type": "sleep",
-          "seconds": 4,
-          "comment": "node mid-basebackup. Kill new leader."
+          "type": "cmd",
+          "comment": "Its Raft is back, so it counts as a voter again; its PostgreSQL has yet to follow the new leader.",
+          "within": "5 x lease",
+          "cmd": "curl -sf -m 2 http://localhost:$((9080 + {{ leader_1 }}))/api/v1/cluster/nodes >/dev/null"
         },
         {
           "type": "cmd",
           "comment": "kill #2",
-          "cmd": "L=$(for p in 9081 9082 9083; do curl -s -m 2 http://localhost:$p/api/v1/cluster/leader 2>/dev/null | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2 && break; done); echo \"kill #2: node$L\"; docker compose kill node$L"
-        },
-        {
-          "type": "sleep",
-          "seconds": 3
+          "cmd": "docker compose kill node{{ leader_2 }}"
         },
         {
           "type": "cmd",
           "comment": "restart again",
-          "cmd": "for n in 1 2 3; do docker compose start node$n 2>&1 > /dev/null; done"
+          "cmd": "docker compose start node{{ leader_2 }}"
         },
         {
-          "type": "sleep",
-          "seconds": 4,
-          "comment": "give MOST recent leader time, but kill before fully settled"
+          "type": "cmd",
+          "comment": "Whoever takes write authority next. It may have to finish its own recovery first.",
+          "within": "6 x peer_liveness",
+          "cmd": "for n in 1 2 3; do curl -s -m 2 http://localhost:$((9090 + n))/metrics | grep -q '^pgbattery_has_lease 1' && echo $n && exit 0; done; exit 1",
+          "capture_stdout": "leader_3"
         },
         {
           "type": "cmd",
           "comment": "kill #3 \u2014 by now multiple nodes are in various recovery states",
-          "cmd": "L=$(for p in 9081 9082 9083; do curl -s -m 2 http://localhost:$p/api/v1/cluster/leader 2>/dev/null | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2 && break; done); echo \"kill #3: node$L\"; if [ -n \"$L\" ]; then docker compose kill node$L; else echo 'no leader to kill \u2014 already wedged'; fi"
+          "cmd": "docker compose kill node{{ leader_3 }}"
         },
         {
-          "type": "sleep",
-          "seconds": 5
+          "type": "hold",
+          "for": "1 x election_max",
+          "comment": "The two left get an election's worth of time in whatever state they are in."
         },
         {
           "type": "cmd",
           "comment": "bring back everything; the cluster now recovers from arbitrary chaos state",
-          "cmd": "for n in 1 2 3; do docker compose start node$n 2>&1 > /dev/null; done; wait 2>/dev/null; true"
+          "cmd": "docker compose start node{{ leader_3 }}"
         },
         {
           "type": "wait_cluster",
@@ -929,7 +957,7 @@
         },
         {
           "type": "sql",
-          "comment": "Per-batch atomicity for the three background workers' ~60,000 rows, which were previously discarded in cleanup without ever being read.",
+          "comment": "Per-batch atomicity for every batch the three background workers got in.",
           "file": "cascade-write-atomicity-assert.sql",
           "node": "leader"
         }
@@ -937,8 +965,8 @@
       "cleanup": [
         {
           "type": "cmd",
-          "comment": "drop the workload table",
-          "cmd": "docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -c 'DROP TABLE IF EXISTS ci_concurrent_writes;' 2>/dev/null || true"
+          "comment": "stop the load and drop its table",
+          "cmd": "rm -f /tmp/ci_cascade_load; docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -c 'DROP TABLE IF EXISTS ci_concurrent_writes;' 2>/dev/null || true"
         }
       ]
     },
@@ -1013,8 +1041,9 @@
           "cmd": "docker compose stop node2 node3"
         },
         {
-          "type": "sleep",
-          "seconds": 5
+          "type": "hold",
+          "for": "5 x quorum_timeout",
+          "comment": "Whether node1 led or followed, it has long heard from no majority."
         }
       ],
       "assertions": [
@@ -1316,8 +1345,12 @@
           "cmd": "docker compose stop node2 node3"
         },
         {
-          "type": "sleep",
-          "seconds": 6
+          "type": "metric_equals",
+          "comment": "The leader left alone has given up its lease; the write below must meet a fence, not a race with one.",
+          "within": "2 x lease",
+          "node_id": 1,
+          "metric": "pgbattery_has_lease",
+          "value": 0
         }
       ],
       "assertions": [
@@ -1356,7 +1389,7 @@
         "W1",
         "S1"
       ],
-      "description": "Kills leader during transaction sleep and verifies committed state is explicit and bounded.",
+      "description": "Kills the leader while a transaction that has written its row is open and has not asked to commit. The row committed by itself before that must be there exactly once, and the open transaction's must not: one that is there was committed by nobody.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -1380,15 +1413,18 @@
         },
         {
           "type": "cmd",
-          "cmd": "docker compose exec -T -d node1 sh -c \"psql -U postgres -h localhost -p 5432 -d postgres -v ON_ERROR_STOP=0 -c 'BEGIN; INSERT INTO ci_tx_boundary(mode, seq) VALUES (''txn'', 1); SELECT pg_sleep(5); COMMIT;' > /tmp/ci_tx_boundary.out 2>&1\""
-        },
-        {
-          "type": "sleep",
-          "seconds": 1
+          "comment": "A transaction that has written its row and never reaches its COMMIT by itself.",
+          "cmd": "docker compose exec -T -d node1 psql -U postgres -h localhost -p 5432 -d postgres -c \"BEGIN; INSERT INTO ci_tx_boundary(mode, seq) VALUES ('txn', 1); SELECT pg_sleep('infinity'); COMMIT\""
         },
         {
           "type": "cmd",
-          "cmd": "docker compose exec -T -d node1 sh -c \"pkill -9 pgbattery\""
+          "comment": "It holds a transaction id, so it has written, and it is asleep.",
+          "within": "5 x lease",
+          "cmd": "docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -tAc \"SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%ci_tx_boundary%' AND wait_event = 'PgSleep' AND backend_xid IS NOT NULL\" | grep -x 1"
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker compose exec -T node1 pkill -9 pgbattery"
         },
         {
           "type": "wait_cluster",
@@ -1579,16 +1615,17 @@
           "cmd": "docker compose start node3"
         },
         {
-          "type": "sleep",
-          "seconds": 3
+          "type": "wait_pg_ready",
+          "comment": "Each node is up before the next starts, or the order is only the order of the commands.",
+          "node": 3
         },
         {
           "type": "cmd",
           "cmd": "docker compose start node2"
         },
         {
-          "type": "sleep",
-          "seconds": 3
+          "type": "wait_pg_ready",
+          "node": 2
         },
         {
           "type": "cmd",
@@ -1614,16 +1651,16 @@
           "cmd": "docker compose start node2"
         },
         {
-          "type": "sleep",
-          "seconds": 3
+          "type": "wait_pg_ready",
+          "node": 2
         },
         {
           "type": "cmd",
           "cmd": "docker compose start node1"
         },
         {
-          "type": "sleep",
-          "seconds": 3
+          "type": "wait_pg_ready",
+          "node": 1
         },
         {
           "type": "cmd",
@@ -1869,10 +1906,13 @@
         },
         {
           "type": "cmd",
-          "cmd": "docker compose exec -T node1 sh -lc \"(psql -U postgres -h localhost -p 5432 -d postgres -v ON_ERROR_STOP=1 -c \\\"SELECT pg_advisory_lock(424242); SELECT pg_sleep(30);\\\" >/tmp/ci_session_lock.out 2>&1 &) ; sleep 2\""
+          "comment": "The session never ends by itself, so only the failover can release its lock.",
+          "cmd": "docker compose exec -T -d node1 psql -U postgres -h localhost -p 5432 -d postgres -c \"SELECT pg_advisory_lock(424242); SELECT pg_sleep('infinity')\""
         },
         {
           "type": "cmd",
+          "comment": "Held: another session cannot take it.",
+          "within": "5 x lease",
           "cmd": "docker compose exec -T node2 sh -lc \"psql -U postgres -h localhost -p 5432 -d postgres -tAc 'SELECT pg_try_advisory_lock(424242);' | tr -d '[:space:]' | grep -x 'f'\""
         },
         {
@@ -1950,9 +1990,10 @@
           "stable_for_sec": 10
         },
         {
-          "type": "sleep",
-          "comment": "After a partition heals, replication to the rejoined node stays on its backoff for up to four heartbeats; the next case may transfer leadership to it.",
-          "seconds": 5
+          "type": "cmd",
+          "comment": "Raft replication to the rejoined node resumes from a backoff, and the next case may transfer leadership to it: its log has caught up with every commit the others know.",
+          "within": "1 x peer_liveness",
+          "cmd": "at() { curl -s -m 2 http://localhost:$((9090 + $1))/metrics | awk '/^pgbattery_raft_commit_index/{printf \"%d\", $2}'; }; A=$(at 1); B=$(at 2); C=$(at 3); echo \"commit index: node1=$A node2=$B node3=$C\"; [ \"${A:-0}\" -gt 0 ] && [ \"$A\" -ge \"${B:-0}\" ] && [ \"$A\" -ge \"${C:-0}\" ]"
         }
       ],
       "assertions": [
@@ -2044,13 +2085,19 @@
         },
         {
           "type": "cmd",
-          "comment": "Hold 3 idle sessions through node2's gateway. Each runs one SELECT, goes idle for 25s (long enough that its next statement lands after a single-node-kill failover has completed), then writes its own row on the same connection. Feeding psql from a brace group keeps the session parked at ReadyForQuery with nothing outstanding \u2014 the only state the gateway will migrate.",
-          "cmd": "docker compose exec -T node2 sh -lc 'for i in 1 2 3; do ( { printf \"SELECT 1;\\n\"; sleep 25; printf \"INSERT INTO ci_gateway_migration(session_id) VALUES (%s);\\n\" \"$i\"; sleep 5; } | psql -U postgres -h 127.0.0.1 -p 5432 -d postgres >/tmp/ci_gw_idle_$i.out 2>&1 & ); done; sleep 2; echo held'"
+          "comment": "Hold 3 idle sessions through node2's gateway. Each runs one SELECT, goes idle until this case lets it go on, then writes its own row on the same connection. Feeding psql from a brace group keeps the session parked at ReadyForQuery with nothing outstanding \u2014 the only state the gateway will migrate.",
+          "cmd": "docker compose exec -T node2 sh -lc 'rm -f /tmp/ci_gw_go; for i in 1 2 3; do ( { printf \"SELECT 1;\\n\"; until [ -e /tmp/ci_gw_go ]; do sleep 0.2; done; printf \"INSERT INTO ci_gateway_migration(session_id) VALUES (%s);\\n\" \"$i\"; } | psql -U postgres -h 127.0.0.1 -p 5432 -d postgres >/tmp/ci_gw_idle_$i.out 2>&1 & ); done; echo held'"
         },
         {
           "type": "cmd",
           "comment": "Gate on node2 reporting 3 idle gateway connections before any fault. Without this the kill could land while a session is still authenticating or still awaiting its first ReadyForQuery, which is a severing path, not a migration path.",
           "cmd": "for i in $(seq 1 20); do IDLE=$(curl -s http://localhost:9092/metrics | awk '/^pgbattery_connections_idle/{print $2}' | head -1); IDLE=${IDLE:-0}; IDLE=${IDLE%%.*}; echo \"attempt $i: node2 idle=$IDLE\"; [ \"$IDLE\" -ge 3 ] && exit 0; sleep 1; done; echo 'FAIL: node2 never reported 3 idle gateway connections \u2014 nothing migratable is being held'; curl -s http://localhost:9092/metrics | grep -E '^pgbattery_connections'; exit 1"
+        },
+        {
+          "type": "cmd",
+          "comment": "What earlier cases already migrated.",
+          "cmd": "curl -s http://localhost:9092/metrics | awk '/^pgbattery_connections_migrated/{n=$2} END{printf \"%d\", n}'",
+          "capture_stdout": "migrated_before"
         },
         {
           "type": "record_leader",
@@ -2073,11 +2120,16 @@
         {
           "type": "cmd",
           "comment": "Direct migration oracle: node2's gateway must report at least one migrated connection. Absent counter line == 0 increments == the gateway dropped every idle session. Severed is printed for diagnosis but not gated on, since S2 permits severing.",
-          "cmd": "for i in $(seq 1 30); do MIG=$(curl -s http://localhost:9092/metrics | awk '/^pgbattery_connections_migrated/{print $2}' | head -1); MIG=${MIG:-0}; MIG=${MIG%%.*}; if [ \"$MIG\" -ge 1 ]; then echo \"node2 migrated=$MIG after ${i}s\"; curl -s http://localhost:9092/metrics | grep -E '^pgbattery_connections_(migrated|severed)'; exit 0; fi; sleep 1; done; echo 'FAIL: pgbattery_connections_migrated never incremented on node2 \u2014 connection migration did not happen'; curl -s http://localhost:9092/metrics | grep -E '^pgbattery_connections'; exit 1"
+          "cmd": "for i in $(seq 1 30); do MIG=$(curl -s http://localhost:9092/metrics | awk '/^pgbattery_connections_migrated/{print $2}' | head -1); MIG=${MIG:-0}; MIG=${MIG%%.*}; if [ \"$MIG\" -gt {{ migrated_before }} ]; then echo \"node2 migrated=$MIG, was {{ migrated_before }}, after ${i}s\"; curl -s http://localhost:9092/metrics | grep -E '^pgbattery_connections_(migrated|severed)'; exit 0; fi; sleep 1; done; echo 'FAIL: pgbattery_connections_migrated never incremented on node2 \u2014 connection migration did not happen'; curl -s http://localhost:9092/metrics | grep -E '^pgbattery_connections'; exit 1"
         },
         {
           "type": "cmd",
-          "comment": "Wait for the held sessions' post-failover INSERT statements (issued 25s after they were opened) to land, so the SQL oracle below reads a settled table rather than racing the sessions.",
+          "comment": "Let the held sessions go on to their INSERT.",
+          "cmd": "docker compose exec -T node2 touch /tmp/ci_gw_go"
+        },
+        {
+          "type": "cmd",
+          "comment": "Wait for an INSERT to land, so the SQL oracle below reads a settled table rather than racing the sessions.",
           "cmd": "for i in $(seq 1 60); do N=$(docker compose exec -T node2 psql -U postgres -h 127.0.0.1 -p 5432 -d postgres -tAc 'SELECT count(*) FROM ci_gateway_migration;' 2>/dev/null | tr -d '[:space:]'); echo \"attempt $i: rows=${N:-unreadable}\"; [ \"${N:-0}\" -ge 1 ] && exit 0; sleep 1; done; echo 'no post-failover row from any held session yet'; docker compose exec -T node2 sh -lc 'for f in /tmp/ci_gw_idle_*.out; do echo \"--- $f\"; cat $f; done' || true; exit 1"
         },
         {
@@ -2102,6 +2154,14 @@
           "type": "cluster_topology",
           "nodes": 3,
           "leaders": 1
+        }
+      ],
+      "cleanup": [
+        {
+          "type": "cmd",
+          "comment": "A case that failed early leaves its sessions waiting.",
+          "cmd": "docker compose exec -T node2 touch /tmp/ci_gw_go",
+          "expect_exit": null
         }
       ]
     },
@@ -2130,13 +2190,19 @@
         },
         {
           "type": "cmd",
-          "comment": "Hold 3 idle sessions through node2's gateway; each writes its row 25s later on the same connection, well after the restart has completed.",
-          "cmd": "docker compose exec -T node2 sh -lc 'for i in 1 2 3; do ( { printf \"SELECT 1;\\n\"; sleep 25; printf \"INSERT INTO ci_gateway_migration(session_id) VALUES (%s);\\n\" \"$i\"; sleep 5; } | psql -U postgres -h 127.0.0.1 -p 5432 -d postgres >/tmp/ci_gw_idle_$i.out 2>&1 & ); done; sleep 2; echo held'"
+          "comment": "Hold 3 idle sessions through node2's gateway; each writes its row on the same connection once this case lets it go on.",
+          "cmd": "docker compose exec -T node2 sh -lc 'rm -f /tmp/ci_gw_go; for i in 1 2 3; do ( { printf \"SELECT 1;\\n\"; until [ -e /tmp/ci_gw_go ]; do sleep 0.2; done; printf \"INSERT INTO ci_gateway_migration(session_id) VALUES (%s);\\n\" \"$i\"; } | psql -U postgres -h 127.0.0.1 -p 5432 -d postgres >/tmp/ci_gw_idle_$i.out 2>&1 & ); done; echo held'"
         },
         {
           "type": "cmd",
           "comment": "Gate on node2 reporting 3 idle gateway connections before the fault.",
           "cmd": "for i in $(seq 1 20); do IDLE=$(curl -s http://localhost:9092/metrics | awk '/^pgbattery_connections_idle/{print $2}' | head -1); IDLE=${IDLE:-0}; IDLE=${IDLE%%.*}; echo \"attempt $i: node2 idle=$IDLE\"; [ \"$IDLE\" -ge 3 ] && exit 0; sleep 1; done; echo 'FAIL: node2 never reported 3 idle gateway connections'; exit 1"
+        },
+        {
+          "type": "cmd",
+          "comment": "What earlier cases already migrated.",
+          "cmd": "curl -s http://localhost:9092/metrics | awk '/^pgbattery_connections_migrated/{n=$2} END{printf \"%d\", n}'",
+          "capture_stdout": "migrated_before"
         },
         {
           "type": "cmd",
@@ -2156,11 +2222,16 @@
         {
           "type": "cmd",
           "comment": "Migration oracle: node2 reconnected at least one held session to the unchanged route.",
-          "cmd": "for i in $(seq 1 30); do MIG=$(curl -s http://localhost:9092/metrics | awk '/^pgbattery_connections_migrated/{print $2}' | head -1); MIG=${MIG:-0}; MIG=${MIG%%.*}; if [ \"$MIG\" -ge 1 ]; then echo \"node2 migrated=$MIG after ${i}s\"; exit 0; fi; sleep 1; done; echo 'FAIL: no held session was reconnected after the in-place restart'; curl -s http://localhost:9092/metrics | grep -E '^pgbattery_connections'; exit 1"
+          "cmd": "for i in $(seq 1 30); do MIG=$(curl -s http://localhost:9092/metrics | awk '/^pgbattery_connections_migrated/{print $2}' | head -1); MIG=${MIG:-0}; MIG=${MIG%%.*}; if [ \"$MIG\" -gt {{ migrated_before }} ]; then echo \"node2 migrated=$MIG, was {{ migrated_before }}, after ${i}s\"; exit 0; fi; sleep 1; done; echo 'FAIL: no held session was reconnected after the in-place restart'; curl -s http://localhost:9092/metrics | grep -E '^pgbattery_connections'; exit 1"
         },
         {
           "type": "cmd",
-          "comment": "Wait for the held sessions' inserts (25s after they opened) to land.",
+          "comment": "Let the held sessions go on to their INSERT.",
+          "cmd": "docker compose exec -T node2 touch /tmp/ci_gw_go"
+        },
+        {
+          "type": "cmd",
+          "comment": "Wait for the held sessions' inserts to land.",
           "cmd": "for i in $(seq 1 60); do N=$(docker compose exec -T node2 psql -U postgres -h 127.0.0.1 -p 5432 -d postgres -tAc 'SELECT count(*) FROM ci_gateway_migration;' 2>/dev/null | tr -d '[:space:]'); echo \"attempt $i: rows=${N:-unreadable}\"; [ \"${N:-0}\" -ge 1 ] && exit 0; sleep 1; done; echo 'no row from any held session'; docker compose exec -T node2 sh -lc 'for f in /tmp/ci_gw_idle_*.out; do echo \"--- $f\"; cat $f; done' || true; exit 1"
         }
       ],
@@ -2175,6 +2246,14 @@
           "type": "cluster_topology",
           "nodes": 3,
           "leaders": 1
+        }
+      ],
+      "cleanup": [
+        {
+          "type": "cmd",
+          "comment": "A case that failed early leaves its sessions waiting.",
+          "cmd": "docker compose exec -T node2 touch /tmp/ci_gw_go",
+          "expect_exit": null
         }
       ]
     },
@@ -2208,29 +2287,27 @@
           "nodes": 3,
           "leaders": 1,
           "timeout_sec": 120
-        },
-        {
-          "type": "sleep",
-          "seconds": 10,
-          "comment": "allow the reconciler to detect and clean any orphaned slots"
         }
       ],
       "assertions": [
         {
           "type": "sql",
-          "comment": "node1: no inactive physical replication slots",
+          "comment": "node1: no inactive physical replication slots, once the reconciler has had one sweep to drop an orphan",
+          "within": "1 x slot_ensure + 2 x replica_check",
           "file": "replication-slot-no-leak-assert.sql",
           "node": 1
         },
         {
           "type": "sql",
           "comment": "node2: no inactive physical replication slots",
+          "within": "1 x slot_ensure + 2 x replica_check",
           "file": "replication-slot-no-leak-assert.sql",
           "node": 2
         },
         {
           "type": "sql",
           "comment": "node3: no inactive physical replication slots",
+          "within": "1 x slot_ensure + 2 x replica_check",
           "file": "replication-slot-no-leak-assert.sql",
           "node": 3
         },
@@ -2557,9 +2634,12 @@
           "cmd": "docker compose kill node2"
         },
         {
-          "type": "sleep",
-          "seconds": 6,
-          "comment": "allow leader to detect quorum loss"
+          "type": "metric_equals",
+          "comment": "the leader has noticed the quorum loss and given up its lease",
+          "within": "2 x lease",
+          "node_id": 1,
+          "metric": "pgbattery_has_lease",
+          "value": 0
         },
         {
           "type": "sql",
@@ -2641,9 +2721,13 @@
           "cmd": "docker compose stop node3"
         },
         {
-          "type": "sleep",
-          "seconds": 5,
-          "comment": "allow 2-node cluster to stabilise"
+          "type": "wait_sync",
+          "comment": "The two left replicate without it.",
+          "nodes": [
+            1,
+            2
+          ],
+          "timeout_sec": 60
         },
         {
           "type": "cmd",
@@ -3010,7 +3094,7 @@
       "contracts": [
         "V1"
       ],
-      "description": "Starts a pg_basebackup in the background (curl &), waits 1s, kills the leader mid-backup, waits for cluster reconvergence, and verifies either a clean backup result or a clean error \u2014 not a hang or corrupt state.",
+      "description": "Starts a pg_basebackup on the leader, kills the leader once the backup is copying, waits for cluster reconvergence, and verifies that the backup it cut short never answered that it succeeded.",
       "actions": [
         {
           "type": "sql",
@@ -3018,9 +3102,23 @@
           "node": 1
         },
         {
+          "type": "record_leader",
+          "var": "leader_before"
+        },
+        {
           "type": "cmd",
-          "comment": "fire backup in background; $! captures curl PID; wait after kill so shell reaps it",
-          "cmd": "curl -s --max-time 45 -o /tmp/bkp_conc.json -X POST -H \"x-pgbattery-token: $PGBATTERY_MANAGEMENT_API_TOKEN\" http://localhost:9081/api/v1/backup/create & CURL_PID=$!; sleep 1; docker compose exec -T node1 pkill -9 pgbattery; wait $CURL_PID || true"
+          "comment": "Its output is dropped, not inherited, or this step would wait for the backup.",
+          "cmd": "rm -f /tmp/bkp_conc.json; curl -s --max-time 45 -o /tmp/bkp_conc.json -X POST -H \"x-pgbattery-token: $PGBATTERY_MANAGEMENT_API_TOKEN\" http://localhost:$((9080 + {{ leader_before }}))/api/v1/backup/create >/dev/null 2>&1 &"
+        },
+        {
+          "type": "cmd",
+          "comment": "The backup is running.",
+          "shell_timeout_sec": 30,
+          "cmd": "docker compose exec -T node{{ leader_before }} sh -c 'until pgrep -x pg_basebackup; do sleep 0.02; done'"
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker compose exec -T node{{ leader_before }} pkill -9 pgbattery"
         },
         {
           "type": "wait_cluster",
@@ -3037,8 +3135,8 @@
         },
         {
           "type": "cmd",
-          "comment": "if curl wrote a response, verify it is parseable JSON with a known field",
-          "cmd": "test -s /tmp/bkp_conc.json && uv run python -c \"import json,sys; d=json.load(open('/tmp/bkp_conc.json')); assert any(k in d for k in ('success','message','error')), 'unexpected backup response: '+repr(d)\" || true"
+          "comment": "A success here would be a kill that came after the backup, or a backup that lied.",
+          "cmd": "cat /tmp/bkp_conc.json 2>/dev/null; ! grep -q '\"success\":true' /tmp/bkp_conc.json 2>/dev/null"
         }
       ],
       "cleanup": [
@@ -3173,9 +3271,9 @@
           "from_node": 2
         },
         {
-          "type": "sleep",
-          "seconds": 10,
-          "comment": "cluster should remain stable with quorum via node1"
+          "type": "hold",
+          "for": "2 x election_max",
+          "comment": "A follower that took the other's silence for the leader's would have campaigned, and won, by now."
         },
         {
           "type": "sql",
@@ -3610,7 +3708,7 @@
       "contracts": [
         "W3"
       ],
-      "description": "Runs CREATE TABLE + CREATE INDEX inside a background psql session, kills the leader 300ms into the DDL, then waits for failover. Verifies the schema is either fully committed or fully absent \u2014 no partial DDL (table without its PK, or orphaned index).",
+      "description": "Runs CREATE TABLE + CREATE INDEX as one transaction, kills the leader between the two, then waits for failover. Verifies the schema is either fully committed or fully absent \u2014 no partial DDL (table without its PK or its index, or orphaned index).",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -3629,8 +3727,22 @@
         },
         {
           "type": "cmd",
-          "comment": "Start DDL in background via detached exec; stop container 300ms later from the host (more reliable than pkill inside container); wait for exec to exit",
-          "cmd": "docker compose exec -T node1 sh -c 'psql -U postgres -h localhost -p 5432 -d postgres -v ON_ERROR_STOP=0 -c \"CREATE TABLE ci_ddl_atomic(id SERIAL PRIMARY KEY, val TEXT); CREATE INDEX ci_ddl_idx ON ci_ddl_atomic(val);\"' & DDL_PID=$!; sleep 0.3; docker compose stop -t 0 node1; wait $DDL_PID; docker compose start node1; true"
+          "comment": "One implicit transaction that stops for good between its two statements.",
+          "cmd": "docker compose exec -T -d node1 psql -U postgres -h localhost -p 5432 -d postgres -c \"CREATE TABLE ci_ddl_atomic(id SERIAL PRIMARY KEY, val TEXT); SELECT pg_sleep('infinity'); CREATE INDEX ci_ddl_idx ON ci_ddl_atomic(val)\""
+        },
+        {
+          "type": "cmd",
+          "comment": "The table is made and the index is not.",
+          "within": "5 x lease",
+          "cmd": "docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -tAc \"SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'CREATE TABLE ci_ddl_atomic%' AND wait_event = 'PgSleep' AND backend_xid IS NOT NULL\" | grep -x 1"
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker compose kill node1"
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker compose start node1"
         },
         {
           "type": "wait_cluster",
@@ -3780,9 +3892,11 @@
           "cmd": "docker compose --profile witness up -d witness"
         },
         {
-          "type": "sleep",
-          "seconds": 10,
-          "comment": "allow witness to join and stabilise"
+          "type": "wait_cluster",
+          "comment": "The witness has joined.",
+          "nodes": 4,
+          "leaders": 1,
+          "timeout_sec": 60
         },
         {
           "type": "http",
@@ -4349,8 +4463,14 @@
           "cmd": "docker compose pause node{{ second_leader }}"
         },
         {
-          "type": "sleep",
-          "seconds": 8
+          "type": "wait_cluster",
+          "comment": "The second failover has happened.",
+          "nodes": 3,
+          "live_nodes": 2,
+          "leaders": 1,
+          "leader_not_var": "second_leader",
+          "require_replication_health": false,
+          "timeout_sec": 60
         },
         {
           "type": "cmd",
@@ -4362,11 +4482,6 @@
           "nodes": 3,
           "leaders": 1,
           "timeout_sec": 90
-        },
-        {
-          "type": "sleep",
-          "comment": "Give the reconciler time to converge the sync standby list",
-          "seconds": 10
         }
       ],
       "assertions": [
@@ -4377,12 +4492,14 @@
         },
         {
           "type": "cmd",
-          "comment": "Verify ALL followers are streaming (not stuck in startup/waiting). Run on every node \u2014 the current leader has pg_stat_replication.",
+          "within": "5 x replica_check",
+          "comment": "Verify ALL followers are streaming (not stuck in startup/waiting), a few reconciler passes after the cluster converged. Run on every node \u2014 the current leader has pg_stat_replication.",
           "cmd": "for n in node1 node2 node3; do cnt=$(docker compose exec -T $n psql -h 127.0.0.1 -p 5434 -U postgres -tAc \"SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming';\" 2>/dev/null | tr -d ' '); [ \"$cnt\" = \"2\" ] && exit 0; done; exit 1"
         },
         {
           "type": "cmd",
-          "comment": "Verify both followers are in the leader's synchronous standby set. Asked of pg_stat_replication rather than of synchronous_standby_names, per docs/STATE_MACHINE.md: a primary can carry the GUC text without PostgreSQL yet honouring it, and only the leader has rows here. The previous form counted `grep -c` on a single-line GUC, which is 1 for any value and never the 2 it demanded.",
+          "within": "5 x replica_check",
+          "comment": "Verify both followers are in the leader's synchronous standby set. Asked of pg_stat_replication rather than of synchronous_standby_names, per docs/STATE_MACHINE.md: a primary can carry the GUC text without PostgreSQL yet honouring it, and only the leader has rows here.",
           "cmd": "for n in node1 node2 node3; do cnt=$(docker compose exec -T $n psql -h 127.0.0.1 -p 5434 -U postgres -tAc \"SELECT count(*) FROM pg_stat_replication WHERE sync_state IN ('sync','potential');\" 2>/dev/null | tr -d ' '); [ \"$cnt\" = \"2\" ] && exit 0; done; exit 1"
         },
         {
@@ -4451,9 +4568,9 @@
           "cmd": "docker compose kill node2"
         },
         {
-          "type": "sleep",
-          "comment": "Let the reconciler detect node2 gone and re-evaluate the sync list",
-          "seconds": 10
+          "type": "hold",
+          "for": "10 x replica_check",
+          "comment": "Ten reconciler passes with node2 gone, each one a chance to narrow the sync list."
         },
         {
           "type": "cmd",
@@ -4671,21 +4788,34 @@
       "contracts": [
         "V1"
       ],
-      "description": "A long leaderless window must not wedge the LSN-safe election. Votes compare the candidate's WAL position with the voter's own, both read at vote time, so no report ages and a dead leader's last position plays no part. The sampled gate this replaced livelocked here once stored reports went stale. Scenario: kill the leader, stay leaderless well past any report's freshness (45s), then verify the surviving voters elect a new leader.",
+      "description": "A long leaderless window must not wedge the LSN-safe election. Votes compare the candidate's WAL position with the voter's own, both read at vote time, so no report ages and a dead leader's last position plays no part. The sampled gate this replaced livelocked here once stored reports went stale. Scenario: kill the leader and one follower, so nobody can be elected, stay leaderless until every report has aged out, then bring the follower back and verify the surviving voters elect a new leader.",
       "actions": [
         {
           "type": "record_leader",
           "var": "leader_before_livelock"
         },
         {
-          "type": "cmd",
-          "comment": "kill the current leader's container so the cluster goes leaderless. Docker restart kicks in but with the staleness window > restart cooldown we still spend long enough leaderless to trip the bug.",
-          "cmd": "LEADER=$(curl -s http://localhost:9081/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); TARGET=node${LEADER}; echo \"killing $TARGET (leader=$LEADER)\"; docker compose kill $TARGET"
+          "type": "record_follower",
+          "var": "follower"
         },
         {
-          "type": "sleep",
-          "seconds": 45,
-          "comment": "Stay leaderless past every report's freshness, the window in which a sampled gate wedged."
+          "type": "cmd",
+          "comment": "One voter is left, so the cluster stays leaderless for as long as this case wants.",
+          "cmd": "docker compose kill node{{ leader_before_livelock }} node{{ follower }}"
+        },
+        {
+          "type": "hold",
+          "for": "1.5 x position_freshness",
+          "comment": "Every reported WAL position has aged out, the window in which a sampled gate wedged."
+        },
+        {
+          "type": "cmd",
+          "comment": "Still leaderless: the voter left names no one.",
+          "cmd": "curl -s -m 2 http://localhost:$((9086 - {{ leader_before_livelock }} - {{ follower }}))/api/v1/cluster/leader | grep '\"leader_id\":null'"
+        },
+        {
+          "type": "cmd",
+          "cmd": "docker compose start node{{ follower }}"
         },
         {
           "type": "wait_cluster",
@@ -4857,9 +4987,9 @@
           "cmd": "LEADER=$(curl -s http://localhost:9081/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); TARGET=$([ \"$LEADER\" = 1 ] && echo node2 || echo node1); echo \"killing PG on $TARGET (leader=$LEADER)\"; docker compose exec -T $TARGET bash -c 'pkill -9 -f \"^/usr/lib/postgresql/.*/postgres -D\" || true'"
         },
         {
-          "type": "sleep",
-          "seconds": 2,
-          "comment": "Give the leader's replica_check tick (1s interval) one full pass to scrape pg_stat_replication and re-emit metrics. Pre-fix: stale Sync persists for ~disconnect_timeout (~15s). Post-fix: flips to Async on the very next tick."
+          "type": "hold",
+          "for": "2 x replica_check",
+          "comment": "Give the leader's replica_check tick one full pass to scrape pg_stat_replication and re-emit metrics. Pre-fix: stale Sync persists for ~disconnect_timeout (~15s). Post-fix: flips to Async on the very next tick."
         },
         {
           "type": "cmd",
@@ -5688,7 +5818,7 @@
       "contracts": [
         "S1"
       ],
-      "description": "Seeds ci_tx_boundary with two autocommit rows where exactly one is required, then confirms failover-commit-boundary-assert.sql raises. That assertion is deliberately loose on the txn side (0 or 1 are both legal after an interrupted commit), so the autocommit count is the only thing pinning it down and nothing had shown that half could fail.",
+      "description": "Seeds ci_tx_boundary with two autocommit rows where exactly one is required, then with the row of a transaction nobody committed, and confirms failover-commit-boundary-assert.sql raises on each.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -5703,6 +5833,18 @@
         {
           "type": "sql",
           "file": "assert-sanity-commit-boundary-bad.sql",
+          "node": 1
+        },
+        {
+          "type": "sql",
+          "file": "failover-commit-boundary-assert.sql",
+          "node": 1,
+          "expect_exit": 3,
+          "on_error_stop": true
+        },
+        {
+          "type": "sql",
+          "file": "assert-sanity-commit-boundary-phantom.sql",
           "node": 1
         }
       ],
