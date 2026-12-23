@@ -363,8 +363,7 @@ def tear_landed(victim: str) -> bool:
     causes took the victim's container down."""
     if not victim_is_running(victim):
         return True
-    log = fp.exec_in(victim, fp.lazyfs_log_cmd(log=fp.LAZYFS_RAFT.log))
-    return log.ok and bool(fp.parse_lazyfs_torn_records(log.stdout, RAFT_DB))
+    return bool(fp.read_torn_records(victim, RAFT_DB))
 
 
 def drive_elections(victim: str, target: str, timeout_s: float) -> int:
@@ -776,9 +775,7 @@ def tear_until_page(
         outcome.acked.extend(write_batch(lead, range(first, first + PAGE_TEAR_BATCH)))
 
         elections = drive_elections(victim, target, ELECTION_DRIVE_TIMEOUT_S)
-        record = fp.await_torn_record(
-            victim, RAFT_DB, mount=fp.LAZYFS_RAFT, timeout_s=LOG_READ_TIMEOUT_S
-        )
+        record = fp.await_torn_record(victim, RAFT_DB, timeout_s=LOG_READ_TIMEOUT_S)
         if record is None:
             raise fp.FaultEffectNotObserved(
                 f"no torn write to {RAFT_DB} at occurrence {at} after {elections} "

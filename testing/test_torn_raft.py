@@ -127,9 +127,11 @@ class ClusterRunner(hf.ScriptedRunner):
             # A fresh container starts a fresh LazyFS log.
             self.elections = 0
         if fp.LAZYFS_RAFT.log in cmd:
+            # The tear took the node down, and Docker has started it on a new file.
             self.calls.append(cmd)
-            torn = self.torn_line if self.elections else ""
-            return hf.ok(f"[lazyfs]: using a custom config\n{torn}")
+            return hf.ok("[lazyfs]: using a custom config\n")
+        if "docker compose logs" in cmd and self.elections:
+            return hf.ok(super().__call__(cmd, timeout_s).stdout + self.torn_line)
         if self.checkpoints and fp.lazyfs_checkpoint_cmd() in cmd:
             self.applied += 1
         if self.silent_port is not None and self.silent_port in cmd:

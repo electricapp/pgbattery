@@ -3235,13 +3235,17 @@ def arm_config_torn_write(
     )
 
 
-def await_torn_record(
-    container: str,
-    path: str,
-    *,
-    mount: LazyfsMount = LAZYFS_DATA,
-    timeout_s: float,
-) -> tuple[int, int] | None:
+def read_torn_records(container: str, path: str) -> list[tuple[int, int]]:
+    """Every tear of `path` LazyFS has reported, as `(bytes, offset)`.
+
+    From the container's own log. The tear takes the container down, and the
+    log file inside it is gone once Docker has started it again.
+    """
+    log = run(f"docker compose logs --no-color {container}", timeout_s=60.0)
+    return parse_lazyfs_torn_records(log.stdout, path)
+
+
+def await_torn_record(container: str, path: str, *, timeout_s: float) -> tuple[int, int] | None:
     """Wait for LazyFS to report tearing a write to `path`; `(bytes, offset)`.
 
     None on timeout, which the caller must not read as "nothing was torn"
@@ -3250,11 +3254,9 @@ def await_torn_record(
     """
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        log = exec_in(container, lazyfs_log_cmd(log=mount.log))
-        if log.ok:
-            records = parse_lazyfs_torn_records(log.stdout, path)
-            if records:
-                return records[-1]
+        records = read_torn_records(container, path)
+        if records:
+            return records[-1]
         time.sleep(3)
     return None
 
