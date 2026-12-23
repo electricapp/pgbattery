@@ -31,12 +31,13 @@
 (deftest acked-appends
   (let [append [(invoke 0 :txn [[:append 1 1]]) (ok 0 :txn [[:append 1 1]])]]
     (testing "missing from a later read"
-      (let [r (check (pc/acked-appends)
-                     (apply history (conj append
-                                          (invoke 1 :txn [[:r 1 nil]])
-                                          (ok 1 :txn [[:r 1 nil]]))))]
-        (is (false? (:valid? r)))
-        (is (= 1 (:lost-count r)))))
+      (let [missed (conj append (invoke 1 :txn [[:r 1 nil]]) (ok 1 :txn [[:r 1 nil]]))
+            stale  (conj missed (invoke 1 :txn [[:r 1 nil]]) (ok 1 :txn [[:r 1 [1]]]))]
+        (doseq [[ops lost] [[missed 1] [stale 0]]
+                :let [r (check (pc/acked-appends) (apply history ops))]]
+          (is (false? (:valid? r)))
+          (is (= 1 (:missed-count r)))
+          (is (= lost (:lost r)) "lost only if the last read misses it too"))))
     (testing "a read that began before the ack may miss it"
       (is (:valid? (check (pc/acked-appends)
                           (history (invoke 1 :txn [[:r 1 nil]])

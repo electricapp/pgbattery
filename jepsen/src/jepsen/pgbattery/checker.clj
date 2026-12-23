@@ -147,7 +147,8 @@
 (defn acked-appends
   "Every acknowledged append is in every later read of its key. Elle orders only
   what some read observed, so an append lost before anyone read it is invisible
-  to it."
+  to it. One missing from a read was missed by it; one missing from the last
+  read of its key is lost."
   []
   (reify checker/Checker
     (check [_ _ history _]
@@ -157,25 +158,27 @@
                      :invoke (assoc-in state [:pending (:process op)] acked)
                      :ok
                      (let [before (get pending (:process op))
-                           lost   (for [[f k vs] (:value op)
-                                        :when (= :r f)
-                                        v     (remove (set vs) (get before k))]
-                                    {:key k, :lost v, :op op})]
-                       (-> state
-                           (update :lost into lost)
-                           (update :read into (reads op))
-                           (assoc :acked
-                                  (reduce (fn [m [k v]]
-                                            (update m k (fnil conj []) v))
-                                          acked
-                                          (writes op)))))
+                           absent (into {}
+                                        (for [[f k vs] (:value op) :when (= :r f)]
+                                          [k (vec (remove (set vs) (get before k)))]))]
+                       (cond-> (-> state
+                                   (update :absent merge absent)
+                                   (update :read into (reads op))
+                                   (assoc :acked
+                                          (reduce (fn [m [k v]]
+                                                    (update m k (fnil conj []) v))
+                                                  acked
+                                                  (writes op))))
+                         (some seq (vals absent))
+                         (update :missed conj {:absent absent, :op op})))
                      state))
-            {:keys [acked lost read]}
-            (reduce step {:acked {}, :pending {}, :lost [], :read #{}}
+            {:keys [acked missed absent read]}
+            (reduce step {:acked {}, :pending {}, :missed [], :absent {}, :read #{}}
                     (h/client-ops history))
             all (for [[k vs] acked, v vs] [k v])]
-        {:valid?       (empty? lost)
+        {:valid?       (empty? missed)
          :acked        (count all)
          :never-read   (count (remove read all))
-         :lost-count   (count (distinct (map (juxt :key :lost) lost)))
-         :first-lost   (vec (take 3 lost))}))))
+         :lost         (reduce + (map count (vals absent)))
+         :missed-count (count missed)
+         :first-missed (vec (take 3 missed))}))))
