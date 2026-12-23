@@ -22,8 +22,8 @@
 //!   - `Ok(Some(frame))` consumed exactly `4 + len` bytes, left the remainder
 //!     untouched, produced a body of exactly `len - overhead` bytes, and
 //!     **re-encodes to precisely the prefix it consumed** when the input
-//!     version equals the emit version (accepted `N-1` frames would re-encode
-//!     as `N` once that window exists).
+//!     version equals the emit version (an older accepted frame re-encodes as
+//!     the current one).
 //!   - A declared length outside `RPC_FRAME_LEN_BOUNDS` **always** errors.
 //!     An in-bounds length errors only when the version byte is outside the
 //!     accept window. Boundary values are swept exhaustively at the low end
@@ -56,7 +56,7 @@ use bytes::{BufMut, BytesMut};
 use libfuzzer_sys::fuzz_target;
 use pgbattery::governor::network::{
     RAFT_RPC_FRAME_VERSION, RPC_FRAME_LEN_BOUNDS, decode_rpc_frame_for_fuzz,
-    encode_rpc_frame_for_fuzz,
+    encode_rpc_frame_for_fuzz, raft_rpc_frame_version_accepted,
 };
 
 type DecodedFrame = (u8, u64, Vec<u8>);
@@ -65,11 +65,6 @@ type DecodedFrame = (u8, u64, Vec<u8>);
 const MAX_SYNTHETIC_BODY: usize = 48;
 /// Cap on synthetic frames per input, for the same reason.
 const MAX_SYNTHETIC_FRAMES: usize = 32;
-
-fn version_accepted(version: u8) -> bool {
-    let min = RAFT_RPC_FRAME_VERSION.saturating_sub(1);
-    (min..=RAFT_RPC_FRAME_VERSION).contains(&version)
-}
 
 /// Read the frame's declared length prefix, if the buffer has one.
 fn declared_len(bytes: &[u8]) -> Option<usize> {
@@ -151,7 +146,7 @@ fn check_single_decode(input: &[u8]) {
             let len = declared.expect("error raised without a length prefix");
             let version_out = input
                 .get(4)
-                .is_some_and(|&v| !version_accepted(v) && input.len() >= 4 + len);
+                .is_some_and(|&v| !raft_rpc_frame_version_accepted(v) && input.len() >= 4 + len);
             assert!(
                 !(min_len..=max_len).contains(&len) || version_out,
                 "in-bounds length {len} was rejected without a version-window reason"
