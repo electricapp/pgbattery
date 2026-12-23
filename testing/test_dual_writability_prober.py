@@ -652,6 +652,12 @@ class TransportSelectionTests(unittest.TestCase):
         with self.assertRaises(ProberError):
             build_transport("auto", require="docker-exec")
 
+    def test_a_transport_asked_for_by_name_is_not_a_fallback(self) -> None:
+        """The partition case names `docker-exec`, since the direct route dies
+        with the partition, under a CI that requires `direct` of `auto`."""
+        self.reachable(True)
+        self.assertEqual(build_transport("docker-exec", require="direct").name, "docker-exec")
+
     def test_unknown_transport_is_rejected(self) -> None:
         self.reachable(True)
         with self.assertRaises(ProberError):

@@ -937,30 +937,29 @@ def build_transport(
     `auto` prefers `direct` and falls back to `docker-exec` when any node's
     internal port is not reachable from the host.
 
-    `require` names the transport the caller insists on, and raises if `auto`
-    resolved to anything else. Without it a fallback is invisible: the probe
-    still runs and still reports, so a `docker-exec` run on a host that was
-    supposed to prove host-to-bridge routability reads exactly like a direct one.
-    An explicit `direct` is checked the same way rather than being allowed to
+    `require` names what `auto` must resolve to, and raises if it did not.
+    Without it a fallback is invisible: the probe still runs and still reports,
+    so a `docker-exec` run on a host that was supposed to prove host-to-bridge
+    routability reads exactly like a direct one. A transport asked for by name
+    is not a fallback. `direct` is checked first rather than being allowed to
     fail later as a pile of connection errors.
     """
     if kind == "direct":
         _require_direct_reachable(nodes)
         return DirectTransport()
     if kind == "docker-exec":
-        transport: Transport = DockerExecTransport(nodes, project_root)
-    elif kind == "auto":
-        if all(tcp_reachable(n.pg_ip, INTERNAL_PG_PORT) for n in nodes):
-            transport = DirectTransport()
-        else:
-            transport = DockerExecTransport(nodes, project_root)
-    else:
+        return DockerExecTransport(nodes, project_root)
+    if kind != "auto":
         raise ProberError(f"Unknown transport {kind!r}; expected auto|direct|docker-exec")
+    transport: Transport = (
+        DirectTransport()
+        if all(tcp_reachable(n.pg_ip, INTERNAL_PG_PORT) for n in nodes)
+        else DockerExecTransport(nodes, project_root)
+    )
     if require and transport.name != require:
         raise ProberError(
-            f"required transport {require!r} but resolved {transport.name!r}. "
-            f"With --transport {kind}, the internal port was not reachable from "
-            "this host; a silent fallback would report as though it had been."
+            f"--transport auto resolved to {transport.name!r}, and {require!r} is required: "
+            "a silent fallback would report as though it had been that."
         )
     return transport
 
@@ -1789,7 +1788,7 @@ def run(
         "",
         "--require-transport",
         envvar=REQUIRE_TRANSPORT_ENV,
-        help="Fail unless the resolved transport is this one. Set it in CI, where "
+        help="Fail unless `auto` resolves to this transport. Set it in CI, where "
         "the bridge is routable, so an unnoticed docker-exec fallback cannot "
         "report as a direct probe.",
     ),
