@@ -93,6 +93,18 @@
       (is (true? (:valid? r)))
       (is (= 1 (:migrations r))))))
 
+(deftest refutes
+  (let [run (fn [verdict]
+              (:valid? (check (pc/refutes :strict-serializable
+                                          (reify checker/Checker
+                                            (check [_ _ _ _] {:elle verdict})))
+                              (history))))]
+    (is (true? (run {:valid?   false
+                     :not      #{:repeatable-read}
+                     :also-not #{:serializable :strong-serializable}})))
+    (is (false? (run {:valid? true})))
+    (is (false? (run {:valid? :unknown})))))
+
 (defn server-error
   [severity sqlstate]
   (PSQLException. (ServerErrorMessage. (str "S" severity (char 0) "C" sqlstate (char 0)))))

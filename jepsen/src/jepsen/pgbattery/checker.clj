@@ -5,6 +5,7 @@
   never false, when a run is no evidence."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
+            [elle.consistency-model :as cm]
             [jepsen [checker :as checker]
                     [history :as h]
                     [store :as store]]
@@ -129,6 +130,19 @@
                                   (into (array-map)))}
           seen (assoc :in-doubt-committed
                       (count (filter #(some seen (writes %)) in-doubt))))))))
+
+(defn refutes
+  "Turns an Elle workload's verdict around: valid only if it refutes this model
+  by name. For a run of a mistake the test exists to catch."
+  [model checker]
+  (reify checker/Checker
+    (check [_ test history opts]
+      (let [verdict (checker/check-safe checker test history opts)
+            elle    (:elle verdict verdict)
+            ; Elle has several names for some models.
+            broken  (map cm/canonical-model-name (concat (:not elle) (:also-not elle)))]
+        {:valid?  (contains? (set broken) (cm/canonical-model-name model))
+         :verdict verdict}))))
 
 (defn acked-appends
   "Every acknowledged append is in every later read of its key. Elle orders only

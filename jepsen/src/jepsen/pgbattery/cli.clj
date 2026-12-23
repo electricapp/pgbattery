@@ -45,6 +45,9 @@
    [nil "--consistency-model MODEL" "Hold the Elle workloads to this model, not the one their isolation level promises."
     :parse-fn keyword]
 
+   [nil "--refutes MODEL" "Pass only if an Elle workload finds this model violated. For a mistake the test must catch."
+    :parse-fn keyword]
+
    [nil "--route ROUTE" "gateway, or standby for the mistake of sending each client to its own node's PostgreSQL."
     :default  :gateway
     :parse-fn keyword
@@ -123,7 +126,8 @@
             :generator (generator opts workload package)
             :checker
             (checker/compose
-              (cond-> {:workload   (:checker workload)
+              (cond-> {:workload   (cond->> (:checker workload)
+                                     (:refutes opts) (pc/refutes (:refutes opts)))
                        :clients    (pc/clients)
                        :stats      (checker/stats)
                        :exceptions (checker/unhandled-exceptions)

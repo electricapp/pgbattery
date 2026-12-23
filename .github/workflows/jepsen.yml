@@ -1,0 +1,163 @@
+name: Jepsen
+
+# Strict serializability of transactions through the gateway, tested by Jepsen
+# on five LXC hosts under its own nemeses. See jepsen/README.md.
+on:
+  schedule:
+    - cron: "0 6 * * 6" # Weekly, Saturday 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      time_limit:
+        description: "Seconds of faults per test (default: each test's own)"
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: jepsen-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build pgbattery
+    runs-on: ubuntu-latest
+    # The nodes run Debian trixie: a binary linked on a newer glibc would not start.
+    container: rust:1.100-trixie
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install libclang
+        run: apt-get update && apt-get install -y libclang-dev clang
+      - run: cargo build --profile ci --locked --bin pgbattery
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jepsen-pgbattery
+          path: target/ci/pgbattery
+          retention-days: 7
+
+  jepsen:
+    name: ${{ matrix.name }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # What may be demanded: the same tests of one plain PostgreSQL.
+          - name: control
+            command: test-all
+            args: --db postgres
+            time_limit: 60
+          - name: append
+            command: test
+            args: -w append --nemesis partition,kill,pause
+            time_limit: 900
+          - name: wr
+            command: test
+            args: -w wr --nemesis partition,kill,pause
+            time_limit: 600
+          - name: bank
+            command: test
+            args: -w bank --nemesis partition,kill,pause
+            time_limit: 600
+          - name: long-fork
+            command: test
+            args: -w long-fork --nemesis partition,kill,pause
+            time_limit: 600
+          - name: causal-reverse
+            command: test
+            args: -w causal-reverse --nemesis partition,kill,pause
+            time_limit: 600
+          - name: monotonic
+            command: test
+            args: -w monotonic --nemesis partition,kill,pause
+            time_limit: 600
+          - name: register
+            command: test
+            args: -w register --nemesis partition,kill,pause
+            time_limit: 300
+          # Mistakes the tests must catch, by the name of the model they break.
+          - name: catches commits that wait for no standby
+            command: test
+            args: >-
+              -w append --nemesis partition,kill --synchronous-commit local
+              --refutes strict-serializable
+            time_limit: 300
+          - name: catches reads from standbys
+            command: test
+            args: >-
+              -w append --route standby --isolation repeatable-read
+              --refutes strong-snapshot-isolation
+            time_limit: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jepsen-pgbattery
+          path: jepsen/bin
+
+      - name: Set up OpenJDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Leiningen and Maven
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.lein
+            ~/.m2/repository
+          key: jepsen-lein-2.11.2-${{ hashFiles('jepsen/project.clj') }}
+
+      - name: Install Leiningen, Incus and the plotting tools
+        run: |
+          LEIN=2.11.2
+          fetch() { curl -sSfL --retry 5 --retry-all-errors --retry-delay 10 "$1" -o "$2"; }
+          mkdir -p ~/.lein/bin ~/.lein/self-installs
+          [ -s ~/.lein/bin/lein ] || fetch "https://raw.githubusercontent.com/technomancy/leiningen/${LEIN}/bin/lein" ~/.lein/bin/lein
+          jar=~/.lein/self-installs/leiningen-${LEIN}-standalone.jar
+          [ -s "$jar" ] || fetch "https://github.com/technomancy/leiningen/releases/download/${LEIN}/leiningen-${LEIN}-standalone.jar" "$jar"
+          sudo install -m 0755 ~/.lein/bin/lein /usr/local/bin/lein
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y incus gnuplot-nox graphviz
+
+      - name: Test the checkers
+        working-directory: jepsen
+        run: lein test
+
+      - name: Create the five nodes
+        working-directory: jepsen
+        run: bin/nodes up
+
+      - name: Run Jepsen
+        working-directory: jepsen
+        env:
+          COMMAND: ${{ matrix.command }}
+          ARGS: ${{ matrix.args }}
+          TIME_LIMIT: ${{ inputs.time_limit || matrix.time_limit }}
+        run: |
+          # ARGS is a list of options; word-splitting is intended.
+          # shellcheck disable=SC2086
+          lein run "$COMMAND" --ssh-private-key ~/.ssh/jepsen --binary bin/pgbattery \
+            --concurrency 4n --time-limit "$TIME_LIMIT" $ARGS
+
+      - name: Upload histories, logs and results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jepsen-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: jepsen/store/*/2*/
+          if-no-files-found: warn
+          retention-days: 30
