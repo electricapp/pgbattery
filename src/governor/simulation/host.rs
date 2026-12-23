@@ -96,9 +96,10 @@ impl Host {
             rng: Arc::clone(&seat.rng),
             slowest: Arc::new(Mutex::new(Self::ORDINARY_FSYNC)),
         };
+        let file = redb::backends::InMemoryBackend::new();
         Self {
             data: DataDirectory::founding(seat.node),
-            store: RedbLogStorage::in_memory(disk.clone()).unwrap(),
+            store: RedbLogStorage::on(disk.clone(), &RedbLogStorage::builder(), file).unwrap(),
             disk,
             running: None,
             suspended: None,

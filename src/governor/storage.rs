@@ -3,8 +3,10 @@
 //! Provides persistent, crash-safe storage for Raft consensus
 //! using the pure-Rust redb embedded database.
 
+use redb::backends::FileBackend;
 use redb::{
-    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
+    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageBackend, StorageError,
+    TableDefinition,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,6 +15,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 
+use super::loaded_file::LoadedFile;
 use super::state_machine::{ClusterCommand, NodeId};
 
 // Table definitions
@@ -242,46 +245,69 @@ impl RedbLogStorage {
             ));
         }
 
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path_buf)
+            .map_err(|e| Error::Storage(format!("Failed to open {}: {e}", path_buf.display())))?;
+        let file = FileBackend::new(file);
+        Self::open(&path_buf, Arc::new(BlockingPool), &Self::builder(), file)
+    }
+
+    /// How a store is opened: every page checked, however the last process
+    /// ended. redb would open one that was closed cleanly without reading a
+    /// checksum, and answer with whatever its pages hold now.
+    pub(crate) fn builder() -> redb::Builder {
+        let mut builder = redb::Builder::new();
+        builder
+            .set_cache_size(1024 * 1024 * 128)
+            .set_check_integrity_on_open(true);
+        builder
+    }
+
+    /// The store in `file`, whose transactions run on `disk`.
+    #[cfg(test)]
+    pub(crate) fn on(
+        disk: impl Disk + 'static,
+        builder: &redb::Builder,
+        file: impl StorageBackend,
+    ) -> Result<Self> {
+        Self::open(Path::new("simulated"), Arc::new(disk), builder, file)
+    }
+
+    fn open(
+        path: &Path,
+        disk: Arc<dyn Disk>,
+        builder: &redb::Builder,
+        file: impl StorageBackend,
+    ) -> Result<Self> {
         // The unwind guard spans the whole open — creating the database *and*
         // initializing the tables. redb reaches its own consistency assertions
         // at whichever point it first walks a damaged structure, and table
         // initialization walks trees `create` never touches, so guarding only
         // `create` leaves a path where a damaged store kills the process with
         // a bare backtrace instead of the recovery steps below.
-        let db = match std::panic::catch_unwind(|| Self::open_and_init(&path_buf)) {
-            Ok(Ok(db)) => db,
-            Ok(Err(e)) => return Err(e),
-            Err(payload) => {
-                return Err(Self::corruption_error(
-                    &path_buf,
-                    &format!(
-                        "redb panicked while opening: {}",
-                        panic_payload_text(payload.as_ref())
-                    ),
-                ));
-            }
-        };
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::open_and_init(path, builder, file)
+        }));
+        let db = opened.unwrap_or_else(|payload| {
+            Err(Self::corruption_error(
+                path,
+                &format!(
+                    "redb panicked while opening: {}",
+                    panic_payload_text(payload.as_ref())
+                ),
+            ))
+        })?;
 
-        tracing::debug!(path = %path_buf.display(), "Opened Raft storage");
+        tracing::debug!(path = %path.display(), "Opened Raft storage");
 
         Ok(Self {
             db: Arc::new(db),
-            path: Arc::from(path_buf),
-            disk: Arc::new(BlockingPool),
-        })
-    }
-
-    /// An empty store in memory, whose transactions run on `disk`.
-    #[cfg(test)]
-    pub(crate) fn in_memory(disk: impl Disk + 'static) -> Result<Self> {
-        let db = redb::Builder::new()
-            .create_with_backend(redb::backends::InMemoryBackend::new())
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        Self::init_tables(&db)?;
-        Ok(Self {
-            db: Arc::new(db),
-            path: Arc::from(Path::new("memory")),
-            disk: Arc::new(disk),
+            path: Arc::from(path),
+            disk,
         })
     }
 
@@ -290,11 +316,13 @@ impl RedbLogStorage {
     ///
     /// Split out so a single `catch_unwind` covers both halves; it must not be
     /// called outside that guard.
-    fn open_and_init(path: &Path) -> Result<Database> {
-        // Durability configured for Raft safety (fsync on commit).
-        let db = redb::Builder::new()
-            .set_cache_size(1024 * 1024 * 128)
-            .create(path)
+    fn open_and_init(
+        path: &Path,
+        builder: &redb::Builder,
+        file: impl StorageBackend,
+    ) -> Result<Database> {
+        let db = builder
+            .create_with_backend(LoadedFile::new(file))
             .map_err(|e| {
                 if is_corruption(&e) {
                     Self::corruption_error(path, &e.to_string())
@@ -302,14 +330,8 @@ impl RedbLogStorage {
                     Error::Storage(format!("Failed to create database: {e}"))
                 }
             })?;
-        Self::init_tables(&db)?;
-        Ok(db)
-    }
 
-    fn init_tables(db: &Database) -> Result<()> {
-        let write_txn = db
-            .begin_write()
-            .map_err(|e| Error::Storage(format!("Failed to begin write: {e}")))?;
+        let write_txn = Self::begin(&db)?;
 
         {
             write_txn
@@ -325,9 +347,8 @@ impl RedbLogStorage {
 
         Self::ensure_schema_version(&write_txn)?;
 
-        write_txn
-            .commit()
-            .map_err(|e| Error::Storage(format!("Failed to commit: {e}")))
+        Self::commit(&db, write_txn)?;
+        Ok(db)
     }
 
     /// Read or stamp `schema_version`; refuse newer stores. Called inside the
@@ -440,21 +461,7 @@ impl RedbLogStorage {
             return Ok(());
         }
 
-        let mut write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| Error::Storage(format!("Failed to begin write: {e}")))?;
-        if let Err(e) = write_txn.set_durability(redb::Durability::Immediate) {
-            // Cannot reduce below Immediate per redb docs — this means
-            // someone explicitly asked for something redb thinks is weaker.
-            // Surface loudly so the operator notices instead of silently
-            // running with degraded durability.
-            tracing::error!(
-                error = %e,
-                "Failed to pin redb durability to Immediate — log append durability may be degraded"
-            );
-            metrics::counter!("pgbattery_raft_storage_durability_pin_failures").increment(1);
-        }
+        let write_txn = Self::begin(&self.db)?;
 
         {
             let mut table = write_txn
@@ -472,17 +479,15 @@ impl RedbLogStorage {
             }
         }
 
-        write_txn
-            .commit()
-            .map_err(|e| Error::Storage(format!("Failed to commit: {e}")))?;
+        Self::commit(&self.db, write_txn)?;
 
         tracing::trace!(count = entries.len(), "Appended log entries");
 
         Ok(())
     }
 
-    /// Pin a write transaction to `Immediate` durability (fsync before the
-    /// commit returns), logging + counting if redb refuses to honor it.
+    /// Begin a write transaction pinned to `Immediate` durability (fsync before
+    /// the commit returns), logging + counting if redb refuses to honor it.
     ///
     /// Every Raft-state write — append, vote, truncate, purge, snapshot,
     /// last-applied, membership — goes through this so durability never
@@ -491,7 +496,10 @@ impl RedbLogStorage {
     /// the leader's replacement entries are accepted, or a crash could
     /// resurrect them and diverge the log. See `append_entries` for why the pin
     /// is load-bearing and why the `Err` arm is unreachable here.
-    fn pin_immediate(write_txn: &mut redb::WriteTransaction) {
+    fn begin(db: &Database) -> Result<redb::WriteTransaction> {
+        let mut write_txn = db
+            .begin_write()
+            .map_err(|e| Error::Storage(format!("Failed to begin write: {e}")))?;
         if let Err(e) = write_txn.set_durability(redb::Durability::Immediate) {
             tracing::error!(
                 error = %e,
@@ -499,6 +507,19 @@ impl RedbLogStorage {
             );
             metrics::counter!("pgbattery_raft_storage_durability_pin_failures").increment(1);
         }
+        Ok(write_txn)
+    }
+
+    /// Commit `write_txn`, and then an empty transaction after it.
+    ///
+    /// redb keeps its last two commits and opens on the older when the newer
+    /// fails a checksum, which one flipped bit is enough for. Once this returns
+    /// the write is in both, so neither damage to one of them nor to the
+    /// unchecked byte that says which is newer can bring back an older vote.
+    fn commit(db: &Database, write_txn: redb::WriteTransaction) -> Result<()> {
+        let failed = |e| Error::Storage(format!("Failed to commit: {e}"));
+        write_txn.commit().map_err(failed)?;
+        Self::begin(db)?.commit().map_err(failed)
     }
 
     /// Delete log entries from the given index onwards.
@@ -506,11 +527,7 @@ impl RedbLogStorage {
     /// # Errors
     /// Returns an error if the underlying redb transaction fails.
     pub fn delete_from(&self, from_index: u64) -> Result<()> {
-        let mut write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| Error::Storage(format!("Failed to begin write: {e}")))?;
-        Self::pin_immediate(&mut write_txn);
+        let write_txn = Self::begin(&self.db)?;
 
         {
             let mut table = write_txn
@@ -524,9 +541,7 @@ impl RedbLogStorage {
                 .map_err(|e| Error::Storage(format!("Failed to delete range: {e}")))?;
         }
 
-        write_txn
-            .commit()
-            .map_err(|e| Error::Storage(format!("Failed to commit: {e}")))?;
+        Self::commit(&self.db, write_txn)?;
 
         tracing::trace!(from = from_index, "Deleted log entries");
 
@@ -545,11 +560,7 @@ impl RedbLogStorage {
     /// # Errors
     /// Returns an error if the underlying redb transaction fails.
     pub fn delete_up_to(&self, purge: &PurgedLogId) -> Result<()> {
-        let mut write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| Error::Storage(format!("Failed to begin write: {e}")))?;
-        Self::pin_immediate(&mut write_txn);
+        let write_txn = Self::begin(&self.db)?;
 
         let purged_count = {
             let mut table = write_txn
@@ -578,9 +589,7 @@ impl RedbLogStorage {
                 .map_err(|e| Error::Storage(format!("Failed to insert purge point: {e}")))?;
         }
 
-        write_txn
-            .commit()
-            .map_err(|e| Error::Storage(format!("Failed to commit: {e}")))?;
+        Self::commit(&self.db, write_txn)?;
 
         tracing::debug!(
             purged_count = purged_count,
@@ -704,17 +713,7 @@ impl RedbLogStorage {
         // term + voted_for) is the second piece of Raft state that MUST be
         // fsync'd before responding — losing it in a power fail would let a
         // voter vote twice in the same term.
-        let mut write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| Error::Storage(format!("Failed to begin write: {e}")))?;
-        if let Err(e) = write_txn.set_durability(redb::Durability::Immediate) {
-            tracing::error!(
-                error = %e,
-                "Failed to pin redb durability to Immediate on save_vote"
-            );
-            metrics::counter!("pgbattery_raft_storage_durability_pin_failures").increment(1);
-        }
+        let write_txn = Self::begin(&self.db)?;
 
         {
             let mut table = write_txn
@@ -727,9 +726,7 @@ impl RedbLogStorage {
                 .map_err(|e| Error::Storage(format!("Failed to insert: {e}")))?;
         }
 
-        write_txn
-            .commit()
-            .map_err(|e| Error::Storage(format!("Failed to commit: {e}")))?;
+        Self::commit(&self.db, write_txn)?;
 
         tracing::trace!(term = vote.term, voted_for = ?vote.voted_for, "Saved vote");
 
@@ -789,11 +786,7 @@ impl RedbLogStorage {
     }
 
     fn write_snapshot(&self, meta: &SnapshotMeta, data: &[u8], update_applied: bool) -> Result<()> {
-        let mut write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| Error::Storage(format!("Failed to begin write: {e}")))?;
-        Self::pin_immediate(&mut write_txn);
+        let write_txn = Self::begin(&self.db)?;
 
         let digest = Sha256::digest(data);
 
@@ -834,9 +827,7 @@ impl RedbLogStorage {
                 .map_err(|e| Error::Storage(format!("Failed to insert membership: {e}")))?;
         }
 
-        write_txn
-            .commit()
-            .map_err(|e| Error::Storage(format!("Failed to commit snapshot: {e}")))?;
+        Self::commit(&self.db, write_txn)?;
 
         tracing::debug!(
             size = data.len(),
@@ -967,11 +958,7 @@ impl RedbLogStorage {
         membership: &LocalStoredMembership,
         state: &LastAppliedState,
     ) -> Result<()> {
-        let mut write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| Error::Storage(format!("Failed to begin write: {e}")))?;
-        Self::pin_immediate(&mut write_txn);
+        let write_txn = Self::begin(&self.db)?;
 
         {
             let mut table = write_txn
@@ -989,9 +976,7 @@ impl RedbLogStorage {
                 .map_err(|e| Error::Storage(format!("Failed to insert last_applied: {e}")))?;
         }
 
-        write_txn
-            .commit()
-            .map_err(|e| Error::Storage(format!("Failed to commit: {e}")))?;
+        Self::commit(&self.db, write_txn)?;
 
         Ok(())
     }
@@ -1024,11 +1009,7 @@ impl RedbLogStorage {
     /// # Errors
     /// Returns an error if the write transaction, serialization, or commit fails.
     pub fn save_last_applied(&self, state: &LastAppliedState) -> Result<()> {
-        let mut write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| Error::Storage(format!("Failed to begin write: {e}")))?;
-        Self::pin_immediate(&mut write_txn);
+        let write_txn = Self::begin(&self.db)?;
 
         {
             let mut table = write_txn
@@ -1041,9 +1022,7 @@ impl RedbLogStorage {
                 .map_err(|e| Error::Storage(format!("Failed to insert: {e}")))?;
         }
 
-        write_txn
-            .commit()
-            .map_err(|e| Error::Storage(format!("Failed to commit: {e}")))?;
+        Self::commit(&self.db, write_txn)?;
 
         tracing::trace!(
             term = ?state.last_applied_term,
@@ -1409,9 +1388,11 @@ mod tests {
     fn test_redb_panic_detail_reaches_the_operator() {
         let dir = tempdir().unwrap();
         let mut bytes = populated_db_bytes(dir.path(), 500);
-        // Damage a btree page rather than the header, so redb gets far enough
-        // in to walk the tree and hit one of its own consistency assertions.
-        bytes[8192] = 0x07;
+        // Damage the btree pages rather than the header, so redb gets far
+        // enough in to walk the tree.
+        for page in (4096..bytes.len()).step_by(4096) {
+            bytes[page] = 0x07;
+        }
         let path = dir.path().join("panicking.db");
         std::fs::write(&path, &bytes).unwrap();
 
@@ -1960,6 +1941,63 @@ mod tests {
             err.contains("integrity check failed"),
             "digest mismatch must be refused, got: {err}"
         );
+    }
+
+    /// A bit that rots in the store is refused or harmless, never another vote:
+    /// a node that forgets the one it gave can give a second in the same term.
+    /// Flips the vote itself and bits all over what writing it changed, in the
+    /// file a killed process leaves and in the one a clean stop does.
+    #[test]
+    fn a_flipped_bit_never_reads_as_another_vote() {
+        // The one byte redb covers with no checksum: its lowest bit names which
+        // of the two last commits is the newest.
+        const GOD_BYTE: usize = 9;
+        // Its encoding is long enough to occur nowhere else in the file.
+        const TERM: u64 = 0x0123_4567_89AB;
+        let vote = |term| Vote {
+            term,
+            voted_for: Some(1),
+            committed: false,
+        };
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("raft.db");
+        let storage = RedbLogStorage::new(&path).unwrap();
+        storage.save_vote(&vote(1)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        storage.save_vote(&vote(TERM)).unwrap();
+        let killed = std::fs::read(&path).unwrap();
+        drop(storage);
+        let stopped = std::fs::read(&path).unwrap();
+
+        let encoded = postcard::to_allocvec(&vote(TERM)).unwrap();
+        let rotten = dir.path().join("rotten.db");
+        for (left_by, after) in [("a kill", killed), ("a clean stop", stopped)] {
+            let record = after
+                .windows(encoded.len())
+                .position(|bytes| bytes == encoded)
+                .unwrap();
+            let wrote: Vec<usize> = (0..after.len())
+                .filter(|&at| before.get(at) != Some(&after[at]))
+                .collect();
+            let everywhere = wrote.iter().copied().step_by(wrote.len().div_ceil(64));
+            let mut misread = Vec::new();
+            let voted = record..record + encoded.len();
+            for at in voted.chain(everywhere).chain([GOD_BYTE]) {
+                let mut bytes = after.clone();
+                bytes[at] ^= 1;
+                std::fs::write(&rotten, bytes).unwrap();
+                if let Ok(reopened) = RedbLogStorage::new(&rotten)
+                    && let Ok(kept) = reopened.load_vote()
+                    && (kept.term, kept.voted_for, kept.committed) != (TERM, Some(1), false)
+                {
+                    misread.push((at, kept));
+                }
+            }
+            assert!(
+                misread.is_empty(),
+                "after {left_by}, flips read as another vote: {misread:?}"
+            );
+        }
     }
 
     /// Every Raft-critical write path is readable after a close and reopen from

@@ -11,6 +11,7 @@ pub mod candidacy;
 pub(crate) mod core;
 pub mod fence;
 pub mod lease;
+mod loaded_file;
 pub mod membership;
 pub mod network;
 pub mod pg_control;
