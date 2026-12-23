@@ -28,6 +28,9 @@ updates:
       # versions whose cert types don't unify. Bump it manually, together
       # with sigstore.
       - dependency-name: "x509-cert"
+      # Its trait comes back from postgres-protocol, so it follows that
+      # crate's version.
+      - dependency-name: "fallible-iterator"
 
   # GitHub Actions workflows — Dependabot bumps both the SHA pin and the
   # trailing version comment.

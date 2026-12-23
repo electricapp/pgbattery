@@ -71,7 +71,7 @@ gate "typos" typos
 # mirrors: ci.yml:actionlint
 gate "actionlint" actionlint
 # mirrors: prettier.yml:prettier
-gate "prettier (markdown)" npx --yes prettier@3.8.4 --check "**/*.md"
+gate "prettier (markdown)" npx --yes prettier@3.10.3 --check "**/*.md"
 # Both fetch the advisory database, which is the point: a new advisory or a
 # stale ignore fails here rather than on the push. `--deny warnings` is
 # supply-chain.yml's stricter form, so it covers ci.yml's too.
