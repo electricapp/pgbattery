@@ -247,8 +247,13 @@ timeline compared, and records none.
 
 Strict serializability of multi-key transactions, through the gateway and across
 failover, tested with Jepsen's own clients, nemeses and checkers on five Linux
-hosts, sharing nothing with the harnesses here. A plain PostgreSQL under the
-same workload is the control: an anomaly it shows too is not ours.
+hosts, sharing nothing with the harnesses here (`jepsen/README.md`). A plain
+PostgreSQL under the same workload is the control: an anomaly it shows too is
+not ours.
+
+What it does not reach: clocks, which containers share with their host, and
+storage faults. No schedule crashes a single backend, or cancels a commit's
+wait, the case contract L4 leaves open.
 
 ## Tier 7 — Proofs of the shipped code
 
@@ -386,11 +391,11 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** a ledger lists each with its bounds, CI checks them, and each
       family has a proof that must fail.
 
-- [ ] **Test strict serializability with Jepsen** (Tier 6) on five Linux hosts,
-      with Jepsen's own nemesis library.
-      **Done when** a run checks multi-key transactions through failovers, the
-      control on a plain PostgreSQL is reported beside it, and a deliberately
-      broken cluster is caught.
+- [ ] **Run Jepsen in CI, and with its clock faults** (Tier 6). The tests have run
+      by hand on LXC containers alone, whose clocks cannot be moved apart.
+      **Done when** a run of `jepsen.yml` is green, the two broken clusters it
+      must catch included, and a run with `--nemesis clock` on nodes made by
+      `bin/nodes up --vm` is reported.
 
 - [ ] **Prove the red-nightly issue live.** `red-nightly.yml` keeps one issue
       per scheduled workflow whose newest scheduled run is not green, and only
