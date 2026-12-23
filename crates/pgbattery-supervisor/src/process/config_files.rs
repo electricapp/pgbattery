@@ -270,6 +270,10 @@ wal_keep_size = '1GB'
 # the live leader).
 max_slot_wal_keep_size = '10GB'
 synchronous_commit = on
+# A primary that replays its WAL in place comes back still the leader, and
+# replay ends at a damaged record as it does at the end of the log. Exiting
+# instead has the node stand for election, where the voters compare its WAL.
+restart_after_crash = off
 {}wal_log_hints = on  # Required for pg_rewind
 
 # Connection settings

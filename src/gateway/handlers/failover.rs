@@ -995,10 +995,10 @@ mod tests {
     }
 
     /// A backend that went away must be reconnected even when the route did
-    /// not move: a primary restarted in place (a Track B datadir swap, a
-    /// crash-restart) keeps its address. Skipping the reconnect left the
-    /// session reading EOF from a dead socket until it was severed (H13), or
-    /// spinning on it until the idle timeout when relayed (H10).
+    /// not move: a primary restarted in place (a Track B datadir swap) keeps
+    /// its address. Skipping the reconnect left the session reading EOF from a
+    /// dead socket until it was severed (H13), or spinning on it until the idle
+    /// timeout when relayed (H10).
     #[test]
     fn a_lost_backend_reconnects_even_to_an_unchanged_route() {
         let primary: SocketAddr = "10.0.0.1:5434".parse().unwrap();
