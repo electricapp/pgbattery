@@ -7,4 +7,6 @@
                  [com.github.seancorfield/next.jdbc "1.4.72"]
                  [org.postgresql/postgresql "42.7.15"]]
   :main jepsen.pgbattery.cli
-  :jvm-opts ["-Xmx2g" "-Djava.awt.headless=true" "-server"])
+  ; A history with many anomalies takes Elle, and the printing of what it found,
+  ; well past 1 GB.
+  :jvm-opts ["-Xmx4g" "-Djava.awt.headless=true" "-server"])

@@ -1,14 +1,19 @@
 (ns jepsen.pgbattery.checker-test
   "Each checker of ours, given a history it must refuse. Elle, Knossos and
   Jepsen's own checkers are not retested here."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.test :refer [deftest is testing]]
+            [elle.list-append :as la]
             [jepsen [checker :as checker]
                     [history :as h]]
             [jepsen.pgbattery [checker :as pc]
                               [client :as c]
                               [nemesis :as pn]
                               [workload :as workload]])
-  (:import (org.postgresql.util PSQLException PSQLState ServerErrorMessage)))
+  (:import (java.io PushbackReader)
+           (java.util.zip GZIPInputStream)
+           (org.postgresql.util PSQLException PSQLState ServerErrorMessage)))
 
 (defn history
   [& ops]
@@ -104,6 +109,31 @@
                      :also-not #{:serializable :strong-serializable}})))
     (is (false? (run {:valid? true})))
     (is (false? (run {:valid? :unknown})))))
+
+(defn recorded
+  "A history Jepsen recorded, from test/histories."
+  [file]
+  (with-open [r (-> (str "test/histories/" file ".edn.gz")
+                    io/input-stream
+                    GZIPInputStream.
+                    io/reader
+                    PushbackReader.)]
+    (h/history (vec (take-while some? (repeatedly #(edn/read {:eof nil} r)))))))
+
+(deftest stale-reads-through-a-followers-gateway
+  ; Five nodes on e061ce5, whose leader and one follower were cut off from the
+  ; other three: that follower's gateway went on reading from the old leader.
+  (let [r (check (workload/monotonic-checker) (recorded "monotonic-stale-follower"))]
+    (is (false? (:valid? r)))
+    (is (= "10.77.0.11" (key (apply max-key val (:stale-by-server r))))
+        "the deposed leader"))
+  (let [r (la/check {:consistency-models [:strict-serializable]}
+                    (recorded "append-stale-follower"))]
+    (is (false? (:valid? r)))
+    (is (some #{:G-single-item-realtime} (:anomaly-types r)))
+    (is (= #{:strong-snapshot-isolation} (:not r))
+        "broken in real time alone: the history is still serializable")
+    (is (contains? (:also-not r) :strong-serializable))))
 
 (defn server-error
   [severity sqlstate]
