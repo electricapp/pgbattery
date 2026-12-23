@@ -88,12 +88,14 @@ Transitions are driven by a definitive source of truth — not by a timer, sleep
   | ------------- | ------------------------------------------------ | ------------------------------- |
   | `NoOp`        | Already streaming this leader, matching timeline | nothing                         |
   | `Defer`       | Probe unanswered, or PG will recover alone       | nothing; reconcile retries      |
+  | `Detach`      | New leader does not answer as a primary yet      | clear conninfo, reload; retry   |
   | `Repoint`     | Config stale, timelines compatible               | rewrite conninfo, reload        |
   | `Rewind`      | Local WAL ahead, or timelines differ, unstreamed | `pg_rewind`, restart            |
   | `Reprovision` | Cannot follow in place                           | discard directory, clone leader |
 
-- Unanswered probes → `Defer`. Never stop/rewind/discard on an unanswered question.
-- Both demote paths `Defer` on `TimelineCheck::Unknown` (unreachable leader). Node is already fenced; staying up can still serve WAL the leader needs.
+- Never stop/rewind/discard on an unanswered question: an unanswered probe is `Defer`, or `Detach` for a standby still pointed at the former primary.
+- **A standby takes WAL only from the leader it follows** (`Detach`): a new leader opens about 2 s after it wins, and forks where its own WAL ends then. The former primary is fenced but still writes (checkpoints, and a last record as it stops). A standby still attached to it takes that past the fork, and only a rewind and a restart bring it back.
+- A former primary `Defer`s on `TimelineCheck::Unknown` (unreachable leader). It is already fenced; staying up can still serve WAL the leader needs.
 - **Follow only the committed lineage**: `demote(addr, FollowTerms)` carries which timelines ran async (below) and the committed lineage (§3a). The leader probe reads timeline and system identifier in one round trip; a leader address serving anything but the committed lineage — or with none committed — is `TimelineCheck::Foreign`, and both demote paths `Defer` on it. `reprovision_from`, the one place local data is discarded, re-reads the source's identifier and refuses unless it is the committed lineage. A stale leader view can name an address that now serves a wiped node's fresh `initdb`; "a different cluster" then describes the source, and a standby that trusted the address discarded the real data to clone it.
 - **`Reprovision` doors** (no restart repairs these):
   1. Directory `PostgreSQL` will not open → clone (`restart_or_repair_standby`); skip `pg_rewind` (needs a running local WAL position).

@@ -698,6 +698,11 @@
           "cmd": "mkdir -p testing/artifacts/standby-repoint && docker compose exec -T node3 psql -h 127.0.0.1 -p 5434 -U postgres -tAc 'SELECT pg_postmaster_start_time()' > testing/artifacts/standby-repoint/before && cat testing/artifacts/standby-repoint/before"
         },
         {
+          "type": "cmd",
+          "comment": "Keep node1 writing WAL, flushed so that it is sent, until its PostgreSQL stops. Whatever node3 still takes from it after node2 promotes is past the fork, and only a rewind undoes that.",
+          "cmd": "docker compose exec -d node1 sh -c 'while psql -h 127.0.0.1 -p 5434 -U postgres -qc \"SELECT pg_logical_emit_message(false, chr(116), repeat(chr(120), 100), true)\" > /dev/null 2>&1 || pg_isready -q -h 127.0.0.1 -p 5434; do sleep 0.02; done'; at() { docker compose exec -T node1 psql -h 127.0.0.1 -p 5434 -U postgres -tAc 'SELECT pg_current_wal_insert_lsn()'; }; A=$(at); sleep 1; B=$(at); echo \"node1 writes WAL: $A -> $B\"; [ \"$A\" != \"$B\" ]"
+        },
+        {
           "type": "transfer_leadership",
           "target_node_id": 2
         },

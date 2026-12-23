@@ -108,7 +108,7 @@ const fn former_primary_action(timeline: TimelineCheck) -> FormerPrimaryAction {
 
 /// What the demote path should do once we have probed local + leader state.
 ///
-/// Computed by [`Supervisor::decide_standby_action`] — extracting the four
+/// Computed by [`Supervisor::decide_standby_action`] — extracting the
 /// outcomes from the decision tree keeps `demote()` short and makes the
 /// truth table grep-able.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,9 +116,13 @@ enum StandbyAction {
     /// Already streaming from the requested leader on a matching timeline.
     NoOp,
     /// Decision deferred (leader unreachable, transient streaming gap, or
-    /// LSN comparison inconclusive). Caller returns Ok(()) and lets the
-    /// reconcile loop retry.
+    /// another cluster's data at its address). Caller returns Ok(()) and lets
+    /// the reconcile loop retry.
     Defer,
+    /// The new leader does not answer as a primary yet. Stop taking WAL from
+    /// the former one: what it still writes may be past the point the new
+    /// leader forks at, and only a rewind undoes that. Then retry.
+    Detach,
     /// Config differs but timelines are compatible — rewrite the conninfo
     /// and reload; the walreceiver reconnects to the new leader with no
     /// restart and no `pg_rewind`.
@@ -192,6 +196,23 @@ impl Supervisor {
             .await?;
         tracing::debug!(leader = %leader_addr, "Standby configured (preserved existing settings)");
         Ok(true)
+    }
+
+    /// Stop the walreceiver by clearing `primary_conninfo`, which reloads.
+    /// Idempotent: a standby that has already left is not reloaded again.
+    async fn leave_former_primary(&self, new_leader_addr: SocketAddr) -> Result<()> {
+        let existing = self.read_auto_conf().await?;
+        let detached = with_auto_conf_setting(&existing, "primary_conninfo", None);
+        if detached == existing {
+            return Ok(());
+        }
+        self.write_file_durably(&self.auto_conf_path(), detached.as_bytes())
+            .await?;
+        tracing::info!(
+            new_leader = %new_leader_addr,
+            "Left the former primary; waiting for the new one to open"
+        );
+        self.reload_config().await
     }
 
     /// Idempotency check: would [`Self::configure_standby`] rewrite the file?
@@ -446,12 +467,12 @@ impl Supervisor {
     /// Given whether local replay is ahead of the leader (`None` = probe
     /// failed), decide the action for a config-changed timeline *mismatch*:
     /// ahead → real divergence, rewind; at-or-behind → clean re-point and
-    /// stream; unknown → defer and retry.
+    /// stream; unknown → leave the former primary and retry.
     const fn standby_action_for_mismatch(local_ahead: Option<bool>) -> StandbyAction {
         match local_ahead {
             Some(true) => StandbyAction::Rewind,
             Some(false) => StandbyAction::Repoint,
-            None => StandbyAction::Defer,
+            None => StandbyAction::Detach,
         }
     }
 
@@ -488,24 +509,11 @@ impl Supervisor {
                         // config-unchanged `Mismatch -> Rewind` path catches it, and
                         // the `pg_rewind` divergence gate is the final data-loss
                         // backstop regardless.
-                        let action = Self::standby_action_for_mismatch(
+                        Self::standby_action_for_mismatch(
                             self.local_ahead_of_leader(new_leader_addr).await,
-                        );
-                        if action == StandbyAction::Defer {
-                            tracing::debug!(
-                                new_leader = %new_leader_addr,
-                                "Timeline mismatch but local-vs-leader LSN probe inconclusive; deferring"
-                            );
-                        }
-                        action
+                        )
                     }
-                    TimelineCheck::Unknown => {
-                        tracing::debug!(
-                            new_leader = %new_leader_addr,
-                            "Leader unreachable for timeline probe; deferring demote work"
-                        );
-                        StandbyAction::Defer
-                    }
+                    TimelineCheck::Unknown => StandbyAction::Detach,
                     TimelineCheck::Foreign => StandbyAction::Defer,
                 },
             );
@@ -673,6 +681,10 @@ impl Supervisor {
         {
             StandbyAction::NoOp => return Ok(Followed::Settled),
             StandbyAction::Defer => return Ok(Followed::Deferred),
+            StandbyAction::Detach => {
+                self.leave_former_primary(new_leader_addr).await?;
+                return Ok(Followed::Deferred);
+            }
             StandbyAction::Reprovision => {
                 self.reprovision_from(new_leader_addr, terms.lineage)
                     .await?;
@@ -1232,10 +1244,11 @@ mod tests {
             Supervisor::standby_action_for_mismatch(Some(true)),
             StandbyAction::Rewind
         );
-        // Probe inconclusive → defer and retry (never a blind rewind).
+        // Probe inconclusive → never a blind rewind, and nothing more from the
+        // former primary until it answers.
         assert_eq!(
             Supervisor::standby_action_for_mismatch(None),
-            StandbyAction::Defer
+            StandbyAction::Detach
         );
     }
 
