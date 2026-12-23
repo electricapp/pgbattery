@@ -9,7 +9,7 @@
                     [history :as h]]
             [jepsen.pgbattery [checker :as pc]
                               [client :as c]
-                              [nemesis :as pn]
+                              [nemesis :as pg-nemesis]
                               [workload :as workload]])
   (:import (java.io PushbackReader)
            (java.util.zip GZIPInputStream)
@@ -82,14 +82,18 @@
       (is (true? (run 9))))))
 
 (deftest what-a-fault-hit
-  (is (= ["n1"] (pn/hit {} {:f :kill, :value {"n1" {:killed 9}, "n2" {:killed 0}}} nil)))
-  (is (= ["n1"] (pn/hit {} {:f :pause, :value {"n1" {:paused {"T" 9}}
-                                               "n2" {:paused {"T" 8, "S" 1}}
-                                               "n3" {:paused {}}}} nil)))
+  (is (= ["n1"] (pg-nemesis/hit {} {:f :kill, :value {"n1" {:killed 9}, "n2" {:killed 0}}} nil)))
+  (is (= ["n1"] (pg-nemesis/hit {}
+                                {:f :pause, :value {"n1" {:paused {"T" 9}}
+                                                    "n2" {:paused {"T" 8, "S" 1}}
+                                                    "n3" {:paused {}}}}
+                                nil)))
   (testing "a clock that moved another node's too is no skew"
-    (is (= ["n1"] (pn/bumped {"n1" 5000} {"n1" 0.0, "n2" 0.0} {"n1" 5.01, "n2" 0.01})))
-    (is (thrown? clojure.lang.ExceptionInfo
-                 (doall (pn/bumped {"n1" 5000} {"n1" 0.0, "n2" 0.0} {"n1" 5.01, "n2" 5.01}))))))
+    (let [before {"n1" 0.0, "n2" 0.0}
+          asked  {"n1" 5000}]
+      (is (= ["n1"] (pg-nemesis/bumped asked before {"n1" 5.01, "n2" 0.01})))
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (doall (pg-nemesis/bumped asked before {"n1" 5.01, "n2" 5.01})))))))
 
 (deftest clients-served-by-one-node
   (let [one [(invoke 0 :read nil) (ok 0 :read nil :server "a" :session 1)]

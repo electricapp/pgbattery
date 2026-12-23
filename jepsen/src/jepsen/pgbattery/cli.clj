@@ -11,7 +11,7 @@
             [jepsen.pgbattery [checker :as pc]
                               [client :as c]
                               [db :as db]
-                              [nemesis :as pn]
+                              [nemesis :as pg-nemesis]
                               [workload :as workload]]))
 
 (def cli-opts
@@ -30,7 +30,7 @@
    [nil "--nemesis FAULTS" "Comma-separated faults: partition, kill, pause, clock."
     :default  #{}
     :parse-fn (comp set cli/parse-comma-kws)
-    :validate [(partial every? pn/disruptions) (cli/one-of pn/disruptions)]]
+    :validate [(partial every? pg-nemesis/disruptions) (cli/one-of pg-nemesis/disruptions)]]
 
    [nil "--nemesis-interval SECONDS" "Mean time between operations of one nemesis."
     :default  15
@@ -38,9 +38,9 @@
     :validate [pos? "Must be positive"]]
 
    [nil "--partition-targets SHAPES" "Comma-separated shapes of partition to choose from."
-    :default  pn/partition-targets
+    :default  pg-nemesis/partition-targets
     :parse-fn cli/parse-comma-kws
-    :validate [(partial every? (set pn/partition-targets)) (cli/one-of pn/partition-targets)]]
+    :validate [(partial every? (set pg-nemesis/partition-targets)) (cli/one-of pg-nemesis/partition-targets)]]
 
    [nil "--isolation LEVEL" "Isolation level of every transaction."
     :default  :serializable
@@ -108,7 +108,7 @@
         db       (if control? (db/postgres) (db/pgbattery opts))
         workload ((workload/workloads name) opts)
         package  (when (seq faults)
-                   (pn/package {:db                db
+                   (pg-nemesis/package {:db                db
                                 :faults            faults
                                 :interval          (:nemesis-interval opts)
                                 :partition-targets (:partition-targets opts)}))]
