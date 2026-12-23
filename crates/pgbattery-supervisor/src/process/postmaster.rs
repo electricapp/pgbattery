@@ -655,6 +655,20 @@ mod tests {
         })
     }
 
+    /// Without page checksums, a bit that changed on the disk is a value the
+    /// client is given. `PostgreSQL` has them on by default only from 18.
+    #[tokio::test]
+    async fn a_new_cluster_checks_its_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = super::super::fakes::supervisor_running(
+            dir.path(),
+            &[("initdb", "echo \"$@\" > \"$(dirname \"$0\")/told\"")],
+        );
+        supervisor.init_db().await.unwrap();
+        let told = std::fs::read_to_string(dir.path().join("told")).unwrap();
+        assert!(told.contains("--data-checksums"), "initdb was told: {told}");
+    }
+
     /// Settings an operator made with `ALTER SYSTEM` outlive a file this node
     /// could not read (here, one in another encoding).
     #[tokio::test]
