@@ -38,9 +38,11 @@ down() {
 up() {
   down
 
-  if ! sudo incus storage show default >/dev/null 2>&1; then
-    sudo incus admin init --minimal
-  fi
+  # `incus admin init --minimal` would also make a bridge of its own, and spends
+  # minutes looking for a subnet nobody uses.
+  sudo incus storage show default >/dev/null 2>&1 || sudo incus storage create default dir
+  sudo incus profile device get default root pool >/dev/null 2>&1 ||
+    sudo incus profile device add default root disk path=/ pool=default
   sudo incus network create "$bridge" \
     ipv4.address="$subnet.1/24" ipv4.nat=true ipv6.address=none
   # Docker, where it is installed, drops every forwarded packet not its own.
