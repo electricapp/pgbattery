@@ -38,8 +38,6 @@ pub(super) struct Tally {
     pub lost_async: usize,
     /// Nodes lost for good once the other faults were over.
     pub losses: usize,
-    /// Losses that left two nodes neither of which may lead.
-    pub stalemates: usize,
 }
 
 /// One host as a step left it. A paused or crashed host runs nothing, so it is
@@ -47,8 +45,6 @@ pub(super) struct Tally {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Observation {
     pub node: NodeId,
-    /// The term this node believes it leads.
-    pub led_term: Option<u64>,
     pub lease_valid: bool,
     pub client_writable: bool,
     /// Whether the log, as far as this node has applied it, says async.
@@ -72,17 +68,12 @@ struct Record {
     lines: Vec<String>,
     digest: u64,
     /// Writes no failover may lose: each was acknowledged with a standby
-    /// holding it, by a node whose log says sync, and async was not committed
-    /// since. Under async every write carries that mode's loss bound (L3).
+    /// holding it, whatever mode the log names then or later.
     durable: BTreeSet<u64>,
-    /// Every write acknowledged under async.
+    /// Every write acknowledged with none holding it.
     async_writes: BTreeSet<u64>,
     /// The nodes whose applied log says async.
     committed_async: BTreeSet<NodeId>,
-    /// Whether the newest leader's does.
-    excused: bool,
-    /// Every `(term, leader)` seen so far.
-    elected: BTreeSet<(u64, NodeId)>,
     /// Whether writes opened or a node's log changed mode since last asked.
     turned: bool,
     /// When each node was first seen writable without a lease.
@@ -173,39 +164,30 @@ impl History {
             );
         }
         let mut record = self.0.lock();
-        if by_async {
-            record.async_writes.insert(write);
-            record.tally.acked_async += 1;
-        } else {
+        if held {
             record.durable.insert(write);
             record.tally.acked += 1;
+        } else {
+            record.async_writes.insert(write);
+            record.tally.acked_async += 1;
         }
     }
 
-    /// Whether this is the first sight of `node` leading `term`.
-    pub(super) fn newly_elected(&self, term: u64, node: NodeId) -> bool {
-        self.0.lock().elected.insert((term, node))
-    }
-
-    /// L3: whoever is elected holds every write acknowledged under sync.
-    ///
-    /// Asked at the election, because the winner may commit async before it
-    /// opens, and that excuses later losses only.
-    pub(super) fn elected(&self, at: Duration, node: NodeId, term: u64, holds: &[u64]) {
+    /// L3: a leader that promoted holds every write a standby confirmed.
+    pub(super) fn promoted(&self, at: Duration, node: NodeId, term: u64, holds: &[u64]) {
         if let Some(lost) = self.first_missing(holds) {
             self.violate(
                 at,
                 "L3",
-                format_args!("node{node} leads term {term} without acknowledged write {lost}"),
+                format_args!(
+                    "node{node} promoted in term {term} without acknowledged write {lost}"
+                ),
             );
         }
     }
 
-    /// L3 again, for a primary that opens: what it held when it was elected it
-    /// may have lost since.
-    ///
-    /// Not asked of a promotion: a leader deposed in the middle of one ends up
-    /// a fenced primary, which its next pass rewinds.
+    /// L3 again, for a primary that opens: one that never was a standby did
+    /// not promote.
     pub(super) fn opened(&self, at: Duration, node: NodeId, holds: &[u64]) {
         self.event(at, node, "writes open");
         self.0.lock().turned = true;
@@ -324,7 +306,6 @@ impl History {
                 format_args!("nodes {writers:?} each hold a valid lease over a writable primary"),
             );
         }
-        self.excuse_under_async(hosts);
         for host in hosts {
             self.follow_mode(at, host);
             let since = {
@@ -369,20 +350,6 @@ impl History {
             record.turned = true;
             record.line(at, &format_args!("node{node} applies async"));
         }
-    }
-
-    /// From the newest leader's commit of async on, a failover may lose what
-    /// was acknowledged before it. A log that lags says nothing of now.
-    fn excuse_under_async(&self, hosts: &[Observation]) {
-        let leaders = hosts.iter().filter(|host| host.led_term.is_some());
-        let Some(leader) = leaders.max_by_key(|host| host.led_term) else {
-            return;
-        };
-        let mut record = self.0.lock();
-        if leader.committed_async && !record.excused {
-            record.durable.clear();
-        }
-        record.excused = leader.committed_async;
     }
 
     /// Forget how long `node` has been writable: it did not run meanwhile.

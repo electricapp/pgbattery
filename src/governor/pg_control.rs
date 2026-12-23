@@ -25,7 +25,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use pgbattery_core::{NodeId, Result, WalEnd};
 
-use crate::supervisor::{Followed, PgWriteState, TimelineInfo};
+use crate::supervisor::{Followed, PgWriteState, SettledWal, TimelineInfo};
 
 /// The `PostgreSQL` operations the orchestration layer performs.
 ///
@@ -72,9 +72,6 @@ pub trait PgControl: Send + Sync {
     /// committed for it.
     fn prepare_promotion_onto(&self, claimed: u32) -> impl Future<Output = Result<()>> + Send;
 
-    /// The timeline the running server writes on, or replays.
-    fn timeline(&self) -> impl Future<Output = Result<u32>> + Send;
-
     /// Put this primary back into recovery with no upstream, so its next
     /// promotion opens a claimed timeline.
     fn restart_in_recovery(&mut self) -> impl Future<Output = Result<()>> + Send;
@@ -87,6 +84,18 @@ pub trait PgControl: Send + Sync {
         leader_addr: SocketAddr,
         terms: crate::supervisor::FollowTerms,
     ) -> impl Future<Output = Result<Followed>> + Send;
+
+    /// Take WAL from no primary but the one at `leader`, now or after a
+    /// restart.
+    fn take_wal_only_from(&mut self, leader: SocketAddr)
+    -> impl Future<Output = Result<()>> + Send;
+
+    /// Where this node's WAL ends once it takes none but from `leader`.
+    fn settled_wal(&self, leader: SocketAddr) -> impl Future<Output = Result<SettledWal>> + Send;
+
+    /// Where the running server's WAL ends; `None` while it holds more than it
+    /// can place.
+    fn wal_end(&self) -> impl Future<Output = Result<Option<WalEnd>>> + Send;
 
     /// Flip `default_transaction_read_only` and sever client backends.
     fn set_readonly(&self, readonly: bool) -> impl Future<Output = Result<()>> + Send;
@@ -180,20 +189,12 @@ impl PgFence for crate::supervisor::FenceSession {
     }
 }
 
-/// What a vote reads of this node's own `PostgreSQL`, on a session of its own:
-/// it must not wait on the supervisor lock a demote holds for minutes.
+/// What a hand-over reads of this node's own `PostgreSQL`, on a session of its
+/// own: it must not wait on the supervisor lock a demote holds for minutes.
 ///
-/// Boxed futures, unlike its neighbours: [`super::network::LocalWal`] is held
-/// by every peer connection, and a type parameter would reach all of Raft.
-pub trait VoteSession: std::fmt::Debug + Send + Sync {
-    /// Where the running server's WAL ends, `None` while it cannot say.
-    fn wal_end(&self) -> BoxFuture<'_, Result<Option<WalEnd>>>;
-
-    fn has_data_directory(&self) -> bool;
-
-    /// Where the WAL ends while no server runs, if the last one stopped cleanly.
-    fn stopped_wal_end(&self) -> BoxFuture<'_, Result<Option<WalEnd>>>;
-
+/// Boxed futures, unlike its neighbours: the management API holds it, and a
+/// type parameter would reach every handler.
+pub trait DrainSession: std::fmt::Debug + Send + Sync {
     /// Role, read-only default and sync delivery in one round trip.
     fn write_state(&self) -> BoxFuture<'_, Result<PgWriteState>>;
 
@@ -201,19 +202,7 @@ pub trait VoteSession: std::fmt::Debug + Send + Sync {
     fn standby_holds_all_wal(&self, node: NodeId) -> BoxFuture<'_, Result<bool>>;
 }
 
-impl VoteSession for crate::supervisor::FenceSession {
-    fn wal_end(&self) -> BoxFuture<'_, Result<Option<WalEnd>>> {
-        Box::pin(Self::wal_end(self))
-    }
-
-    fn has_data_directory(&self) -> bool {
-        Self::has_data_directory(self)
-    }
-
-    fn stopped_wal_end(&self) -> BoxFuture<'_, Result<Option<WalEnd>>> {
-        Box::pin(Self::stopped_wal_end(self))
-    }
-
+impl DrainSession for crate::supervisor::FenceSession {
     fn write_state(&self) -> BoxFuture<'_, Result<PgWriteState>> {
         Box::pin(Self::probe(self))
     }
@@ -273,10 +262,6 @@ impl PgControl for crate::supervisor::Supervisor {
         Self::prepare_promotion_onto(self, claimed).await
     }
 
-    async fn timeline(&self) -> Result<u32> {
-        Self::running_wal_end(self).await.map(|end| end.timeline)
-    }
-
     async fn restart_in_recovery(&mut self) -> Result<()> {
         Self::restart_in_recovery(self).await
     }
@@ -287,6 +272,18 @@ impl PgControl for crate::supervisor::Supervisor {
         terms: crate::supervisor::FollowTerms,
     ) -> Result<Followed> {
         Self::demote(self, leader_addr, terms).await
+    }
+
+    async fn take_wal_only_from(&mut self, leader: SocketAddr) -> Result<()> {
+        Self::take_wal_only_from(self, Some(leader)).await
+    }
+
+    async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
+        Self::settled_wal(self, leader).await
+    }
+
+    async fn wal_end(&self) -> Result<Option<WalEnd>> {
+        Self::wal_end(self).await
     }
 
     async fn set_readonly(&self, readonly: bool) -> Result<()> {
@@ -381,6 +378,13 @@ impl PgControl for crate::supervisor::Supervisor {
 /// The lineage every model data directory reports.
 #[cfg(test)]
 pub const MODEL_LINEAGE: u64 = 7_000;
+
+/// Where the WAL of a model server on the first timeline ends.
+#[cfg(test)]
+pub const MODEL_WAL_END: WalEnd = WalEnd {
+    timeline: 1,
+    lsn: 0x0100_0000,
+};
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -647,11 +651,6 @@ impl PgControl for ModelPg {
         Ok(())
     }
 
-    async fn timeline(&self) -> Result<u32> {
-        self.note("timeline");
-        Ok(self.current_timeline())
-    }
-
     async fn restart_in_recovery(&mut self) -> Result<()> {
         self.note("restart_in_recovery");
         self.in_recovery = true;
@@ -674,6 +673,24 @@ impl PgControl for ModelPg {
         }
         self.in_recovery = true;
         Ok(Followed::Settled)
+    }
+
+    async fn take_wal_only_from(&mut self, leader: SocketAddr) -> Result<()> {
+        self.note(&format!("take_wal_only_from({leader})"));
+        Ok(())
+    }
+
+    async fn settled_wal(&self, _leader: SocketAddr) -> Result<SettledWal> {
+        self.note("settled_wal");
+        Ok(SettledWal::Ends(MODEL_WAL_END))
+    }
+
+    async fn wal_end(&self) -> Result<Option<WalEnd>> {
+        self.note("wal_end");
+        Ok(Some(WalEnd {
+            timeline: self.current_timeline(),
+            ..MODEL_WAL_END
+        }))
     }
 
     async fn set_readonly(&self, readonly: bool) -> Result<()> {

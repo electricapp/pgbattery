@@ -220,14 +220,14 @@ pub fn init_metrics(addr: SocketAddr) -> Result<()> {
         "Attempts to pin redb durability to Immediate that returned an error; surface to detect any future redb default change"
     );
 
-    // LSN tracking — L3 (LSN-safe election) is decided at vote time
+    // LSN tracking — L3 (LSN-safe promotion) is decided as a leader is cleared
     describe_gauge!(
         "pgbattery_local_lsn_bytes",
         "Local PostgreSQL LSN in bytes (advances monotonically per write)"
     );
     describe_counter!(
-        "pgbattery_votes_lsn_rejected",
-        "Votes this node refused because the candidate held less WAL than this voter, or this voter could not read its own"
+        "pgbattery_leadership_handed_to_more_wal",
+        "Times this leader handed over before its primary opened, because a voter held WAL it lacked"
     );
 
     // Safety / fencing — surfaces from app.rs lease enforcement + gateway

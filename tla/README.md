@@ -35,18 +35,17 @@ Each spec has two models. `<spec>.cfg` is what every PR runs: the smallest model
 that can exhibit the property at all. `<spec>.large.cfg` is the nightly one, and
 its header says which axis it widens, why that axis rather than another, and the
 measurement behind the choice. Node count is not always the right axis —
-`raft_lsn` carries a term and an LSN per node and becomes intractable at five,
-where a wider `MaxLSN` buys more. `check-large` fails rather than skips when a
-spec has no large config.
+`clearance` carries a whole WAL per node and becomes intractable at five over
+several terms, where a second write buys more. `check-large` fails rather than
+skips when a spec has no large config.
 
 `<spec>.alt-<name>.cfg` is a third kind, and the distinction from `large` is the
 point: it is the same spec at another setting **the binary can be running**, not
-a wider bound on the same one. `raft_lsn.alt-loose-lsn-gate.cfg` exists because
-`candidate_may_lack_bytes()` is zero or the async RPO by replication mode and a
-single `LSNLagThreshold` stands for whichever is active, so one model
-checks one of the two gates that ship. These run in `check-specs` beside
-`<spec>.cfg`, so a PR passes both; they are optional, because most specs have a
-single interesting point in their constant space.
+a wider bound on the same one. `clearance.alt-five-nodes.cfg` exists because a
+cluster may have five voters, where a write and a clearing share a single node.
+These run in `check-specs` beside `<spec>.cfg`, so a PR passes both; they are
+optional, because most specs have a single interesting point in their constant
+space.
 
 A third kind of model is a **counterexample**: `<spec>.inv-<name>.cfg` disables
 one mechanism the safety argument rests on and names, in an `EXPECT-VIOLATION:`
@@ -63,8 +62,7 @@ does not — a target that silently skipped one would read as coverage.
 | `read_lease`            | evidence counted from the asking, not the answer         | `RelaysOnlyUnderTheLease`       |
 | `read_lease`            | the answer runs to the leader's fence, not its lease     | `RelaysOnlyUnderTheLease`       |
 | `read_lease`            | no answer until writes are open again                    | `RelaysOnlyUnderTheLease`       |
-| `raft_lsn`              | one vote per term                                        | `ElectionSafety`                |
-| `sync_return`           | the candidate, not the voter, says async is in force     | `AckedSurvives`                 |
+| `clearance`             | each of the five rules it rests on, one config each      | `AckedSurvives`                 |
 | `timeline_verification` | pg_rewind's divergence gate                              | `TimelineMonotonic`             |
 | `cutover_authority`     | green refuses to self-elect while blue unreachable       | `FailClosedWhenBlueUnreachable` |
 | `cutover_authority`     | arming requires holding authority (`inv-green-self-arm`) | `AtMostOneWriteAuthority`       |
@@ -78,8 +76,7 @@ so the mechanism is disabled only where a counterexample is the expected result.
 | --------------------------- | ------------------------------------------------------------------------ |
 | `lease_fencing.tla`         | At most one node holds **write authority** across leadership transfer    |
 | `read_lease.tla`            | A follower relays reads only while its leader's lease holds              |
-| `raft_lsn.tla`              | Election safety + the LSN gate never deadlocks elections                 |
-| `sync_return.tla`           | A write acknowledged after async ends survives the leader's death        |
+| `clearance.tla`             | An acknowledged write is on every later leader that opens                |
 | `timeline_verification.tla` | PostgreSQL timelines stay bounded and never decrease across promotions   |
 | `cutover_authority.tla`     | Track C: ≤1 `(epoch, cluster)` writable; green never self-elects (U1/U4) |
 
@@ -120,7 +117,7 @@ the donor does not hold authority, so it still cannot arm.
   the shipped milliseconds, and `VoteDelay` to sit at the boundary they admit
   (`HoldDown - QuorumTimeout`). Without that, retuning a constant in Rust leaves
   every model passing about a system nobody runs.
-- Scope: the Raft log is abstracted away (that is `raft_lsn.tla`), and message
+- Scope: what WAL the winner holds is `clearance.tla`'s, and message
   loss appears only as a candidacy that did not win in time. `VoteDelay` is the
   network bound the argument cannot escape — a vote slower than
   `LeaseDuration - QuorumTimeout` breaks the inequality, and no lease scheme
@@ -137,42 +134,25 @@ the donor does not hold authority, so it still cannot arm.
 - Scope: that writes open again only over standbys that hold what the primary
   shows is taken as given. The simulation holds the write gate to it.
 
-**`raft_lsn.tla`** — passes (33,957 distinct states tight, 112,053 loose)
+**`clearance.tla`**
 
-- The gate is Raft's up-to-date rule applied to PostgreSQL: a voter grants only
-  a candidate within the threshold of its own WAL position, both read at vote
-  time (`network::vote_lsn_gate`). Nothing is sampled, so there is no staleness
-  to model.
-- `ElectionSafety` (≤1 leader), `NoLSNDeadlock` / `SomeNodeCanWin` (the LSN gate
-  never wedges elections: the node holding the most WAL passes every voter),
-  `TypeOK`. `raft_lsn.inv-double-vote-per-term.cfg` is the checked config in
-  which `ElectionSafety` breaks.
-- Checked at **both** ends of the gate. `raft_lsn.cfg` is the tight threshold,
-  where `NoLSNDeadlock` and `SomeNodeCanWin` bite because a narrow gate admits
-  fewer candidates; `raft_lsn.alt-loose-lsn-gate.cfg` is the loose one, which
-  reaches leaders further behind than the tight gate would ever have admitted
-  and where `ElectionSafety` still has to hold.
-- **TLC actively DISPROVES** `LeaderHasAcceptableLSN` and `LeaderLSNNotBelowVoters`
-  (defined in the spec, deliberately not in the cfg): each vote holds when it is
-  cast, but the spec has no lease, so a deposed leader can still replicate to a
-  voter after it voted. Stopping that is the lease fence's job
-  (`lease_fencing.tla`).
-
-**`sync_return.tla`**
-
-- `WinnerHoldsCommitted` — whoever takes over holds every committed log entry,
-  the return to sync among them, applied or not.
-- `AckedSurvives` — it also holds every write acknowledged while sync was the
-  committed mode. One failover, with the mode changes in the Raft log and each
-  node applying them at its own pace.
-- Checked at three nodes and, in `sync_return.alt-five-nodes.cfg`, at five,
-  where a write waits for two standbys and an election needs three votes.
-- The candidate says whether async's allowance holds, from all of its own log.
-  `sync_return.inv-voter-trusts-its-own-mode.cfg` asks the voter instead, and
-  TLC must find the write that is lost while a voter has yet to apply the return
-  to sync.
-- Does **not** claim a survivor can always win. One may hold the longer Raft log
-  and the other more WAL, and then another node's return decides.
+- `AckedSurvives` — whoever leads with an open primary holds every write a
+  client was told is committed. Raft elects anybody, whatever WAL it has, as
+  often as `MaxTerm` allows, and an old primary goes on writing.
+- Before a leader opens, a majority settles in its term: a standby leaves any
+  older leader, an old primary stops confirming commits, and each then says
+  where its WAL ends. The leader opens only if it has all of that. No clock is
+  in the argument.
+- Each rule has a counterexample that drops it: a standby that settles while it
+  streams, an old primary that goes on confirming, a node that attaches to a
+  leader not yet cleared, a leader that asks nobody, and a primary that confirms
+  a commit from before its promotion. The last is Raft's rule that a leader
+  counts replicas only for entries of its own term; PostgreSQL keeps it because
+  no session outlives a promotion.
+- Checked at three nodes over three later terms, and in
+  `clearance.alt-five-nodes.cfg` at five over one.
+- Does **not** model handing the leadership to a voter with more WAL. That it
+  ends is `a_hand_over_always_goes_up` in `governor/settlement.rs`.
 
 **`timeline_verification.tla`** — passes (3,208 distinct states)
 
@@ -193,13 +173,12 @@ binary records the transitions the specs model (`SpecEvent`,
 cites the definitions here that it refines, which `lint_matrix.py` resolves, and
 the lint fails if any spec is cited by no rule.
 
-| Spec                        | Rules                       | Live run                                                                 |
-| --------------------------- | --------------------------- | ------------------------------------------------------------------------ |
-| `lease_fencing`, `raft_lsn` | `testing/trace_check.py`    | `trace-validation`: a failover past a partitioned, running leader        |
-| `sync_return`               | `testing/trace_check.py`    | the vote in the same run                                                 |
-| `timeline_verification`     | `testing/trace_timeline.py` | the same run                                                             |
-| `read_lease`                | `testing/trace_lease.py`    | the same run                                                             |
-| `cutover_authority`         | `testing/trace_cutover.py`  | `bluegreen-cutover`, `bluegreen-cutover-cli`, `bluegreen-rollback-drill` |
+| Spec                         | Rules                       | Live run                                                                 |
+| ---------------------------- | --------------------------- | ------------------------------------------------------------------------ |
+| `lease_fencing`, `clearance` | `testing/trace_check.py`    | `trace-validation`: a failover past a partitioned, running leader        |
+| `timeline_verification`      | `testing/trace_timeline.py` | the same run                                                             |
+| `read_lease`                 | `testing/trace_lease.py`    | the same run                                                             |
+| `cutover_authority`          | `testing/trace_cutover.py`  | `bluegreen-cutover`, `bluegreen-cutover-cli`, `bluegreen-rollback-drill` |
 
 A run fails on a violation, on a rule that decided no instance, and on a drift
 (a regression's shape written into that run's own trace) that its rule misses.

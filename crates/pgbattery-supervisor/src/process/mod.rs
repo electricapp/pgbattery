@@ -25,16 +25,17 @@ mod locks;
 mod postmaster;
 mod replication;
 mod rewind;
+mod settle;
 mod standing;
 mod timelines;
 mod upstream;
 
-pub(crate) use controldata::read_stopped_wal_end;
 pub use controldata::read_system_identifier;
 pub use follow::{FollowTerms, Followed, LineageTerm, Timelines};
 pub(crate) use locks::{LockOwner, lock_owner, lock_pid};
 pub use postmaster::PostmasterState;
 pub use replication::{ReplicationStat, ReplicationState, SyncState};
+pub use settle::{NO_STANDBY, SettledWal};
 pub use standing::WalHistory;
 
 /// How long one node's `PostgreSQL` waits on another's: a libpq client we
@@ -206,7 +207,6 @@ impl Supervisor {
     ///
     /// Must be called while the postmaster is stopped.
     pub fn retarget_paths(&mut self, bin_dir: PathBuf, data_dir: PathBuf) {
-        self.session.target().retarget(&bin_dir, &data_dir);
         self.config.pg_bin_dir = bin_dir;
         self.config.pg_data_dir = data_dir;
     }

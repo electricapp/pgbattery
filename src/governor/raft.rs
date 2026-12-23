@@ -34,7 +34,6 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::candidacy::Candidacy;
 use super::leader_lease::Asker;
 use super::network::{RaftRpcClient, RpcType, SnapshotFrame};
 use super::state_machine::{
@@ -231,7 +230,6 @@ impl Governor {
         heartbeat_interval_ms: u64,
         lease: super::SharedLeaseState,
         rpc_client: RaftRpcClient,
-        local_wal: Arc<super::network::LocalWal>,
         cluster_id: &str,
         awaits_authority_from: Option<&str>,
     ) -> Result<Self> {
@@ -293,14 +291,8 @@ impl Governor {
         let state_machine = StateMachineStore::new(state.clone(), storage.clone());
         let log_storage = LogStorageAdapter::new(storage.clone());
 
-        let candidacy = Candidacy::new(local_wal, Arc::clone(&state), storage.clone());
         let heartbeat = Duration::from_millis(heartbeat_interval_ms);
-        let network_factory = NetworkFactory::new(
-            peers.clone(),
-            heartbeat,
-            rpc_client.clone(),
-            Arc::new(candidacy),
-        );
+        let network_factory = NetworkFactory::new(peers.clone(), heartbeat, rpc_client.clone());
 
         // Build the Raft node
         let raft =
@@ -1474,7 +1466,6 @@ pub struct NetworkFactory {
     rpc_client: RaftRpcClient,
     /// Configured heartbeat interval, the floor of [`unreachable_backoff`].
     heartbeat: Duration,
-    candidacy: Arc<Candidacy>,
 }
 
 impl NetworkFactory {
@@ -1483,13 +1474,11 @@ impl NetworkFactory {
         peers: Vec<PeerConfig>,
         heartbeat: Duration,
         rpc_client: RaftRpcClient,
-        candidacy: Arc<Candidacy>,
     ) -> Self {
         Self {
             peers,
             rpc_client,
             heartbeat,
-            candidacy,
         }
     }
 }
@@ -1516,7 +1505,6 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
             rpc_client: self.rpc_client.clone(),
             conn: None,
             heartbeat: self.heartbeat,
-            candidacy: Arc::clone(&self.candidacy),
         })
     }
 }
@@ -1541,8 +1529,6 @@ pub struct NetworkConnection {
     conn: Option<super::network::PeerConnection>,
     /// Configured heartbeat interval, the floor of [`unreachable_backoff`].
     heartbeat: Duration,
-    /// For the votes this connection carries.
-    candidacy: Arc<Candidacy>,
 }
 
 impl NetworkConnection {
@@ -1573,16 +1559,6 @@ impl NetworkConnection {
                 Unreachable::new(&e)
             })
     }
-
-    /// Ask for a vote, or whether one would be granted.
-    async fn ask_vote(
-        &mut self,
-        rpc: RpcType,
-        request: VoteRequest<TypeConfig>,
-    ) -> std::result::Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let frame = self.candidacy.frame(request).await;
-        Ok(self.call(rpc, &frame).await?)
-    }
 }
 
 impl RaftNetworkV2<TypeConfig> for NetworkConnection {
@@ -1606,7 +1582,7 @@ impl RaftNetworkV2<TypeConfig> for NetworkConnection {
         req: VoteRequest<TypeConfig>,
         _option: RPCOption,
     ) -> std::result::Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        self.ask_vote(RpcType::Vote, req).await
+        Ok(self.call(RpcType::Vote, &req).await?)
     }
 
     async fn pre_vote(
@@ -1614,7 +1590,7 @@ impl RaftNetworkV2<TypeConfig> for NetworkConnection {
         req: VoteRequest<TypeConfig>,
         _option: RPCOption,
     ) -> std::result::Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        self.ask_vote(RpcType::PreVote, req).await
+        Ok(self.call(RpcType::PreVote, &req).await?)
     }
 
     async fn full_snapshot(
@@ -1976,30 +1952,6 @@ mod tests {
     use super::*;
     use crate::governor::state_machine::ClusterCommand;
 
-    /// A node with no server and no data directory behind its WAL reads.
-    fn no_local_wal() -> Arc<super::super::network::LocalWal> {
-        let supervisor = crate::supervisor::Supervisor::new(crate::supervisor::SupervisorConfig {
-            pg_bin_dir: std::path::PathBuf::from("/nonexistent"),
-            pg_data_dir: std::path::PathBuf::from("/nonexistent"),
-            pg_port: 1,
-            pg_user: "postgres".to_string(),
-            wal_level: crate::config::WalLevel::Replica,
-            node_id: 1,
-            pg_auth_mode: crate::config::PgAuthMode::Trust,
-            wal_archive_dir: None,
-        });
-        Arc::new(super::super::network::LocalWal::new(
-            supervisor.fence_session(),
-        ))
-    }
-
-    /// A candidate with neither WAL nor a log.
-    fn with_nothing_to_show() -> Arc<Candidacy> {
-        let dir = tempfile::tempdir().unwrap();
-        let log = RedbLogStorage::new(dir.path().join("raft.db")).unwrap();
-        Arc::new(Candidacy::new(no_local_wal(), Arc::default(), log))
-    }
-
     /// A `NetworkConnection` aimed at a port nothing is listening on.
     async fn connection_to_a_closed_port() -> NetworkConnection {
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2010,7 +1962,6 @@ mod tests {
             rpc_client: RaftRpcClient::new(None),
             conn: None,
             heartbeat: Duration::from_millis(250),
-            candidacy: with_nothing_to_show(),
         }
     }
 
@@ -2062,7 +2013,6 @@ mod tests {
             rpc_client: RaftRpcClient::new(None),
             conn: None,
             heartbeat: Duration::from_millis(250),
-            candidacy: with_nothing_to_show(),
         };
         let voted = conn
             .vote(
@@ -2858,7 +2808,6 @@ mod tests {
             250,
             Arc::new(RwLock::new(crate::governor::lease::LeaseState::new())),
             RaftRpcClient::new(None),
-            no_local_wal(),
             "blue",
             None,
         )

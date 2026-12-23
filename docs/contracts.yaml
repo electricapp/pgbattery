@@ -50,7 +50,7 @@ contracts:
 
   L3:
     severity: FATAL
-    title: LSN-Safe Election
+    title: LSN-Safe Promotion
     inversions:
       - test_emergency_fence_without_confirmation_flags_l3
       - testing/torn_raft.py

@@ -34,7 +34,7 @@ TOOLS_DIR := .tools
 JAR       := $(TOOLS_DIR)/tla2tools.jar
 STATES    := $(TOOLS_DIR)/states
 
-SPECS := lease_fencing read_lease raft_lsn sync_return timeline_verification cutover_authority
+SPECS := lease_fencing read_lease clearance timeline_verification cutover_authority
 
 # Models that MUST fail. Each `<spec>.inv-<name>.cfg` disables one mechanism the
 # spec's safety argument rests on and names, in an `EXPECT-VIOLATION:` header,

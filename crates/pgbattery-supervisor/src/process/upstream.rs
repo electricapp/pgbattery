@@ -41,8 +41,9 @@ fn receivers_elsewhere_sql(leader: Option<SocketAddr>, connecting: bool) -> Stri
 
 impl Supervisor {
     /// Take WAL from no primary but the one at `leader`, or from nobody: clear
-    /// a `primary_conninfo` that names another, and end its walreceiver.
-    /// Idempotent, and nothing to a standby that follows `leader`.
+    /// a `primary_conninfo` that names another, which holds over a restart, and
+    /// end its walreceiver. Idempotent, and nothing to a standby that follows
+    /// `leader`.
     ///
     /// What a former primary still writes may be past the point the new leader
     /// forks at, and what a standby confirms to it may be nowhere else. Startup
@@ -64,6 +65,11 @@ impl Supervisor {
             .await?;
         if left {
             tracing::info!(new_leader = ?leader, "Left the former primary");
+        }
+        if !self.has_postmaster() {
+            return Ok(());
+        }
+        if left {
             self.reload_config().await?;
         }
         let elsewhere = receivers_elsewhere_sql(leader, left || leader.is_none());

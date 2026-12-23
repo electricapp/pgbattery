@@ -1,7 +1,7 @@
 //! Deterministic simulation of a three-node cluster.
 //!
-//! Each host runs the production governor, reconciler, lease fence, vote gate
-//! and RPC framing on a runtime of its own with a paused clock. The network,
+//! Each host runs the production governor, reconciler, lease fence and RPC
+//! framing on a runtime of its own with a paused clock. The network,
 //! the disk under the Raft store and `PostgreSQL` are models, and one seed
 //! decides everything they do: every delay, every fault and when it lands.
 //!
@@ -51,8 +51,8 @@ const STEP: Duration = net::Net::MIN_LATENCY;
 enum Sabotage {
     /// A leader renews its lease without hearing from a quorum.
     LeaseIgnoresQuorum,
-    /// Voters grant a candidate whatever WAL it holds.
-    VotesIgnoreWal,
+    /// A leader opens over whatever WAL it holds.
+    OpensWithoutAsking,
     /// The fence reports writes closed and leaves them open.
     FenceClosesNothing,
     /// `PostgreSQL` acknowledges a commit before any standby has it.
@@ -65,6 +65,9 @@ enum Sabotage {
     /// on the leader's history: from every start, and on a re-point if it is
     /// behind the leader's position.
     FollowsUnshown,
+    /// A voter says where its WAL ends, and still confirms an older leader's
+    /// commits.
+    SettlesWhileStreaming,
 }
 
 /// The leader returns to sync, and dies before its standby has heard.
@@ -72,7 +75,7 @@ enum Sabotage {
 /// Both standbys lose their streams, so the leader commits async. Node 3
 /// streams again first and is the sync standby, but its Raft store is slow:
 /// the leader commits sync with node 2, acknowledges writes only node 3 has,
-/// and is gone. Node 3 still believes async when node 2 asks for its vote.
+/// and is gone. Node 3 has yet to hear that sync is back.
 const SYNC_RESTORED_UNKNOWN_TO_ITS_STANDBY: Script = Script {
     timings: Timings {
         election_ms: 1_000,
@@ -90,7 +93,7 @@ const SYNC_RESTORED_UNKNOWN_TO_ITS_STANDBY: Script = Script {
 
 /// Under async the leader dies with writes nobody else has, and is back just
 /// as its successor is lost. It holds the most WAL and the shorter Raft log, so
-/// it may not lead, and its vote has to let the other survivor.
+/// the other survivor wins, brings its log up and hands it the leadership.
 const OLD_PRIMARY_RETURNS_AS_ITS_SUCCESSOR_GOES: Script = Script {
     timings: Timings {
         election_ms: 1_000,
@@ -343,10 +346,7 @@ fn assert_faults_bit(verdicts: &[Verdict]) {
     ];
     println!("{effects:?}");
     let lost = total(|t| t.lost_async);
-    println!(
-        "{} stalemates, {lost} async writes lost",
-        total(|t| t.stalemates)
-    );
+    println!("{lost} async writes lost");
     for (effect, count) in effects {
         assert!(count > 0, "no seed produced any {effect}");
     }
@@ -375,7 +375,8 @@ fn every_sabotage_is_caught() {
     for (sabotage, contract) in [
         (Sabotage::LeaseIgnoresQuorum, "L1"),
         (Sabotage::FenceClosesNothing, "L2"),
-        (Sabotage::VotesIgnoreWal, "L3"),
+        (Sabotage::OpensWithoutAsking, "L3"),
+        (Sabotage::SettlesWhileStreaming, "L3"),
         (Sabotage::CommitWaitsForNobody, "R2"),
         (Sabotage::SyncListNeverLands, "V1"),
         (Sabotage::StandbysTakenAsLevel, "L4"),
@@ -431,16 +432,13 @@ fn a_standby_past_the_fork_confirms_nothing() {
     }
 }
 
-/// Why a candidate may lack anything at all under async: with no allowance
-/// these two survivors refuse each other until the third node is back.
+/// Two survivors serve whatever each holds that the other lacks.
 #[test]
-fn an_old_primary_does_not_stop_the_election_after_its_successor() {
+fn the_most_wal_and_the_longest_log_need_not_be_on_one_node() {
     for seed in 0..20 {
         let plan = Plan::Scripted(&OLD_PRIMARY_RETURNS_AS_ITS_SUCCESSOR_GOES);
         let verdict = verdict(seed, World::new(seed, plan, None));
         assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
         assert_eq!(verdict.tally.losses, 1, "seed {seed}\n{}", verdict.history);
-        let stalemates = verdict.tally.stalemates;
-        assert_eq!(stalemates, 0, "seed {seed}\n{}", verdict.history);
     }
 }

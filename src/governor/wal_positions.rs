@@ -2,11 +2,11 @@
 //! replicated.
 //!
 //! A node records its own position from the reconciler's probe; the leader
-//! also records each follower's from its reports. Elections do not read this:
-//! a vote carries the candidate's live position and the voter compares its
-//! own (`network::vote_lsn_gate`). What reads it is the leader deciding who
-//! may lead next — a transfer target, a learner's promotion, a yield — and
-//! the lag endpoint. A new leader learns positions within a report interval.
+//! also records each follower's from its reports. Clearing a leader does not
+//! read this: it asks each member where its WAL ends for good (`settlement`).
+//! What reads it is the leader deciding who may lead next — a transfer target,
+//! a learner's promotion, a yield — and the lag endpoint. A new leader learns
+//! positions within a report interval.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

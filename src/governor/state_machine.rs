@@ -51,23 +51,15 @@ pub struct ClusterState {
     /// - `None`        — unknown. This is the post-restart state before any
     ///   `SetSyncMode` has been observed (the applied state machine is not
     ///   durable beyond `last_applied`, and a snapshot may predate the last
-    ///   transition). We **fail safe to the tight threshold** here: treating
-    ///   an unknown cluster as async would let an async-lagged replica win an
-    ///   election while a sync replica still holds the ack'd WAL — the exact
-    ///   silent-data-loss window the LSN gate exists to close. Self-heals the
-    ///   moment the leader re-commits `SetSyncMode`.
+    ///   transition). We **fail safe to the tight threshold** here. Self-heals
+    ///   the moment the leader re-commits `SetSyncMode`.
     ///
     /// Updated by the leader via `ClusterCommand::SetSyncMode` whenever the
     /// underlying `PostgreSQL` GUC transitions, then replicated to every
     /// follower through normal Raft apply. Read only through
-    /// [`ClusterState::lsn_catchup_threshold_bytes`],
-    /// [`ClusterState::candidate_may_lack_bytes`] and
-    /// [`ClusterState::follow_terms`], which each apply the fail-safe rule.
-    ///
-    /// Apply lag is safe on the way to async and not on the way back: a node
-    /// yet to apply the return to sync still reads async, while the leader
-    /// already acknowledges under sync. So no voter judges a candidate by its
-    /// own copy ([`ClusterState::candidate_may_lack_bytes`]).
+    /// [`ClusterState::lsn_catchup_threshold_bytes`] and
+    /// [`ClusterState::follow_terms`], which each apply the fail-safe rule. No
+    /// election and no promotion reads it (`governor::settlement`).
     #[serde(default)]
     pub sync_replication_active: Option<bool>,
 
@@ -112,7 +104,7 @@ pub struct ClusterState {
 
     /// The newest timeline a promotion claimed (`ClaimTimeline`). A primary
     /// opens only on it, so every acknowledged write is on the newest
-    /// timeline, which is what lets the vote gate order timelines first.
+    /// timeline, which is what lets clearing a leader order timelines first.
     /// `None` until the first claim, and again once Track B swaps in a
     /// directory whose history restarts.
     #[serde(default)]
@@ -1026,23 +1018,6 @@ impl ClusterState {
     pub fn lsn_catchup_threshold_bytes(&self) -> u64 {
         let use_tight = self.sync_replication_active != Some(false);
         crate::config::constants::lsn_catchup_threshold_for(use_tight)
-    }
-
-    /// How much of a voter's WAL this node may lack when it asks for a vote:
-    /// the published RPO while async is in force, else nothing. `unapplied` is
-    /// the rest of its log.
-    ///
-    /// Only the candidate can say which it is. One that can win holds every
-    /// committed entry, a return to sync among them, whether or not it has
-    /// applied it; a voter may lack that entry and already hold writes
-    /// acknowledged after it.
-    #[must_use]
-    pub fn candidate_may_lack_bytes(&self, unapplied: &[LogEntry]) -> u64 {
-        if self.async_in_force(unapplied) {
-            crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC
-        } else {
-            0
-        }
     }
 
     /// Whether async is committed and nothing in `unapplied`, the rest of this

@@ -21,9 +21,10 @@ use crate::config::constants;
 use crate::gateway::Gateway;
 use crate::governor::Governor;
 use crate::governor::core::{Core, spawn_component};
-use crate::governor::network::{LocalWal, RaftRpcClient, RaftRpcServer};
+use crate::governor::network::{RaftRpcClient, RaftRpcServer};
 use crate::governor::raft::{FenceState, Raft};
 use crate::governor::reconciler;
+use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::NodeId;
 use crate::governor::storage::RedbLogStorage;
 use crate::governor::tls::RaftTlsConfig;
@@ -32,7 +33,7 @@ use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{
     LeaderResponse, ManagementApiState, MemberInfo, start_management_api,
 };
-use crate::supervisor::{BackupManager, Supervisor};
+use crate::supervisor::{BackupManager, FenceSession, Supervisor};
 
 use openraft::BasicNode;
 
@@ -114,7 +115,6 @@ struct DataNodeSpawnInputs {
     shutdown_rx: watch::Receiver<bool>,
     lease_state: crate::governor::SharedLeaseState,
     raft_tls_config: Option<RaftTlsConfig>,
-    local_wal: Arc<LocalWal>,
 }
 
 impl std::fmt::Debug for DataNodeSpawnInputs {
@@ -193,9 +193,6 @@ impl App {
         let mut supervisor = Supervisor::new(self.config.supervisor_config());
         self.start_supervisor_for_mode(&mut supervisor, bootstrap)
             .await?;
-        // Votes sent and answered read this node's WAL on a session of their
-        // own, never behind the supervisor lock.
-        let local_wal = Arc::new(LocalWal::new(supervisor.fence_session()));
 
         let raft_tls_config = self.setup_raft_tls()?;
         let lease_state = Self::create_lease_state();
@@ -208,7 +205,6 @@ impl App {
                 shutdown_rx.clone(),
                 lease_state.clone(),
                 raft_tls_config.as_ref(),
-                Arc::clone(&local_wal),
             )
             .await?;
         self.initialize_membership(&storage, &governor, start)
@@ -234,7 +230,6 @@ impl App {
                 shutdown_rx: shutdown_rx.clone(),
                 lease_state,
                 raft_tls_config,
-                local_wal,
             })
             .await?;
 
@@ -509,7 +504,6 @@ impl App {
         shutdown_rx: watch::Receiver<bool>,
         lease_state: crate::governor::SharedLeaseState,
         raft_tls_config: Option<&RaftTlsConfig>,
-        local_wal: Arc<LocalWal>,
     ) -> Result<Governor> {
         Governor::new(
             self.config.node_id,
@@ -526,7 +520,6 @@ impl App {
             self.config.heartbeat_interval_ms,
             lease_state,
             RaftRpcClient::new(raft_tls_config),
-            local_wal,
             &self.config.cluster_id,
             self.config.awaits_write_authority_from.as_deref(),
         )
@@ -660,7 +653,6 @@ impl App {
             shutdown_rx,
             lease_state,
             raft_tls_config,
-            local_wal,
         } = input;
 
         // Cloned before the gateway takes ownership of these receivers.
@@ -668,6 +660,7 @@ impl App {
         let observer_fence_rx = fence_rx.clone();
         let wal_positions: SharedWalPositions = Arc::default();
         let voter_change: SharedVoterChange = Arc::default();
+        let following: SharedFollowing = Arc::default();
         let reconciler = self.build_reconciler(
             (&raft, log),
             &cluster_state,
@@ -676,13 +669,18 @@ impl App {
             (&leader_rx, &fence_rx),
             (&shutdown_tx, &shutdown_rx),
             (Arc::clone(&wal_positions), Arc::clone(&voter_change)),
+            Arc::clone(&following),
+            RaftRpcClient::new(raft_tls_config.as_ref()),
         )?;
-        let fence_session = postgres_manager.lock().await.fence_session();
+        let (fence_session, drain) = {
+            let supervisor = postgres_manager.lock().await;
+            (supervisor.fence_session(), supervisor.fence_session())
+        };
 
         let rpc_server = RaftRpcServer::new_with_tls(
             self.config.raft_addr,
             raft.clone(),
-            Arc::clone(&local_wal),
+            following,
             Arc::clone(&lease_state),
             raft_tls_config,
             shutdown_rx.clone(),
@@ -704,7 +702,7 @@ impl App {
             shutdown_tx.clone(),
             fence_tx,
             (wal_positions, voter_change),
-            local_wal,
+            drain,
         );
         let management_addr = self.config.get_mgmt_addr();
 
@@ -755,6 +753,8 @@ impl App {
         ),
         (shutdown_tx, shutdown_rx): (&watch::Sender<bool>, &watch::Receiver<bool>),
         (wal_positions, voter_change): (SharedWalPositions, SharedVoterChange),
+        following: SharedFollowing,
+        peers: RaftRpcClient,
     ) -> Result<reconciler::Driver<Supervisor, reconciler::HttpManagement>> {
         let token = self
             .config
@@ -786,6 +786,7 @@ impl App {
                 Duration::from_millis(self.config.replica_disconnect_timeout_ms),
                 wal_positions,
                 voter_change,
+                following,
             ),
             postgres: Arc::clone(postgres),
             raft: Arc::clone(raft),
@@ -801,6 +802,7 @@ impl App {
                 // is aimed at loopback on the same port.
                 mgmt_port: self.config.get_mgmt_addr().port(),
             },
+            peers,
         })
     }
 
@@ -898,13 +900,13 @@ impl App {
         shutdown_tx: watch::Sender<bool>,
         fence_tx: watch::Sender<FenceState>,
         (wal_positions, voter_change): (SharedWalPositions, SharedVoterChange),
-        local_wal: Arc<LocalWal>,
+        drain: FenceSession,
     ) -> Arc<ManagementApiState> {
         Arc::new(ManagementApiState {
             node_id: self.config.node_id,
             wal_positions,
             voter_change,
-            local_wal,
+            drain: Box::new(drain),
             raft: raft.clone(),
             cluster_state: cluster_state.clone(),
             lease: lease.clone(),
@@ -1754,7 +1756,7 @@ enum JoinDataDir {
 ///
 /// Discarding it is safe only against a leader of the same lineage, which by W1
 /// and V1 holds every acked write: synchronous replication puts each ack on a
-/// standby, and the LSN gate elects only from the furthest ahead. What this node
+/// standby, and a leader opens only with all of them. What this node
 /// holds beyond that was never promised to anyone.
 const fn join_data_dir_disposition(
     is_empty: bool,

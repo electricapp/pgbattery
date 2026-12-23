@@ -90,7 +90,4 @@ fuzz_target!(|data: &[u8]| {
         state.max_cluster_lsn, 0,
         "a retired LSN maximum was recorded"
     );
-    if state.sync_replication_active != Some(false) {
-        assert_eq!(state.candidate_may_lack_bytes(&[]), 0);
-    }
 });

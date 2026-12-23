@@ -8,7 +8,7 @@
 //! placeholder history file, which the probe only ever tests for existence,
 //! so the promotion lands on the claim.
 
-use pgbattery_core::{Error, Result, WalEnd};
+use pgbattery_core::{Error, Result};
 use tokio::fs;
 
 use super::Supervisor;
@@ -151,14 +151,6 @@ impl Supervisor {
         }
         self.ensure_standby_signal().await?;
         self.start().await
-    }
-
-    /// Where the running server's WAL ends, as `IDENTIFY_SYSTEM` names it.
-    ///
-    /// # Errors
-    /// The server did not answer.
-    pub async fn running_wal_end(&self) -> Result<WalEnd> {
-        self.session.identify_system().await
     }
 }
 

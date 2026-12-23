@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use super::replication::{peer_voter_names, sync_standby_list};
 use crate::governor::SharedLeaseState;
@@ -16,7 +16,7 @@ use crate::governor::fence::{TICK_SQL_BUDGET, log_termination};
 use crate::governor::pg_control::PgControl;
 use crate::governor::state_machine::{ClusterState, NodeId, TimelineClaim, TimelineTerms};
 use crate::observability::spec_trace::{self, SpecEvent};
-use crate::supervisor::{Followed, Timelines};
+use crate::supervisor::{Followed, NO_STANDBY, Timelines};
 
 /// What a leader whose standby must promote does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub(super) fn promotion_step(
 
 /// Whether a primary on `timeline` may take writes: only on the newest claim.
 ///
-/// The vote gate orders timelines first, which is sound only while every
+/// Clearing a leader orders timelines first, which is sound only while every
 /// acknowledged write is on the newest one. A leader re-elected over a
 /// primary it never demoted would otherwise write on an older timeline than
 /// one another promotion has since claimed.
@@ -113,9 +113,8 @@ pub(crate) fn promotion_lease_holddown(
 
 /// Promote, if every gate allows, onto the timeline this term claimed.
 ///
-/// Holding enough WAL is not checked here: the voters that elected this node
-/// each compared its position with their own (`network::vote_lsn_gate`), and
-/// nothing has written since.
+/// Only for a cleared leader (`settlement::judge`): it holds all the WAL of
+/// a majority, and nothing can add to theirs.
 pub(super) async fn promote_local_postgres<P: PgControl>(
     pg: &mut P,
     cluster_state: &Arc<RwLock<ClusterState>>,
@@ -237,18 +236,17 @@ pub(super) async fn hold_to_claimed_timeline<P: PgControl>(
     timelines: TimelineTerms,
     promoted_from: Option<u64>,
 ) -> Option<bool> {
-    let read = pg.timeline().await;
-    if let Some(from) = promoted_from {
-        let onto = read.as_ref().ok().copied();
-        spec_trace::record(SpecEvent::Promotion { from, onto });
-    }
-    let timeline = match read {
-        Ok(timeline) => timeline,
+    let onto = match pg.wal_end().await {
+        Ok(end) => end.map(|end| end.timeline),
         Err(e) => {
             error!(error = %e, "Could not read this primary's timeline; not opening it");
-            return None;
+            None
         }
     };
+    if let Some(from) = promoted_from {
+        spec_trace::record(SpecEvent::Promotion { from, onto });
+    }
+    let timeline = onto?;
     if on_claimed_timeline(timelines, timeline) {
         return Some(true);
     }
@@ -279,50 +277,49 @@ const fn should_fence_before_demote(has_postmaster: bool, in_recovery: Option<bo
 /// A stopped standby the committed Track B record awaits stays stopped: the
 /// orchestrator rejoins it, and an auto-start races that with binaries for a
 /// major the primary may no longer run.
-const fn leaves_stopped_standby(awaits_rejoin: bool, has_postmaster: bool) -> bool {
+pub(super) const fn leaves_stopped_standby(awaits_rejoin: bool, has_postmaster: bool) -> bool {
     awaits_rejoin && !has_postmaster
 }
 
-/// Follow `leader_addr`, fencing first when local `PostgreSQL` may be a
-/// writable primary. Failures are logged; the next pass retries. `Deferred`
-/// when there is nothing to follow there yet.
+/// Confirm no commit but the leader's: a standby takes WAL from nobody else,
+/// and a primary is fenced and counts no standby. Returns whether it came to
+/// that; the next pass retries.
 ///
-/// The fence comes before the demote's stop, rewind and start: the read-only
-/// default plus terminating client backends stops an open transaction or a
-/// `BEGIN READ WRITE` from committing WAL the rewind then discards.
-pub(super) async fn demote_to_leader<P: PgControl>(
-    pg: &mut P,
-    leader_addr: SocketAddr,
-    awaits_rejoin: bool,
-    terms: crate::supervisor::FollowTerms,
-) -> Followed {
-    // Logged once per upgrade so the pass cadence does not flood the log.
-    static REJOIN_SKIP_LOGGED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    if leaves_stopped_standby(awaits_rejoin, pg.has_postmaster()) {
-        if !REJOIN_SKIP_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            info!(
-                %leader_addr,
-                "Upgrade record lists this standby: leaving it stopped for the \
-                 upgrade orchestrator (further skips not logged)"
-            );
-        }
-        return Followed::Settled;
-    }
-    if !awaits_rejoin {
-        REJOIN_SKIP_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
-    }
+/// The fence also comes before a demote's stop, rewind and start: the
+/// read-only default plus terminating client backends stops an open
+/// transaction from committing WAL the rewind then discards. A session may
+/// still begin one read-write, and a standby yet to hear of the new leader may
+/// still stream, so no standby counts either.
+pub(super) async fn leave_older_leaders<P: PgControl>(pg: &mut P, leader: SocketAddr) -> bool {
     if should_fence_before_demote(pg.has_postmaster(), pg.is_in_recovery().await.ok()) {
         if let Err(e) = pg.set_readonly(true).await {
             metrics::counter!("pgbattery_demote_fence_failures").increment(1);
-            error!(error = %e, "Failed to fence before following the leader - aborting demote");
-            return Followed::Settled;
+            error!(error = %e, "Failed to fence before following the leader");
+            return false;
         }
         log_termination(
             tokio::time::timeout(TICK_SQL_BUDGET, pg.terminate_client_backends()).await,
         );
+        if let Err(e) = pg.set_sync_standby_names(NO_STANDBY).await {
+            warn!(error = %e, "Could not stop this deposed primary confirming commits");
+            return false;
+        }
+        return true;
     }
+    if let Err(e) = pg.take_wal_only_from(leader).await {
+        warn!(error = %e, "Could not leave the former primary");
+        return false;
+    }
+    true
+}
+
+/// Follow the cleared leader at `leader_addr`. Failures are logged; the next
+/// pass retries. `Deferred` when there is nothing to follow there yet.
+pub(super) async fn demote_to_leader<P: PgControl>(
+    pg: &mut P,
+    leader_addr: SocketAddr,
+    terms: crate::supervisor::FollowTerms,
+) -> Followed {
     let followed = pg.demote(leader_addr, terms).await.unwrap_or_else(|e| {
         metrics::counter!("pgbattery_demote_apply_failures").increment(1);
         error!(error = %e, "Failed to configure standby for new leader");
@@ -439,7 +436,7 @@ mod tests {
 
     /// A leader re-elected over a primary it never demoted, after another
     /// term claimed a later timeline: it must not take writes on the older
-    /// one, which the vote gate would rank below the later one's leftovers.
+    /// one, which would rank below the later one's leftovers.
     #[tokio::test]
     async fn a_primary_behind_the_newest_claim_goes_back_into_recovery() {
         let behind = TimelineTerms {

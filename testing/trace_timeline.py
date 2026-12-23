@@ -1,8 +1,8 @@
 """Check a recorded run against `tla/timeline_verification.tla`.
 
 A node shows its timeline three ways: the control file read as it promotes or
-follows, which can lag, and where its WAL ended when it promoted or answered a
-vote, which cannot. So every sighting is a floor under the later ones, and only
+follows, which can lag, and where its WAL ended when it promoted or settled
+under a leader, which cannot. So every sighting is a floor under the later ones, and only
 the WAL's end is held to it.
 """
 
@@ -36,7 +36,7 @@ def _floor(node: tc.NodeTrace, seq: int) -> int:
     """The latest timeline `node` was seen on before `seq`; 0 when on none."""
     seen = [(p.seq, max(p.left, p.onto or 0)) for p in node.promotions]
     seen += [(f.seq, f.local) for f in node.follows]
-    seen += [(v.seq, v.voter_wal.timeline) for v in node.votes if v.voter_wal is not None]
+    seen += [(s.seq, s.wal.timeline) for s in node.settled if s.wal is not None]
     return max((timeline for at, timeline in seen if at < seq), default=0)
 
 
@@ -59,14 +59,14 @@ def _check_node(node: tc.NodeTrace, report: tc.Report) -> None:
         floor = max(follow.local, _floor(node, follow.seq))
         detail = f"on timeline {floor}, followed a leader on {follow.leader} (seq {follow.seq})"
         _decide(report, FOLLOWS_NO_EARLIER, node.node, follow.leader >= floor, detail)
-    for vote in node.votes:
-        if vote.voter_wal is None:
+    for settled in node.settled:
+        if settled.wal is None:
             continue
-        floor = _floor(node, vote.seq)
-        detail = f"on timeline {vote.voter_wal.timeline} after {floor} (seq {vote.seq})"
+        floor = _floor(node, settled.seq)
+        detail = f"on timeline {settled.wal.timeline} after {floor} (seq {settled.seq})"
         if floor > 0:
-            _decide(report, TIMELINE_MONOTONIC, node.node, vote.voter_wal.timeline >= floor, detail)
-        elif not node.known_before(vote.seq):
+            _decide(report, TIMELINE_MONOTONIC, node.node, settled.wal.timeline >= floor, detail)
+        elif not node.known_before(settled.seq):
             report.unverifiable.append(tc.Finding(TIMELINE_MONOTONIC.name, node.node, detail))
 
 
@@ -112,23 +112,12 @@ def drift_follow_onto_an_earlier_timeline(trace: tc.Trace, bounds: tc.Bounds) ->
 
 
 def drift_wal_returns_to_an_earlier_timeline(trace: tc.Trace, bounds: tc.Bounds) -> tc.Trace:
-    """The promoted node refuses a later vote from the timeline it left: a
-    rewind took its source's timeline over the one it forked."""
+    """The promoted node later settles on the timeline it left: a rewind took
+    its source's timeline over the one it forked."""
     node, step, onto = _last_promotion(trace)
     seq = node.last_seq + 1
-    vote = tc.VoteStep(
-        node.node,
-        seq,
-        step.at_ms + 1,
-        term=0,
-        candidate=node.node,
-        granted=False,
-        candidate_wal=None,
-        voter_wal=tc.WalPos(onto - 1, 0),
-        voter_empty=False,
-        may_lack=0,
-    )
-    return tc.with_node(trace, replace(node, last_seq=seq, votes=(*node.votes, vote)))
+    back = tc.SettledStep(node.node, seq, step.at_ms + 1, term=0, wal=tc.WalPos(onto - 1, 0))
+    return tc.with_node(trace, replace(node, last_seq=seq, settled=(*node.settled, back)))
 
 
 DRIFTS: Final[tuple[tc.Drift[tc.Trace], ...]] = (

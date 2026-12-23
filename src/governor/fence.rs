@@ -126,8 +126,8 @@ async fn tick<F: PgFence>(
         lease_valid,
         lease_leader,
     };
-    if *traced != Some(event) {
-        spec_trace::record(event);
+    if traced.as_ref() != Some(&event) {
+        spec_trace::record(event.clone());
         *traced = Some(event);
     }
     stop

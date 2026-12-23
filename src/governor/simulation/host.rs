@@ -31,10 +31,11 @@ use crate::config::PeerConfig;
 use crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
 use crate::governor::core::Core;
 use crate::governor::lease::LeaseState;
-use crate::governor::network::{LocalWal, RaftRpcClient, RpcService, serve_peer};
+use crate::governor::network::{RaftRpcClient, RpcService, serve_peer};
 use crate::governor::propose::finalize_feature_level;
 use crate::governor::raft::{FenceState, Raft, known_leader};
 use crate::governor::reconciler::{ClientFenceConfig, Driver, Management, NodeReconciler};
+use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::{ClusterState, FEATURE_LEVEL, NodeId};
 use crate::governor::storage::{Disk, RedbLogStorage};
 use crate::governor::transfer::hand_leadership_to;
@@ -83,7 +84,7 @@ struct Parts {
     cluster_state: Arc<RwLock<ClusterState>>,
     lease: SharedLeaseState,
     fence_tx: watch::Sender<FenceState>,
-    local_wal: Arc<LocalWal>,
+    drain: Pg,
     wal_positions: SharedWalPositions,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -203,11 +204,15 @@ impl Host {
             let metrics = metrics.borrow_watched();
             (metrics.current_leader == Some(metrics.id)).then_some(metrics.current_term)
         };
+        let lease_valid = parts.lease.read().is_valid();
         let history = &self.seat.history;
-        if let Some(term) = led_term
-            && history.newly_elected(term, self.seat.node)
+        // One deposed in the middle of a promotion ends up a fenced primary,
+        // which its next pass rewinds.
+        if self.data.take_promotion()
+            && lease_valid
+            && let Some(term) = led_term
         {
-            history.elected(until, self.seat.node, term, &self.data.writes());
+            history.promoted(until, self.seat.node, term, &self.data.writes());
         }
         let relays = {
             let lease = parts.lease.read();
@@ -217,9 +222,8 @@ impl Host {
             history.showed(self.data.shows(self.seat.node));
         }
         Some(Observation {
-            led_term,
             node: self.seat.node,
-            lease_valid: parts.lease.read().is_valid(),
+            lease_valid,
             client_writable: self.data.client_writable(),
             committed_async: committed_mode == Some(false),
         })
@@ -277,7 +281,7 @@ impl Host {
                 Arc::clone(&parts.raft),
                 Arc::clone(&parts.lease),
                 parts.fence_tx.clone(),
-                Arc::clone(&parts.local_wal),
+                parts.drain.clone(),
                 Arc::clone(&parts.wal_positions),
             ));
         }
@@ -328,7 +332,6 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
     for _ in 0..CLIENTS {
         drop(tokio::spawn(client(pg.clone(), Arc::clone(&seat.writes))));
     }
-    let local_wal = Arc::new(LocalWal::new(pg.clone()));
     let lease = Arc::new(RwLock::new(LeaseState::with_clock_and_duration(
         Arc::new(clock),
         DEFAULT_LEASE_DURATION,
@@ -355,7 +358,6 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
         seat.timings.heartbeat_ms,
         Arc::clone(&lease),
         RaftRpcClient::over(seat.net.dialer(node, clock)),
-        Arc::clone(&local_wal),
         "blue",
         None,
     )
@@ -381,10 +383,11 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
         raft: Arc::clone(&raft),
         lease: Arc::clone(&lease),
         fence_tx: fence_tx.clone(),
-        local_wal: Arc::clone(&local_wal),
+        drain: pg.clone(),
         wal_positions: Arc::clone(&wal_positions),
     };
     drop(tokio::spawn(management.clone().serve()));
+    let following: SharedFollowing = Arc::default();
     let core = Core {
         governor,
         reconciler: Driver {
@@ -401,6 +404,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
                 Duration::from_millis(seat.timings.disconnect_ms),
                 Arc::clone(&wal_positions),
                 Arc::default(),
+                Arc::clone(&following),
             ),
             postgres: Arc::new(tokio::sync::Mutex::new(pg.clone())),
             raft: Arc::clone(&raft),
@@ -410,6 +414,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
             shutdown_rx: shutdown_rx.clone(),
             shutdown_tx: shutdown_tx.clone(),
             management,
+            peers: RaftRpcClient::over(seat.net.dialer(node, clock)),
         },
         fence_session: FenceSession(pg.clone()),
         lease: Arc::clone(&lease),
@@ -417,7 +422,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
             seat.net.listen(raft_addr(node), clock),
             RpcService {
                 raft: Arc::clone(&raft),
-                local_wal: Arc::clone(&local_wal),
+                following,
                 lease: Arc::clone(&lease),
             },
         ),
@@ -435,7 +440,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
         cluster_state,
         lease,
         fence_tx,
-        local_wal,
+        drain: pg,
         wal_positions,
         shutdown_tx,
     };
@@ -519,7 +524,7 @@ async fn transfer(
     raft: Arc<Raft>,
     lease: SharedLeaseState,
     fence_tx: watch::Sender<FenceState>,
-    local_wal: Arc<LocalWal>,
+    drain: Pg,
     wal_positions: SharedWalPositions,
 ) {
     let (term, leader) = {
@@ -530,7 +535,7 @@ async fn transfer(
     let now = lease.read().now();
     let (caught_up, _) = wal_positions.caught_up(target, LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, now);
     if leader.is_some() && caught_up {
-        drop(hand_leadership_to(target, term, &raft, &lease, &fence_tx, &local_wal).await);
+        drop(hand_leadership_to(target, term, &raft, &lease, &fence_tx, &drain).await);
     }
 }
 
@@ -543,7 +548,7 @@ struct SimManagement {
     raft: Arc<Raft>,
     lease: SharedLeaseState,
     fence_tx: watch::Sender<FenceState>,
-    local_wal: Arc<LocalWal>,
+    drain: Pg,
     wal_positions: SharedWalPositions,
 }
 
@@ -595,7 +600,7 @@ impl Management for SimManagement {
             Arc::clone(&self.raft),
             Arc::clone(&self.lease),
             self.fence_tx.clone(),
-            Arc::clone(&self.local_wal),
+            self.drain.clone(),
             Arc::clone(&self.wal_positions),
         )
     }

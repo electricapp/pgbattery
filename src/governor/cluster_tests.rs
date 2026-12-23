@@ -1,9 +1,7 @@
-//! Three Raft nodes in one process, over the real transport and vote gate.
+//! Three Raft nodes in one process, over the real transport.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,12 +13,11 @@ use tokio::sync::watch;
 use super::SharedLeaseState;
 use super::lease::LeaseState;
 use super::membership::{admit, promote, remove};
-use super::network::{LocalWal, RaftRpcClient, RaftRpcServer};
+use super::network::{RaftRpcClient, RaftRpcServer};
 use super::raft::{FenceState, Governor, Raft, age, known_leader};
 use super::state_machine::NodeId;
 use super::storage::RedbLogStorage;
 use super::voter_change::{Held, VoterChange};
-use crate::supervisor::{Supervisor, SupervisorConfig};
 
 type Leadership = openraft::impls::leader_id_adv::LeaderId<u64, NodeId>;
 
@@ -39,17 +36,10 @@ struct Node {
 }
 
 impl Node {
-    /// A node with an empty Raft store and its WAL ending at `wal_end`.
-    async fn start(id: NodeId, addr: SocketAddr, wal_end: u32) -> Self {
+    /// A node with an empty Raft store.
+    async fn start(id: NodeId, addr: SocketAddr) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let local_wal = Arc::new(stopped_postgres(dir.path(), wal_end));
-        // macOS vets a new executable for longer than a vote waits.
-        tokio::time::timeout(PATIENCE, async {
-            while local_wal.read().await.position().is_none() {}
-        })
-        .await
-        .unwrap();
         let lease = Arc::new(RwLock::new(LeaseState::new()));
         let (fence_tx, fence) = watch::channel(FenceState::unfenced());
         let mut governor = Governor::new(
@@ -67,7 +57,6 @@ impl Node {
             HEARTBEAT_MS,
             Arc::clone(&lease),
             RaftRpcClient::new(None),
-            Arc::clone(&local_wal),
             "blue",
             None,
         )
@@ -77,7 +66,7 @@ impl Node {
         let server = RaftRpcServer::new_with_tls(
             addr,
             Arc::clone(&raft),
-            local_wal,
+            Arc::default(),
             Arc::clone(&lease),
             None,
             shutdown_rx,
@@ -143,39 +132,6 @@ impl Node {
     }
 }
 
-/// A cleanly stopped standby whose WAL ends at `lsn`.
-fn stopped_postgres(dir: &Path, lsn: u32) -> LocalWal {
-    let data = dir.join("data");
-    std::fs::create_dir_all(data.join("global")).unwrap();
-    std::fs::write(data.join("PG_VERSION"), "18").unwrap();
-    std::fs::write(data.join("global/pg_control"), "").unwrap();
-    let controldata = dir.join("pg_controldata");
-    std::fs::write(
-        &controldata,
-        format!(
-            "#!/bin/sh\ncat <<'EOF'\n\
-             Database cluster state:               shut down in recovery\n\
-             Latest checkpoint location:           0/{lsn:X}\n\
-             Latest checkpoint's TimeLineID:       1\n\
-             Minimum recovery ending location:     0/{lsn:X}\n\
-             Min recovery ending loc's timeline:   1\nEOF\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&controldata, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let supervisor = Supervisor::new(SupervisorConfig {
-        pg_bin_dir: dir.to_path_buf(),
-        pg_data_dir: data,
-        pg_port: 1,
-        pg_user: "postgres".to_string(),
-        wal_level: crate::config::WalLevel::Replica,
-        node_id: 1,
-        pg_auth_mode: crate::config::PgAuthMode::Trust,
-        wal_archive_dir: None,
-    });
-    LocalWal::new(supervisor.fence_session())
-}
-
 /// Allow a change as the reconciler does: there is no `PostgreSQL` to ask here.
 async fn weighed(change: &VoterChange, by: Leadership) -> Held<'_> {
     let allow = async { change.allow(&change.asked().unwrap()) };
@@ -201,13 +157,12 @@ async fn free_addr() -> SocketAddr {
         .unwrap()
 }
 
-/// A formed cluster of nodes numbered from 1, each with its WAL ending at the
-/// given position.
-async fn cluster<const N: usize>(wal_ends: [u32; N]) -> Vec<Node> {
+/// A formed cluster of nodes numbered from 1.
+async fn cluster(size: NodeId) -> Vec<Node> {
     let mut nodes = Vec::new();
     let mut members = BTreeMap::new();
-    for (id, wal_end) in (1..).zip(wal_ends) {
-        let node = Node::start(id, free_addr().await, wal_end).await;
+    for id in 1..=size {
+        let node = Node::start(id, free_addr().await).await;
         members.insert(id, BasicNode::new(node.addr));
         nodes.push(node);
     }
@@ -237,32 +192,10 @@ async fn led(nodes: Vec<Node>) -> (Node, Vec<Node>) {
     (leaders.pop().unwrap(), followers)
 }
 
-/// The failover tail: the survivor missing WAL campaigns first. It is refused
-/// before it can take a term, so the one holding the WAL wins at its first try.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_candidate_missing_wal_never_moves_the_term() {
-    let nodes = cluster([0x200, 0x200, 0x100]).await;
-    let (leader, mut followers) = led(nodes).await;
-    let behind = followers.pop().unwrap();
-    let caught_up = followers.pop().unwrap();
-    assert_eq!(behind.id, 3, "only a node holding the WAL can have won");
-    let term = leader.term();
-
-    caught_up.raft.runtime_config().elect(false);
-    leader.kill().await;
-    tokio::time::sleep(Duration::from_millis(ELECTION_TIMEOUT_MS * 8)).await;
-    assert_eq!(behind.term(), term, "the behind node's own term");
-    assert_eq!(caught_up.term(), term, "the voter's term");
-
-    caught_up.raft.runtime_config().elect(true);
-    assert_eq!(behind.sees_leader(|id| id != leader.id).await, caught_up.id);
-    assert_eq!(caught_up.term(), term + 1);
-}
-
 /// A transfer needs no silence: the target leads before any lease runs out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transfer_hands_over_within_a_leader_lease() {
-    let (leader, followers) = led(cluster([0x200; 3]).await).await;
+    let (leader, followers) = led(cluster(3).await).await;
     let target = followers.last().unwrap();
     let term = leader.term();
 
@@ -285,7 +218,7 @@ async fn a_transfer_hands_over_within_a_leader_lease() {
 /// A joiner starts Raft only once its join is answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_is_answered_before_the_new_node_runs() {
-    let (leader, _followers) = led(cluster([0x200; 3]).await).await;
+    let (leader, _followers) = led(cluster(3).await).await;
     let not_running = free_addr().await.to_string();
     let join = admit(&leader.raft, 4, &not_running, None);
     tokio::time::timeout(Duration::from_secs(2), join)
@@ -298,7 +231,7 @@ async fn a_join_is_answered_before_the_new_node_runs() {
 /// longer holds: the next node to fail would leave nothing able to commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_voter_that_lost_its_log_holds_it_again_before_it_votes() {
-    let (leader, mut followers) = led(cluster([0x200; 3]).await).await;
+    let (leader, mut followers) = led(cluster(3).await).await;
     let wiped = followers.pop().unwrap();
     wiped.kill().await;
 
@@ -309,7 +242,7 @@ async fn a_voter_that_lost_its_log_holds_it_again_before_it_votes() {
         .await
         .unwrap();
     assert!(!leader.voters().contains(&wiped.id));
-    let back = Node::start(wiped.id, wiped.addr, 0x200).await;
+    let back = Node::start(wiped.id, wiped.addr).await;
     back.catches_up_with(&leader).await;
     promote(&leader.raft, [wiped.id].into(), &held)
         .await
@@ -328,7 +261,7 @@ async fn a_voter_that_lost_its_log_holds_it_again_before_it_votes() {
 /// may have acknowledged writes that nobody weighed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_weighed_under_an_earlier_leadership_is_not_made() {
-    let (leader, followers) = led(cluster([0x200; 3]).await).await;
+    let (leader, followers) = led(cluster(3).await).await;
     let gone = followers.first().unwrap().id;
     let seen = Arc::clone(&leader.raft.metrics().borrow_watched().membership_config);
     let change = VoterChange::default();
@@ -354,14 +287,14 @@ async fn a_change_weighed_under_an_earlier_leadership_is_not_made() {
 /// other it could not commit a demotion either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_of_two_voters_returns_as_the_voter_it_was() {
-    let leader = Node::start(1, free_addr().await, 0x200).await;
+    let leader = Node::start(1, free_addr().await).await;
     let founding = BTreeMap::from([(1, BasicNode::new(leader.addr))]);
     leader.raft.initialize(founding).await.unwrap();
     leader.sees_leader(|id| id == 1).await;
     let addr = free_addr().await;
     let joiner = addr.to_string();
     admit(&leader.raft, 2, &joiner, None).await.unwrap();
-    let wiped = Node::start(2, addr, 0x200).await;
+    let wiped = Node::start(2, addr).await;
     wiped.catches_up_with(&leader).await;
     let change = VoterChange::default();
     let held = weighed(&change, leader.leadership()).await;
@@ -370,7 +303,7 @@ async fn one_of_two_voters_returns_as_the_voter_it_was() {
 
     admit(&leader.raft, 2, &joiner, None).await.unwrap();
     assert_eq!(leader.voters(), [1, 2]);
-    let back = Node::start(2, addr, 0x200).await;
+    let back = Node::start(2, addr).await;
     back.catches_up_with(&leader).await;
 }
 
@@ -378,11 +311,11 @@ async fn one_of_two_voters_returns_as_the_voter_it_was() {
 /// quorum with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn learners_promoted_together_need_only_one_of_them() {
-    let leader = Node::start(1, free_addr().await, 0x200).await;
+    let leader = Node::start(1, free_addr().await).await;
     let founding = BTreeMap::from([(1, BasicNode::new(leader.addr))]);
     leader.raft.initialize(founding).await.unwrap();
     leader.sees_leader(|id| id == 1).await;
-    let third = Node::start(3, free_addr().await, 0x200).await;
+    let third = Node::start(3, free_addr().await).await;
     let not_running = free_addr().await;
     for (id, addr) in [(2, not_running), (3, third.addr)] {
         let addr = addr.to_string();
@@ -405,7 +338,7 @@ async fn learners_promoted_together_need_only_one_of_them() {
 /// from them. Killing the other three leaves the two as a partition would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_stops_relaying_to_a_leader_without_a_quorum() {
-    let (leader, mut followers) = led(cluster([0x200; 5]).await).await;
+    let (leader, mut followers) = led(cluster(5).await).await;
     let mut kept = followers.pop().unwrap();
     eventually(|| kept.known_leader() == Some(leader.id) && leader.lease.read().is_valid()).await;
     assert!(!kept.lease.read().relays(), "its writes have yet to open");
@@ -439,7 +372,7 @@ async fn a_follower_stops_relaying_to_a_leader_without_a_quorum() {
 /// nodes, the three that lost the leader may need the one that did not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_that_no_quorum_answers_falls_silent() {
-    let (leader, mut followers) = led(cluster([0x200; 5]).await).await;
+    let (leader, mut followers) = led(cluster(5).await).await;
     let kept = followers.pop().unwrap();
     for lost in &followers {
         lost.kill().await;
@@ -457,7 +390,7 @@ async fn a_leader_that_no_quorum_answers_falls_silent() {
 /// leader it lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_isolated_follower_forgets_its_leader_and_keeps_its_term() {
-    let (leader, mut followers) = led(cluster([0x200; 3]).await).await;
+    let (leader, mut followers) = led(cluster(3).await).await;
     let isolated = followers.pop().unwrap();
     assert_eq!(isolated.known_leader(), Some(leader.id));
     let term = isolated.term();

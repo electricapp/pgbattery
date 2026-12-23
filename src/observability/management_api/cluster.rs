@@ -1070,7 +1070,7 @@ pub(super) async fn transfer_leadership(
         &state.raft,
         &state.lease,
         &state.fence_tx,
-        &state.local_wal,
+        &*state.drain,
     )
     .await;
     match handed_over {

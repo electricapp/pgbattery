@@ -11,6 +11,7 @@
 //! the lease fence (`governor::fence`) closes on its own session and never
 //! waits on this lock.
 
+mod clearance;
 pub(crate) mod follow;
 mod management;
 mod opening;
@@ -30,6 +31,7 @@ use parking_lot::RwLock;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
+use self::clearance::Clearance;
 use self::follow::Pending;
 use self::opening::{ClosedFor, Released, StaysClosed};
 use self::replication::{
@@ -38,11 +40,13 @@ use self::replication::{
 use self::voters::VoterWatch;
 use super::SharedLeaseState;
 use super::fence::{TICK_SQL_BUDGET, budget_ms};
+use super::network::RaftRpcClient;
 use super::pg_control::PgControl;
 use super::promotion_watchdog::{
     LeadershipObservation, PromotionWatchdog, WedgeVerdict, YieldCandidate, choose_yield_target,
 };
 use super::raft::{FenceState, Governor, MetricsView, Raft};
+use super::settlement::{AskSettled, Judgement, Settled, SharedFollowing};
 use super::state_machine::{
     ClusterCommand, ClusterState, CutoverPhase, NodeId, PgUpgradeState, TimelineTerms,
 };
@@ -210,6 +214,16 @@ enum Role {
     },
 }
 
+/// What the log says of the primary of this term's leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimaryRecord {
+    /// It opened, so gateways route to it and its leader was cleared.
+    Open,
+    NotYet,
+    /// The cluster is below the feature level that records it.
+    Unrecorded,
+}
+
 /// Everything a pass decides from, read after the supervisor lock is taken:
 /// a demote or a Track B apply can hold it for minutes, and a decision on
 /// what was true before the wait acts on a cluster that has moved on.
@@ -221,9 +235,10 @@ struct View {
     raft_voters: Vec<NodeId>,
     /// The same as the log state has them.
     voters: HashSet<NodeId>,
-    /// Every set of voters that may elect now, which the sync list has to
-    /// serve: those of the committed membership and of the latest in the log,
-    /// each half of a joint one by itself.
+    /// Every set of voters that may elect now: those of the committed
+    /// membership and of the latest in the log, each half of a joint one by
+    /// itself. The sync list has to serve them all, and a majority of each
+    /// clears a leader.
     voter_sets: Vec<BTreeSet<NodeId>>,
     /// Every committed member, the slot targets.
     members: HashSet<NodeId>,
@@ -235,9 +250,7 @@ struct View {
     naming: Naming,
     /// This node's current Raft term.
     term: u64,
-    /// The log records the leader of `term` with its primary open, so
-    /// gateways route to it (`ClusterState::routes_to_leader`).
-    primary_opened: bool,
+    primary: PrimaryRecord,
     /// Whether the log says sync is in force. `None` when it does not say, or
     /// says async and may return to sync at any moment.
     committed_sync: Option<bool>,
@@ -272,7 +285,13 @@ impl View {
         Self {
             naming: Naming::read(&state, client_fence),
             term,
-            primary_opened: state.routes_to_leader(term),
+            primary: if state.primary_term == Some(term) {
+                PrimaryRecord::Open
+            } else if state.routes_to_leader(term) {
+                PrimaryRecord::Unrecorded
+            } else {
+                PrimaryRecord::NotYet
+            },
             role,
             has_quorum,
             raft_voters,
@@ -321,6 +340,11 @@ enum Effect {
     ReportLsn { lsn: u64, to: SocketAddr },
     /// Hand leadership to `target` through this node's own transfer endpoint.
     Yield { target: NodeId },
+    /// Ask the members where their WAL ends under this leader.
+    AskSettled(AskSettled),
+    /// Hand leadership to a voter with WAL this leader lacks, before anything
+    /// here opened: there is nothing to drain.
+    HandOver(NodeId),
 }
 
 /// What one pass leaves for the loop.
@@ -396,6 +420,7 @@ pub(crate) struct NodeReconciler {
     watchdog: PromotionWatchdog,
     lsn: LsnCadence,
     wal_positions: SharedWalPositions,
+    clearance: Clearance,
     released: Released,
     closed_for: ClosedFor,
     voter_watch: VoterWatch,
@@ -424,6 +449,7 @@ impl NodeReconciler {
         disconnect_timeout: Duration,
         wal_positions: SharedWalPositions,
         voter_change: SharedVoterChange,
+        following: SharedFollowing,
     ) -> Self {
         Self {
             node_id,
@@ -436,6 +462,7 @@ impl NodeReconciler {
             watchdog: PromotionWatchdog::default(),
             lsn: LsnCadence::default(),
             wal_positions,
+            clearance: Clearance::new(following),
             released: Released::default(),
             closed_for: ClosedFor::default(),
             voter_watch: VoterWatch::new(voter_change),
@@ -485,13 +512,11 @@ impl NodeReconciler {
                         leader, "Leader address equals own PG address - refusing self-demote"
                     ),
                     Some(addr) => {
-                        let awaits_rejoin = view.pg_upgrade.leaves_stopped(self.node_id);
-                        let followed =
-                            follow::demote_to_leader(pg, addr, awaits_rejoin, view.follow_terms)
-                                .await;
                         // Its primary is about to come up, and opens writes
                         // only once a standby streams from it.
-                        if followed == Followed::Deferred && !view.primary_opened {
+                        if self.follow(pg, addr, view).await == Followed::Deferred
+                            && view.primary == PrimaryRecord::NotYet
+                        {
                             out.again_in = Some(OPENING_INTERVAL);
                         }
                     }
@@ -509,7 +534,7 @@ impl NodeReconciler {
             }
             // Gateways route to this leader only once the log says its
             // primary is open in this term.
-            if gate == WriteGate::Open && !view.primary_opened {
+            if gate == WriteGate::Open && view.primary == PrimaryRecord::NotYet {
                 out.propose(view, Effect::PrimaryOpened(view.term));
             }
             // What a change of voters waits on, a standby's flush, has no
@@ -533,11 +558,39 @@ impl NodeReconciler {
         out
     }
 
+    /// A follower's side of the pass: take WAL from no older leader, tell this
+    /// one where ours ends, and attach to it once it is cleared. An uncleared
+    /// one may lack WAL this node has, and following it could discard that.
+    async fn follow<P: PgControl>(&self, pg: &mut P, leader: SocketAddr, view: &View) -> Followed {
+        let term = view.term;
+        if follow::leaves_stopped_standby(
+            view.pg_upgrade.leaves_stopped(self.node_id),
+            pg.has_postmaster(),
+        ) {
+            // The upgraded primary's data supersedes this node's in the log.
+            self.clearance.has_settled(Settled { term, wal: None });
+            return Followed::Settled;
+        }
+        if !follow::leave_older_leaders(pg, leader).await {
+            return Followed::Deferred;
+        }
+        if view.primary == PrimaryRecord::Open || self.clearance.may_attach(term) {
+            return follow::demote_to_leader(pg, leader, view.follow_terms).await;
+        }
+        if !pg.has_postmaster()
+            && let Err(e) = pg.start().await
+        {
+            warn!(error = %e, "Could not start this standby to tell the leader what it holds");
+        }
+        self.clearance.settle(&*pg, leader, term).await;
+        Followed::Deferred
+    }
+
     /// A leader's side of the pass: start its `PostgreSQL`, promote it onto a
     /// claimed timeline, and keep it off any other. Returns whether it is a
     /// primary that may open (`None` when unprobeable).
     async fn bring_up_primary<P: PgControl>(
-        &self,
+        &mut self,
         pg: &mut P,
         view: &View,
         out: &mut Outcome,
@@ -552,6 +605,15 @@ impl NodeReconciler {
         }
         if view.naming == Naming::Due {
             out.propose(view, Effect::NameCluster);
+        }
+        if view.primary != PrimaryRecord::Open {
+            let cleared = self.cleared_to_open(pg, view, out).await;
+            let term = view.term;
+            out.effects
+                .push(Effect::AskSettled(AskSettled { term, cleared }));
+            if !cleared {
+                return Some(false);
+            }
         }
         let promotion = follow::promote_local_postgres(
             pg,
@@ -585,6 +647,44 @@ impl NodeReconciler {
             }
         }
         primary
+    }
+
+    /// Whether this leader's primary may open: a majority of voters take WAL
+    /// from no older leader, and this node has all of theirs. While one holds
+    /// more, leadership goes to the one that holds the most.
+    ///
+    /// Only once nobody is left to hear from, or the hold-down is over: before
+    /// that a deposed primary's own tail, which no other voter has, would take
+    /// leadership back from a node about to be cleared.
+    async fn cleared_to_open<P: PgControl>(
+        &mut self,
+        pg: &P,
+        view: &View,
+        out: &mut Outcome,
+    ) -> bool {
+        let judgement = self.clearance.judge(pg, self.node_id, view).await;
+        if judgement == Some(Judgement::Cleared) {
+            return true;
+        }
+        self.closed_for.note(Some(StaysClosed::NotCleared));
+        out.again_in = Some(OPENING_INTERVAL);
+        let (anchor, now) = {
+            let mut lease = self.lease.write();
+            (lease.promotion_anchor(), lease.now())
+        };
+        let lease = crate::governor::DEFAULT_LEASE_DURATION;
+        let held = follow::promotion_lease_holddown(Some(anchor), now, lease).is_some();
+        if let Some(Judgement::Waiting {
+            ahead: Some(target),
+            to_hear,
+        }) = judgement
+            && !(to_hear && held)
+        {
+            warn!(target, "Voter holds WAL this leader lacks; handing over");
+            metrics::counter!("pgbattery_leadership_handed_to_more_wal").increment(1);
+            out.effects.push(Effect::HandOver(target));
+        }
+        false
     }
 
     /// Fold the pass into the promotion watchdog and ask for a yield when a
@@ -934,6 +1034,8 @@ pub(crate) struct Driver<P, M> {
     pub shutdown_rx: watch::Receiver<bool>,
     pub shutdown_tx: watch::Sender<bool>,
     pub management: M,
+    /// For asking the voters.
+    pub peers: RaftRpcClient,
 }
 
 impl<P, M> std::fmt::Debug for Driver<P, M> {
@@ -957,6 +1059,7 @@ impl<P: PgControl, M: Management> Driver<P, M> {
         let mut probe_failures: u32 = 0;
         let mut last_probe: Option<Instant> = None;
         let mut version_reported = false;
+        let answered = self.reconciler.clearance.news();
         loop {
             // A closed channel is a governor that is gone.
             let ending = tokio::select! {
@@ -964,6 +1067,7 @@ impl<P: PgControl, M: Management> Driver<P, M> {
                 _ = self.shutdown_rx.changed() => *self.shutdown_rx.borrow(),
                 changed = self.leader_rx.changed() => changed.is_err(),
                 changed = self.fence_rx.changed() => changed.is_err(),
+                () = answered.notified() => false,
                 () = tokio::time::sleep(wait) => false,
             };
             if ending {
@@ -1027,7 +1131,7 @@ impl<P: PgControl, M: Management> Driver<P, M> {
             return false;
         };
         let state = &self.reconciler.cluster_state;
-        super::candidacy::unapplied(state, &self.log, log_end)
+        replication::unapplied(state, &self.log, log_end)
             .is_some_and(|rest| state.read().async_in_force(&rest))
     }
 
@@ -1052,8 +1156,23 @@ impl<P: PgControl, M: Management> Driver<P, M> {
                         .map(str::to_string),
                 })
             }
-            Effect::ReportLsn { .. } | Effect::Yield { .. } => None,
+            Effect::ReportLsn { .. }
+            | Effect::Yield { .. }
+            | Effect::AskSettled(_)
+            | Effect::HandOver(_) => None,
         }
+    }
+
+    /// Ask every other member, a learner too: it attaches only to a leader
+    /// that said it is cleared.
+    fn ask_settled(&mut self, ask: AskSettled) {
+        let node = &mut self.reconciler;
+        let state = node.cluster_state.read();
+        let members = state.nodes.values();
+        let others = members.filter(|member| member.id != node.node_id);
+        let others = others.map(|member| (member.id, member.raft_addr)).collect();
+        drop(state);
+        node.clearance.ask(&self.peers, others, ask);
     }
 
     /// Commit one effect's command and return whether it changed the log's
@@ -1106,6 +1225,12 @@ impl<P: PgControl, M: Management> Driver<P, M> {
             }
             // Detached: the endpoint waits for the handover, and passes go on.
             Effect::Yield { target } => drop(tokio::spawn(self.management.yield_to(target))),
+            Effect::AskSettled(ask) => self.ask_settled(ask),
+            Effect::HandOver(target) => {
+                if let Err(e) = self.raft.trigger().transfer_leader(target).await {
+                    warn!(error = %e, target, "Could not hand leadership over; retrying");
+                }
+            }
         }
         false
     }
@@ -1210,8 +1335,10 @@ impl<P: PgControl, M: Management> Driver<P, M> {
 mod tests {
     use super::*;
     use crate::governor::lease::LeaseState;
-    use crate::governor::pg_control::{ModelOp, ModelPg};
+    use crate::governor::pg_control::{MODEL_WAL_END, ModelOp, ModelPg};
+    use crate::governor::settlement::Answer;
     use crate::governor::state_machine::FEATURE_LEVEL;
+    use pgbattery_core::WalEnd;
 
     fn reconciler(disconnect_timeout: Duration) -> NodeReconciler {
         let mut lease = LeaseState::new();
@@ -1227,6 +1354,7 @@ mod tests {
                 awaits_write_authority_from: None,
             },
             disconnect_timeout,
+            Arc::default(),
             Arc::default(),
             Arc::default(),
         )
@@ -1247,7 +1375,7 @@ mod tests {
             lineage_unrecorded: false,
             naming: Naming::Settled,
             term: 3,
-            primary_opened: true,
+            primary: PrimaryRecord::Open,
             committed_sync: Some(true),
             client_fence: WantedClientFence {
                 fenced: false,
@@ -1512,17 +1640,18 @@ mod tests {
             pg_addr: Some(SocketAddr::from(([10, 0, 0, 2], 5_434))),
             mgmt_addr: None,
         };
-        view.primary_opened = false;
+        view.primary = PrimaryRecord::NotYet;
         let out = node.pass(&mut pg, &view).await;
         assert_eq!(out.again_in, Some(OPENING_INTERVAL));
 
         pg.leader_not_ready = false;
+        node.clearance.following.write().cleared = view.term;
         let out = node.pass(&mut pg, &view).await;
         assert_eq!(out.again_in, None, "re-pointed; give it time to stream");
 
         // A leader that opened and then stopped answering is not about to.
         pg.leader_not_ready = true;
-        view.primary_opened = true;
+        view.primary = PrimaryRecord::Open;
         let out = node.pass(&mut pg, &view).await;
         assert_eq!(out.again_in, None);
     }
@@ -1632,6 +1761,89 @@ mod tests {
         assert!(out.effects.is_empty(), "{:?}", out.effects);
     }
 
+    /// Its election says nothing of WAL, so it may lack an acknowledged write.
+    #[tokio::test]
+    async fn a_leader_promotes_only_once_it_has_the_wal_of_a_majority() {
+        let mut pg = ModelPg {
+            in_recovery: true,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        {
+            let mut lease = node.lease.write();
+            let spent = lease
+                .now()
+                .checked_sub(crate::governor::DEFAULT_LEASE_DURATION);
+            lease.set_failover_anchor(spent);
+        }
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        let asks = |cleared| Effect::AskSettled(AskSettled { term: 3, cleared });
+        let promotes = Effect::ClaimTimeline {
+            term: 3,
+            timeline: 2,
+        };
+
+        let out = node.pass(&mut pg, &view).await;
+        assert_eq!(out.effects, vec![asks(false)]);
+
+        let more = WalEnd {
+            lsn: MODEL_WAL_END.lsn + 1,
+            ..MODEL_WAL_END
+        };
+        node.clearance.hear(3, 2, Answer::Settled(Some(more)));
+        let out = node.pass(&mut pg, &view).await;
+        assert_eq!(out.effects, vec![Effect::HandOver(2), asks(false)]);
+
+        node.clearance
+            .hear(3, 3, Answer::Settled(Some(MODEL_WAL_END)));
+        let out = node.pass(&mut pg, &view).await;
+        assert!(out.effects.contains(&asks(true)), "{:?}", out.effects);
+        assert!(out.effects.contains(&promotes), "{:?}", out.effects);
+
+        // What they said of an earlier term is no answer in this one.
+        view.term = 4;
+        let out = node.pass(&mut pg, &view).await;
+        assert!(!out.effects.contains(&promotes), "{:?}", out.effects);
+    }
+
+    /// Attached to one that is not, it could confirm its writes over a
+    /// position the leader of the next term counts on.
+    #[tokio::test]
+    async fn a_follower_attaches_only_to_a_cleared_leader() {
+        let mut pg = ModelPg {
+            in_recovery: true,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        view.role = Role::Follower {
+            leader: 2,
+            pg_addr: Some(SocketAddr::from(([10, 0, 0, 2], 5_434))),
+            mgmt_addr: None,
+        };
+        let demoted = |pg: &ModelPg| pg.calls().iter().any(|call| call.starts_with("demote("));
+        let answer = |node: &NodeReconciler, cleared| {
+            let ask = AskSettled { term: 3, cleared };
+            node.clearance.following.write().answer(ask)
+        };
+
+        assert!(answer(&node, false).is_err(), "answered before it left");
+        node.pass(&mut pg, &view).await;
+        let settled = Settled {
+            term: 3,
+            wal: Some(MODEL_WAL_END),
+        };
+        assert_eq!(answer(&node, false), Ok(settled));
+        node.pass(&mut pg, &view).await;
+        assert!(!demoted(&pg), "{:?}", pg.calls());
+
+        assert_eq!(answer(&node, true), Ok(settled));
+        node.pass(&mut pg, &view).await;
+        assert!(demoted(&pg), "{:?}", pg.calls());
+    }
+
     /// M15: the cluster's name and a recipient's boot fence come from the
     /// leader's config once, then from the log on every node.
     #[tokio::test]
@@ -1702,7 +1914,8 @@ mod tests {
     async fn a_leader_records_its_primary_open_once_writes_are() {
         let mut node = reconciler(Duration::from_secs(5));
         let mut view = leading();
-        view.primary_opened = false;
+        view.primary = PrimaryRecord::NotYet;
+        node.clearance.hear(3, 2, Answer::Settled(None));
 
         let mut waiting = ModelPg {
             sync_list_empty: false,
@@ -1727,20 +1940,21 @@ mod tests {
             out.effects
         );
 
-        view.primary_opened = true;
+        view.primary = PrimaryRecord::Open;
         let out = node.pass(&mut open, &view).await;
         assert!(!out.effects.contains(&Effect::PrimaryOpened(3)));
     }
 
     /// A leader re-elected over a primary it never demoted, after another
     /// term claimed a later timeline, must not open writes on the older one:
-    /// the vote gate would rank them below the later timeline's leftovers.
+    /// they would rank below the later timeline's leftovers.
     /// It goes back into recovery instead, and its next promotion claims anew.
     #[tokio::test]
     async fn a_primary_behind_the_newest_claimed_timeline_never_opens() {
         let mut node = reconciler(Duration::from_secs(5));
         let mut view = leading();
-        view.primary_opened = false;
+        view.primary = PrimaryRecord::NotYet;
+        node.clearance.hear(3, 2, Answer::Settled(None));
         view.timelines.newest = Some(crate::governor::state_machine::TimelineClaim {
             term: view.term - 1,
             timeline: 4,

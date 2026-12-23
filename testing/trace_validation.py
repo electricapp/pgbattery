@@ -1,5 +1,5 @@
 #!/usr/bin/env -S uv run --project testing python
-"""Hold a real failover's trace to `lease_fencing`, `raft_lsn`,
+"""Hold a real failover's trace to `lease_fencing`, `clearance`,
 `timeline_verification` and `read_lease`.
 
 Every node records the transitions the specs model (`SpecEvent`). This case
@@ -126,7 +126,7 @@ def main(
 
     if judge(
         console,
-        "Trace against lease_fencing, raft_lsn, timeline_verification and read_lease",
+        "Trace against lease_fencing, clearance, timeline_verification and read_lease",
         reader.trace(),
         bounds,
         (*tc.RULES, *trace_timeline.RULES, *trace_lease.RULES),

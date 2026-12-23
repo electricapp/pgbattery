@@ -29,15 +29,15 @@ use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, StoredMembershipOf, Vote
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::raft::{AppendEntriesRequest, TransferLeaderRequest, VoteRequest};
 use openraft::{BasicNode, EntryPayload, Membership};
-use pgbattery_core::WalEnd;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use sha2::{Digest, Sha256};
 
 use super::network::{
-    RAFT_RPC_FRAME_VERSION, RpcType, SnapshotFrame, VoteFrame, decode_rpc_frame_for_fuzz,
+    RAFT_RPC_FRAME_VERSION, RpcType, SnapshotFrame, decode_rpc_frame_for_fuzz,
     encode_rpc_frame_for_fuzz,
 };
 use super::raft::{ClusterRequest, TypeConfig};
+use super::settlement::AskSettled;
 use super::state_machine::{
     ClusterCommand, ClusterState, ClusterStateV0, ClusterStateV1, ClusterStateV2,
     CutoverAuthorityState, CutoverPhase, NodeId, NodeInfo, NodeRole, PgUpgradeState, TimelineClaim,
@@ -519,17 +519,10 @@ fn sample_frames() -> BytesMut {
         )
     };
     let leader = VoteOf::<TypeConfig>::new_committed(3, 1);
-    let vote = postcard::to_allocvec(&VoteFrame {
-        request: VoteRequest {
-            vote: VoteOf::<TypeConfig>::new(4, 2),
-            last_log_id: Some(log_id(9)),
-            leadership_transfer_from: Some(leader),
-        },
-        may_lack: 16_000_000,
-        candidate_wal: Some(WalEnd {
-            timeline: 5,
-            lsn: 0x600_0028,
-        }),
+    let vote = postcard::to_allocvec(&VoteRequest::<TypeConfig> {
+        vote: VoteOf::<TypeConfig>::new(4, 2),
+        last_log_id: Some(log_id(9)),
+        leadership_transfer_from: Some(leader),
     })
     .unwrap();
     let membership = Membership::new(
@@ -573,6 +566,11 @@ fn sample_frames() -> BytesMut {
         Some(log_id(11)),
     ))
     .unwrap();
+    let ask_settled = postcard::to_allocvec(&AskSettled {
+        term: 3,
+        cleared: true,
+    })
+    .unwrap();
 
     let mut frames = BytesMut::new();
     for (rpc, body) in [
@@ -581,6 +579,7 @@ fn sample_frames() -> BytesMut {
         (RpcType::AppendEntries, &append),
         (RpcType::InstallSnapshot, &snapshot),
         (RpcType::TransferLeader, &transfer),
+        (RpcType::AskSettled, &ask_settled),
     ] {
         encode_rpc_frame_for_fuzz(&mut frames, rpc as u8, 0xdead_beef, body).unwrap();
     }
@@ -601,7 +600,7 @@ fn every_request_frame_keeps_its_committed_bytes() {
     while decode_rpc_frame_for_fuzz(&mut buf).unwrap().is_some() {
         decoded += 1;
     }
-    assert_eq!((decoded, buf.len()), (5, 0));
+    assert_eq!((decoded, buf.len()), (6, 0));
 }
 
 /// Open a golden store on a scratch copy (open may migrate/write) and return

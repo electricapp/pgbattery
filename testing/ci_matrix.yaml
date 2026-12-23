@@ -65,7 +65,6 @@
         "standby-elected-after-leader-dies-mid-load",
         "follower-gateway-deposed-primary",
         "trace-validation",
-        "vote-rejection-progresses",
         "rewind-refused-on-data-loss-risk",
         "rewind-past-recycled-wal"
       ]
@@ -392,7 +391,7 @@
       "contracts": [
         "V1"
       ],
-      "description": "Chain five leadership transfers across all voters with concurrent writes. Voters compare WAL, so each transfer closes writes and drains the target before handing over; one that skips the drain loses the election it starts.",
+      "description": "Chain five leadership transfers across all voters with concurrent writes. A leader opens only with all the WAL a majority holds, so each transfer closes writes and drains the target before handing over; a target that was not drained hands the leadership straight back.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -4658,7 +4657,7 @@
     {
       "id": "trace-validation",
       "contracts": ["L1", "L3", "L4"],
-      "description": "A real failover's trace held to tla/lease_fencing.tla, tla/raft_lsn.tla, tla/timeline_verification.tla and tla/read_lease.tla. Every node records the transitions the specs model (term and leader, anchor stamps and spends, write-gate opens, the write state each fence tick leaves, each vote answered with its WAL gate inputs, the timelines each promotion left and landed on, those each move onto a leader compared, and when a follower's evidence of its leader's lease ran out) and the case reads them from /debug/events for the whole run while the leader's Raft port is cut both ways. The checkers (testing/trace_check.py, testing/trace_timeline.py, testing/trace_lease.py) hold the merged trace to: at most one write authority at a time, opens only on a believed leader past the hold-down from its term's first sighting, writability only through the gate, fences that land, one leader per term with a quorum of grants, at most one grant per voter and term, and every grant to a candidate on a later timeline than the voter's WAL, or on the same one within the WAL threshold, every promotion onto a later timeline than any its node was on, no move onto a leader on an earlier one, and no node's WAL ending on an earlier timeline than before. Fails on any violation, on any rule that decided no instance, and on any drift that, written into a copy of this run's trace, does not trip the rule it targets or trips one it does not name. Evicted events make an instance unverifiable, never violated.",
+      "description": "A real failover's trace held to tla/lease_fencing.tla, tla/clearance.tla, tla/timeline_verification.tla and tla/read_lease.tla. Every node records the transitions the specs model (term and leader, anchor stamps and spends, write-gate opens, the write state each fence tick leaves, each vote answered, where each node's WAL ends as it settles under a leader and where a cleared leader's does, the timelines each promotion left and landed on, those each move onto a leader compared, and when a follower's evidence of its leader's lease ran out) and the case reads them from /debug/events for the whole run while the leader's Raft port is cut both ways. The checkers (testing/trace_check.py, testing/trace_timeline.py, testing/trace_lease.py) hold the merged trace to: at most one write authority at a time, opens only on a believed leader past the hold-down from its term's first sighting, writability only through the gate, fences that land, one leader per term with a quorum of grants, at most one grant per voter and term, every leader cleared by a majority that settled in its term on WAL it has, every promotion onto a later timeline than any its node was on, no move onto a leader on an earlier one, and no node's WAL ending on an earlier timeline than before. Fails on any violation, on any rule that decided no instance, and on any drift that, written into a copy of this run's trace, does not trip the rule it targets or trips one it does not name. Evicted events make an instance unverifiable, never violated.",
       "actions": [
         {
           "type": "wait_cluster",
@@ -4720,7 +4719,7 @@
         "L3",
         "V1"
       ],
-      "description": "H15: the leader dies while far ahead of both standbys in WAL that no client was acknowledged for. A sampled election gate compared candidates with the dead leader's last report, which no standby could ever reach, and never elected anyone; voters comparing positions read at vote time elect the standby holding the most WAL. Both walreceivers are paused so the gap is deterministic and the bulk load's commit can never be acknowledged; the case asserts the gap (over the 16 MB async bound) before the kill.",
+      "description": "H15: the leader dies while far ahead of both standbys in WAL that no client was acknowledged for. A sampled election gate compared candidates with the dead leader's last report, which no standby could ever reach, and never elected anyone; a leader is cleared by what the standbys left alive hold. Both walreceivers are paused so the gap is deterministic and the bulk load's commit can never be acknowledged; the case asserts the gap (over the 16 MB async bound) before the kill.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -4803,7 +4802,7 @@
       "contracts": [
         "V1"
       ],
-      "description": "A long leaderless window must not wedge the LSN-safe election. Votes compare the candidate's WAL position with the voter's own, both read at vote time, so no report ages and a dead leader's last position plays no part. The sampled gate this replaced livelocked here once stored reports went stale. Scenario: kill the leader and one follower, so nobody can be elected, stay leaderless until every report has aged out, then bring the follower back and verify the surviving voters elect a new leader.",
+      "description": "A long leaderless window must not wedge the choice of a leader. An election weighs no WAL, and a leader is cleared by what each voter answers in its own term, so no report ages and a dead leader's last position plays no part. The sampled gate this replaced livelocked here once stored reports went stale. Scenario: kill the leader and one follower, so nobody can be elected, stay leaderless until every report has aged out, then bring the follower back and verify the surviving voters elect a new leader.",
       "actions": [
         {
           "type": "record_leader",
@@ -4863,69 +4862,6 @@
           "nodes": 3,
           "leaders": 1,
           "timeout_sec": 120
-        }
-      ]
-    },
-    {
-      "id": "vote-rejection-progresses",
-      "contracts": [
-        "L3",
-        "V1"
-      ],
-      "description": "A vote the WAL gate refuses must read as a refusal, never as a transport error a candidate retries forever. Cycles leadership rapidly: some votes are refused, and the cluster must keep electing.",
-      "actions": [
-        {
-          "type": "record_leader",
-          "var": "vote_progress_initial_leader"
-        },
-        {
-          "type": "transfer_leadership",
-          "target_node_id": 2
-        },
-        {
-          "type": "wait_cluster",
-          "nodes": 3,
-          "leaders": 1,
-          "leader_not_var": "vote_progress_initial_leader",
-          "timeout_sec": 60
-        },
-        {
-          "type": "record_leader",
-          "var": "vote_progress_mid_leader"
-        },
-        {
-          "type": "transfer_leadership",
-          "target_node_id": 3
-        },
-        {
-          "type": "wait_cluster",
-          "nodes": 3,
-          "leaders": 1,
-          "leader_not_var": "vote_progress_mid_leader",
-          "timeout_sec": 60,
-          "min_healthy_replicas": 2
-        },
-        {
-          "type": "transfer_leadership",
-          "target_node_id": 1
-        },
-        {
-          "type": "wait_cluster",
-          "nodes": 3,
-          "leaders": 1,
-          "leader_equals": 1,
-          "timeout_sec": 60
-        }
-      ],
-      "assertions": [
-        {
-          "type": "leader_equals",
-          "value": 1,
-          "comment": "Three full transfers must converge to node 1. Pre-fix, any single LSN-gate rejection in the cascade would have wedged the cluster on transport-error retries."
-        },
-        {
-          "type": "metric_leader_count",
-          "expected": 1
         }
       ]
     },
@@ -5034,7 +4970,7 @@
       "contracts": [
         "L3"
       ],
-      "description": "A forged or buggy follower LSN report far beyond any possible write position must be rejected by the leader before it reaches its book of WAL positions. An accepted over-report would make every legitimate transfer target and yield candidate look 'too far behind', wedging planned leadership changes (elections never read the book: votes compare positions read at vote time). The leader rejects with HTTP 400 because the value exceeds its current write position, and increments pgbattery_lsn_report_rejected_*. Followers would return 421 (misdirected); only the leader applies the guard.",
+      "description": "A forged or buggy follower LSN report far beyond any possible write position must be rejected by the leader before it reaches its book of WAL positions. An accepted over-report would make every legitimate transfer target and yield candidate look 'too far behind', wedging planned leadership changes (clearing a leader never reads the book: it asks each voter). The leader rejects with HTTP 400 because the value exceeds its current write position, and increments pgbattery_lsn_report_rejected_*. Followers would return 421 (misdirected); only the leader applies the guard.",
       "actions": [
         {
           "type": "wait_cluster",

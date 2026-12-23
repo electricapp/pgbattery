@@ -1,6 +1,7 @@
 //! What keeps a closed primary closed.
 //!
-//! `open_writes` decides, and every reason it can have is a [`StaysClosed`].
+//! `cleared_to_open` decides before a promotion and `open_writes` at every
+//! opening, and each reason they can have is a [`StaysClosed`].
 
 use tracing::{info, warn};
 
@@ -12,6 +13,9 @@ use crate::supervisor::PgWriteState;
 /// Why writes, and with them reads through any gateway, stay closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StaysClosed {
+    /// This leader has yet to show that it has all the WAL of a majority.
+    /// `Clearance::judge` logs what each voter answered.
+    NotCleared,
     /// This node holds no valid lease.
     NoLease,
     /// A deposed leader could still hold one.

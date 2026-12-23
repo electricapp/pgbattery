@@ -109,20 +109,19 @@ pub const MAX_RAFT_MESSAGE_SIZE: u64 = 64 * 1024 * 1024;
 /// How far a sampled position may trail and count as caught up under sync.
 ///
 /// One `PostgreSQL` WAL block, for what the leader wrote and its sync standby
-/// has yet to report. No election allows it.
+/// has yet to report. A leader may lack none of it when it opens.
 pub const LSN_CATCHUP_THRESHOLD_BYTES_SYNC: u64 = 8_192;
 
 /// The published RPO of a committed async fallback, 16 MB.
 ///
-/// How far a sampled position may trail, and how much of a voter's WAL a
-/// candidate may lack. Tighter would leave survivors that streamed to different
-/// points unable to elect either; looser would extend the published RPO.
+/// How far a sampled position may trail, and how much a rewind may discard of a
+/// timeline that ran async. Looser would extend the published RPO.
 pub const LSN_CATCHUP_THRESHOLD_BYTES_ASYNC: u64 = 16_000_000;
 
 /// How far a sampled position may trail under each replication mode.
 ///
-/// Advice for a transfer, a learner promotion or a yield; an election compares
-/// live positions instead (`ClusterState::candidate_may_lack_bytes`).
+/// Advice for a transfer, a learner promotion or a yield; a leader is cleared
+/// by live positions instead (`settlement::judge`).
 #[must_use]
 pub const fn lsn_catchup_threshold_for(sync_active: bool) -> u64 {
     if sync_active {

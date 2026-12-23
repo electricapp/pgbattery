@@ -8,9 +8,10 @@
 //! recorded. Recording never blocks on anything but the buffer's own lock and
 //! decides nothing.
 
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use pgbattery_core::WalEnd;
+use pgbattery_core::{NodeId, WalEnd};
 use serde::Serialize;
 
 use super::debug_events::DebugEventBuffer;
@@ -20,7 +21,7 @@ use crate::governor::state_machine::{CutoverAuthorityState, CutoverPhase};
 pub const EVENT_TYPE: &str = "spec";
 
 /// One modeled transition, as this node saw it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SpecEvent {
     /// This node's Raft term or the leader it sees changed (`RaftMetrics`).
@@ -37,15 +38,21 @@ pub enum SpecEvent {
         lease_valid: bool,
         lease_leader: bool,
     },
-    /// A vote this node answered, with the inputs of its WAL gate.
+    /// A vote this node answered.
     Vote {
         term: u64,
         candidate: u64,
         granted: bool,
-        candidate_wal: Option<WalEnd>,
-        voter_wal: VoterWal,
-        /// How far the candidate may be behind the voter.
-        may_lack: u64,
+    },
+    /// This node takes WAL from no leader before `term`'s, and its own ends
+    /// here (`None` with no data directory).
+    Settled { term: u64, wal: Option<WalEnd> },
+    /// This node leads `term`, and a majority of each voter set in force has
+    /// settled on WAL it has.
+    Cleared {
+        term: u64,
+        wal: WalEnd,
+        voter_sets: Vec<BTreeSet<NodeId>>,
     },
     /// This node promoted: the timeline its control file named before, and
     /// the one its server then wrote on (`None` when that read failed).
@@ -89,15 +96,6 @@ impl From<&CutoverAuthorityState> for CutoverStep {
     }
 }
 
-/// The voter's own WAL position as its gate read it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VoterWal {
-    At(WalEnd),
-    Empty,
-    Unknown,
-}
-
 static SINK: OnceLock<(u64, DebugEventBuffer)> = OnceLock::new();
 
 /// Route this process's spec events into `events`. The first call wins.
@@ -130,24 +128,33 @@ mod tests {
             term: 4,
             candidate: 2,
             granted: true,
-            candidate_wal: Some(WalEnd {
-                timeline: 2,
-                lsn: 100,
-            }),
-            voter_wal: VoterWal::At(WalEnd {
-                timeline: 1,
-                lsn: 90,
-            }),
-            may_lack: 0,
         })
         .unwrap();
         assert_eq!(
             vote,
-            serde_json::json!({
-                "kind": "vote", "term": 4, "candidate": 2, "granted": true,
-                "candidate_wal": {"timeline": 2, "lsn": 100},
-                "voter_wal": {"at": {"timeline": 1, "lsn": 90}}, "may_lack": 0,
-            })
+            serde_json::json!({"kind": "vote", "term": 4, "candidate": 2, "granted": true})
+        );
+        let wal = WalEnd {
+            timeline: 2,
+            lsn: 100,
+        };
+        let settled = SpecEvent::Settled {
+            term: 4,
+            wal: Some(wal),
+        };
+        assert_eq!(
+            serde_json::to_value(settled).unwrap(),
+            serde_json::json!({"kind": "settled", "term": 4, "wal": {"timeline": 2, "lsn": 100}})
+        );
+        let cleared = SpecEvent::Cleared {
+            term: 4,
+            wal,
+            voter_sets: vec![[1, 2, 3].into()],
+        };
+        assert_eq!(
+            serde_json::to_value(cleared).unwrap(),
+            serde_json::json!({"kind": "cleared", "term": 4,
+                "wal": {"timeline": 2, "lsn": 100}, "voter_sets": [[1, 2, 3]]})
         );
         let writes = serde_json::to_value(SpecEvent::Writes {
             writable: None,
@@ -160,10 +167,6 @@ mod tests {
             serde_json::json!({
                 "kind": "writes", "writable": null, "lease_valid": false, "lease_leader": true,
             })
-        );
-        assert_eq!(
-            serde_json::to_value(VoterWal::Empty).unwrap(),
-            serde_json::json!("empty")
         );
         let armed = CutoverStep {
             epoch: 0,

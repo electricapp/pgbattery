@@ -99,7 +99,7 @@ Gateway (5432) → Governor (Raft) → Supervisor → PostgreSQL
 ```
 
 - Gateway: parses PostgreSQL protocol, enforces lease, migrates idle connections.
-- Governor: OpenRaft-based consensus with LSN-aware elections.
+- Governor: OpenRaft-based consensus; a leader opens only with all the WAL a majority holds.
 - Supervisor: manages PostgreSQL (initdb, promote/demote, backup/restore).
 
 In-flight requests: a backend lost mid-request, COMMIT included, is answered with SQLSTATE 08006. The gateway does not guess the outcome, because a transaction ID names one transaction only within a single primary's lifetime.
@@ -115,7 +115,7 @@ See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the deep dive.
 | **Connection migration**      | Yes                     | No                  | No                 | No                   |
 | **Dependencies**              | None                    | etcd/Consul/ZK      | Kubernetes         | AWS infrastructure   |
 | **Deployment**                | Single binary           | Multiple components | K8s operator       | Managed service      |
-| **LSN-aware elections**       | Yes                     | Partial             | No                 | N/A (managed)        |
+| **LSN-aware promotion**       | Yes                     | Partial             | No                 | N/A (managed)        |
 | **Cost**                      | Self-hosted             | Self-hosted         | Self-hosted        | $$$ + vendor lock-in |
 
 ## Benchmarks
@@ -192,7 +192,7 @@ pgbattery_connections_severed
 pgbattery_emergency_fence
 pgbattery_queries_rejected_lease_expired
 pgbattery_local_lsn_bytes
-pgbattery_votes_lsn_rejected
+pgbattery_leadership_handed_to_more_wal
 ```
 
 - Default flush interval is 250 ms to limit CPU overhead; crank it down for chaos runs if you need millisecond-level insight.
@@ -225,7 +225,7 @@ brew install uv                                       # or: pipx install uv
 - Leader failure: idle connections keep their connection and resume on the new leader once it opens; a request in flight, COMMIT included, gets SQLSTATE 08006 with its outcome unknown
 - Network partition: layered fencing (Raft pre-vote, lease expiry, gateway routing, PG read-only + backend termination) keeps writes on one node
 - Connection migration: idle transactions survive failover; sessions carrying backend-local state are severed with SQLSTATE 08006 rather than silently migrated
-- Data integrity: synchronous replication, LSN-aware elections, and timeline verification
+- Data integrity: synchronous replication, LSN-aware promotion, and timeline verification
 
 ### Known Limits
 

@@ -27,11 +27,11 @@ use super::history::{History, Shown};
 use super::net::{Net, Stream, node_at, pg_addr};
 use super::runtime::HostClock;
 use super::wal::{Place, RECORD, Record, Wal};
-use crate::governor::pg_control::{MODEL_LINEAGE, PgControl, PgFence, VoteSession};
+use crate::governor::pg_control::{DrainSession, MODEL_LINEAGE, PgControl, PgFence};
 use crate::governor::state_machine::{ClusterState, NodeId};
 use crate::supervisor::{
-    FollowTerms, Followed, PgWriteState, PostmasterState, ReadOnlyGuc, ReplicationStat,
-    ReplicationState, SyncState, TimelineInfo, WalHistory,
+    FollowTerms, Followed, NO_STANDBY, PgWriteState, PostmasterState, ReadOnlyGuc, ReplicationStat,
+    ReplicationState, SettledWal, SyncState, TimelineInfo, WalHistory,
 };
 
 /// `wal_sender_timeout`, and how long a libpq client waits on a silent peer.
@@ -97,6 +97,11 @@ struct Postgres {
     sync_names: String,
     slots: HashSet<String>,
     server: Option<Server>,
+    /// How often it has promoted since the oracle last looked.
+    promotions: u32,
+    /// Whom it told where its WAL ends, and what, until it attaches or opens:
+    /// it may take nothing from anyone else meanwhile, nor confirm a commit.
+    said: Option<(SocketAddr, WalEnd)>,
 }
 
 struct Server {
@@ -151,7 +156,7 @@ impl Postgres {
         let names = names
             .trim_end_matches(')')
             .split(", ")
-            .map(|name| name.strip_prefix("pgbattery_node_").unwrap())
+            .filter_map(|name| name.strip_prefix("pgbattery_node_"))
             .map(|id| id.parse().unwrap())
             .collect();
         Some((required.parse().unwrap(), names))
@@ -222,7 +227,13 @@ impl DataDirectory {
             sync_names: String::new(),
             slots: HashSet::new(),
             server: None,
+            promotions: 0,
+            said: None,
         })))
+    }
+
+    pub(super) fn take_promotion(&self) -> bool {
+        std::mem::take(&mut self.0.lock().promotions) > 0
     }
 
     pub(super) fn client_writable(&self) -> bool {
@@ -371,6 +382,13 @@ impl Pg {
         let by_async = log.is_some_and(|log| log.read().sync_replication_active == Some(false));
         for commit in done {
             let at = self.clock.elapsed();
+            if pg.said.is_some() {
+                let what = format!(
+                    "node{} confirmed write {} after it settled",
+                    self.node, commit.write
+                );
+                self.history.violate(at, "L3", what);
+            }
             self.history
                 .acked(at, self.node, commit.write, held, by_async);
             // The client may have died with its host.
@@ -573,7 +591,19 @@ impl Pg {
             match timeout(RECEIVER_TIMEOUT, stream.recv()).await?? {
                 Answer::Wal(records) => {
                     self.takes(1..3).await;
-                    if !self.data.0.lock().wal.append(&records) {
+                    let mut pg = self.data.0.lock();
+                    let appended = pg.wal.append(&records);
+                    let told = pg.said.map(|(leader, _)| leader);
+                    drop(pg);
+                    if let Some(leader) = told.filter(|leader| *leader != upstream) {
+                        let (at, from) = (self.clock.elapsed(), node_at(upstream));
+                        let what = format!(
+                            "node{node} took WAL from node{from} after it settled under node{}",
+                            node_at(leader)
+                        );
+                        self.history.violate(at, "L3", what);
+                    }
+                    if !appended {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                 }
@@ -588,6 +618,7 @@ impl Pg {
     /// Point a running standby at `upstream`, or at nothing.
     fn follow(&self, pg: &mut Postgres, upstream: Option<SocketAddr>) {
         pg.upstream = upstream;
+        pg.said = pg.said.filter(|_| upstream.is_none());
         if let Some(server) = pg.server.as_mut() {
             server.streaming = false;
             if let Some(receiver) = server.receiver.take() {
@@ -703,6 +734,7 @@ impl Pg {
             }
             pg.standby = true;
             pg.upstream = Some(leader);
+            pg.said = None;
             pg.sync_names.clear();
         }
         if let Some(fork) = fork {
@@ -763,6 +795,7 @@ impl PgControl for Pg {
                     pg.sync_names = sync_standby_names.to_string();
                     pg.readonly |= !sync_standby_names.is_empty();
                     self.follow(pg, None);
+                    pg.said = None;
                 }
                 pg.standby
             })
@@ -776,6 +809,7 @@ impl PgControl for Pg {
         let timeline = pg.newest_history;
         pg.wal.begin_timeline(timeline);
         pg.standby = false;
+        pg.promotions += 1;
         drop(pg);
         self.history.tally(|t| t.promotions += 1);
         self.log(format_args!("promoted onto timeline {timeline}"));
@@ -790,10 +824,6 @@ impl PgControl for Pg {
         let mut pg = self.data.0.lock();
         pg.newest_history = pg.newest_history.max(claimed.saturating_sub(1));
         Ok(())
-    }
-
-    async fn timeline(&self) -> Result<u32> {
-        self.query(|pg| pg.wal.end().timeline).await
     }
 
     async fn restart_in_recovery(&mut self) -> Result<()> {
@@ -814,6 +844,7 @@ impl PgControl for Pg {
                 let mut pg = self.data.0.lock();
                 pg.standby = true;
                 pg.upstream = Some(leader);
+                pg.said = None;
             }
             self.start_up(!self.shows_history()).await;
             return Ok(Followed::Settled);
@@ -836,9 +867,6 @@ impl PgControl for Pg {
         let Some(Answer::History { left, end }) =
             self.ask(leader, Ask::History, LEADER_PROBE).await
         else {
-            if standby && !following && !self.shows_history() {
-                self.query(|pg| self.follow(pg, None)).await?;
-            }
             return Ok(Followed::Deferred);
         };
         let theirs = WalHistory { left, end };
@@ -880,6 +908,65 @@ impl PgControl for Pg {
         }
         self.rewind_onto(leader).await?;
         Ok(Followed::Settled)
+    }
+
+    async fn take_wal_only_from(&mut self, leader: SocketAddr) -> Result<()> {
+        if self.sabotage == Some(Sabotage::SettlesWhileStreaming) {
+            return Ok(());
+        }
+        let mut pg = self.data.0.lock();
+        if pg.standby && pg.upstream.is_some_and(|upstream| upstream != leader) {
+            self.follow(&mut pg, None);
+        }
+        drop(pg);
+        Ok(())
+    }
+
+    async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
+        if self.sabotage == Some(Sabotage::SettlesWhileStreaming) {
+            return self
+                .query(|pg| {
+                    let end = pg.wal.end();
+                    let said = pg.said.get_or_insert((leader, end));
+                    if said.0 != leader {
+                        *said = (leader, end);
+                    }
+                    SettledWal::Ends(said.1)
+                })
+                .await;
+        }
+        self.query(|pg| {
+            let settled = if pg.standby {
+                pg.upstream.is_none_or(|upstream| upstream == leader)
+            } else {
+                pg.sync_names == NO_STANDBY
+            };
+            if settled {
+                let end = pg.wal.end();
+                pg.said = Some((leader, end));
+                SettledWal::Ends(end)
+            } else {
+                SettledWal::Attached
+            }
+        })
+        .await
+    }
+
+    async fn wal_end(&self) -> Result<Option<WalEnd>> {
+        // A leader that believes it holds everything asks nobody for more.
+        let everything = self.sabotage == Some(Sabotage::OpensWithoutAsking);
+        self.query(|pg| {
+            let end = pg.wal.end();
+            Some(if everything && pg.standby {
+                WalEnd {
+                    timeline: u32::MAX,
+                    ..end
+                }
+            } else {
+                end
+            })
+        })
+        .await
     }
 
     async fn set_readonly(&self, readonly: bool) -> Result<()> {
@@ -984,6 +1071,7 @@ impl PgControl for Pg {
             if lands && pg.sync_names != names {
                 self.log(format_args!("sync list becomes \"{names}\""));
                 pg.sync_names = names.to_string();
+                pg.said = pg.said.filter(|_| names == NO_STANDBY);
                 self.acknowledge(pg);
             }
         })
@@ -1049,29 +1137,7 @@ impl PgFence for FenceSession {
     }
 }
 
-impl VoteSession for Pg {
-    fn wal_end(&self) -> BoxFuture<'_, Result<Option<WalEnd>>> {
-        Box::pin(async {
-            if self.sabotage == Some(Sabotage::VotesIgnoreWal) {
-                return Err(not_running());
-            }
-            self.query(|pg| Some(pg.wal.end())).await
-        })
-    }
-
-    fn has_data_directory(&self) -> bool {
-        self.sabotage != Some(Sabotage::VotesIgnoreWal)
-    }
-
-    fn stopped_wal_end(&self) -> BoxFuture<'_, Result<Option<WalEnd>>> {
-        // A server that is not running stopped cleanly: a crash takes the
-        // whole host with it.
-        Box::pin(async {
-            let pg = self.data.0.lock();
-            Ok(pg.server.is_none().then(|| pg.wal.end()))
-        })
-    }
-
+impl DrainSession for Pg {
     fn write_state(&self) -> BoxFuture<'_, Result<PgWriteState>> {
         Box::pin(self.probe_role_and_readonly())
     }

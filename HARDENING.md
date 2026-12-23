@@ -189,11 +189,11 @@ itself stops existing.
 | RW-4  | Fencing failure tail: wedged postmaster, exhausted connection slots, or a backend in uninterruptible I/O surviving `pg_terminate_backend`                       | L1, L2   | `fencing_tail.py` wedges PostgreSQL, costs the node quorum, and races the prober across the whole window                                                                                                                                                                                               |
 | RW-5  | Direct writers on the internal PostgreSQL port bypassing the gateway's lease check entirely                                                                     | L1       | `dual_writability_prober.py` writes every internal port at 50 ms resolution. The `trust` perimeter itself is an accepted risk                                                                                                                                                                          |
 | RW-6  | Follower gateway routing writes to a deposed primary during the Raft detection interval, stopped only by the old leader's own lease                             | W1       | `follower_gateway_routing.py` (`follower-gateway-deposed-primary`) cuts the leader's Raft port both ways with its PostgreSQL reachable, writes through every follower gateway, and asserts from each row's accepting server and commit time that no deposed-side write follows the new primary's first |
-| RW-7  | A node restored from an old backup, Raft directory intact, standing for election after a long leaderless window                                                 | L3       | Every voter compares the candidate's WAL with its own, both read at vote time (`network::vote_lsn_gate`); nothing ages. Unit and property tests in `network.rs`                                                                                                                                        |
+| RW-7  | A node restored from an old backup, Raft directory intact, standing for election after a long leaderless window                                                 | L3       | It may win, and does not open: a leader needs all the WAL a majority settled on in its own term (`settlement::judge`), and hands over to the voter with the most                                                                                                                                       |
 | RW-8  | Failover-anchor lifecycle under coalesced watch transitions: a missed clear or missed re-stamp makes the hold-down read an ancient anchor                       | L1       | `failover_anchor.py` (`failover-anchor-lifecycle`, nightly) drives the live lifecycle and asserts on the anchor's age from `/debug/state`; `trace-validation` checks every write-gate open against its anchor and against the instant its node first saw the term                                      |
 | RW-9  | `demote()` holding the supervisor mutex across stop, rewind and recovery, stalling the lease tick, health watchdog and LSN reporting behind it                  | L1       | The lease fence runs on its own PostgreSQL session; `governor::fence::run` is handed that session and the lease, never the supervisor mutex                                                                                                                                                            |
 | RW-10 | Join and rejoin edges: a clone source deposed mid-copy, orphan slots pinning WAL, a learner dying mid-join, a wiped bootstrap node impersonating the cluster    | R1, V2   | `join_edges.py`, seven cases, run in CI                                                                                                                                                                                                                                                                |
-| RW-11 | `SetSyncMode` state disagreeing with the mode in force, on the leader or on a voter yet to apply it, so async's allowance stands while sync acknowledges writes | W1, L3   | The candidate vouches for async from all of its log, never the voter (`tla/sync_return.tla`, and a standing schedule in the simulation); `sync_mode_agreement.py` bounds how long the flag runs looser than the leader's live GUC                                                                      |
+| RW-11 | `SetSyncMode` state disagreeing with the mode in force, on the leader or on a voter yet to apply it, so async's allowance stands while sync acknowledges writes | W1, L3   | The mode is in no rule for who may lead (`tla/clearance.tla`, and a standing schedule in the simulation). It still sets how much a rewind may discard; `sync_mode_agreement.py` bounds how long the flag runs looser than the leader's live GUC                                                        |
 
 ## Tier 4 — Deterministic simulation
 
@@ -202,7 +202,7 @@ simulator. The Docker suites remain as checks of the real servers and shrink as
 the simulation covers what they were written for.
 
 `src/governor/simulation/` runs three nodes from one seed: the production
-governor, reconciler, lease fence, vote gate, RPC framing and hand-over, over a
+governor, reconciler, lease fence, RPC framing and hand-over, over a
 model network, Raft disk and PostgreSQL. It picks the orderings every other
 test fixes (Class C), and a failing seed replays byte for byte.
 
@@ -227,15 +227,14 @@ binary are enforced. Statically, `lint_matrix.py` resolves the code each spec
 names and holds `lease_fencing`'s ticks to the milliseconds the binary ships.
 Dynamically, the binary records the transitions they model (`SpecEvent`),
 and live runs are held to them. `trace-validation` checks a failover against
-`lease_fencing`, `raft_lsn`, the vote in `sync_return` and
-`timeline_verification`; the blue-green cases that complete a handoff check it
+`lease_fencing`, `clearance` and `timeline_verification`; the blue-green cases that complete a handoff check it
 against `cutover_authority`. Each rule cites the spec definitions it refines,
 which lint resolves, and each drift written into the real trace must trip its
 rule and none it does not name.
 
-What the traces do not reach: the vote event records what the candidate may lack
-and not the log it read that from, so `candidate_may_lack_bytes` is held to
-`sync_return` by its unit tests and the simulation. Each run sees one scenario
+What the traces do not reach: an answer is recorded as the node settles, and
+that it confirms nothing afterwards is held to `clearance` by the simulation and
+by `settled_wal.rs` against a real PostgreSQL. Each run sees one scenario
 (a Raft-only partition of the leader; a handoff with every node up), so an
 abort, a forced transfer or a donor lost mid-cutover is held to the spec only by
 the model and the chaos cases' own assertions. Write state is observed at the
@@ -326,7 +325,7 @@ The roadmap is done when:
    Accepted risks with a rationale. **Met.**
 5. The specs are checked against traces from the running binary. **Met.**
    `trace-validation` checks a failover's trace against `lease_fencing`,
-   `raft_lsn` and `timeline_verification`, and the completed blue-green
+   `clearance` and `timeline_verification`, and the completed blue-green
    handoffs theirs against `cutover_authority`. Each fails unless every rule
    decided an instance and every injected drift was caught, and lint fails if
    no rule cites a spec. An event the ring evicted makes an instance
@@ -386,7 +385,7 @@ Tasks carry no size estimate: every one of them is in scope now.
       model in any of them fails the test.
 
 - [ ] **Prove the decisions that carry the contracts** with Kani (Tier 7): the
-      vote gate, the lease and the hold-down, what a rewind may discard, the sync
+      clearing of a leader, the lease and the hold-down, what a rewind may discard, the sync
       quorum, LSN and timeline parsing, and the frame codec.
       **Done when** a ledger lists each with its bounds, CI checks them, and each
       family has a proof that must fail.

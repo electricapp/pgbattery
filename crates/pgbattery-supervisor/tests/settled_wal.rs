@@ -1,0 +1,242 @@
+//! What a node answers a new leader, against a real `PostgreSQL`: once it has
+//! said where its WAL ends, it confirms no commit of an older leader.
+//!
+//! `PGBATTERY_PG_BIN_DIR=/usr/lib/postgresql/18/bin \
+//!  cargo test -p pgbattery-supervisor --test settled_wal -- --ignored`
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
+
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
+use pgbattery_supervisor::{
+    FollowTerms, LineageTerm, NO_STANDBY, SettledWal, Supervisor, SupervisorConfig,
+};
+use tokio::task::JoinHandle;
+
+/// Nobody listens there: the new leader has yet to open.
+const NEW_LEADER: ([u8; 4], u16) = ([127, 0, 0, 1], 1);
+
+/// A primary, and the standby it waits for on every commit.
+struct Pair {
+    primary: Supervisor,
+    standby: Supervisor,
+    primary_addr: SocketAddr,
+    configs: [SupervisorConfig; 2],
+    _dir: tempfile::TempDir,
+}
+
+fn config(dir: &Path, node_id: u64) -> SupervisorConfig {
+    let bin = std::env::var("PGBATTERY_PG_BIN_DIR").expect("PGBATTERY_PG_BIN_DIR is not set");
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|free| free.local_addr())
+        .unwrap()
+        .port();
+    let pg_data_dir = dir.join(format!("node{node_id}"));
+    std::fs::create_dir(&pg_data_dir).unwrap();
+    SupervisorConfig {
+        pg_bin_dir: bin.into(),
+        pg_data_dir,
+        pg_port: port,
+        pg_user: "postgres".to_string(),
+        wal_level: WalLevel::Replica,
+        node_id,
+        pg_auth_mode: PgAuthMode::Trust,
+        wal_archive_dir: None,
+    }
+}
+
+/// Polls `probe` until it answers true.
+async fn eventually(server: &Supervisor, probe: &str) {
+    let started = Instant::now();
+    while server.execute_sql(probe).await.unwrap().trim() != "t" {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "never: {probe}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+impl Pair {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let configs = [config(dir.path(), 1), config(dir.path(), 2)];
+        let [mut primary, mut standby] = configs.clone().map(Supervisor::new);
+        let primary_addr = SocketAddr::from(([127, 0, 0, 1], configs[0].pg_port));
+        primary.initialize().await.unwrap();
+        primary.start().await.unwrap();
+        primary.set_readonly(false).await.unwrap();
+        primary.create_replication_slot(2).await.unwrap();
+        let terms = FollowTerms {
+            async_through: 0,
+            lineage: LineageTerm::Unenforced,
+        };
+        standby.demote(primary_addr, terms).await.unwrap();
+        for sql in ["CREATE TABLE acked (id int)", "CREATE TABLE held (id int)"] {
+            primary.execute_sql(sql).await.unwrap();
+        }
+        let list = "FIRST 1 (pgbattery_node_2)";
+        primary.set_sync_standby_names(list).await.unwrap();
+        let sync = "SELECT count(*) = 1 FROM pg_stat_replication WHERE sync_state = 'sync'";
+        eventually(&primary, sync).await;
+        Self {
+            primary,
+            standby,
+            primary_addr,
+            configs,
+            _dir: dir,
+        }
+    }
+
+    /// Runs `sql` on a session of its own.
+    fn run(&self, node: usize, sql: &'static str) -> JoinHandle<()> {
+        let session = Supervisor::new(self.configs[node].clone());
+        tokio::spawn(async move { drop(session.execute_sql(sql).await) })
+    }
+
+    /// Commits a write the standby confirms; returns where the WAL ends then.
+    async fn acknowledged_write(&self) -> u64 {
+        let insert = "INSERT INTO acked VALUES (1)";
+        self.primary.execute_sql(insert).await.unwrap();
+        self.primary.wal_end().await.unwrap().unwrap().lsn
+    }
+
+    /// The standby leaves the primary for a leader yet to open.
+    async fn standby_settles(&self) -> (WalEnd, Duration) {
+        let started = Instant::now();
+        loop {
+            self.standby
+                .take_wal_only_from(Some(NEW_LEADER.into()))
+                .await
+                .unwrap();
+            let settled = self.standby.settled_wal(NEW_LEADER.into()).await.unwrap();
+            if let SettledWal::Ends(end) = settled {
+                return (end, started.elapsed());
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "never settled");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn never_commits(&self, insert: JoinHandle<()>) {
+        let waited = tokio::time::timeout(Duration::from_secs(2), insert).await;
+        assert!(waited.is_err(), "a commit was confirmed after the answer");
+    }
+
+    async fn stop(mut self) {
+        self.standby.stop().await.unwrap();
+        self.primary.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_standby_confirms_nothing_once_it_has_said_where_its_wal_ends() {
+    for replay in ["idle", "held back by a query", "delayed"] {
+        let pair = Pair::start().await;
+        match replay {
+            "held back by a query" => {
+                pair.primary
+                    .execute_sql("INSERT INTO held VALUES (1)")
+                    .await
+                    .unwrap();
+                eventually(&pair.standby, "SELECT count(*) = 1 FROM held").await;
+                drop(pair.run(1, "SELECT pg_sleep(25) FROM held"));
+                let reads =
+                    "SELECT count(*) = 1 FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
+                eventually(&pair.standby, reads).await;
+                let locks = "ALTER TABLE held ADD COLUMN more int";
+                pair.primary.execute_sql(locks).await.unwrap();
+            }
+            "delayed" => {
+                let delay = "ALTER SYSTEM SET recovery_min_apply_delay = '1h'";
+                pair.standby.execute_sql(delay).await.unwrap();
+                pair.standby.reload_config().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            _ => {}
+        }
+        let acked = pair.acknowledged_write().await;
+        if replay != "idle" {
+            let behind = "SELECT pg_last_wal_replay_lsn() < pg_last_wal_receive_lsn()";
+            eventually(&pair.standby, behind).await;
+        }
+
+        let (end, took) = pair.standby_settles().await;
+        println!("replay {replay}: settled in {took:?}");
+        assert!(took < Duration::from_secs(2), "replay {replay}: {took:?}");
+        assert!(end.lsn >= acked, "replay {replay}: {end:?} lacks {acked}");
+        pair.never_commits(pair.run(0, "INSERT INTO acked VALUES (2)"))
+            .await;
+        pair.stop().await;
+    }
+}
+
+/// Its replay position says less than it holds, and it has received nothing
+/// since it started.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_restarted_standby_answers_only_once_it_has_replayed_its_wal() {
+    let mut pair = Pair::start().await;
+    let delay = "ALTER SYSTEM SET recovery_min_apply_delay = '1h'";
+    pair.standby.execute_sql(delay).await.unwrap();
+    pair.standby.reload_config().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let acked = pair.acknowledged_write().await;
+    pair.standby
+        .take_wal_only_from(Some(NEW_LEADER.into()))
+        .await
+        .unwrap();
+    pair.standby.stop().await.unwrap();
+    pair.standby.start().await.unwrap();
+    for _ in 0..20 {
+        let settled = pair.standby.settled_wal(NEW_LEADER.into()).await.unwrap();
+        assert_eq!(settled, SettledWal::Replaying, "acknowledged up to {acked}");
+    }
+    let no_delay = "ALTER SYSTEM RESET recovery_min_apply_delay";
+    pair.standby.execute_sql(no_delay).await.unwrap();
+    pair.standby.reload_config().await.unwrap();
+    let (end, took) = pair.standby_settles().await;
+    println!("restarted: settled in {took:?} once replay went on");
+    assert!(end.lsn >= acked, "{end:?} lacks {acked}");
+    pair.stop().await;
+}
+
+/// The commit was waiting before the list named nobody, and a standby then
+/// receives all of it.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_deposed_primary_confirms_nothing_once_it_counts_no_standby() {
+    let mut pair = Pair::start().await;
+    pair.standby_settles().await;
+    let waiting = pair.run(0, "INSERT INTO acked VALUES (2)");
+    let waits = "SELECT count(*) = 1 FROM pg_stat_activity WHERE wait_event = 'SyncRep'";
+    eventually(&pair.primary, waits).await;
+
+    pair.primary
+        .set_sync_standby_names(NO_STANDBY)
+        .await
+        .unwrap();
+    let SettledWal::Ends(end) = pair.primary.settled_wal(NEW_LEADER.into()).await.unwrap() else {
+        panic!("the primary has not settled");
+    };
+    let terms = FollowTerms {
+        async_through: 0,
+        lineage: LineageTerm::Unenforced,
+    };
+    pair.standby.demote(pair.primary_addr, terms).await.unwrap();
+    let flushed = "SELECT count(*) = 1 FROM pg_stat_replication \
+                   WHERE flush_lsn = pg_current_wal_flush_lsn()";
+    eventually(&pair.primary, flushed).await;
+    assert!(pair.standby.wal_end().await.unwrap().unwrap() >= end);
+    pair.never_commits(waiting).await;
+    pair.stop().await;
+}

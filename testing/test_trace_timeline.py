@@ -91,16 +91,16 @@ class TimelineTest(unittest.TestCase):
         follow(run, 2, 200, local=1, leader=2)
         self.assertEqual(len(checked(run).violated(tl.FOLLOWS_NO_EARLIER)), 1)
 
-    def test_a_vote_from_an_earlier_timeline_is_caught(self) -> None:
+    def test_wal_back_on_an_earlier_timeline_is_caught(self) -> None:
         run = Run()
-        run.vote(3, 10, term=2, candidate=2, voter_wal={"at": {"timeline": 2, "lsn": 9}})
-        run.vote(3, 20, term=3, candidate=2, voter_wal={"at": {"timeline": 1, "lsn": 99}})
+        run.settled(3, 10, term=2, timeline=2, lsn=9)
+        run.settled(3, 20, term=3, timeline=1, lsn=99)
         self.assertEqual(len(checked(run).violated(tl.TIMELINE_MONOTONIC)), 1)
 
     def test_a_first_sighting_after_a_hole_is_unverifiable(self) -> None:
         run = Run()
         lost = promotion(run, 3, 5, left=1, onto=2)
-        run.vote(3, 10, term=2, candidate=2)
+        run.settled(3, 10, term=2, timeline=1, lsn=500)
         self.assertNotEqual(checked(run).violated(tl.TIMELINE_MONOTONIC), [])
         report = checked(run, evicted=frozenset({(3, lost)}))
         self.assertEqual(report.violations, [])

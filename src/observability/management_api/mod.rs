@@ -51,7 +51,7 @@ use tokio::sync::watch;
 use tracing::info;
 
 use crate::config::RedactedSecret;
-use crate::governor::network::LocalWal;
+use crate::governor::pg_control::DrainSession;
 use crate::governor::raft::{Raft, TypeConfig, known_leader};
 use crate::governor::state_machine::{ClusterState, NodeId};
 use crate::observability::debug_events::DebugEventBuffer;
@@ -88,8 +88,8 @@ pub use crate::cluster::JoinRequest;
 pub struct ManagementApiState {
     pub node_id: NodeId,
     pub raft: Arc<Raft>,
-    /// This node's own WAL, which a transfer drains to its target.
-    pub local_wal: Arc<LocalWal>,
+    /// The local server, whose writes a transfer drains to its target.
+    pub drain: Box<dyn DrainSession>,
     pub cluster_state: Arc<RwLock<ClusterState>>,
     /// This node's lease, which carries the promotion hold-down anchor.
     pub lease: crate::governor::SharedLeaseState,

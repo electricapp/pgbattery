@@ -385,6 +385,18 @@ jobs:
           PGPASSWORD: oracle
         run: cargo test --locked --lib session_state_oracle -- --nocapture
 
+      # Built here and run in the service's image, as its postgres user and on
+      # its own binaries.
+      - name: Settle a node under a new leader
+        run: |
+          set -euo pipefail
+          test=$(cargo test --locked -p pgbattery-supervisor --test settled_wal --no-run \
+            --message-format=json | jq -r 'select(.executable != null).executable')
+          docker run --rm --user postgres --entrypoint /settled_wal \
+            -v "$test:/settled_wal:ro" \
+            -e PGBATTERY_PG_BIN_DIR=/usr/lib/postgresql/18/bin \
+            postgres:18 --ignored --nocapture --test-threads=1
+
   # Whole failovers from a seed, thousands a minute. Every run takes seeds no
   # run before it had; a failure prints the seed and the command that replays
   # it on any machine.

@@ -397,7 +397,7 @@ class TraceRuleTest(unittest.TestCase):
         self.assertEqual(problems, ["a: no tla/ghost.tla", "b cites no spec definition"])
 
     def test_a_spec_no_rule_cites_is_caught(self) -> None:
-        definitions = {"raft_lsn": {"CanVoteFor"}, "ghost": {"Next"}}
+        definitions = {"lease_fencing": {"WinElection"}, "ghost": {"Next"}}
         problems = lm.trace_rule_problems(tc.RULES[-2:-1], definitions)
         self.assertEqual(problems, ["no rule cites ghost"])
 

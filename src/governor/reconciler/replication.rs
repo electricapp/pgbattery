@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use parking_lot::RwLock;
 use pgbattery_core::{ReplicationSlot, parse_node_id};
 
 use crate::config::{
@@ -16,7 +17,8 @@ use crate::config::{
 };
 use crate::governor::fence::TICK_SQL_BUDGET;
 use crate::governor::pg_control::PgControl;
-use crate::governor::state_machine::NodeId;
+use crate::governor::state_machine::{ClusterState, NodeId};
+use crate::governor::storage::{LogEntry, RedbLogStorage};
 use crate::supervisor::{ReplicationStat, ReplicationState, SyncState};
 
 /// Consecutive slot-drop failures before the warning becomes an error.
@@ -148,6 +150,28 @@ pub(super) const fn writes_may_open(
         required == 0 || committed_async
     } else {
         sync_standbys >= required
+    }
+}
+
+/// What this node has yet to apply of its log, which ends at `log_end`: `None`
+/// unless every entry of it can be read.
+pub(super) fn unapplied(
+    state: &RwLock<ClusterState>,
+    log: &RedbLogStorage,
+    log_end: Option<u64>,
+) -> Option<Vec<LogEntry>> {
+    let applied = state.read().applied_index?;
+    let log_end = log_end?.max(applied);
+    match log.get_entries(applied + 1, log_end + 1) {
+        Ok(rest) if rest.len() as u64 == log_end - applied => Some(rest),
+        Ok(rest) => {
+            tracing::warn!(applied, log_end, read = rest.len(), "The log has a gap");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Could not read the end of the log");
+            None
+        }
     }
 }
 
@@ -489,6 +513,50 @@ impl Replicas {
 )]
 mod tests {
     use super::*;
+    use crate::governor::state_machine::ClusterCommand;
+    use crate::governor::storage::LogEntryPayload;
+
+    /// Whether async stays in force on a node that holds these entries, each
+    /// setting the mode to sync (`true`) or async or not about it, and has
+    /// applied the first.
+    fn async_stays(modes: &[Option<bool>], log_end: u64) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RedbLogStorage::new(dir.path().join("raft.db")).unwrap();
+        let mut state = ClusterState::new();
+        for (index, mode) in (1..).zip(modes) {
+            let command = mode.map(|active| ClusterCommand::SetSyncMode { active });
+            if let (1, Some(command)) = (index, &command) {
+                state.apply_entry(index, command.clone());
+            }
+            log.append_entries(&[LogEntry {
+                index,
+                term: 1,
+                leader_node_id: 1,
+                payload: command.map_or(LogEntryPayload::Blank, LogEntryPayload::Normal),
+            }])
+            .unwrap();
+        }
+        let state = RwLock::new(state);
+        unapplied(&state, &log, Some(log_end))
+            .is_some_and(|rest| state.read().async_in_force(&rest))
+    }
+
+    /// Such an entry commits when it pleases, an async one after it or not.
+    #[test]
+    fn a_return_to_sync_anywhere_in_the_log_ends_async() {
+        let (sync, async_, other) = (Some(true), Some(false), None);
+        assert!(async_stays(&[async_], 1));
+        assert!(async_stays(&[async_, other], 2));
+        assert!(!async_stays(&[async_, sync], 2));
+        assert!(!async_stays(&[async_, sync, async_], 3));
+        assert!(!async_stays(&[sync, async_], 2));
+    }
+
+    /// An entry this node cannot read may be a return to sync.
+    #[test]
+    fn a_log_that_ends_further_on_than_it_reads_is_not_read() {
+        assert!(!async_stays(&[Some(false)], 2));
+    }
 
     fn planned_sync_names(
         voters: &[String],

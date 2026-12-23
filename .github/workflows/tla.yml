@@ -56,8 +56,8 @@ jobs:
       - name: Model-check all specs and counterexamples (verifies pinned TLC jar)
         run: make -C tla check
 
-  # The models a PR cannot afford: a fourth term for lease_fencing, four nodes
-  # for raft_lsn and timeline_verification.
+  # The models a PR cannot afford: a fourth term for lease_fencing, a second
+  # write for clearance, four nodes for timeline_verification.
   # Each `<spec>.large.cfg` records what it widens and the measurement behind
   # the choice; `check-large` refuses to run if any spec lacks one.
   tlc-large:

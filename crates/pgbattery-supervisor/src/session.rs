@@ -1,13 +1,12 @@
 //! pgbattery's own sessions to the local `PostgreSQL`.
 //!
 //! Native connections, each with a server backend of its own: the
-//! supervisor's, the lease fence's, and the one a vote reads its WAL on. A
-//! query is one protocol message, so a caller that times out leaves nothing
+//! supervisor's, the lease fence's, and the one a transfer drains on. A query
+//! is one protocol message, so a caller that times out leaves nothing
 //! half-written for the next query to inherit, and every server error carries
 //! its SQLSTATE.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::{Error, Result, WalEnd};
@@ -138,12 +137,9 @@ fn render_messages(messages: &[SimpleQueryMessage]) -> String {
     }))
 }
 
-/// Where pgbattery's local sessions connect. Shared by the supervisor's
-/// session and the fence's, so a Track B retarget moves both.
+/// Where pgbattery's local sessions connect.
 #[derive(Debug)]
 pub(crate) struct SessionTarget {
-    pg_bin_dir: RwLock<PathBuf>,
-    pg_data_dir: RwLock<PathBuf>,
     pg_port: u16,
     pg_user: String,
     /// Carried by every pgbattery session, so the fence's client termination
@@ -158,38 +154,10 @@ impl SessionTarget {
             .build_hasher()
             .finish();
         Self {
-            pg_bin_dir: RwLock::new(config.pg_bin_dir.clone()),
-            pg_data_dir: RwLock::new(config.pg_data_dir.clone()),
             pg_port: config.pg_port,
             pg_user: config.pg_user.clone(),
             application_name: format!("pgbattery-{nonce:016x}"),
         }
-    }
-
-    pub(crate) fn bin_dir(&self) -> PathBuf {
-        self.pg_bin_dir
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    pub(crate) fn data_dir(&self) -> PathBuf {
-        self.pg_data_dir
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Point every session at a Track B upgrade's binaries and data.
-    pub(crate) fn retarget(&self, bin_dir: &Path, data_dir: &Path) {
-        *self
-            .pg_bin_dir
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = bin_dir.to_path_buf();
-        *self
-            .pg_data_dir
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = data_dir.to_path_buf();
     }
 
     /// A connection of its own to the local server, over loopback TCP, which
@@ -547,14 +515,6 @@ impl FenceSession {
         self.session.terminate_client_backends().await
     }
 
-    /// Where the running server's WAL ends, `None` while it cannot say.
-    ///
-    /// # Errors
-    /// The server did not answer.
-    pub async fn wal_end(&self) -> Result<Option<WalEnd>> {
-        self.session.wal_end().await
-    }
-
     /// Whether `node`'s standby has flushed everything this primary has.
     ///
     /// # Errors
@@ -568,23 +528,6 @@ impl FenceSession {
             ))
             .await?;
         Ok(held.trim() == "true")
-    }
-
-    /// Whether there is a data directory at all.
-    #[must_use]
-    pub fn has_data_directory(&self) -> bool {
-        self.session.target.data_dir().join("PG_VERSION").exists()
-    }
-
-    /// Where the WAL ends while no server runs, if the last one shut down
-    /// cleanly: the control file's record, exact for a primary, the replay
-    /// position for a standby.
-    ///
-    /// # Errors
-    /// `pg_controldata` failed or timed out.
-    pub async fn stopped_wal_end(&self) -> Result<Option<WalEnd>> {
-        let target = &self.session.target;
-        crate::process::read_stopped_wal_end(&target.bin_dir(), &target.data_dir()).await
     }
 }
 
@@ -746,6 +689,7 @@ fn parse_role_readonly(raw: &str) -> Result<PgWriteState> {
 mod tests {
     use super::*;
     use pgbattery_core::{PgAuthMode, WalLevel};
+    use std::path::PathBuf;
 
     const fn guc(live: bool, on_reload: bool) -> ReadOnlyGuc {
         ReadOnlyGuc { live, on_reload }

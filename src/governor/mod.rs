@@ -5,9 +5,8 @@
 //! - Cluster membership management
 //! - Split-brain prevention (fencing via leader lease)
 //! - Dynamic quorum replication management
-//! - LSN-aware elections: each vote compares WAL positions read at vote time
+//! - Clearing a leader: its primary opens only with all the WAL a majority holds
 
-pub mod candidacy;
 pub(crate) mod core;
 pub mod fence;
 mod leader_lease;
@@ -20,6 +19,7 @@ pub mod promotion_watchdog;
 pub mod propose;
 pub mod raft;
 pub mod reconciler;
+pub mod settlement;
 pub mod state_machine;
 pub mod storage;
 pub mod tls;

@@ -224,8 +224,8 @@ impl World {
     }
 
     /// The last fault takes a node that does not come back, at whatever point
-    /// the two others are. One of them has to serve, unless each holds what the
-    /// other lacks: then neither may lead, and only the lost node can end it.
+    /// the two others are. One of them has to serve, whatever each holds that
+    /// the other lacks.
     fn lose_for_good(&mut self, lost: NodeId) {
         let now = self.now;
         self.host(lost).crash(now);
@@ -233,25 +233,12 @@ impl World {
         self.history
             .fault(now, format_args!("node{lost} is lost for good"));
         if !self.runs_until(RECOVERY_BOUND, |world| world.hosts.iter().any(Host::serves)) {
-            let held: Vec<_> = self.hosts.iter().zip(MEMBERS).collect();
-            let held: Vec<_> = held
-                .into_iter()
-                .filter(|(_, node)| *node != lost)
-                .map(|(host, _)| host.holds())
-                .collect();
-            let [(log, wal), (other_log, other_wal)] = held[..] else {
-                panic!("two of three survive");
-            };
-            let complete = |a: bool, b: bool| a && b;
-            if complete(log >= other_log, wal >= other_wal)
-                || complete(other_log >= log, other_wal >= wal)
-            {
-                self.verdict("V1", "a survivor holds everything and does not serve");
-                return;
-            }
-            self.history.tally(|t| t.stalemates += 1);
-            self.history
-                .fault(self.now, format_args!("stalemate {held:?}"));
+            let held = self.hosts.iter().map(Host::holds).collect::<Vec<_>>();
+            self.verdict(
+                "V1",
+                &format!("two survivors do not serve, holding {held:?}"),
+            );
+            return;
         }
         let now = self.now;
         self.host(lost).boot(now);

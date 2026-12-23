@@ -1,4 +1,4 @@
-"""Check a recorded run against `lease_fencing`, `raft_lsn` and `sync_return` in `tla/`.
+"""Check a recorded run against `tla/lease_fencing.tla` and `tla/clearance.tla`.
 
 The binary records the transitions the specs model (`SpecEvent`,
 `src/observability/spec_trace.rs`) into each node's debug-event buffer. This
@@ -42,10 +42,6 @@ class _WalEnd(BaseModel):
     lsn: int
 
 
-class _VoterWalAt(BaseModel):
-    at: _WalEnd
-
-
 class _Raft(BaseModel):
     kind: Literal["raft"]
     term: int
@@ -73,9 +69,19 @@ class _Vote(BaseModel):
     term: int
     candidate: int
     granted: bool
-    candidate_wal: _WalEnd | None
-    voter_wal: Literal["empty", "unknown"] | _VoterWalAt
-    may_lack: int
+
+
+class _Settled(BaseModel):
+    kind: Literal["settled"]
+    term: int
+    wal: _WalEnd | None
+
+
+class _Cleared(BaseModel):
+    kind: Literal["cleared"]
+    term: int
+    wal: _WalEnd
+    voter_sets: tuple[frozenset[int], ...]
 
 
 class _Promotion(BaseModel):
@@ -126,6 +132,8 @@ _SpecData = (
     | _Open
     | _Writes
     | _Vote
+    | _Settled
+    | _Cleared
     | _Promotion
     | _Follow
     | _Cutover
@@ -183,7 +191,7 @@ class WriteStep:
 
 @dataclass(frozen=True, order=True)
 class WalPos:
-    """Where a node's WAL ends; ordered timeline first, as the gate orders it."""
+    """Where a node's WAL ends; ordered timeline first, as clearing orders it."""
 
     timeline: int
     lsn: int
@@ -197,10 +205,26 @@ class VoteStep:
     term: int
     candidate: int
     granted: bool
-    candidate_wal: WalPos | None
-    voter_wal: WalPos | None
-    voter_empty: bool
-    may_lack: int
+
+
+@dataclass(frozen=True)
+class SettledStep:
+    node: int
+    seq: int
+    at_ms: int
+    term: int
+    wal: WalPos | None
+    """`None` for a node with no data directory."""
+
+
+@dataclass(frozen=True)
+class ClearedStep:
+    node: int
+    seq: int
+    at_ms: int
+    term: int
+    wal: WalPos
+    voter_sets: tuple[frozenset[int], ...]
 
 
 @dataclass(frozen=True)
@@ -266,6 +290,8 @@ class NodeTrace:
     opens: tuple[OpenStep, ...] = ()
     writes: tuple[WriteStep, ...] = ()
     votes: tuple[VoteStep, ...] = ()
+    settled: tuple[SettledStep, ...] = ()
+    cleared: tuple[ClearedStep, ...] = ()
     promotions: tuple[PromotionStep, ...] = ()
     follows: tuple[FollowStep, ...] = ()
     cutovers: tuple[CutoverStep, ...] = ()
@@ -294,17 +320,6 @@ def _pos(end: _WalEnd) -> WalPos:
     return WalPos(end.timeline, end.lsn)
 
 
-def _voter_wal(wal: Literal["empty", "unknown"] | _VoterWalAt) -> tuple[WalPos | None, bool]:
-    """`(position, empty)` from the serialized `VoterWal`."""
-    match wal:
-        case "empty":
-            return None, True
-        case "unknown":
-            return None, False
-        case _VoterWalAt(at=end):
-            return _pos(end), False
-
-
 def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: int) -> NodeTrace:
     """Parse one process's events, read through `current_seq`.
 
@@ -318,6 +333,8 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
     opens: list[OpenStep] = []
     writes: list[WriteStep] = []
     votes: list[VoteStep] = []
+    settled: list[SettledStep] = []
+    cleared: list[ClearedStep] = []
     promotions: list[PromotionStep] = []
     follows: list[FollowStep] = []
     cutovers: list[CutoverStep] = []
@@ -341,22 +358,13 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
                 opens.append(OpenStep(*at))
             case _Writes(writable=writable, lease_valid=valid, lease_leader=leader):
                 writes.append(WriteStep(*at, writable, valid, leader))
-            case _Vote() as vote:
-                own, empty = _voter_wal(vote.voter_wal)
-                votes.append(
-                    VoteStep(
-                        *at,
-                        term=vote.term,
-                        candidate=vote.candidate,
-                        granted=vote.granted,
-                        candidate_wal=None
-                        if vote.candidate_wal is None
-                        else _pos(vote.candidate_wal),
-                        voter_wal=own,
-                        voter_empty=empty,
-                        may_lack=vote.may_lack,
-                    )
-                )
+            case _Vote(term=term, candidate=candidate, granted=granted):
+                votes.append(VoteStep(*at, term=term, candidate=candidate, granted=granted))
+            case _Settled(term=term, wal=wal):
+                held = None if wal is None else _pos(wal)
+                settled.append(SettledStep(*at, term=term, wal=held))
+            case _Cleared(term=term, wal=end, voter_sets=sets):
+                cleared.append(ClearedStep(*at, term=term, wal=_pos(end), voter_sets=sets))
             case _Promotion(left=left, onto=onto):
                 promotions.append(PromotionStep(*at, left=left, onto=onto))
             case _Follow(local=local, leader=followed):
@@ -380,6 +388,8 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
         opens=tuple(opens),
         writes=tuple(writes),
         votes=tuple(votes),
+        settled=tuple(settled),
+        cleared=tuple(cleared),
         promotions=tuple(promotions),
         follows=tuple(follows),
         cutovers=tuple(cutovers),
@@ -429,7 +439,7 @@ TERM_MONOTONIC: Final[Rule] = Rule(
 )
 ONE_LEADER_PER_TERM: Final[Rule] = Rule(
     "one-leader-per-term",
-    ("lease_fencing.OneLeaderPerTerm", "raft_lsn.ElectionSafety"),
+    ("lease_fencing.OneLeaderPerTerm",),
     "at most one node believes itself leader of a term",
 )
 WRITABLE_IMPLIES_LEASE_LEADER: Final[Rule] = Rule(
@@ -462,20 +472,20 @@ ONE_WRITE_AUTHORITY: Final[Rule] = Rule(
     ("lease_fencing.AtMostOneWriteAuthority", "lease_fencing.HasWriteAuthority"),
     "no two nodes hold write authority at once",
 )
-VOTE_LSN_ACCEPTABLE: Final[Rule] = Rule(
-    "vote-lsn-acceptable",
-    ("raft_lsn.IsLSNAcceptable", "sync_return.Grants"),
-    "a granted vote's candidate ends on a later timeline than the voter's WAL, or on the same "
-    "one short of it by no more than the candidate may lack",
+CLEARED_BY_A_MAJORITY: Final[Rule] = Rule(
+    "cleared-by-a-majority",
+    ("clearance.Clear", "clearance.Covers"),
+    "a leader is cleared once a majority of each voter set, itself included, has settled in its "
+    "term on WAL it has",
 )
 ONE_VOTE_PER_TERM: Final[Rule] = Rule(
     "one-vote-per-term",
-    ("raft_lsn.CanVoteFor",),
+    ("lease_fencing.WinElection",),
     "a voter grants at most one candidate per term, and none below its own term",
 )
 LEADER_HAS_QUORUM: Final[Rule] = Rule(
     "leader-has-quorum",
-    ("raft_lsn.BecomeLeader", "raft_lsn.HasQuorum"),
+    ("lease_fencing.WinElection", "lease_fencing.Majorities"),
     "a leader of a term holds grants from a quorum, its own included",
 )
 
@@ -488,7 +498,7 @@ RULES: Final[tuple[Rule, ...]] = (
     HOLD_DOWN_FROM_TERM,
     WRITABLE_VIA_OPEN,
     ONE_WRITE_AUTHORITY,
-    VOTE_LSN_ACCEPTABLE,
+    CLEARED_BY_A_MAJORITY,
     ONE_VOTE_PER_TERM,
     LEADER_HAS_QUORUM,
 )
@@ -763,12 +773,7 @@ def _check_votes(trace: Trace, report: Report) -> None:
         for vote in node.votes:
             if not vote.granted:
                 continue
-            report.checked[VOTE_LSN_ACCEPTABLE.name] += 1
             report.checked[ONE_VOTE_PER_TERM.name] += 1
-            if problem := _lsn_problem(vote):
-                report.violations.append(
-                    Finding(VOTE_LSN_ACCEPTABLE.name, node.node, f"{problem} (seq {vote.seq})")
-                )
             backed[vote.term].add(vote.candidate)
             own = _latest_before(node.raft, vote.seq)
             if own is not None and own.term > vote.term:
@@ -790,25 +795,28 @@ def _check_votes(trace: Trace, report: Report) -> None:
                 )
 
 
-def _lsn_problem(vote: VoteStep) -> str | None:
-    if vote.voter_empty:
-        return None
-    own, theirs = vote.voter_wal, vote.candidate_wal
-    if own is None:
-        return "granted with its own WAL unread"
-    if theirs is None:
-        return "granted a candidate that sent no WAL position"
-    if theirs.timeline < own.timeline:
-        return (
-            f"granted candidate {vote.candidate} on timeline {theirs.timeline}, "
-            f"earlier than its own {own.timeline}"
-        )
-    if theirs.timeline == own.timeline and theirs.lsn + vote.may_lack < own.lsn:
-        return (
-            f"granted candidate {vote.candidate} at {theirs.lsn} + {vote.may_lack} "
-            f"below its own {own.lsn}"
-        )
-    return None
+def _check_clearance(trace: Trace, report: Report) -> None:
+    for leader in trace.nodes.values():
+        for step in leader.cleared:
+            covered = {
+                node.node
+                for node in trace.nodes.values()
+                for settled in node.settled
+                if settled.term == step.term and (settled.wal is None or settled.wal <= step.wal)
+            } | {leader.node}
+            finding = Finding(
+                CLEARED_BY_A_MAJORITY.name,
+                leader.node,
+                f"cleared in term {step.term} at {step.wal} by {sorted(covered)} (seq {step.seq})",
+            )
+            voters = frozenset().union(*step.voter_sets)
+            known = [trace.nodes[voter] for voter in voters if voter in trace.nodes]
+            whole = len(known) == len(voters) and not any(node.missing for node in known)
+            holds = all(2 * len(covered & voters) > len(voters) for voters in step.voter_sets)
+            if holds or whole:
+                report.checked[CLEARED_BY_A_MAJORITY.name] += 1
+            if not holds:
+                (report.violations if whole else report.unverifiable).append(finding)
 
 
 def _witnessed(voter: NodeTrace, term: int) -> bool:
@@ -859,6 +867,7 @@ def check(trace: Trace, bounds: Bounds) -> Report:
     _check_authority(trace, report)
     _check_votes(trace, report)
     _check_quorums(trace, bounds, report)
+    _check_clearance(trace, report)
     return report
 
 
@@ -941,34 +950,33 @@ def drift_double_vote(trace: Trace, bounds: Bounds) -> Trace:
     return with_node(trace, replace(node, last_seq=seq, votes=(*node.votes, second)))
 
 
-def drift_vote_past_wal_gate(trace: Trace, bounds: Bounds) -> Trace:
-    """A voter grants a candidate that lacks more than it may."""
-    node, vote = _granted(trace)
-    candidate = vote.candidate_wal or WalPos(1, 0)
-    behind = replace(
-        vote,
-        candidate_wal=candidate,
-        voter_wal=WalPos(candidate.timeline, candidate.lsn + vote.may_lack + 1),
-        voter_empty=False,
-    )
-    votes = tuple(behind if v == vote else v for v in node.votes)
-    return with_node(trace, replace(node, votes=votes))
+def _settled_past(trace: Trace, past: Callable[[WalPos], WalPos]) -> Trace:
+    """Every node that settled under a cleared leader holds `past` its WAL."""
+    cleared = [step for node in trace.nodes.values() for step in node.cleared]
+    if not cleared:
+        raise DriftNotApplicable("no leader was cleared")
+    last = max(cleared, key=lambda step: step.at_ms)
+    nodes = {
+        node.node: replace(
+            node,
+            settled=tuple(
+                replace(s, wal=past(last.wal)) if s.term == last.term else s for s in node.settled
+            ),
+        )
+        for node in trace.nodes.values()
+    }
+    return Trace(nodes)
 
 
-def drift_vote_from_earlier_timeline(trace: Trace, bounds: Bounds) -> Trace:
-    """A voter grants a candidate whose WAL ends on an earlier timeline, past
-    the voter's LSN: the shape of a deposed primary elected over the writes a
-    later timeline acknowledged."""
-    node, vote = _granted(trace)
-    candidate = vote.candidate_wal or WalPos(1, 0)
-    stale = replace(
-        vote,
-        candidate_wal=candidate,
-        voter_wal=WalPos(candidate.timeline + 1, 0),
-        voter_empty=False,
-    )
-    votes = tuple(stale if v == vote else v for v in node.votes)
-    return with_node(trace, replace(node, votes=votes))
+def drift_cleared_one_byte_short(trace: Trace, bounds: Bounds) -> Trace:
+    """A leader is cleared without the last byte its voters hold."""
+    return _settled_past(trace, lambda wal: WalPos(wal.timeline, wal.lsn + 1))
+
+
+def drift_cleared_from_earlier_timeline(trace: Trace, bounds: Bounds) -> Trace:
+    """A leader is cleared on an earlier timeline than its voters', whatever
+    its LSN: a deposed primary back over the writes a later one acknowledged."""
+    return _settled_past(trace, lambda wal: WalPos(wal.timeline + 1, 0))
 
 
 def drift_two_leaders(trace: Trace, bounds: Bounds) -> Trace:
@@ -1063,11 +1071,11 @@ DRIFTS: Final[tuple[Drift[Trace], ...]] = (
     ),
     Drift("deposed leader never fenced", ONE_WRITE_AUTHORITY, drift_deposed_never_fenced),
     Drift("a voter backs two candidates", ONE_VOTE_PER_TERM, drift_double_vote),
-    Drift("a vote past the WAL gate", VOTE_LSN_ACCEPTABLE, drift_vote_past_wal_gate),
+    Drift("cleared one byte short", CLEARED_BY_A_MAJORITY, drift_cleared_one_byte_short),
     Drift(
-        "a vote for an earlier timeline",
-        VOTE_LSN_ACCEPTABLE,
-        drift_vote_from_earlier_timeline,
+        "cleared from an earlier timeline",
+        CLEARED_BY_A_MAJORITY,
+        drift_cleared_from_earlier_timeline,
     ),
     # No quorum is left to have granted the second one.
     Drift(

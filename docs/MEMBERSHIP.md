@@ -91,7 +91,7 @@ The discard is gated on lineage. `join` compares the node's `PostgreSQL` system
 identifier against the leader's `/api/v1/cluster/identity`, and clears the data
 directory only on a proven match. A match means the leader holds every write
 this node was ever told was durable — synchronous replication puts each ack on a
-standby, and the LSN gate elects only from the furthest ahead — so nothing the
+standby, and a leader opens only with all of them — so nothing the
 cluster promised is lost. Anything beyond that was never acknowledged.
 
 An unproven lineage keeps the data and refuses the join:

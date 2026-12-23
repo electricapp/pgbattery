@@ -118,7 +118,7 @@
  * === MODELING NOTE 3: what is still abstracted ===
  *
  * The Raft log is not modeled, so nothing here says the winner's data is
- * current — that is raft_lsn.tla's subject. Message loss is modeled only as
+ * current — that is clearance.tla's subject. Message loss is modeled only as
  * "the candidacy did not win in time" (AbandonCampaign), not per-message.
  * VoteDelay is the network bound the safety argument needs: a vote that takes
  * longer than LeaseDuration - QuorumTimeout to reach a majority breaks the

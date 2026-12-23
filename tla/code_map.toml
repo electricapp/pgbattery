@@ -29,15 +29,12 @@
 "governor/lease.rs" = ["expose", "fence_free", "relays", "saw_writes_open", "show_leader_lease"]
 "governor/reconciler/mod.rs" = ["open_writes"]
 
-[raft_lsn]
-"config/constants.rs" = ["LSN_CATCHUP_THRESHOLD_BYTES_ASYNC"]
-"governor/network.rs" = ["LocalWal", "VoteFrame", "vote_lsn_gate"]
-"governor/state_machine.rs" = ["candidate_may_lack_bytes"]
-
-[sync_return]
-"governor/network.rs" = ["LocalWal", "vote_lsn_gate"]
+[clearance]
+"crates/pgbattery-supervisor/src/process/settle.rs" = ["NO_STANDBY", "settled_wal"]
+"governor/reconciler/clearance.rs" = ["may_attach", "settle"]
+"governor/reconciler/follow.rs" = ["hold_to_claimed_timeline", "leave_older_leaders"]
 "governor/reconciler/replication.rs" = ["required_sync_standbys"]
-"governor/state_machine.rs" = ["applied_index", "candidate_may_lack_bytes"]
+"governor/settlement.rs" = ["Settled", "covers", "judge"]
 
 [timeline_verification]
 "crates/pgbattery-supervisor/src/process/controldata.rs" = [

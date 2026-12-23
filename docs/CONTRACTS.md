@@ -23,11 +23,10 @@ leader acknowledges what no standby has, and a failover may lose it. Up to
 16 MB of WAL is discarded (the async RPO); a former primary holding more
 refuses to discard it and stays out.
 
-An acknowledgement counts as sync from the commit of the return, not from the
-standby list that goes in just before it. A write acknowledged between the two
-is on enough standbys, but until the commit a candidate that lacks it may still
-win (L3). An acknowledgement does not say which mode it was given under, so
-without knowing the committed mode a client can rely on the async promise only.
+A write that as many standbys as sync requires held when it was acknowledged
+survives in either mode (L3), so async risks only the others. An acknowledgement
+does not say which it was, so without knowing the committed mode a client can
+rely on the async promise only.
 
 **Violation**: data loss or duplicate write after failover.
 
@@ -108,24 +107,24 @@ than silently dropped from the analysis.
 
 ---
 
-### L3 — LSN-Safe Election (FATAL)
+### L3 — LSN-Safe Promotion (FATAL)
 
-A candidate behind a voter's WAL must not get that voter's vote: under sync by
-any byte, under a committed async fallback by more than the async RPO (16 MB).
-The candidate says which holds, from all of its own log: one that can win holds
-the return to sync, which a voter may not have heard of yet. Both positions are
-read at vote time. Under sync the sync set meets every majority, so a candidate
-missing an acknowledged write cannot be elected.
+A primary opens only on a leader that has every write that as many standbys as
+sync requires held when it was acknowledged. Before it opens, a majority of
+voters stops confirming commits to any older leader and says where its WAL ends,
+and the leader has all of it.
+One that lacks some hands the leadership to the voter with the most. Whom Raft
+elects does not depend on WAL, and neither does the contract on the replication
+mode.
 
-**Violation**: new leader elected with stale WAL, causing unrecoverable
-data loss on promotion.
+**Violation**: a leader promotes, or opens writes, without such a write, causing
+unrecoverable data loss.
 
-**Tests**: unit and property tests in `governor/network.rs`
-(`under_sync_a_candidate_one_byte_behind_is_refused`,
-`the_standby_holding_the_most_wal_wins_once_the_leader_is_gone`,
-`the_threshold_boundary_is_inclusive`, `more_wal_never_loses_a_vote`) and in
-`governor/candidacy.rs` (`a_return_to_sync_counts_before_it_is_applied`). The
-return from async to sync is `tla/sync_return.tla` and, in the simulation,
+**Tests**: `tla/clearance.tla` and its five counterexamples; unit and property
+tests in `governor/settlement.rs`
+(`a_leader_one_byte_short_waits_for_the_others_and_then_hands_over`,
+`a_hand_over_always_goes_up`); `crates/pgbattery-supervisor/tests/settled_wal.rs`
+against a real PostgreSQL; every schedule of the simulation, and
 `a_write_acknowledged_as_sync_returns_survives_the_leader`.
 `testing/torn_raft.py` covers the storage side of the same property: a node
 whose `raft.db` was torn must tolerate the damage cleanly or refuse to start,
@@ -179,6 +178,14 @@ contract. The rule itself is `tla/read_lease.tla`.
 
 After a supported fault (leader crash, single-node failure), a writable leader
 must be elected within 30 seconds on a healthy 3-node cluster.
+
+One case is outside the 30 seconds. With one node down, the leader opens only
+once the other has said where its WAL ends (L3), and a PostgreSQL that has
+restarted cannot say so before it has replayed all the WAL it holds. That is the
+WAL since its last restartpoint, about 5 minutes (`checkpoint_timeout`) or 1 GB
+(`max_wal_size`) of writes, and whatever it had received and not replayed. With
+`recovery_min_apply_delay` set there is no bound. Writes stay closed for that
+long, and the leader's log names the voter and what it answered (`Replaying`).
 
 **Violation**: cluster stuck with no leader for > 30 seconds after a supported
 fault.
@@ -359,7 +366,7 @@ oracle data it must reject, proving the oracle can fail.
 | W3                                | FATAL    | `ddl-failover`                                                                                                                                                                                                         | `assert-sanity-ddl`                                                                                                                                                                                                                                     |
 | L1                                | FATAL    | `stale-leader-fencing`, `rogue-pg-promote`, `correctness-lite-invariants` I4, `dual-writability-prober`, `testing/wal_enospc.py` (prober across the full-disk window)                                                  | unit: `test_two_confirmed_acceptances_is_a_fatal_violation`, `test_split_brain_signal_flags_l2`                                                                                                                                                         |
 | L2                                | FATAL    | `majority-loss`, `async-degraded-durability`, `correctness-lite-invariants` I5                                                                                                                                         | unit: `test_contained_ack_is_fatal_i5`, `test_fence_failure_signal_flags_l2`                                                                                                                                                                            |
-| L3                                | FATAL    | unit: `the_threshold_boundary_is_inclusive`, `testing/torn_raft.py` — a torn `raft.db` must tolerate or refuse, never vote on a store nothing vouched for                                                              | unit: `test_emergency_fence_without_confirmation_flags_l3`, LSN-gate proptest, `testing/torn_raft.py` run with the store mangled past repair                                                                                                            |
+| L3                                | FATAL    | unit: `a_hand_over_always_goes_up`, `testing/torn_raft.py` — a torn `raft.db` must tolerate or refuse, never vote on a store nothing vouched for                                                                       | unit: `test_emergency_fence_without_confirmation_flags_l3`, the simulation's `OpensWithoutAsking` and `SettlesWhileStreaming`, `testing/torn_raft.py` run with the store mangled past repair                                                            |
 | L4                                | FATAL    | unit: `a_follower_stops_relaying_to_a_leader_without_a_quorum`, `a_client_waits_for_the_lease_to_be_shown_again`; live: `trace-validation`, whose `trace_lease` rule holds a follower's evidence to its leader's fence | unit: `an_answer_that_outlived_the_leaders_lease_is_withheld`; `tla/read_lease.inv-evidence-from-arrival.cfg`, `tla/read_lease.inv-answer-runs-to-lease-end.cfg`; the drift in `testing/trace_lease.py`                                                 |
 | Linearizability (single-register) | FATAL    | `linearizability-register`                                                                                                                                                                                             | `testing/test_checker_sanity.py` — every `assert_flagged` case                                                                                                                                                                                          |
 | V1                                | SLO      | `ha-sequential` wait budgets, `ha-controlplane-pr`                                                                                                                                                                     | —                                                                                                                                                                                                                                                       |

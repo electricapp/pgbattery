@@ -15,7 +15,6 @@ use std::time::Duration;
 use bytes::{Buf, BufMut, BytesMut};
 use futures_util::future::BoxFuture;
 use openraft::alias::{SnapshotMetaOf, VoteOf};
-use openraft::async_runtime::WatchReceiver as _;
 use openraft::raft::{
     AppendEntriesRequest, StreamAppendResult, TransferLeaderRequest, VoteRequest, VoteResponse,
 };
@@ -29,13 +28,11 @@ use tokio_rustls::TlsConnector;
 
 use super::SharedLeaseState;
 use super::leader_lease::LeaseLeft;
-use super::pg_control::VoteSession;
 use super::raft::{Raft, TypeConfig};
-use super::state_machine::NodeId;
+use super::settlement::{Answer, AskSettled, Reply, SharedFollowing};
 use super::tls::RaftTlsConfig;
 use crate::error::{Error, Result};
-use crate::observability::spec_trace::{self, SpecEvent, VoterWal};
-use pgbattery_core::WalEnd;
+use crate::observability::spec_trace::{self, SpecEvent};
 
 /// Maximum RPC frame size. A snapshot travels in one frame and is a few KB:
 /// node ids, addresses and the cutover record.
@@ -162,6 +159,19 @@ where
     finish_frame(buf, len_pos)
 }
 
+/// Decode a body to its last byte. Postcard ignores what is left over, which
+/// may be a condition a peer of another version put on its request.
+fn decode_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
+    let (decoded, rest) = postcard::take_from_bytes(body)?;
+    if !rest.is_empty() {
+        let left = rest.len();
+        return Err(Error::Protocol(format!(
+            "{left} bytes of an RPC body left over: the peer runs a version with another layout"
+        )));
+    }
+    Ok(decoded)
+}
+
 /// Capacity retained by a staging buffer once it is empty. A 4 MB
 /// `InstallSnapshot` must not pin its high-water allocation for the
 /// connection's remaining life.
@@ -278,6 +288,9 @@ pub enum RpcType {
     /// `leader_lease`.
     LeaseQuery = 12,
     LeaseQueryResponse = 13,
+    /// A leader asks where this node's WAL ends in its term.
+    AskSettled = 14,
+    AskSettledResponse = 15,
 }
 
 impl RpcType {
@@ -290,13 +303,15 @@ impl RpcType {
             Self::PreVote => Ok(Self::PreVoteResponse),
             Self::TransferLeader => Ok(Self::TransferLeaderResponse),
             Self::LeaseQuery => Ok(Self::LeaseQueryResponse),
+            Self::AskSettled => Ok(Self::AskSettledResponse),
             Self::AppendEntriesResponse
             | Self::VoteResponse
             | Self::InstallSnapshotResponse
             | Self::VersionNotAccepted
             | Self::PreVoteResponse
             | Self::TransferLeaderResponse
-            | Self::LeaseQueryResponse => {
+            | Self::LeaseQueryResponse
+            | Self::AskSettledResponse => {
                 Err(Error::Protocol(format!("not a request RPC type: {self:?}")))
             }
         }
@@ -321,6 +336,8 @@ impl TryFrom<u8> for RpcType {
             11 => Ok(Self::TransferLeaderResponse),
             12 => Ok(Self::LeaseQuery),
             13 => Ok(Self::LeaseQueryResponse),
+            14 => Ok(Self::AskSettled),
+            15 => Ok(Self::AskSettledResponse),
             _ => Err(Error::Protocol(format!("Invalid RPC type: {value}"))),
         }
     }
@@ -329,8 +346,7 @@ impl TryFrom<u8> for RpcType {
 /// What answering a peer reads.
 pub(super) struct RpcService {
     pub(super) raft: Arc<Raft>,
-    /// This node's own WAL position, read live for each vote request.
-    pub(super) local_wal: Arc<LocalWal>,
+    pub(super) following: SharedFollowing,
     /// This node's own lease, for the followers that ask after it.
     pub(super) lease: SharedLeaseState,
 }
@@ -361,7 +377,7 @@ impl RaftRpcServer {
     pub async fn new_with_tls(
         addr: SocketAddr,
         raft: Arc<Raft>,
-        local_wal: Arc<LocalWal>,
+        following: SharedFollowing,
         lease: SharedLeaseState,
         tls_config: Option<RaftTlsConfig>,
         shutdown_rx: watch::Receiver<bool>,
@@ -387,7 +403,7 @@ impl RaftRpcServer {
             listener,
             service: Arc::new(RpcService {
                 raft,
-                local_wal,
+                following,
                 lease,
             }),
             tls_config,
@@ -591,168 +607,12 @@ where
     }
 }
 
-/// A vote or pre-vote as it travels: openraft's request plus what the
-/// candidate holds.
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct VoteFrame {
-    pub(super) request: VoteRequest<TypeConfig>,
-    /// How many bytes of the voter's WAL the candidate may lack
-    /// ([`super::candidacy::Candidacy`]).
-    pub(super) may_lack: u64,
-    /// Where the candidate's WAL ended when it asked ([`LocalWal::read`]);
-    /// `None` when it could not say.
-    pub(super) candidate_wal: Option<WalEnd>,
-}
-
 /// A whole snapshot as it travels.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct SnapshotFrame {
     pub(super) vote: VoteOf<TypeConfig>,
     pub(super) meta: SnapshotMetaOf<TypeConfig>,
     pub(super) data: Vec<u8>,
-}
-
-/// What a node knows of its own WAL when a vote is sent or answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OwnWal {
-    /// Where its running server's WAL ends, or a cleanly stopped data
-    /// directory's.
-    At(WalEnd),
-    /// It has no data directory, so it holds nothing an election could lose.
-    Empty,
-    /// Its `PostgreSQL` did not answer and did not stop cleanly, or it holds
-    /// received WAL on a timeline its replay has not reached.
-    Unknown,
-}
-
-/// Raft's up-to-date rule applied to `PostgreSQL`: grant only a candidate that
-/// holds this voter's WAL.
-///
-/// Positions compare timeline first, as Raft compares a log's last term
-/// before its length. A later timeline was begun by a leader this gate
-/// elected, holding every acknowledged write to its fork; what an earlier
-/// timeline holds past that fork was never acknowledged, however far its LSN
-/// runs (a deposed primary's unreplicated tail, or a shutdown checkpoint in a
-/// fresh segment). On one timeline the candidate must reach the voter's
-/// position, short of it by no more than `may_lack`.
-///
-/// Under sync replication the sync set intersects every majority, so some
-/// voter in any electing majority holds every acknowledged write, and the
-/// winner holds it too. Both positions are read at vote time, so a leader's
-/// last report frozen at its death plays no part. The candidate says what it
-/// may lack: the voter's own log may lag the return to sync whose first writes
-/// it holds. A voter that cannot place its own WAL refuses: it may be the one
-/// holding the writes.
-pub(crate) const fn vote_lsn_gate(
-    candidate: Option<WalEnd>,
-    voter: OwnWal,
-    may_lack: u64,
-) -> std::result::Result<(), &'static str> {
-    match (voter, candidate) {
-        (OwnWal::Empty, _) => Ok(()),
-        (OwnWal::Unknown, _) => Err("this voter cannot place its own WAL"),
-        (OwnWal::At(_), None) => Err("the candidate sent no WAL position"),
-        (OwnWal::At(own), Some(theirs)) => {
-            if theirs.timeline > own.timeline {
-                Ok(())
-            } else if theirs.timeline < own.timeline {
-                Err("the candidate's WAL ends on an earlier timeline than this voter's")
-            } else if theirs.lsn.saturating_add(may_lack) >= own.lsn {
-                Ok(())
-            } else {
-                Err("the candidate lacks more of this voter's WAL than it may")
-            }
-        }
-    }
-}
-
-impl OwnWal {
-    /// The position a vote this node sends carries.
-    #[must_use]
-    pub const fn position(self) -> Option<WalEnd> {
-        match self {
-            Self::At(end) => Some(end),
-            Self::Empty | Self::Unknown => None,
-        }
-    }
-
-    const fn traced(self) -> VoterWal {
-        match self {
-            Self::At(end) => VoterWal::At(end),
-            Self::Empty => VoterWal::Empty,
-            Self::Unknown => VoterWal::Unknown,
-        }
-    }
-}
-
-/// This node's own WAL, read live when it asks for a vote and when it answers
-/// one: sessions of its own, never the supervisor lock a demote holds for
-/// minutes.
-#[derive(Debug)]
-pub struct LocalWal {
-    session: Box<dyn VoteSession>,
-}
-
-impl LocalWal {
-    /// How long a vote waits on this node's running `PostgreSQL`.
-    const SQL_BUDGET: Duration = Duration::from_millis(500);
-    /// How long a vote waits for this node's WAL position at all.
-    const BUDGET: Duration = Duration::from_secs(1);
-    const DRAIN_POLL: Duration = Duration::from_millis(20);
-
-    #[must_use]
-    pub fn new(session: impl VoteSession + 'static) -> Self {
-        Self {
-            session: Box::new(session),
-        }
-    }
-
-    /// Where this node's WAL ends, or why that cannot be said.
-    ///
-    /// A server that does not answer may be stopped, and a cleanly stopped
-    /// data directory says where its WAL ends: a Track B freeze stops every
-    /// standby, and without that the cluster could not elect the leader that
-    /// moves the record on.
-    pub async fn read(&self) -> OwnWal {
-        let read = async {
-            if let Ok(Ok(end)) =
-                tokio::time::timeout(Self::SQL_BUDGET, self.session.wal_end()).await
-            {
-                return end.map_or(OwnWal::Unknown, OwnWal::At);
-            }
-            if !self.session.has_data_directory() {
-                return OwnWal::Empty;
-            }
-            match self.session.stopped_wal_end().await {
-                Ok(Some(end)) => OwnWal::At(end),
-                Ok(None) | Err(_) => OwnWal::Unknown,
-            }
-        };
-        tokio::time::timeout(Self::BUDGET, read)
-            .await
-            .unwrap_or(OwnWal::Unknown)
-    }
-
-    /// Wait until this node's `PostgreSQL` takes no client writes and `target`
-    /// holds everything it wrote.
-    ///
-    /// A standby, or a server that is not running, writes nothing.
-    pub async fn drained_to(&self, target: NodeId) {
-        loop {
-            match self.session.write_state().await {
-                Err(Error::PostgresNotReady(_)) => return,
-                Ok(state) if state.in_recovery => return,
-                Ok(state)
-                    if !state.client_writable()
-                        && matches!(self.session.standby_holds_all_wal(target).await, Ok(true)) =>
-                {
-                    return;
-                }
-                Ok(_) | Err(_) => {}
-            }
-            tokio::time::sleep(Self::DRAIN_POLL).await;
-        }
-    }
 }
 
 fn raft_err<E: std::fmt::Display>(e: E) -> Error {
@@ -773,18 +633,17 @@ impl RpcService {
         tracing::trace!(%peer_addr, ?rpc, "Received Raft RPC");
         match rpc {
             RpcType::AppendEntries => {
-                let req: AppendEntriesRequest<TypeConfig> = postcard::from_bytes(body)?;
+                let req: AppendEntriesRequest<TypeConfig> = decode_body(body)?;
                 let result = self.raft.append_entries(req).await.map_err(raft_err)?;
                 let resp: StreamAppendResult<TypeConfig> = result.map_err(Into::into);
                 append_frame_serialize(out, reply, corr_id, &resp)
             }
             RpcType::Vote | RpcType::PreVote => {
-                let frame: VoteFrame = postcard::from_bytes(body)?;
-                let resp = self.answer_vote(rpc, frame).await?;
+                let resp = self.answer_vote(rpc, decode_body(body)?).await?;
                 append_frame_serialize(out, reply, corr_id, &resp)
             }
             RpcType::InstallSnapshot => {
-                let SnapshotFrame { vote, meta, data } = postcard::from_bytes(body)?;
+                let SnapshotFrame { vote, meta, data } = decode_body(body)?;
                 let snapshot = Snapshot {
                     meta,
                     snapshot: Cursor::new(data),
@@ -797,7 +656,7 @@ impl RpcService {
                 append_frame_serialize(out, reply, corr_id, &resp)
             }
             RpcType::TransferLeader => {
-                let req: TransferLeaderRequest<TypeConfig> = postcard::from_bytes(body)?;
+                let req: TransferLeaderRequest<TypeConfig> = decode_body(body)?;
                 let resp = self
                     .raft
                     .handle_transfer_leader(req)
@@ -810,57 +669,32 @@ impl RpcService {
                 let millis = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
                 append_frame_serialize(out, reply, corr_id, &LeaseLeft { millis })
             }
+            RpcType::AskSettled => {
+                let settled = self.following.write().answer(decode_body(body)?);
+                append_frame_serialize(out, reply, corr_id, &settled)
+            }
             _ => Err(Error::Protocol(format!("Unexpected request type: {rpc:?}"))),
         }
     }
 
-    /// Answer a vote or a pre-vote. Raft is asked only about a candidate that
-    /// holds this voter's WAL.
+    /// Answer a vote or a pre-vote. No WAL is weighed: a leader that lacks
+    /// some finds out before its primary opens (`settlement`).
     async fn answer_vote(
         &self,
         rpc: RpcType,
-        frame: VoteFrame,
+        request: VoteRequest<TypeConfig>,
     ) -> Result<VoteResponse<TypeConfig>> {
-        let VoteFrame {
-            request,
-            may_lack,
-            candidate_wal,
-        } = frame;
+        if rpc == RpcType::PreVote {
+            return self.raft.pre_vote(request).await.map_err(raft_err);
+        }
         let candidate = request.vote.leader_id().node_id;
         let term = request.vote.leader_id().term;
-        let own = self.local_wal.read().await;
-
-        let resp = match vote_lsn_gate(candidate_wal, own, may_lack) {
-            Ok(()) if rpc == RpcType::PreVote => {
-                self.raft.pre_vote(request).await.map_err(raft_err)?
-            }
-            Ok(()) => self.raft.vote(request).await.map_err(raft_err)?,
-            Err(reason) => {
-                tracing::warn!(
-                    candidate,
-                    ?rpc,
-                    ?candidate_wal,
-                    ?own,
-                    may_lack,
-                    reason,
-                    "Rejecting a candidate behind this voter's WAL"
-                );
-                metrics::counter!("pgbattery_votes_lsn_rejected").increment(1);
-                // This voter's own vote tells the candidate its term. The log
-                // position stays unsaid: the metrics lack its term.
-                VoteResponse::new(self.raft.metrics().borrow_watched().vote, None, false)
-            }
-        };
-        if rpc == RpcType::Vote {
-            spec_trace::record(SpecEvent::Vote {
-                term,
-                candidate,
-                granted: resp.vote_granted,
-                candidate_wal,
-                voter_wal: own.traced(),
-                may_lack,
-            });
-        }
+        let resp = self.raft.vote(request).await.map_err(raft_err)?;
+        spec_trace::record(SpecEvent::Vote {
+            term,
+            candidate,
+            granted: resp.vote_granted,
+        });
         Ok(resp)
     }
 }
@@ -1098,7 +932,20 @@ impl RaftRpcClient {
         R: serde::de::DeserializeOwned,
     {
         let response = self.request(conn, addr, rpc_type, req).await?;
-        Ok(postcard::from_bytes(&response)?)
+        decode_body(&response)
+    }
+
+    /// Ask the member at `addr` where its WAL ends in the asking leader's term.
+    pub(super) async fn ask_settled(&self, addr: SocketAddr, ask: AskSettled) -> Answer {
+        /// How long a leader waits on one member before it asks again.
+        const BUDGET: Duration = Duration::from_millis(500);
+        let mut conn = None;
+        let answer = self.call::<_, Reply>(&mut conn, addr, RpcType::AskSettled, &ask);
+        match tokio::time::timeout(BUDGET, answer).await {
+            Ok(Ok(Ok(settled))) => Answer::Settled(settled.wal),
+            Ok(Ok(Err(why))) => Answer::NotYet(why),
+            Ok(Err(_)) | Err(_) => Answer::Silent,
+        }
     }
 
     /// One exchange on the connection in `conn`, reconnecting once if it has
@@ -1217,156 +1064,31 @@ impl TcpDial {
 mod tests {
     use super::*;
 
-    const fn at(timeline: u32, lsn: u64) -> WalEnd {
-        WalEnd { timeline, lsn }
-    }
-
-    /// H15: the leader died mid bulk-load having written to 10 MB; the sync
-    /// standby holds 9 MB, the other 8 MB. Live positions elect the sync
-    /// standby at once, and never the one missing its WAL.
-    #[test]
-    fn the_standby_holding_the_most_wal_wins_once_the_leader_is_gone() {
-        let sync_standby = OwnWal::At(at(1, 9_000_000));
-        let lagging = OwnWal::At(at(1, 8_000_000));
-        assert_eq!(vote_lsn_gate(Some(at(1, 9_000_000)), lagging, 0), Ok(()));
-        assert!(vote_lsn_gate(Some(at(1, 8_000_000)), sync_standby, 0).is_err());
-    }
-
-    #[test]
-    fn under_sync_a_candidate_one_byte_behind_is_refused() {
-        // That byte may be an acknowledged commit only this voter holds.
-        assert!(vote_lsn_gate(Some(at(1, 99)), OwnWal::At(at(1, 100)), 0).is_err());
-        assert_eq!(
-            vote_lsn_gate(Some(at(1, 100)), OwnWal::At(at(1, 100)), 0),
-            Ok(())
-        );
-    }
-
-    /// Elle `asymmetric_partition`, term 4: node1, deposed on timeline 1 and
-    /// stopped for `pg_rewind`, carried its shutdown checkpoint, which
-    /// archiving had put at the start of a fresh segment; node2 held node3's
-    /// acknowledged timeline-2 writes to a lower LSN. Granting it discarded
-    /// them.
-    #[test]
-    fn a_candidate_on_an_earlier_timeline_is_refused_however_far_its_lsn_runs() {
-        let holding_acked_writes = OwnWal::At(at(2, 0x596_0088));
-        let deposed_and_stopped = Some(at(1, 0x600_0028));
-        assert!(vote_lsn_gate(deposed_and_stopped, holding_acked_writes, 0).is_err());
-        assert!(
-            vote_lsn_gate(
-                deposed_and_stopped,
-                holding_acked_writes,
-                crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC
-            )
-            .is_err()
-        );
-    }
-
-    /// The other side of that vote: what a deposed primary holds past the
-    /// fork was never acknowledged, so it does not stand in a later
-    /// timeline's way.
-    #[test]
-    fn a_candidate_on_a_later_timeline_wins_whatever_an_earlier_one_holds() {
-        let deposed_and_stopped = OwnWal::At(at(1, 0x600_0028));
-        assert_eq!(
-            vote_lsn_gate(Some(at(2, 0x596_0088)), deposed_and_stopped, 0),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn a_committed_async_fallback_allows_its_rpo_bound() {
-        assert_eq!(
-            vote_lsn_gate(Some(at(1, 0)), OwnWal::At(at(1, 1_000)), 16_000_000),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn an_unreadable_voter_refuses_and_an_empty_one_grants() {
-        // An unreadable voter may hold the writes; an empty one holds nothing.
-        assert!(vote_lsn_gate(Some(at(u32::MAX, u64::MAX)), OwnWal::Unknown, 0).is_err());
-        assert_eq!(vote_lsn_gate(None, OwnWal::Empty, 0), Ok(()));
-    }
-
-    #[test]
-    fn a_candidate_with_no_position_is_refused_by_a_voter_with_data() {
-        assert!(vote_lsn_gate(None, OwnWal::At(at(1, 1)), 16_000_000).is_err());
-    }
-
-    mod props {
-        use super::*;
-        use proptest::prelude::*;
-
-        fn threshold() -> impl Strategy<Value = u64> {
-            prop_oneof![
-                Just(0),
-                Just(crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC)
-            ]
-        }
-
-        fn wal_end() -> impl Strategy<Value = WalEnd> {
-            (1u32..6, any::<u64>()).prop_map(|(timeline, lsn)| at(timeline, lsn))
-        }
-
-        proptest! {
-            /// More WAL never loses a vote, and a candidate holding exactly
-            /// the voter's WAL always wins it: whoever holds the most WAL in
-            /// a majority can be elected by it, so the gate cannot livelock.
-            #[test]
-            fn more_wal_never_loses_a_vote(
-                voter in wal_end(),
-                lower in wal_end(),
-                higher in wal_end(),
-                threshold in threshold(),
-            ) {
-                let (lower, higher) = (lower.min(higher), lower.max(higher));
-                let own = OwnWal::At(voter);
-                prop_assert!(
-                    vote_lsn_gate(Some(lower), own, threshold).is_err()
-                        || vote_lsn_gate(Some(higher), own, threshold).is_ok()
-                );
-                prop_assert!(vote_lsn_gate(Some(voter), own, threshold).is_ok());
-            }
-
-            /// No threshold reaches across a timeline: a candidate on an
-            /// earlier one is refused at any LSN.
-            #[test]
-            fn an_earlier_timeline_never_wins(
-                voter in wal_end(),
-                behind in 1u32..6,
-                lsn in any::<u64>(),
-                threshold in threshold(),
-            ) {
-                prop_assume!(behind < voter.timeline);
-                let own = OwnWal::At(voter);
-                prop_assert!(vote_lsn_gate(Some(at(behind, lsn)), own, threshold).is_err());
-            }
-
-            /// The boundary is inclusive: exactly `threshold` behind wins, one
-            /// byte further loses.
-            #[test]
-            fn the_threshold_boundary_is_inclusive(
-                timeline in 1u32..6,
-                voter in 20_000_000u64..u64::MAX,
-                threshold in threshold(),
-            ) {
-                let own = OwnWal::At(at(timeline, voter));
-                prop_assert!(
-                    vote_lsn_gate(Some(at(timeline, voter - threshold)), own, threshold).is_ok()
-                );
-                prop_assert!(
-                    vote_lsn_gate(Some(at(timeline, voter - threshold - 1)), own, threshold).is_err()
-                );
-            }
-        }
-    }
-
     #[test]
     fn test_rpc_type_conversion() {
         assert_eq!(RpcType::try_from(1u8).unwrap(), RpcType::AppendEntries);
         assert_eq!(RpcType::try_from(3u8).unwrap(), RpcType::Vote);
         assert!(RpcType::try_from(100u8).is_err());
+    }
+
+    /// A vote from a version that weighs WAL in elections names what the
+    /// candidate holds after the request. Its leader opens without being
+    /// cleared, so a grant that never read the rest could lose a write.
+    #[test]
+    fn a_vote_that_says_more_than_this_version_reads_is_refused() {
+        let request = VoteRequest::<TypeConfig>::new(VoteOf::<TypeConfig>::new(3, 1), None);
+        let (may_lack, candidate_wal) = (0u64, None::<pgbattery_core::WalEnd>);
+        let older = postcard::to_allocvec(&(&request, may_lack, candidate_wal)).unwrap();
+        assert!(postcard::from_bytes::<VoteRequest<TypeConfig>>(&older).is_ok());
+        assert!(decode_body::<VoteRequest<TypeConfig>>(&older).is_err());
+
+        let ours = postcard::to_allocvec(&request).unwrap();
+        assert_eq!(
+            decode_body::<VoteRequest<TypeConfig>>(&ours).unwrap(),
+            request
+        );
+        let older = postcard::from_bytes::<(VoteRequest<TypeConfig>, u64)>(&ours);
+        assert!(older.is_err(), "such a version would read ours");
     }
 
     #[test]

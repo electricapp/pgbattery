@@ -59,31 +59,23 @@ class Run:
             lease_leader=lease_leader,
         )
 
-    def vote(
+    def vote(self, node: int, at: int, term: int, candidate: int, granted: bool = True) -> int:
+        return self.add(node, at, kind="vote", term=term, candidate=candidate, granted=granted)
+
+    def settled(self, node: int, at: int, term: int, timeline: int, lsn: int) -> int:
+        return self.add(node, at, kind="settled", term=term, wal={"timeline": timeline, "lsn": lsn})
+
+    def cleared(
         self,
         node: int,
         at: int,
         term: int,
-        candidate: int,
-        granted: bool = True,
-        candidate_lsn: int | None = 500,
-        voter_wal: object = None,
-        may_lack: int = 0,
-        candidate_timeline: int = 1,
+        timeline: int,
+        lsn: int,
+        voter_sets: tuple[tuple[int, ...], ...] = ((1, 2, 3),),
     ) -> int:
-        return self.add(
-            node,
-            at,
-            kind="vote",
-            term=term,
-            candidate=candidate,
-            granted=granted,
-            candidate_wal=None
-            if candidate_lsn is None
-            else {"timeline": candidate_timeline, "lsn": candidate_lsn},
-            voter_wal={"at": {"timeline": 1, "lsn": 500}} if voter_wal is None else voter_wal,
-            may_lack=may_lack,
-        )
+        end = {"timeline": timeline, "lsn": lsn}
+        return self.add(node, at, kind="cleared", term=term, wal=end, voter_sets=voter_sets)
 
     def trace(self, evicted: frozenset[tuple[int, int]] = frozenset()) -> tc.Trace:
         return tc.Trace(
@@ -119,6 +111,8 @@ def failover(run: Run, open_at: int = 4_100) -> dict[str, int]:
     run.raft(3, 2_111, term=2, leader=None)
     run.raft(2, 2_150, term=2, leader=2)
     run.raft(3, 2_200, term=2, leader=2)
+    seqs["settled"] = run.settled(3, 2_210, term=2, timeline=1, lsn=500)
+    run.cleared(2, 2_220, term=2, timeline=1, lsn=500)
     seqs["open"] = run.open(2, open_at)
     run.anchor(2, open_at + 1, stamped=False)
     run.writes(2, open_at + 50, writable=True, lease_valid=True, lease_leader=True)
@@ -275,45 +269,58 @@ class WriteStateTest(unittest.TestCase):
         self.assertEqual(spans, [tc.Span(1, 100, 2_000, certain=True)])
 
 
+class ClearanceTest(unittest.TestCase):
+    def clearance(self, settled_in: int, timeline: int, lsn: int) -> tc.Report:
+        """node2 is cleared in term 2 with WAL to 500 on timeline 2, over what
+        node3 settled on."""
+        run = Run()
+        run.raft(1, 0, term=1, leader=None)
+        run.settled(3, 10, term=settled_in, timeline=timeline, lsn=lsn)
+        run.cleared(2, 20, term=2, timeline=2, lsn=500)
+        return checked(run)
+
+    def test_a_leader_is_cleared_only_over_wal_it_has(self) -> None:
+        for settled_in, timeline, lsn, holds in (
+            (2, 2, 500, True),
+            (2, 2, 501, False),
+            # The Elle asymmetric_partition term-4 shape, and its converse.
+            (2, 1, 9_000, True),
+            (2, 3, 1, False),
+            # An answer to an earlier leader counts for nothing.
+            (1, 2, 500, False),
+        ):
+            with self.subTest(settled_in=settled_in, timeline=timeline, lsn=lsn):
+                violated = self.clearance(settled_in, timeline, lsn).violated(
+                    tc.CLEARED_BY_A_MAJORITY
+                )
+                self.assertEqual(violated == [], holds)
+
+    def test_a_majority_is_of_the_voters_in_force(self) -> None:
+        for voter_sets, holds in (
+            (((2,),), True),  # A founder is alone.
+            (((1, 2),), False),
+            (((1, 2, 4),), False),  # node3 is a learner; its answer is no vote.
+            (((1, 2, 3), (2, 3, 4)), True),
+            (((1, 2, 3), (1, 2, 4)), False),
+        ):
+            with self.subTest(voter_sets=voter_sets):
+                run = Run()
+                run.raft(1, 0, term=1, leader=None)
+                run.raft(4, 0, term=1, leader=None)
+                run.settled(3, 10, term=2, timeline=2, lsn=500)
+                run.cleared(2, 20, term=2, timeline=2, lsn=500, voter_sets=voter_sets)
+                violated = checked(run).violated(tc.CLEARED_BY_A_MAJORITY)
+                self.assertEqual(violated == [], holds)
+
+    def test_an_unread_answer_is_unverifiable(self) -> None:
+        run = Run()
+        seqs = failover(run)
+        report = tc.check(run.trace(evicted=frozenset({(3, seqs["settled"])})), BOUNDS)
+        self.assertEqual(report.violated(tc.CLEARED_BY_A_MAJORITY), [])
+        self.assertIn(tc.CLEARED_BY_A_MAJORITY.name, {f.rule for f in report.unverifiable})
+
+
 class VoteTest(unittest.TestCase):
-    def test_an_empty_voter_may_grant_anyone(self) -> None:
-        # IsLSNAcceptable against a position of zero.
-        run = Run()
-        run.raft(3, 0, term=1, leader=None)
-        run.vote(3, 10, term=2, candidate=2, candidate_lsn=None, voter_wal="empty")
-        self.assertEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
-
-    def test_a_grant_over_an_unread_wal_is_caught(self) -> None:
-        run = Run()
-        run.vote(3, 10, term=2, candidate=2, voter_wal="unknown")
-        self.assertNotEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
-
-    def test_a_candidate_may_lack_what_it_says_and_no_more(self) -> None:
-        run = Run()
-        run.vote(3, 10, term=2, candidate=2, candidate_lsn=400, may_lack=100)
-        self.assertEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
-        run.vote(3, 20, term=3, candidate=2, candidate_lsn=399, may_lack=100)
-        self.assertNotEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
-
-    def test_timelines_order_before_positions(self) -> None:
-        # The Elle asymmetric_partition term-4 grant, and its converse.
-        on_two = {"at": {"timeline": 2, "lsn": 0x5960088}}
-        run = Run()
-        run.vote(3, 10, term=2, candidate=2, candidate_lsn=0x6000028, voter_wal=on_two)
-        self.assertNotEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
-        on_one = {"at": {"timeline": 1, "lsn": 0x6000028}}
-        run = Run()
-        run.vote(
-            3,
-            10,
-            term=2,
-            candidate=2,
-            candidate_lsn=0x5960088,
-            candidate_timeline=2,
-            voter_wal=on_one,
-        )
-        self.assertEqual(checked(run).violated(tc.VOTE_LSN_ACCEPTABLE), [])
-
     def test_a_grant_below_the_voters_own_term_is_caught(self) -> None:
         run = Run()
         run.raft(3, 0, term=5, leader=None)

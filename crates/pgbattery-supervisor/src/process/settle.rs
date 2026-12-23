@@ -1,0 +1,134 @@
+//! Whether an older leader can still have a commit confirmed here, and where
+//! this node's WAL ends once none can.
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use pgbattery_core::{Error, Result, WalEnd};
+
+use super::Supervisor;
+use super::config_files::{conninfo_address, follows_another};
+
+/// A `synchronous_standby_names` no standby answers to: a primary under it
+/// confirms no commit, those already waiting included, and still does not
+/// after a restart. Replaced when it next leads.
+pub const NO_STANDBY: &str = "FIRST 1 (pgbattery_no_standby)";
+
+/// How often, and how far apart, one pass looks at the startup process.
+const STARTUP_LOOKS: u32 = 20;
+const STARTUP_LOOK_INTERVAL: Duration = Duration::from_millis(5);
+
+/// This node's WAL, as an older leader left it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettledWal {
+    /// No data directory. What one that it cleared to clone a leader held is
+    /// not known here.
+    Nothing,
+    Ends(WalEnd),
+    /// An older leader may still add to it.
+    Attached,
+    /// It holds more than it can place before it has replayed it.
+    Replaying,
+}
+
+impl Supervisor {
+    /// Where this node's WAL ends, once it takes none but from `leader`.
+    ///
+    /// The position is read last, so whatever came in before is in it. It is
+    /// what was received: a standby confirms a commit when it flushed it,
+    /// replayed or not. A walsender counts a standby by the priority it last
+    /// loaded itself, so a priority of zero on all of them says that each has
+    /// seen [`NO_STANDBY`].
+    ///
+    /// # Errors
+    /// The server or its configuration could not be read.
+    pub async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
+        if !self.config.pg_data_dir.join("PG_VERSION").exists() {
+            return Ok(SettledWal::Nothing);
+        }
+        // The postmaster forks a session with the configuration it has itself,
+        // and signals every process before it forks again. So a new session
+        // that sees a reload says all of them have been told.
+        self.session.invalidate().await;
+        let state = self
+            .execute_sql(&format!(
+                "SELECT CASE \
+                 WHEN NOT pg_is_in_recovery() THEN CASE \
+                     WHEN current_setting('synchronous_standby_names') = '{NO_STANDBY}' \
+                     AND NOT EXISTS (SELECT 1 FROM pg_stat_replication WHERE sync_priority > 0) \
+                     THEN 'closed' ELSE 'open' END \
+                 WHEN current_setting('primary_conninfo') <> '' AND NOT \
+                     starts_with(current_setting('primary_conninfo'), '{address}') \
+                 THEN 'open' \
+                 WHEN EXISTS (SELECT 1 FROM pg_stat_wal_receiver \
+                              WHERE (sender_host, sender_port) = ('{host}', {port})) \
+                 THEN 'streams' ELSE 'detached' END",
+                address = conninfo_address(leader),
+                host = leader.ip(),
+                port = leader.port(),
+            ))
+            .await?;
+        // What a restart would attach it to.
+        let stays = !follows_another(&self.read_auto_conf().await?, Some(leader));
+        let settled = match state.trim() {
+            "closed" => true,
+            "streams" => stays,
+            "detached" => stays && self.receives_nothing().await?,
+            "open" => false,
+            other => {
+                return Err(Error::Postgres(format!(
+                    "Unexpected settled-WAL probe: {other:?}"
+                )));
+            }
+        };
+        if !settled {
+            return Ok(SettledWal::Attached);
+        }
+        let end = self.wal_end().await?;
+        Ok(end.map_or(SettledWal::Replaying, SettledWal::Ends))
+    }
+
+    /// Whether no walreceiver runs, and none will under a configuration from
+    /// before the last reload.
+    ///
+    /// Startup launches the receiver, and takes a reload in before every
+    /// record and every launch. So it acts on the last one if it is seen
+    /// waiting to look for WAL again, held in a record, or past two records;
+    /// a receiver it launched before is a process by then.
+    async fn receives_nothing(&self) -> Result<bool> {
+        let mut replayed = HashSet::new();
+        for _ in 0..STARTUP_LOOKS {
+            let look = self
+                .execute_sql(
+                    "SELECT CASE WHEN wait_event_type = 'Lock' OR wait_event IN \
+                     ('RecoveryRetrieveRetryInterval', 'RecoveryApplyDelay', 'RecoveryPause', \
+                      'RecoveryConflictSnapshot', 'RecoveryConflictTablespace', 'BufferPin') \
+                     THEN 'seen' ELSE pg_last_wal_replay_lsn()::text END \
+                     FROM pg_stat_activity WHERE backend_type = 'startup'",
+                )
+                .await?;
+            let look = look.trim();
+            replayed.insert(look.to_owned());
+            if look == "seen" || replayed.len() > 2 {
+                let receivers = self
+                    .execute_sql(
+                        "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'walreceiver'",
+                    )
+                    .await?;
+                return Ok(receivers.trim() == "0");
+            }
+            tokio::time::sleep(STARTUP_LOOK_INTERVAL).await;
+        }
+        Ok(false)
+    }
+
+    /// Where the running server's WAL ends, received or written; `None` while
+    /// it holds more than it can place.
+    ///
+    /// # Errors
+    /// The server did not answer.
+    pub async fn wal_end(&self) -> Result<Option<WalEnd>> {
+        self.session.wal_end().await
+    }
+}
