@@ -57,6 +57,8 @@ import fault_primitives as fp
 import scheduled_workflows
 import topology
 import trace_check
+import trace_cutover
+import trace_timeline
 
 TESTING_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = TESTING_DIR.parent
@@ -1815,10 +1817,10 @@ def tla_definitions(text: str) -> set[str]:
 
 
 def trace_rule_problems(
-    rules: Iterable[trace_check.Rule], definitions: Mapping[str, set[str]]
+    rules: Sequence[trace_check.Rule], definitions: Mapping[str, set[str]]
 ) -> list[str]:
     """Trace rules that cite nothing, or cite a spec definition that does not
-    exist."""
+    exist, and specs that no rule cites."""
     problems = []
     for rule in rules:
         if not rule.refs:
@@ -1829,20 +1831,22 @@ def trace_rule_problems(
                 problems.append(f"{rule.name}: no tla/{spec}.tla")
             elif name not in definitions[spec]:
                 problems.append(f"{rule.name}: {spec} defines no {name}")
-    return problems
+    cited = {ref.partition(".")[0] for rule in rules for ref in rule.refs}
+    return problems + [f"no rule cites {spec}" for spec in sorted(definitions.keys() - cited)]
 
 
 def check_trace_rules_name_spec_definitions() -> None:
     """Every trace-validation rule must cite actions or invariants the specs
     define.
 
-    `trace_check` is how a real run is held to the specs; a rule whose cited
-    action was renamed or deleted would keep passing against a model that no
-    longer says what it claims to refine.
+    They are how a real run is held to the specs; a rule whose cited action was
+    renamed or deleted would keep passing against a model that no longer says
+    what it claims to refine. A spec no rule cites is one no run is held to.
     """
     definitions = {p.stem: tla_definitions(p.read_text(encoding="utf-8")) for p in tla_specs()}
-    if problems := trace_rule_problems(trace_check.RULES, definitions):
-        raise AssertionError("trace rules cite missing spec definitions — " + " | ".join(problems))
+    rules = (*trace_check.RULES, *trace_timeline.RULES, *trace_cutover.RULES)
+    if problems := trace_rule_problems(rules, definitions):
+        raise AssertionError("trace rules and specs disagree — " + " | ".join(problems))
 
 
 # ---------------------------------------------------------------------------

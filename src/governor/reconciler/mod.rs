@@ -140,13 +140,17 @@ pub(crate) async fn level_client_fence(
     }
     match client_fence::fence_action(wanted.fenced, seen.grants) {
         client_fence::FenceAction::Apply => {
-            client_fence::apply_client_write_fence(supervisor, &wanted.roles, cluster_id).await
+            client_fence::apply_client_write_fence(supervisor, &wanted.roles, cluster_id).await?;
+            spec_trace::record(SpecEvent::ClientFence { fenced: true });
         }
         client_fence::FenceAction::Lift => {
-            client_fence::lift_client_write_fence(supervisor, cluster_id).await
+            // Traced first: a client can write before the call returns.
+            spec_trace::record(SpecEvent::ClientFence { fenced: false });
+            client_fence::lift_client_write_fence(supervisor, cluster_id).await?;
         }
-        client_fence::FenceAction::None => Ok(()),
+        client_fence::FenceAction::None => {}
     }
+    Ok(())
 }
 
 /// What the log says of this node's configured name and boot fence.
@@ -535,7 +539,7 @@ impl NodeReconciler {
             None => {}
         }
         let primary = if promotion.primary == Some(true) && !view.pg_upgrade.frozen {
-            follow::hold_to_claimed_timeline(pg, view.timelines).await
+            follow::hold_to_claimed_timeline(pg, view.timelines, promotion.from).await
         } else {
             promotion.primary
         };

@@ -13,5 +13,5 @@ pub use pgbattery_supervisor::backup::recover_interrupted_restore;
 pub use pgbattery_supervisor::{
     BackupManager, FenceSession, FollowTerms, Followed, LineageTerm, LivenessProbe, PgWriteState,
     PostmasterState, ReadOnlyGuc, ReplicationStat, ReplicationState, RunningWal, Supervisor,
-    SupervisorConfig, SyncState, TimelineInfo, one_statement, read_system_identifier,
+    SupervisorConfig, SyncState, TimelineInfo, Timelines, one_statement, read_system_identifier,
 };

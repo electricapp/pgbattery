@@ -24,8 +24,8 @@ use super::{
 /// reconciler pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TimelineCheck {
-    Match,
-    Mismatch,
+    Match(Timelines),
+    Mismatch(Timelines),
     Unknown,
     /// The leader's address answers with data that is not proven to be the
     /// cluster's committed lineage: a stale leader view, or a wiped node that
@@ -33,11 +33,32 @@ pub(super) enum TimelineCheck {
     Foreign,
 }
 
+impl TimelineCheck {
+    /// What a move onto the leader comes to on this check.
+    const fn followed(self) -> Followed {
+        match self {
+            Self::Match(timelines) | Self::Mismatch(timelines) => Followed::Moved(timelines),
+            Self::Unknown | Self::Foreign => Followed::Deferred,
+        }
+    }
+}
+
+/// The two timelines compared before following a leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timelines {
+    /// This node's, from its control file.
+    pub local: u64,
+    /// The one the leader writes on.
+    pub leader: u64,
+}
+
 /// What an attempt to follow the leader came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Followed {
-    /// Following it, or reconfigured to.
+    /// Already following it, or a stopped server started to.
     Settled,
+    /// Reconfigured onto it, having compared these timelines.
+    Moved(Timelines),
     /// The leader could not be followed yet, and nothing was changed.
     Deferred,
 }
@@ -101,7 +122,7 @@ enum FormerPrimaryAction {
 /// The caller has already fenced this node, so what stays up cannot write.
 const fn former_primary_action(timeline: TimelineCheck) -> FormerPrimaryAction {
     match timeline {
-        TimelineCheck::Match | TimelineCheck::Mismatch => FormerPrimaryAction::Rewind,
+        TimelineCheck::Match(_) | TimelineCheck::Mismatch(_) => FormerPrimaryAction::Rewind,
         TimelineCheck::Unknown | TimelineCheck::Foreign => FormerPrimaryAction::Defer,
     }
 }
@@ -479,44 +500,45 @@ impl Supervisor {
     /// Probe local + leader state to decide the demote action. Pure decision
     /// logic — no `stop()`, no config writes, no `pg_rewind` — so the caller
     /// can act atomically once it has the answer. See [`StandbyAction`] for
-    /// the outcomes and `demote()` for the decision table.
+    /// the outcomes and `demote()` for the decision table. Returned with what
+    /// the action comes to if it moves this node.
     async fn decide_standby_action(
         &self,
         new_leader_addr: SocketAddr,
         lineage: LineageTerm,
-    ) -> Result<StandbyAction> {
+    ) -> Result<(StandbyAction, Followed)> {
         let config_changed = self.standby_config_would_change(new_leader_addr).await?;
 
         if config_changed {
             // Config IS changing. Probe timeline so we know whether to rewind
             // or just restart with new conninfo.
-            return Ok(
-                match self.check_timeline_state(new_leader_addr, lineage).await {
-                    TimelineCheck::Match => StandbyAction::Repoint,
-                    TimelineCheck::Mismatch => {
-                        // A timeline mismatch alone is NOT divergence. A
-                        // just-promoted leader is one timeline ahead of a clean
-                        // follower that hasn't switched yet (the local timeline here
-                        // is the lagging `pg_controldata` checkpoint TLI, while the
-                        // leader's is its live write TLI), and such a follower can
-                        // adopt the new timeline by streaming
-                        // (`recovery_target_timeline='latest'`) with NO rewind. Only
-                        // rewind when this node's replayed WAL is actually ahead of
-                        // the leader — i.e. it holds WAL on the old timeline the
-                        // leader forked away from. If it is at-or-behind, re-point
-                        // and stream (Repoint). A misclassification is safe: a
-                        // still-diverged node fails to stream and the next tick's
-                        // config-unchanged `Mismatch -> Rewind` path catches it, and
-                        // the `pg_rewind` divergence gate is the final data-loss
-                        // backstop regardless.
-                        Self::standby_action_for_mismatch(
-                            self.local_ahead_of_leader(new_leader_addr).await,
-                        )
-                    }
-                    TimelineCheck::Unknown => StandbyAction::Detach,
-                    TimelineCheck::Foreign => StandbyAction::Defer,
-                },
-            );
+            let check = self.check_timeline_state(new_leader_addr, lineage).await;
+            let action = match check {
+                TimelineCheck::Match(_) => StandbyAction::Repoint,
+                TimelineCheck::Mismatch(_) => {
+                    // A timeline mismatch alone is NOT divergence. A
+                    // just-promoted leader is one timeline ahead of a clean
+                    // follower that hasn't switched yet (the local timeline here
+                    // is the lagging `pg_controldata` checkpoint TLI, while the
+                    // leader's is its live write TLI), and such a follower can
+                    // adopt the new timeline by streaming
+                    // (`recovery_target_timeline='latest'`) with NO rewind. Only
+                    // rewind when this node's replayed WAL is actually ahead of
+                    // the leader — i.e. it holds WAL on the old timeline the
+                    // leader forked away from. If it is at-or-behind, re-point
+                    // and stream (Repoint). A misclassification is safe: a
+                    // still-diverged node fails to stream and the next tick's
+                    // config-unchanged `Mismatch -> Rewind` path catches it, and
+                    // the `pg_rewind` divergence gate is the final data-loss
+                    // backstop regardless.
+                    Self::standby_action_for_mismatch(
+                        self.local_ahead_of_leader(new_leader_addr).await,
+                    )
+                }
+                TimelineCheck::Unknown => StandbyAction::Detach,
+                TimelineCheck::Foreign => StandbyAction::Defer,
+            };
+            return Ok((action, check.followed()));
         }
 
         // Config matches. Skip the remote timeline probe when streaming is
@@ -526,24 +548,26 @@ impl Supervisor {
                 new_leader = %new_leader_addr,
                 "Already streaming from this leader; demote is a no-op"
             );
-            return Ok(StandbyAction::NoOp);
+            return Ok((StandbyAction::NoOp, Followed::Settled));
         }
 
         // Streaming broken with unchanged config. Either transient (PG will
         // retry) or timeline divergence (e.g. after backup restore). Probe
         // the leader to decide.
-        match self.check_timeline_state(new_leader_addr, lineage).await {
-            TimelineCheck::Mismatch => Ok(StandbyAction::Rewind),
+        let check = self.check_timeline_state(new_leader_addr, lineage).await;
+        let action = match check {
+            TimelineCheck::Mismatch(_) => StandbyAction::Rewind,
             TimelineCheck::Unknown => {
                 tracing::debug!(
                     new_leader = %new_leader_addr,
                     "Leader unreachable for timeline probe; deferring demote work"
                 );
-                Ok(StandbyAction::Defer)
+                StandbyAction::Defer
             }
-            TimelineCheck::Foreign => Ok(StandbyAction::Defer),
-            TimelineCheck::Match => Ok(self.classify_streaming_gap(new_leader_addr).await),
-        }
+            TimelineCheck::Foreign => StandbyAction::Defer,
+            TimelineCheck::Match(_) => self.classify_streaming_gap(new_leader_addr).await,
+        };
+        Ok((action, check.followed()))
     }
 
     /// Whether replay has anywhere left to go: this standby holds WAL past
@@ -675,11 +699,11 @@ impl Supervisor {
         new_leader_addr: SocketAddr,
         terms: FollowTerms,
     ) -> Result<Followed> {
-        match self
+        let (action, followed) = self
             .decide_standby_action(new_leader_addr, terms.lineage)
-            .await?
-        {
-            StandbyAction::NoOp => return Ok(Followed::Settled),
+            .await?;
+        match action {
+            StandbyAction::NoOp => return Ok(followed),
             StandbyAction::Defer => return Ok(Followed::Deferred),
             StandbyAction::Detach => {
                 self.leave_former_primary(new_leader_addr).await?;
@@ -688,7 +712,7 @@ impl Supervisor {
             StandbyAction::Reprovision => {
                 self.reprovision_from(new_leader_addr, terms.lineage)
                     .await?;
-                return Ok(Followed::Settled);
+                return Ok(followed);
             }
             StandbyAction::Repoint => {
                 // `primary_conninfo` and `primary_slot_name` reload from
@@ -714,7 +738,7 @@ impl Supervisor {
                     .rewind_onto_leader(new_leader_addr, pre_stop_lsn, terms)
                     .await?
                 {
-                    RewindOutcome::Reprovisioned => return Ok(Followed::Settled),
+                    RewindOutcome::Reprovisioned => return Ok(followed),
                     // Not diverged, so not ahead of the leader: the gap on a
                     // matching timeline. Restarting it unchanged would only
                     // bring it back here.
@@ -725,7 +749,7 @@ impl Supervisor {
                         report_wal_hole(new_leader_addr);
                         self.reprovision_from(new_leader_addr, terms.lineage)
                             .await?;
-                        return Ok(Followed::Settled);
+                        return Ok(followed);
                     }
                     RewindOutcome::Rewound | RewindOutcome::OnLeaderHistory => {}
                 }
@@ -737,7 +761,7 @@ impl Supervisor {
         if let Err(e) = self.drop_inactive_replica_slots().await {
             tracing::warn!(error = %e, "Could not enumerate slots to sweep after demote");
         }
-        Ok(Followed::Settled)
+        Ok(followed)
     }
 
     /// Bring a stopped `PostgreSQL` back as a standby of `new_leader_addr`,
@@ -821,11 +845,10 @@ impl Supervisor {
         );
 
         // Reach the leader before stopping for it — see `former_primary_action`.
-        if former_primary_action(
-            self.check_timeline_state(new_leader_addr, terms.lineage)
-                .await,
-        ) == FormerPrimaryAction::Defer
-        {
+        let check = self
+            .check_timeline_state(new_leader_addr, terms.lineage)
+            .await;
+        if former_primary_action(check) == FormerPrimaryAction::Defer {
             metrics::counter!("pgbattery_demote_deferred_unreachable_leader").increment(1);
             tracing::warn!(
                 new_leader = %new_leader_addr,
@@ -858,7 +881,7 @@ impl Supervisor {
                     tracing::error!(error = %e, "This directory cannot be rewound; rebuilding it from the leader");
                     self.reprovision_from(new_leader_addr, terms.lineage)
                         .await?;
-                    return Ok(Followed::Settled);
+                    return Ok(check.followed());
                 }
             }
         }
@@ -896,7 +919,7 @@ impl Supervisor {
         tracing::info!("Demotion complete, now replica");
         metrics::gauge!("pgbattery_pg_is_primary").set(0.0);
 
-        Ok(Followed::Settled)
+        Ok(check.followed())
     }
 
     /// Have we replayed PAST the leader's current WAL position?
@@ -1001,16 +1024,20 @@ impl Supervisor {
             );
             return TimelineCheck::Foreign;
         }
+        let timelines = Timelines {
+            local,
+            leader: remote,
+        };
         if local == remote {
             tracing::debug!(timeline = local, "Timelines match");
-            TimelineCheck::Match
+            TimelineCheck::Match(timelines)
         } else {
             tracing::info!(
                 local_timeline = local,
                 leader_timeline = remote,
                 "Timeline mismatch detected"
             );
-            TimelineCheck::Mismatch
+            TimelineCheck::Mismatch(timelines)
         }
     }
 
@@ -1373,14 +1400,21 @@ mod tests {
         assert_eq!(parse_leader_probe(""), None);
     }
 
+    /// And what the rewind comes to names the timelines the check compared.
     #[test]
     fn a_reachable_leader_still_gets_the_rewind() {
-        for timeline in [TimelineCheck::Match, TimelineCheck::Mismatch] {
+        let on = |local, leader| Timelines { local, leader };
+        for (check, compared) in [
+            (TimelineCheck::Match(on(2, 2)), on(2, 2)),
+            (TimelineCheck::Mismatch(on(1, 2)), on(1, 2)),
+        ] {
             assert_eq!(
-                former_primary_action(timeline),
+                former_primary_action(check),
                 FormerPrimaryAction::Rewind,
-                "{timeline:?}"
+                "{check:?}"
             );
+            assert_eq!(check.followed(), Followed::Moved(compared));
         }
+        assert_eq!(TimelineCheck::Unknown.followed(), Followed::Deferred);
     }
 }

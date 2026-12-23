@@ -1,6 +1,6 @@
-//! Spec trace: the transitions `tla/lease_fencing.tla` and `tla/raft_lsn.tla`
-//! model, recorded where they happen so `testing/trace_check.py` can check a
-//! real run against the specs.
+//! Spec trace: the transitions the specs in `tla/` model, recorded where they
+//! happen so `testing/trace_check.py` and `testing/trace_cutover.py` can check
+//! a real run against them.
 //!
 //! Events go to the debug-event buffer under [`EVENT_TYPE`] and are read
 //! through `GET /debug/events`. The buffer's sequence numbers are per process
@@ -14,6 +14,7 @@ use pgbattery_core::WalEnd;
 use serde::Serialize;
 
 use super::debug_events::DebugEventBuffer;
+use crate::governor::state_machine::{CutoverAuthorityState, CutoverPhase};
 
 /// The debug-event type every spec event is recorded under.
 pub const EVENT_TYPE: &str = "spec";
@@ -45,6 +46,43 @@ pub enum SpecEvent {
         voter_wal: VoterWal,
         threshold: u64,
     },
+    /// This node promoted: the timeline its control file named before, and
+    /// the one its server then wrote on (`None` when that read failed).
+    Promotion { from: u64, onto: Option<u32> },
+    /// This node moved onto a leader, having compared their timelines.
+    Follow { local: u64, leader: u64 },
+    /// The log entry at `index` moved the committed cutover record.
+    Cutover {
+        index: u64,
+        before: CutoverStep,
+        after: CutoverStep,
+    },
+    /// The client-write fence went on, or is about to come off.
+    ClientFence { fenced: bool },
+}
+
+/// The committed cutover record, as `tla/cutover_authority.tla` sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CutoverStep {
+    pub epoch: u64,
+    pub phase: CutoverPhase,
+    /// Whether the cluster holds client write authority under the name it
+    /// committed, so every replica traces an entry alike; one with no name
+    /// yet does not.
+    pub authority: bool,
+}
+
+impl From<&CutoverAuthorityState> for CutoverStep {
+    fn from(record: &CutoverAuthorityState) -> Self {
+        Self {
+            epoch: record.epoch,
+            phase: record.phase,
+            authority: record
+                .cluster_id
+                .as_deref()
+                .is_some_and(|name| record.holds_client_write_authority(name)),
+        }
+    }
 }
 
 /// The voter's own WAL position as its gate read it.
@@ -122,6 +160,34 @@ mod tests {
         assert_eq!(
             serde_json::to_value(VoterWal::Empty).unwrap(),
             serde_json::json!("empty")
+        );
+        let armed = CutoverStep {
+            epoch: 0,
+            phase: CutoverPhase::Armed,
+            authority: true,
+        };
+        let sealing = CutoverStep {
+            phase: CutoverPhase::Sealing,
+            authority: false,
+            ..armed
+        };
+        let cutover = serde_json::to_value(SpecEvent::Cutover {
+            index: 12,
+            before: armed,
+            after: sealing,
+        })
+        .unwrap();
+        assert_eq!(
+            cutover,
+            serde_json::json!({
+                "kind": "cutover", "index": 12,
+                "before": {"epoch": 0, "phase": "Armed", "authority": true},
+                "after": {"epoch": 0, "phase": "Sealing", "authority": false},
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(SpecEvent::ClientFence { fenced: true }).unwrap(),
+            serde_json::json!({"kind": "client_fence", "fenced": true})
         );
     }
 }

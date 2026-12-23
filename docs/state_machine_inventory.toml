@@ -44,7 +44,17 @@ enums.Standing = ["Newcomer", "Learner", "Voter", "OneOfTwo", "Elsewhere"]
 # What a node knows of its own WAL when a vote is sent or answered (§1).
 enums.OwnWal = ["At", "Empty", "Unknown"]
 # Modeled transitions recorded for trace validation (§8).
-enums.SpecEvent = ["Raft", "Anchor", "Open", "Writes", "Vote"]
+enums.SpecEvent = [
+  "Raft",
+  "Anchor",
+  "Open",
+  "Writes",
+  "Vote",
+  "Promotion",
+  "Follow",
+  "Cutover",
+  "ClientFence",
+]
 # Wire-compat labels on NodeInfo — not live Raft leadership (see STATE_MACHINE §5).
 enums.NodeRole = ["Leader", "Follower"]
 enums.TimelineCheck = ["Match", "Mismatch", "Unknown", "Foreign"]

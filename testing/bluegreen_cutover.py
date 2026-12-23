@@ -17,6 +17,8 @@ Phases:
   8. Optional --via-cli: seed green through the product's seed endpoint and
      hand off with `pgbattery upgrade postgres --blue-green` instead of
      driving each step from here
+  9. Both clusters' recorded transitions against `cutover_authority.tla`
+     (`trace_cutover.py`); the chaos cases kill nodes, and their traces
 
 Exit 0 on success; non-zero on contract failure or infra error.
 """
@@ -40,9 +42,13 @@ from rich.console import Console
 
 os.environ.setdefault("COMPOSE_FILE", "docker-compose.bluegreen.yml")
 
+import fault_primitives as fp
 import settle
 import topology
+import trace_check as tc
+import trace_cutover
 from topology import Node, Topology, load
+from trace_run import EventReader, judge
 from waiting import WaitTimeout, await_until
 
 PROJECT_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
@@ -67,6 +73,7 @@ GREEN_CLUSTER: Final[str] = "green"
 BLUE_MAJOR: Final[int] = 17
 GREEN_MAJOR: Final[int] = 18
 ARTIFACT_DIR: Final[Path] = PROJECT_ROOT / "testing/artifacts/bluegreen-u1"
+TRACE_DIR: Final[Path] = PROJECT_ROOT / "testing/artifacts/bluegreen-trace"
 
 console = Console()
 app = typer.Typer(add_completion=False)
@@ -1071,6 +1078,24 @@ def _run_prober() -> None:
     console.print("U1 prober PASS across six ports as the app role")
 
 
+def _hold_to_spec(readers: dict[str, EventReader], voters: int) -> None:
+    """Hold what both clusters recorded of this run to `cutover_authority`."""
+    for cluster, reader in readers.items():
+        reader.stop()
+        reader.dump(TRACE_DIR / f"{cluster}.json")
+    problems = judge(
+        console,
+        "Trace against cutover_authority",
+        trace_cutover.Handoff({cluster: r.trace() for cluster, r in readers.items()}),
+        tc.Bounds(fp.read_system_timings().promotion_holddown_ms, voters),
+        trace_cutover.RULES,
+        trace_cutover.check,
+        trace_cutover.DRIFTS,
+    )
+    if problems:
+        raise ContractFailure(f"the run departs from cutover_authority: {problems}")
+
+
 def _kill_and_await_down(node: Node, budget: float = 30.0) -> None:
     """Kill a container and confirm the fault's effect: it is not running."""
     _compose("kill", node.service, check=True)
@@ -1422,6 +1447,13 @@ def main(
         console.print(f"chaos={chaos} passed")
         return
 
+    readers = {
+        BLUE_CLUSTER: EventReader(blue, _token()),
+        GREEN_CLUSTER: EventReader(green, _token()),
+    }
+    for reader in readers.values():
+        reader.start()
+
     if via_cli:
         raced = _cutover_through_cli(blue_leader, green_leader, blue)
         if not raced:
@@ -1494,6 +1526,7 @@ def main(
         _rollback_drill(blue_leader, green_leader, blue, green)
 
     _run_prober()
+    _hold_to_spec(readers, voters=len(blue))
     console.print("bluegreen cutover e2e OK")
 
 

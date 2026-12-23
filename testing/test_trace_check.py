@@ -18,6 +18,7 @@ from typing import Final
 
 import api_models
 import trace_check as tc
+from trace_run import drift_problems
 
 BOUNDS: Final[tc.Bounds] = tc.Bounds(hold_down_ms=2_000, voters=3)
 
@@ -149,18 +150,30 @@ class CleanRunTest(unittest.TestCase):
 
 
 class DriftTest(unittest.TestCase):
-    """Each drift, applied to the clean run, trips the rule it targets."""
+    """Each drift, applied to the clean run, trips the rule it targets and no
+    rule it does not name."""
 
     def test_every_drift_trips_its_rule(self) -> None:
         run = Run()
         failover(run)
-        clean = run.trace()
-        before = tc.check(clean, BOUNDS)
-        for drift in tc.DRIFTS:
-            with self.subTest(drift=drift.name):
-                self.assertEqual(before.violated(drift.trips), [])
-                after = tc.check(drift.apply(clean, BOUNDS), BOUNDS)
-                self.assertNotEqual(after.violated(drift.trips), [], drift.name)
+        self.assertEqual(checked(run).violations, [])
+        self.assertEqual(drift_problems(run.trace(), BOUNDS, tc.check, tc.DRIFTS), [])
+
+    def test_a_drift_missed_or_misdirected_is_reported(self) -> None:
+        run = Run()
+        failover(run)
+        drifts: tuple[tc.Drift[tc.Trace], ...] = (
+            tc.Drift("nothing", tc.OPEN_GATED, lambda trace, _: trace),
+            tc.Drift("wrong rule", tc.OPEN_GATED, tc.drift_double_vote),
+        )
+        self.assertEqual(
+            drift_problems(run.trace(), BOUNDS, tc.check, drifts),
+            [
+                "drift 'nothing' did not trip open-gated",
+                "drift 'wrong rule' did not trip open-gated",
+                "drift 'wrong rule' also tripped ['one-vote-per-term']",
+            ],
+        )
 
     def test_a_drift_without_its_shape_says_so(self) -> None:
         run = Run()

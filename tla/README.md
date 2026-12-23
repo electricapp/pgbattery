@@ -153,6 +153,25 @@ the donor does not hold authority, so it still cannot arm.
   model. Single-primary safety lives in `lease_fencing.tla` (Raft); the `pg_rewind`
   data-loss gate is covered by Rust unit tests for `rewind_divergence_decision`.
 
+## Checked against the running binary
+
+A passing model says nothing about a binary that does something else, so the
+binary records the transitions the specs model (`SpecEvent`,
+`src/observability/spec_trace.rs`) and two live runs are held to them. Each rule
+cites the definitions here that it refines, which `lint_matrix.py` resolves, and
+the lint fails if any spec is cited by no rule.
+
+| Spec                        | Rules                       | Live run                                                                 |
+| --------------------------- | --------------------------- | ------------------------------------------------------------------------ |
+| `lease_fencing`, `raft_lsn` | `testing/trace_check.py`    | `trace-validation`: a failover past a partitioned, running leader        |
+| `timeline_verification`     | `testing/trace_timeline.py` | the same run                                                             |
+| `cutover_authority`         | `testing/trace_cutover.py`  | `bluegreen-cutover`, `bluegreen-cutover-cli`, `bluegreen-rollback-drill` |
+
+A run fails on a violation, on a rule that decided no instance, and on a drift
+(a regression's shape written into that run's own trace) that its rule misses.
+An event evicted before it was read makes an instance unverifiable, never
+violated.
+
 ## Code mapping
 
 Each spec's header maps its TLA+ variables and actions to the Rust that implements

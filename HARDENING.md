@@ -216,18 +216,20 @@ simulation covers what they were written for.
 The four TLA+ specs are non-vacuous, and both halves of their mapping onto the
 binary are enforced. Statically, `lint_matrix.py` resolves the code each spec
 names and holds `lease_fencing`'s ticks to the milliseconds the binary ships.
-Dynamically, the binary records the transitions `lease_fencing` and `raft_lsn`
-model (`SpecEvent`: term and leader, anchor stamp and spend, write-gate open,
-the write state each fence tick leaves, each vote with its WAL gate inputs),
-and `trace-validation` holds a real failover's trace to them with
-`trace_check.py`. Each rule cites the spec definitions it refines, which lint
-resolves, and each drift in `trace_check.DRIFTS`, written into the real trace,
-must trip its rule.
+Dynamically, the binary records the transitions all four model (`SpecEvent`),
+and live runs are held to them. `trace-validation` checks a failover against
+`lease_fencing`, `raft_lsn` and `timeline_verification`; the blue-green cases
+that complete a handoff check it against `cutover_authority`. Each rule cites
+the spec definitions it refines, which lint resolves, and each drift written
+into the real trace must trip its rule and none it does not name.
 
-What the traces do not reach: `timeline_verification` and `cutover_authority`
-record no transitions, and one run sees one scenario (a Raft-only partition of
-the leader). Write state is observed at the fence's 100 ms tick, so a writable
-interval shorter than a tick can pass unrecorded.
+What the traces do not reach: each run sees one scenario (a Raft-only partition
+of the leader; a handoff with every node up), so an abort, a forced transfer or
+a donor lost mid-cutover is held to the spec only by the model and the chaos
+cases' own assertions. Write state is observed at the fence's 100 ms tick, so a
+writable interval shorter than a tick can pass unrecorded. A node whose
+PostgreSQL was stopped follows its leader with no timeline compared, and records
+none.
 
 ## Tier 6 — Real Jepsen
 
@@ -306,9 +308,11 @@ The roadmap is done when:
 4. Every risk window is either covered by a test, closed by design, or listed in
    Accepted risks with a rationale. **Met.**
 5. The specs are checked against traces from the running binary. **Met.**
-   `trace-validation` checks a failover's trace against `lease_fencing` and
-   `raft_lsn`, and fails unless every rule decided an instance and every
-   injected drift was caught. An event the ring evicted makes an instance
+   `trace-validation` checks a failover's trace against `lease_fencing`,
+   `raft_lsn` and `timeline_verification`, and the completed blue-green
+   handoffs theirs against `cutover_authority`. Each fails unless every rule
+   decided an instance and every injected drift was caught, and lint fails if
+   no rule cites a spec. An event the ring evicted makes an instance
    unverifiable, never violated.
 
 So the distance to zero is criterion 3: a deterministic runtime.
@@ -395,12 +399,6 @@ Tasks carry no size estimate: every one of them is in scope now.
       boundary regime around them.
       **Done when** no fault offset in `ci_matrix.yaml` or the harnesses is a
       literal, and a sweep case places faults at each boundary.
-
-- [ ] **Record `timeline_verification` and `cutover_authority` transitions**
-      in the binary's trace and hold a run to them in `trace-validation`, as
-      `lease_fencing` and `raft_lsn` already are (Tier 5).
-      **Done when** both specs have rules in `trace_check.py` that decide
-      instances in a live run, each with a drift that trips it.
 
 - [ ] **Implement the `fsync_drop` and `bit_flip` attacks** in
       `linearizability_register.py` on the LazyFS or dm-flakey image, and add

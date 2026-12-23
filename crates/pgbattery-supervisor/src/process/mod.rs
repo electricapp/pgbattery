@@ -22,7 +22,7 @@ mod timelines;
 
 pub(crate) use controldata::read_stopped_wal_end;
 pub use controldata::read_system_identifier;
-pub use follow::{FollowTerms, Followed, LineageTerm};
+pub use follow::{FollowTerms, Followed, LineageTerm, Timelines};
 pub(crate) use locks::{LockOwner, lock_owner, lock_pid};
 pub use postmaster::PostmasterState;
 pub use replication::{ReplicationStat, ReplicationState, SyncState};

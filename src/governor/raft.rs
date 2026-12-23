@@ -44,7 +44,7 @@ use super::storage::{
 };
 use crate::config::PeerConfig;
 use crate::error::{Error, Result};
-use crate::observability::spec_trace::{self, SpecEvent};
+use crate::observability::spec_trace::{self, CutoverStep, SpecEvent};
 
 // Use openraft's declare_raft_types! macro for proper type configuration
 openraft::declare_raft_types!(
@@ -1202,7 +1202,19 @@ impl StateMachineStore {
     fn apply_normal_entry(&self, index: u64, req: ClusterRequest) -> CommandOutcome {
         let mut state = self.state.write();
         tracing::debug!(command = ?req.command, "Applied cluster command");
-        state.apply_entry(index, req.command)
+        let before = CutoverStep::from(&state.cutover);
+        let outcome = state.apply_entry(index, req.command);
+        let after = CutoverStep::from(&state.cutover);
+        if before != after {
+            // Under the lock, so whatever acts on this entry is traced after it.
+            spec_trace::record(SpecEvent::Cutover {
+                index,
+                before,
+                after,
+            });
+        }
+        drop(state);
+        outcome
     }
 
     /// Refuse to make durable a position the in-memory state does not yet

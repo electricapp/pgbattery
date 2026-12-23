@@ -22,7 +22,7 @@ static ALLOC: pgbattery_core::alloc_meter::CountingAllocator =
 pub use backup::BackupManager;
 pub use process::{
     FollowTerms, Followed, LineageTerm, PostmasterState, ReplicationStat, ReplicationState,
-    Supervisor, SupervisorConfig, SyncState, TimelineInfo, read_system_identifier,
+    Supervisor, SupervisorConfig, SyncState, TimelineInfo, Timelines, read_system_identifier,
 };
 pub use session::{
     FenceSession, LivenessProbe, PgWriteState, ReadOnlyGuc, RunningWal, one_statement,

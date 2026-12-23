@@ -4,7 +4,8 @@ The binary records the transitions the specs model (`SpecEvent`,
 `src/observability/spec_trace.rs`) into each node's debug-event buffer. This
 module parses those events once, at the boundary, and checks every rule in
 `RULES` against them. Each rule names the spec definitions it refines, and
-`lint_matrix` holds those names to the specs.
+`lint_matrix` holds those names to the specs. `trace_timeline` and
+`trace_cutover` hold the same parsed trace to the other two specs.
 
 Sequence numbers are contiguous per process, so an event the ring evicted
 before it was read is a known hole, never a silent one. A rule that would need
@@ -18,7 +19,7 @@ import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Annotated, Final, Literal, TypeVar
+from typing import Annotated, Final, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field, TypeAdapter
 
@@ -77,8 +78,47 @@ class _Vote(BaseModel):
     threshold: int
 
 
-_SPEC_DATA: Final[TypeAdapter[_Raft | _Anchor | _Open | _Writes | _Vote]] = TypeAdapter(
-    Annotated[_Raft | _Anchor | _Open | _Writes | _Vote, Field(discriminator="kind")]
+class _Promotion(BaseModel):
+    kind: Literal["promotion"]
+    left: int = Field(alias="from")
+    onto: int | None
+
+
+class _Follow(BaseModel):
+    kind: Literal["follow"]
+    local: int
+    leader: int
+
+
+Phase = Literal["Idle", "Armed", "Sealing", "Sealed", "Draining", "Transferred", "Aborted"]
+
+
+class CutoverRecord(BaseModel, frozen=True):
+    """The committed cutover record: `authority` is whether the cluster holds
+    client write authority."""
+
+    epoch: int
+    phase: Phase
+    authority: bool
+
+
+class _Cutover(BaseModel):
+    kind: Literal["cutover"]
+    index: int
+    before: CutoverRecord
+    after: CutoverRecord
+
+
+class _ClientFence(BaseModel):
+    kind: Literal["client_fence"]
+    fenced: bool
+
+
+_SpecData = (
+    _Raft | _Anchor | _Open | _Writes | _Vote | _Promotion | _Follow | _Cutover | _ClientFence
+)
+_SPEC_DATA: Final[TypeAdapter[_SpecData]] = TypeAdapter(
+    Annotated[_SpecData, Field(discriminator="kind")]
 )
 
 
@@ -149,6 +189,45 @@ class VoteStep:
 
 
 @dataclass(frozen=True)
+class PromotionStep:
+    node: int
+    seq: int
+    at_ms: int
+    left: int
+    """The timeline its control file named, which can lag the one it was on."""
+    onto: int | None
+    """The timeline its server then wrote on; `None` when that went unread."""
+
+
+@dataclass(frozen=True)
+class FollowStep:
+    node: int
+    seq: int
+    at_ms: int
+    local: int
+    """The timeline its control file named, which can lag the one it was on."""
+    leader: int
+
+
+@dataclass(frozen=True)
+class CutoverStep:
+    node: int
+    seq: int
+    at_ms: int
+    index: int
+    before: CutoverRecord
+    after: CutoverRecord
+
+
+@dataclass(frozen=True)
+class ClientFenceStep:
+    node: int
+    seq: int
+    at_ms: int
+    fenced: bool
+
+
+@dataclass(frozen=True)
 class NodeTrace:
     """One process's spec events in sequence order, and the holes in them."""
 
@@ -160,6 +239,10 @@ class NodeTrace:
     opens: tuple[OpenStep, ...] = ()
     writes: tuple[WriteStep, ...] = ()
     votes: tuple[VoteStep, ...] = ()
+    promotions: tuple[PromotionStep, ...] = ()
+    follows: tuple[FollowStep, ...] = ()
+    cutovers: tuple[CutoverStep, ...] = ()
+    client_fences: tuple[ClientFenceStep, ...] = ()
 
     def gap_free(self, after: int, before: int) -> bool:
         """No event this process recorded with `after < seq < before` is missing."""
@@ -207,6 +290,10 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
     opens: list[OpenStep] = []
     writes: list[WriteStep] = []
     votes: list[VoteStep] = []
+    promotions: list[PromotionStep] = []
+    follows: list[FollowStep] = []
+    cutovers: list[CutoverStep] = []
+    client_fences: list[ClientFenceStep] = []
     for event in sorted(events, key=lambda e: e.seq):
         if event.node_id != node:
             raise TraceParseError(f"node {node} returned an event of node {event.node_id}")
@@ -241,6 +328,14 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
                         threshold=vote.threshold,
                     )
                 )
+            case _Promotion(left=left, onto=onto):
+                promotions.append(PromotionStep(*at, left=left, onto=onto))
+            case _Follow(local=local, leader=followed):
+                follows.append(FollowStep(*at, local=local, leader=followed))
+            case _Cutover(index=index, before=before, after=after):
+                cutovers.append(CutoverStep(*at, index=index, before=before, after=after))
+            case _ClientFence(fenced=fenced):
+                client_fences.append(ClientFenceStep(*at, fenced=fenced))
     if seen and max(seen) > current_seq:
         raise TraceParseError(f"node {node} returned seq {max(seen)} past current {current_seq}")
     return NodeTrace(
@@ -252,6 +347,10 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
         opens=tuple(opens),
         writes=tuple(writes),
         votes=tuple(votes),
+        promotions=tuple(promotions),
+        follows=tuple(follows),
+        cutovers=tuple(cutovers),
+        client_fences=tuple(client_fences),
     )
 
 
@@ -738,7 +837,8 @@ class DriftNotApplicable(RuntimeError):
     """The trace lacks the shape this drift rewrites."""
 
 
-def _with(trace: Trace, node: NodeTrace) -> Trace:
+def with_node(trace: Trace, node: NodeTrace) -> Trace:
+    """`trace` with `node`'s part of it replaced."""
     return Trace({**trace.nodes, node.node: node})
 
 
@@ -765,7 +865,7 @@ def drift_open_inside_hold_down(trace: Trace, bounds: Bounds) -> Trace:
     node, open_, first = _failover_open(trace)
     early = replace(open_, at_ms=first.at_ms + bounds.hold_down_ms // 2)
     opens = tuple(early if o == open_ else o for o in node.opens)
-    return _with(trace, replace(node, opens=opens))
+    return with_node(trace, replace(node, opens=opens))
 
 
 def drift_deposed_never_fenced(trace: Trace, bounds: Bounds) -> Trace:
@@ -784,7 +884,7 @@ def drift_deposed_never_fenced(trace: Trace, bounds: Bounds) -> Trace:
             else w
             for w in other.writes
         )
-        return _with(trace, replace(other, writes=writes))
+        return with_node(trace, replace(other, writes=writes))
     raise DriftNotApplicable("no other node gave up write authority")
 
 
@@ -804,7 +904,7 @@ def drift_double_vote(trace: Trace, bounds: Bounds) -> Trace:
         raise DriftNotApplicable("no third node to back")
     seq = node.last_seq + 1
     second = replace(vote, seq=seq, candidate=rival)
-    return _with(trace, replace(node, last_seq=seq, votes=(*node.votes, second)))
+    return with_node(trace, replace(node, last_seq=seq, votes=(*node.votes, second)))
 
 
 def drift_vote_past_wal_gate(trace: Trace, bounds: Bounds) -> Trace:
@@ -818,7 +918,7 @@ def drift_vote_past_wal_gate(trace: Trace, bounds: Bounds) -> Trace:
         voter_empty=False,
     )
     votes = tuple(behind if v == vote else v for v in node.votes)
-    return _with(trace, replace(node, votes=votes))
+    return with_node(trace, replace(node, votes=votes))
 
 
 def drift_vote_from_earlier_timeline(trace: Trace, bounds: Bounds) -> Trace:
@@ -834,7 +934,7 @@ def drift_vote_from_earlier_timeline(trace: Trace, bounds: Bounds) -> Trace:
         voter_empty=False,
     )
     votes = tuple(stale if v == vote else v for v in node.votes)
-    return _with(trace, replace(node, votes=votes))
+    return with_node(trace, replace(node, votes=votes))
 
 
 def drift_two_leaders(trace: Trace, bounds: Bounds) -> Trace:
@@ -845,7 +945,7 @@ def drift_two_leaders(trace: Trace, bounds: Bounds) -> Trace:
         raise DriftNotApplicable("no second node")
     seq = other.last_seq + 1
     claim = RaftStep(other.node, seq, first.at_ms, term=first.term, leader=other.node)
-    return _with(trace, replace(other, last_seq=seq, raft=(*other.raft, claim)))
+    return with_node(trace, replace(other, last_seq=seq, raft=(*other.raft, claim)))
 
 
 def drift_term_regresses(trace: Trace, bounds: Bounds) -> Trace:
@@ -856,7 +956,7 @@ def drift_term_regresses(trace: Trace, bounds: Bounds) -> Trace:
     last = node.raft[-1]
     seq = node.last_seq + 1
     back = RaftStep(node.node, seq, last.at_ms, term=last.term - 1, leader=None)
-    return _with(trace, replace(node, last_seq=seq, raft=(*node.raft, back)))
+    return with_node(trace, replace(node, last_seq=seq, raft=(*node.raft, back)))
 
 
 def _first_writable(trace: Trace) -> tuple[NodeTrace, WriteStep]:
@@ -871,7 +971,7 @@ def drift_writable_without_lease_leader(trace: Trace, bounds: Bounds) -> Trace:
     """A writable primary whose lease does not believe it leads."""
     node, step = _first_writable(trace)
     writes = tuple(replace(w, lease_leader=False) if w == step else w for w in node.writes)
-    return _with(trace, replace(node, writes=writes))
+    return with_node(trace, replace(node, writes=writes))
 
 
 def drift_fence_did_not_land(trace: Trace, bounds: Bounds) -> Trace:
@@ -880,7 +980,7 @@ def drift_fence_did_not_land(trace: Trace, bounds: Bounds) -> Trace:
         for prev, step in zip(node.writes, node.writes[1:], strict=False):
             if prev.writable and not step.lease_valid and step.writable is False:
                 writes = tuple(replace(w, writable=True) if w == step else w for w in node.writes)
-                return _with(trace, replace(node, writes=writes))
+                return with_node(trace, replace(node, writes=writes))
     raise DriftNotApplicable("no fence closed a writable primary")
 
 
@@ -903,18 +1003,30 @@ def drift_writes_open_outside_gate(trace: Trace, bounds: Bounds) -> Trace:
     spent = AnchorStep(node.node, open_.seq, open_.at_ms, stamped=False)
     anchors = tuple(sorted((*node.anchors, spent), key=lambda a: a.seq))
     opens = tuple(o for o in node.opens if o != open_)
-    return _with(trace, replace(node, opens=opens, anchors=anchors))
+    return with_node(trace, replace(node, opens=opens, anchors=anchors))
+
+
+TraceT = TypeVar("TraceT")
 
 
 @dataclass(frozen=True)
-class Drift:
+class Drift(Generic[TraceT]):
     name: str
     trips: Rule
-    apply: Callable[[Trace, Bounds], Trace]
+    apply: Callable[[TraceT, Bounds], TraceT]
+    also: tuple[Rule, ...] = ()
+    """Rules the same shape may break too; any other is a drift that trips its
+    rule for the wrong reason."""
 
 
-DRIFTS: Final[tuple[Drift, ...]] = (
-    Drift("open inside the hold-down", HOLD_DOWN_FROM_TERM, drift_open_inside_hold_down),
+DRIFTS: Final[tuple[Drift[Trace], ...]] = (
+    # The hold-down is measured from the anchor too, which the term stamped.
+    Drift(
+        "open inside the hold-down",
+        HOLD_DOWN_FROM_TERM,
+        drift_open_inside_hold_down,
+        also=(OPEN_GATED,),
+    ),
     Drift("deposed leader never fenced", ONE_WRITE_AUTHORITY, drift_deposed_never_fenced),
     Drift("a voter backs two candidates", ONE_VOTE_PER_TERM, drift_double_vote),
     Drift("a vote past the WAL gate", VOTE_LSN_ACCEPTABLE, drift_vote_past_wal_gate),
@@ -923,7 +1035,13 @@ DRIFTS: Final[tuple[Drift, ...]] = (
         VOTE_LSN_ACCEPTABLE,
         drift_vote_from_earlier_timeline,
     ),
-    Drift("two leaders in one term", ONE_LEADER_PER_TERM, drift_two_leaders),
+    # No quorum is left to have granted the second one.
+    Drift(
+        "two leaders in one term",
+        ONE_LEADER_PER_TERM,
+        drift_two_leaders,
+        also=(LEADER_HAS_QUORUM,),
+    ),
     Drift("a term goes backwards", TERM_MONOTONIC, drift_term_regresses),
     Drift(
         "writable without the lease leading",

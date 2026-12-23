@@ -15,7 +15,8 @@ use crate::governor::SharedLeaseState;
 use crate::governor::fence::{TICK_SQL_BUDGET, log_termination};
 use crate::governor::pg_control::PgControl;
 use crate::governor::state_machine::{ClusterState, NodeId, TimelineClaim, TimelineTerms};
-use crate::supervisor::Followed;
+use crate::observability::spec_trace::{self, SpecEvent};
+use crate::supervisor::{Followed, Timelines};
 
 /// What a leader whose standby must promote does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +70,8 @@ pub(super) struct Promotion {
     /// Whether `PostgreSQL` is primary after the pass (`None` when
     /// unprobeable). The promotion watchdog reads it.
     pub primary: Option<bool>,
+    /// The timeline this pass promoted from, if it did.
+    pub from: Option<u64>,
     /// What the promotion still waits on.
     pub pending: Option<Pending>,
 }
@@ -124,6 +127,7 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
     let observed = observe_pg_primary(&*pg).await;
     let stay = Promotion {
         primary: observed,
+        from: None,
         pending: None,
     };
     // Already primary: skip the `pg_controldata` shell-out on every pass.
@@ -137,14 +141,15 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
         return stay;
     }
     info!("This node is now the leader");
-    match pg.verify_promotion_safe().await {
-        Ok(timeline) => info!(timeline_id = timeline.timeline_id, "Timeline check passed"),
+    let from = match pg.verify_promotion_safe().await {
+        Ok(timeline) => timeline.timeline_id,
         Err(e) => {
             error!(error = %e, "Promotion safety check failed - potential split-brain");
             error!("Manual intervention required. Check pg_controldata on all nodes.");
             return stay;
         }
-    }
+    };
+    info!(timeline_id = from, "Timeline check passed");
     // Winning the election does not prove the deposed leader's lease expired:
     // the election timeout is shorter than the lease. Hold until one lease
     // after the term advance; the next pass re-checks. The claim waits too:
@@ -212,6 +217,7 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
             // The anchor stays for the open, which re-checks it and spends it.
             Promotion {
                 primary: Some(true),
+                from: Some(from),
                 pending: None,
             }
         }
@@ -224,12 +230,19 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
 
 /// Keep a leading primary off any timeline but the newest claim: put it
 /// back into recovery, so its next promotion claims a new one. Returns
-/// whether it is still a primary that may open.
+/// whether it is still a primary that may open. `promoted_from` is the
+/// timeline this pass promoted from, traced with the one it landed on.
 pub(super) async fn hold_to_claimed_timeline<P: PgControl>(
     pg: &mut P,
     timelines: TimelineTerms,
+    promoted_from: Option<u64>,
 ) -> Option<bool> {
-    let timeline = match pg.timeline().await {
+    let read = pg.timeline().await;
+    if let Some(from) = promoted_from {
+        let onto = read.as_ref().ok().copied();
+        spec_trace::record(SpecEvent::Promotion { from, onto });
+    }
+    let timeline = match read {
         Ok(timeline) => timeline,
         Err(e) => {
             error!(error = %e, "Could not read this primary's timeline; not opening it");
@@ -310,11 +323,15 @@ pub(super) async fn demote_to_leader<P: PgControl>(
             tokio::time::timeout(TICK_SQL_BUDGET, pg.terminate_client_backends()).await,
         );
     }
-    pg.demote(leader_addr, terms).await.unwrap_or_else(|e| {
+    let followed = pg.demote(leader_addr, terms).await.unwrap_or_else(|e| {
         metrics::counter!("pgbattery_demote_apply_failures").increment(1);
         error!(error = %e, "Failed to configure standby for new leader");
         Followed::Settled
-    })
+    });
+    if let Followed::Moved(Timelines { local, leader }) = followed {
+        spec_trace::record(SpecEvent::Follow { local, leader });
+    }
+    followed
 }
 
 #[cfg(test)]
@@ -389,6 +406,7 @@ mod tests {
             promotion,
             Promotion {
                 primary: Some(false),
+                from: None,
                 pending: Some(Pending::Claim(2))
             }
         );
@@ -399,7 +417,7 @@ mod tests {
     async fn this_terms_claim_is_promoted_onto() {
         let mut pg = standby();
         let promotion = claiming(&mut pg, Some(claim(TERM, 6))).await;
-        assert_eq!(promotion.primary, Some(true));
+        assert_eq!((promotion.primary, promotion.from), (Some(true), Some(1)));
         assert_eq!(pg.current_timeline(), 6, "{:?}", pg.calls());
     }
 
@@ -429,12 +447,15 @@ mod tests {
             newest: Some(claim(TERM - 1, 4)),
         };
         let mut pg = ModelPg::default().on_timeline(3);
-        assert_eq!(hold_to_claimed_timeline(&mut pg, behind).await, Some(false));
+        assert_eq!(
+            hold_to_claimed_timeline(&mut pg, behind, None).await,
+            Some(false)
+        );
         assert!(pg.calls().contains(&"restart_in_recovery".to_string()));
 
         let mut on_it = ModelPg::default().on_timeline(4);
         assert_eq!(
-            hold_to_claimed_timeline(&mut on_it, behind).await,
+            hold_to_claimed_timeline(&mut on_it, behind, None).await,
             Some(true)
         );
         let unclaimed = TimelineTerms {
@@ -443,7 +464,7 @@ mod tests {
         };
         let mut fresh = ModelPg::default();
         assert_eq!(
-            hold_to_claimed_timeline(&mut fresh, unclaimed).await,
+            hold_to_claimed_timeline(&mut fresh, unclaimed, None).await,
             Some(true)
         );
     }
