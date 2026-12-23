@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shlex
 import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -582,45 +582,38 @@ SOCKET_LOCK: Final[str] = f"/var/run/postgresql/.s.PGSQL.{fp.PG_INTERNAL_PORT}.l
 STALE_LOCK_TIMEOUT_S: Final[float] = 60.0
 
 
-def pgbattery_threads(node: str) -> list[int]:
-    """Every thread id of the node's `pgbattery` process, lowest first."""
-    rc, out = _sh(
-        f"docker compose exec -T {node} sh -c "
-        "'for p in /proc/[0-9]*; do grep -qx pgbattery $p/comm && ls $p/task; done 2>/dev/null'"
-    )
-    return sorted(int(t) for t in out.split() if t.isdigit()) if rc == 0 or out else []
+PLANT_LIVE_LOCK: Final[str] = f"""
+set -e
+pid=$(pgrep -x pgbattery | head -1)
+thread=$(ls /proc/$pid/task | sort -n | sed -n 2p)
+kill -STOP $pid
+trap 'kill -CONT $pid' EXIT
+kill -KILL $(head -1 {PGDATA_DIR}/postmaster.pid)
+printf '%s\\n%s\\n' $thread {PGDATA_DIR} > {SOCKET_LOCK}
+echo $thread
+"""
+"""Kill the postmaster and leave its socket lock naming one of `pgbattery`'s
+threads. `pgbattery` is paused meanwhile, so it meets the lock already there."""
 
 
 def run_stale_lock() -> Result:
-    """Restart a node whose socket lock names one of `pgbattery`'s threads.
+    """Start PostgreSQL past a socket lock that names a `pgbattery` thread.
 
     A killed postmaster leaves its lock, and a restarted container hands its
     pid out again. PostgreSQL then takes the thread for a live postmaster. By
-    chance that needs hundreds of restarts; here the lock names a thread that
-    is certain to be there.
+    chance that needs hundreds of restarts.
     """
-    leader = await_healthy(RECOVERY_TIMEOUT_S)
-    target = wipe_target(leader)
-    threads = pgbattery_threads(target)
-    if len(threads) < 2:
-        raise EdgeError(f"could not read pgbattery's threads on {target}: {threads}")
-    # The first one started, which is the same number in every incarnation.
-    named = threads[1]
-
-    fp.kill_container(target)
-    with tempfile.NamedTemporaryFile("w", suffix=".lock") as lock:
-        lock.write(f"{named}\n{PGDATA_DIR}\n")
-        lock.flush()
-        os.chmod(lock.name, 0o644)
-        rc, out = _sh(f"docker cp {lock.name} {fp.container_id(target)}:{SOCKET_LOCK}")
-    fp.start_container(target)
-    if rc != 0:
-        raise EdgeError(f"could not plant the lock on {target}: {out}")
+    target = wipe_target(await_healthy(RECOVERY_TIMEOUT_S))
+    in_node = f"docker compose exec -T {target} sh -c "
+    rc, named = _sh(in_node + shlex.quote(PLANT_LIVE_LOCK))
+    if rc != 0 or not named.isdigit():
+        raise EdgeError(f"could not plant the lock on {target}: {named}")
 
     deadline = time.monotonic() + STALE_LOCK_TIMEOUT_S
     while time.monotonic() < deadline:
         if _pg_answers(target):
-            if named not in pgbattery_threads(target):
+            live, _ = _sh(in_node + f"'test -d /proc/$(pgrep -x pgbattery | head -1)/task/{named}'")
+            if live != 0:
                 raise EdgeError(f"no pgbattery thread {named} on {target}: the lock was not live")
             return Result(Case.STALE_LOCK, f"{target} serves past a lock naming {named}", ok=True)
         time.sleep(1.0)
