@@ -100,6 +100,13 @@ pub trait PgControl: Send + Sync {
     /// `(in_recovery, read_only)` in one round trip, for the lease tick.
     fn probe_role_and_readonly(&self) -> impl Future<Output = Result<PgWriteState>> + Send;
 
+    /// Where this primary's flushed WAL ends, once no client session is in the
+    /// middle of a commit.
+    fn released_wal_end(&self) -> impl Future<Output = Result<Option<u64>>> + Send;
+
+    /// How many `sync` standbys have flushed this primary's WAL up to `end`.
+    fn sync_standbys_holding(&self, end: u64) -> impl Future<Output = Result<usize>> + Send;
+
     /// Sever every client backend, returning how many were terminated.
     ///
     /// Named for the operation rather than exposing `execute_sql`: a general
@@ -298,6 +305,14 @@ impl PgControl for crate::supervisor::Supervisor {
         Self::probe_role_and_readonly(self).await
     }
 
+    async fn released_wal_end(&self) -> Result<Option<u64>> {
+        Self::released_wal_end(self).await
+    }
+
+    async fn sync_standbys_holding(&self, end: u64) -> Result<usize> {
+        Self::sync_standbys_holding(self, end).await
+    }
+
     async fn terminate_client_backends(&self) -> Result<String> {
         Self::terminate_client_backends(self).await
     }
@@ -393,6 +408,9 @@ pub struct ModelPg {
     pub sync_list_empty: bool,
     /// Standbys `PostgreSQL` reports as `sync_state = 'sync'`.
     pub sync_standbys: usize,
+    /// Where this server's WAL ends, and how much of it its standbys have.
+    pub wal_end: u64,
+    pub standbys_flushed: u64,
     /// Whether the postmaster this node owned has exited.
     pub exited: bool,
     /// The leader has no primary to follow yet.
@@ -428,6 +446,8 @@ impl Default for ModelPg {
             replication_stats: Vec::new(),
             sync_list_empty: true,
             sync_standbys: 0,
+            wal_end: 0,
+            standbys_flushed: 0,
             exited: false,
             leader_not_ready: false,
             readonly: std::sync::Mutex::new(false),
@@ -696,6 +716,20 @@ impl PgControl for ModelPg {
                 .and_then(|names| names.as_ref().map(String::is_empty))
                 .unwrap_or(self.sync_list_empty),
             sync_standbys: self.sync_standbys,
+        })
+    }
+
+    async fn released_wal_end(&self) -> Result<Option<u64>> {
+        self.note("released_wal_end");
+        Ok(Some(self.wal_end))
+    }
+
+    async fn sync_standbys_holding(&self, end: u64) -> Result<usize> {
+        self.note(&format!("sync_standbys_holding({end})"));
+        Ok(if self.standbys_flushed < end {
+            0
+        } else {
+            self.sync_standbys
         })
     }
 

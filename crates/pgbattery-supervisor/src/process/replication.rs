@@ -7,7 +7,7 @@ use std::time::Duration;
 use pgbattery_core::{Error, NodeId, ReplicationSlot, Result};
 use tokio::time::sleep;
 
-use super::{Supervisor, validate_pg_identifier};
+use super::{Supervisor, parse_lsn_local, validate_pg_identifier};
 
 /// Whether two `synchronous_standby_names` values are semantically equal.
 ///
@@ -341,6 +341,53 @@ impl Supervisor {
             }
         }
         Ok(())
+    }
+
+    /// Where this primary's flushed WAL ends, once no client session is in the
+    /// middle of a commit. Every commit readable by then lies before it.
+    ///
+    /// A commit is flushed before it becomes readable, and holds its
+    /// transaction id until it is. So the ids are read first: a session that
+    /// ends in the middle of one would otherwise show it after the position
+    /// was read.
+    ///
+    /// # Errors
+    /// The server did not answer, or is not a primary.
+    pub async fn released_wal_end(&self) -> Result<Option<u64>> {
+        let end = self
+            .execute_sql(
+                "SELECT CASE WHEN EXISTS (SELECT FROM pg_stat_activity \
+                     WHERE backend_type = 'client backend' AND state = 'active' \
+                     AND backend_xid IS NOT NULL) \
+                 THEN '' ELSE pg_current_wal_flush_lsn()::text END",
+            )
+            .await?;
+        let end = end.trim();
+        if end.is_empty() {
+            return Ok(None);
+        }
+        parse_lsn_local(end)
+            .map(Some)
+            .ok_or_else(|| Error::Postgres(format!("Unexpected WAL position: {end:?}")))
+    }
+
+    /// How many `sync` standbys have flushed this primary's WAL up to `end`.
+    ///
+    /// # Errors
+    /// The server did not answer.
+    pub async fn sync_standbys_holding(&self, end: u64) -> Result<usize> {
+        let count = self
+            .execute_sql(&format!(
+                "SELECT count(*) FROM pg_stat_replication \
+                 WHERE sync_state = 'sync' AND flush_lsn >= '{:X}/{:X}'::pg_lsn",
+                end >> 32,
+                end & 0xFFFF_FFFF
+            ))
+            .await?;
+        count
+            .trim()
+            .parse()
+            .map_err(|_| Error::Postgres(format!("Unexpected standby count: {count:?}")))
     }
 
     /// Get current replication statistics.

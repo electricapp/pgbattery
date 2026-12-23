@@ -140,17 +140,32 @@ holds, so it sees every write acknowledged before it began. A deposed leader's
 PostgreSQL goes on answering reads, and its fence makes commits visible that no
 other node holds, so no gateway passes on what it answers after that lease. A
 follower's gateway relays only while it can show that the lease holds, by the
-leader's answer to a question it asked. With it, SERIALIZABLE transactions
-through the gateway are strictly serializable, as they are on one PostgreSQL.
+leader's answer to a question it asked. A lease that lapsed and came back
+covers no read until writes are open again, which takes standbys that hold
+every commit readable on the leader. With it, SERIALIZABLE transactions through
+the gateway are strictly serializable, as they are on one PostgreSQL. Under a
+committed async fallback nothing is waited for: a value that was read can be
+lost with the leader, as an acknowledged write can (W1).
+
+Two commits escape it, readable before a standby holds them with writes open
+throughout: one whose client cancels its wait, which PostgreSQL answers with a
+warning, and one whose wait ends in a backend crash, after which the server
+recovers under the same postmaster.
 
 **Violation**: a transaction that misses a write acknowledged before it began,
 or returns one that a later transaction does not see.
 
 **Tests**: `a_follower_stops_relaying_to_a_leader_without_a_quorum` in
 `governor/cluster_tests.rs`, and the unit tests of
-`gateway/handlers/lease_gate.rs`. A follower can be cut off with a leader that
-has lost its majority only at five nodes, so no three-node case reaches it. The
-rule itself is `tla/read_lease.tla`.
+`gateway/handlers/lease_gate.rs`. Missing a successor's writes takes five nodes:
+only there can a follower be cut off with a leader that has lost its majority.
+Reading a commit that is then lost takes three: a leader is cut off for longer
+than its quorum timeout, heals before anyone else is elected, and dies. Its
+followers name it throughout, so they relay to it before its lease is back as
+well as after. For the time after,
+`a_returned_lease_serves_nobody_until_a_standby_holds_what_was_released` in
+`governor/reconciler/mod.rs` and the simulation hold the write gate to this
+contract. The rule itself is `tla/read_lease.tla`.
 
 ---
 

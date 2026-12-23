@@ -168,7 +168,7 @@ fn stopped_postgres(dir: &Path, lsn: u32) -> LocalWal {
     LocalWal::new(supervisor.fence_session())
 }
 
-async fn eventually(holds: impl Fn() -> bool + Send) {
+async fn eventually(holds: impl Fn() -> bool + Send + Sync) {
     tokio::time::timeout(PATIENCE, async {
         while !holds() {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -355,6 +355,13 @@ async fn learners_promoted_together_need_only_one_of_them() {
 async fn a_follower_stops_relaying_to_a_leader_without_a_quorum() {
     let (leader, mut followers) = led(cluster([0x200; 5]).await).await;
     let mut kept = followers.pop().unwrap();
+    eventually(|| kept.known_leader() == Some(leader.id) && leader.lease.read().is_valid()).await;
+    assert!(!kept.lease.read().relays(), "its writes have yet to open");
+    {
+        let mut lease = leader.lease.write();
+        let exposures = lease.exposures();
+        lease.saw_writes_open(exposures);
+    }
     eventually(|| kept.lease.read().relays()).await;
     tokio::time::timeout(PATIENCE, kept.fence.wait_for(|fence| !fence.fenced))
         .await

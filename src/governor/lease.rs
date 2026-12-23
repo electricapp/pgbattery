@@ -64,6 +64,14 @@ pub struct LeaseState {
 
     /// On a follower, what it can show of its leader's lease.
     leader_lease: Option<Shown>,
+
+    /// How often this node's `PostgreSQL` may have come to show commits that
+    /// no standby holds ([`Self::expose`]).
+    exposures: u64,
+
+    /// `exposures` when writes were last seen open, which takes standbys that
+    /// hold everything readable here.
+    opened: u64,
 }
 
 impl std::fmt::Debug for LeaseState {
@@ -75,6 +83,8 @@ impl std::fmt::Debug for LeaseState {
             .field("handing_over", &self.handing_over)
             .field("failover_anchor", &self.failover_anchor)
             .field("leader_lease", &self.leader_lease)
+            .field("exposures", &self.exposures)
+            .field("opened", &self.opened)
             .field("clock", &"<dyn Clock>")
             .finish()
     }
@@ -101,6 +111,8 @@ impl LeaseState {
             handing_over: false,
             failover_anchor: None,
             leader_lease: None,
+            exposures: 1,
+            opened: 0,
         }
     }
 
@@ -179,6 +191,10 @@ impl LeaseState {
         quorum_ack_age: Duration,
     ) {
         let was_valid = self.is_valid();
+        if !was_valid {
+            // The fence may have acted on the lapse already, or be about to.
+            self.expose();
+        }
         self.is_leader = is_leader;
 
         if is_leader && has_quorum && !self.handing_over {
@@ -244,16 +260,42 @@ impl LeaseState {
         self.expires_at
     }
 
+    /// This node's `PostgreSQL` may show commits that no standby holds from
+    /// here on: a commit still waiting for its standbys becomes visible when
+    /// its session is ended, or when a crashed server starts again. No gateway
+    /// relays to it until writes are seen open afterwards.
+    pub(super) const fn expose(&mut self) {
+        self.exposures += 1;
+    }
+
+    /// Read before the probe whose answer goes to [`Self::saw_writes_open`].
+    pub(crate) const fn exposures(&self) -> u64 {
+        self.exposures
+    }
+
+    /// Writes were seen open by a probe sent after `exposures` was read. An
+    /// exposure since then is not covered by what the probe saw.
+    pub(crate) const fn saw_writes_open(&mut self, exposures: u64) {
+        self.opened = exposures;
+    }
+
+    /// Whether every commit readable here is one its standbys hold, as far as
+    /// commits wait for standbys at all.
+    const fn shows_only_held_commits(&self) -> bool {
+        self.opened == self.exposures
+    }
+
     /// How long this leader is sure not to fence itself: until its last quorum
     /// ack is `QUORUM_TIMEOUT_MS` old, which comes before the lease runs out.
-    /// Zero without a valid lease.
+    /// Zero without a valid lease, or while it may show commits that no
+    /// standby holds.
     ///
     /// The fence ends every session, and a commit still waiting for its
     /// standbys becomes visible as its session ends. A read past this point
     /// may return a commit that no other node holds.
     #[must_use]
     pub fn fence_free(&self) -> Duration {
-        if !self.is_valid() {
+        if !self.is_valid() || !self.shows_only_held_commits() {
             return Duration::ZERO;
         }
         let quorum_timeout = Duration::from_millis(crate::config::constants::QUORUM_TIMEOUT_MS);
@@ -262,21 +304,41 @@ impl LeaseState {
     }
 
     /// Until when this node's gateway may pass bytes between a client and the
-    /// leader's `PostgreSQL`: under its own lease if it leads, else as long as
-    /// it can show that the leader's holds.
+    /// leader's `PostgreSQL`: under its own lease if it leads, once writes are
+    /// open under it, else as long as it can show that the leader's holds.
     #[must_use]
     pub fn relays_until(&self) -> Instant {
-        if self.is_leader {
-            return self.expires_at;
+        let until = if self.is_leader {
+            self.shows_only_held_commits().then_some(self.expires_at)
+        } else {
+            self.leader_lease.map(|shown| shown.until)
+        };
+        until.unwrap_or_else(|| self.clock.now())
+    }
+
+    /// The same for wherever the gateway relays, `None` for no bound. This
+    /// cluster's lease says nothing of another cluster's `PostgreSQL`: a
+    /// gateway relaying to one stops only on a leader without a lease.
+    #[must_use]
+    pub fn relay_bound(&self, to_another_cluster: bool) -> Option<Instant> {
+        if to_another_cluster {
+            self.is_leader.then_some(self.expires_at)
+        } else {
+            Some(self.relays_until())
         }
-        self.leader_lease
-            .map_or_else(|| self.clock.now(), |shown| shown.until)
+    }
+
+    /// Whether [`Self::relay_bound`] still lies ahead.
+    #[must_use]
+    pub fn allows_relay(&self, to_another_cluster: bool) -> bool {
+        self.relay_bound(to_another_cluster)
+            .is_none_or(|until| self.clock.now() < until)
     }
 
     /// Whether [`Self::relays_until`] still lies ahead.
     #[must_use]
     pub fn relays(&self) -> bool {
-        self.clock.now() < self.relays_until()
+        self.allows_relay(false)
     }
 
     /// The leader whose lease this follower could last show to hold, and how
@@ -449,6 +511,53 @@ mod tests {
         // Advance past expiry — no sleep, no flake.
         clock.advance(Duration::from_millis(150));
         assert!(!lease.is_valid());
+    }
+
+    /// After a cutover a gateway relays to another cluster, whose primary this
+    /// cluster's evidence is not about.
+    #[test]
+    fn a_relay_to_another_cluster_stops_only_on_a_leader_without_a_lease() {
+        let mut lease = LeaseState::new();
+        assert!(!lease.allows_relay(false), "nothing shown of its leader");
+        assert!(lease.allows_relay(true));
+
+        lease.update_from_raft(true, true, Duration::ZERO);
+        assert!(!lease.allows_relay(false), "its writes have yet to open");
+        assert!(lease.allows_relay(true));
+        lease.expire();
+        assert!(!lease.allows_relay(true));
+    }
+
+    /// The lease coming back says nothing of the commits its lapse released.
+    #[test]
+    fn a_leader_relays_only_once_writes_were_seen_open_since_its_lapse() {
+        let clock = Arc::new(ManualClock::new());
+        let mut lease = LeaseState::with_clock(clock.clone());
+        let granted = |lease: &mut LeaseState| lease.update_from_raft(true, true, Duration::ZERO);
+        let relays = |lease: &LeaseState| {
+            assert_eq!(lease.relays(), lease.fence_free() > Duration::ZERO);
+            lease.relays()
+        };
+        granted(&mut lease);
+        assert!(!relays(&lease), "relayed before writes were seen open");
+        let before = lease.exposures();
+        lease.saw_writes_open(before);
+        granted(&mut lease);
+        assert!(relays(&lease));
+
+        // It ran out by the clock alone, with no tick to see it.
+        clock.advance(DEFAULT_LEASE_DURATION);
+        granted(&mut lease);
+        assert!(!relays(&lease), "relayed what the fence released");
+
+        // A probe sent before the fence acted saw the writes it closed.
+        let sent = lease.exposures();
+        lease.expose();
+        lease.saw_writes_open(sent);
+        assert!(!relays(&lease), "took an old answer for a new one");
+        let sent = lease.exposures();
+        lease.saw_writes_open(sent);
+        assert!(relays(&lease));
     }
 
     /// A renewal must anchor the lease on the actual quorum-ack instant, not on

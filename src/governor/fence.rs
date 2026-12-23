@@ -104,7 +104,7 @@ async fn tick<F: PgFence>(
     };
     // Fail-closed: a write state the probe could not read is fenced.
     let (stop, writable_after) = match action(lease_valid, writable.unwrap_or(true), in_recovery) {
-        FenceAction::Close => match close(session, failures).await {
+        FenceAction::Close => match close(session, lease, failures).await {
             Closed::Fenced => (false, Some(false)),
             Closed::Failed { stop } => (stop, writable),
         },
@@ -113,9 +113,7 @@ async fn tick<F: PgFence>(
             // and sessions already open bypass it, so eviction repeats every
             // tick until PG leaves the primary role.
             *failures = 0;
-            log_termination(
-                tokio::time::timeout(TICK_SQL_BUDGET, session.terminate_client_backends()).await,
-            );
+            evict(session, lease).await;
             (false, writable)
         }
         FenceAction::None => {
@@ -198,18 +196,26 @@ const fn failure_is_split_brain_risk(error: &pgbattery_core::Error) -> bool {
     !matches!(error, pgbattery_core::Error::PostgresNotReady(_))
 }
 
+/// End every client session, which shows the commits they were waiting on.
+/// The lease may be back by now, so that is on record first, and after the
+/// close: writes seen open since then were opened again.
+async fn evict<F: PgFence>(session: &F, lease: &SharedLeaseState) {
+    lease.write().expose();
+    log_termination(
+        tokio::time::timeout(TICK_SQL_BUDGET, session.terminate_client_backends()).await,
+    );
+}
+
 /// Lease lapsed over a writable primary: set the read-only default and evict
 /// client backends.
-async fn close<F: PgFence>(session: &F, failures: &mut u32) -> Closed {
+async fn close<F: PgFence>(session: &F, lease: &SharedLeaseState, failures: &mut u32) -> Closed {
     tracing::error!("EMERGENCY FENCE: Lease expired, forcing read-only");
     metrics::counter!("pgbattery_emergency_fence").increment(1);
 
     let result = tokio::time::timeout(TICK_SQL_BUDGET, session.close()).await;
     if matches!(result, Ok(Ok(()))) {
         tracing::info!("PostgreSQL fenced (read-only)");
-        log_termination(
-            tokio::time::timeout(TICK_SQL_BUDGET, session.terminate_client_backends()).await,
-        );
+        evict(session, lease).await;
         *failures = 0;
         return Closed::Fenced;
     }
@@ -316,10 +322,16 @@ mod tests {
     async fn an_expired_lease_fences_a_writable_primary() {
         let (pg, lease) = expired_lease_over(ModelPg::default());
         let mut failures = 0;
+        let exposures = lease.read().exposures();
 
         let stopped = tick(&pg, &lease, &mut failures, &mut None).await;
 
         assert!(!stopped, "one fence attempt must not stop the loop");
+        assert_ne!(
+            lease.read().exposures(),
+            exposures,
+            "released commits and kept no record of it"
+        );
         let (readonly, calls) = {
             let guard = pg.lock().await;
             (guard.is_readonly(), guard.calls())

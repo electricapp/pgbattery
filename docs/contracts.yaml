@@ -63,6 +63,8 @@ contracts:
       - an_answer_that_outlived_the_leaders_lease_is_withheld
       - tla/read_lease.inv-evidence-from-arrival.cfg
       - tla/read_lease.inv-answer-runs-to-lease-end.cfg
+      - tla/read_lease.inv-serves-before-reopening.cfg
+      - every_sabotage_is_caught
 
   V1:
     severity: SLO

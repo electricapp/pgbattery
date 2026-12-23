@@ -13,6 +13,7 @@
 
 pub(crate) mod follow;
 mod management;
+mod opening;
 mod replication;
 
 pub(crate) use management::{HttpManagement, Management};
@@ -29,9 +30,10 @@ use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 use self::follow::Pending;
+use self::opening::{ClosedFor, Released, StaysClosed};
 use self::replication::{
     Replicas, SyncPlan, peer_voter_names, plan_sync_replication, required_sync_standbys,
-    sync_standby_list, writes_may_open,
+    sync_standby_list,
 };
 use super::SharedLeaseState;
 use super::fence::{TICK_SQL_BUDGET, budget_ms};
@@ -386,6 +388,8 @@ pub(crate) struct NodeReconciler {
     watchdog: PromotionWatchdog,
     lsn: LsnCadence,
     wal_positions: SharedWalPositions,
+    released: Released,
+    closed_for: ClosedFor,
 }
 
 impl std::fmt::Debug for NodeReconciler {
@@ -418,6 +422,8 @@ impl NodeReconciler {
             watchdog: PromotionWatchdog::default(),
             lsn: LsnCadence::default(),
             wal_positions,
+            released: Released::default(),
+            closed_for: ClosedFor::default(),
         }
     }
 
@@ -517,11 +523,11 @@ impl NodeReconciler {
     ) -> Option<bool> {
         // A leader whose PostgreSQL is not running brings it up, born fenced;
         // while an upgrade is frozen its orchestrator owns it.
-        if !pg.has_postmaster()
-            && !view.pg_upgrade.frozen
-            && let Err(e) = pg.start().await
-        {
-            warn!(error = %e, "Leader could not start its PostgreSQL");
+        if !pg.has_postmaster() && !view.pg_upgrade.frozen {
+            self.lease.write().expose();
+            if let Err(e) = pg.start().await {
+                warn!(error = %e, "Leader could not start its PostgreSQL");
+            }
         }
         if view.naming == Naming::Due {
             out.propose(view, Effect::NameCluster);
@@ -704,7 +710,16 @@ impl NodeReconciler {
     ///
     /// The hold-down gates the open, not only a promotion: a leader re-elected
     /// over a primary that was never demoted promotes nothing.
-    async fn open_writes<P: PgControl>(&self, pg: &P, view: &View, required: usize) -> WriteGate {
+    ///
+    /// Gateways relay to this primary only once this has seen writes open since
+    /// it last came to show commits no standby holds (`LeaseState::expose`).
+    async fn open_writes<P: PgControl>(
+        &mut self,
+        pg: &P,
+        view: &View,
+        required: usize,
+    ) -> WriteGate {
+        let exposures = self.lease.read().exposures();
         let waiting = if view.has_quorum {
             WriteGate::Opening
         } else {
@@ -720,7 +735,17 @@ impl NodeReconciler {
         if state.in_recovery {
             return WriteGate::Unknown;
         }
+        // Open only when a reload would not close it again.
+        let open = state.read_only.settled(false);
+        // Asked whatever the mode: async may end before the last look at it.
+        let holders = if open || state.sync_list_empty {
+            0
+        } else {
+            self.released.holders(pg, exposures).await
+        };
         // Re-read immediately before opening.
+        let async_ended = self.cluster_state.read().sync_replication_active == Some(true);
+        let committed_async = view.committed_sync == Some(false) && !async_ended;
         let (lease_valid, anchor, held) = {
             let lease = self.lease.read();
             let anchor = lease.failover_anchor();
@@ -732,22 +757,24 @@ impl NodeReconciler {
             .is_some();
             (lease.is_valid(), anchor, held)
         };
-        // Open only when a reload would not close it again.
-        if state.read_only.settled(false) {
+        if open {
+            let mut lease = self.lease.write();
+            lease.saw_writes_open(exposures);
             if !held {
-                self.lease.write().spend_failover_anchor(anchor);
+                lease.spend_failover_anchor(anchor);
             }
+            drop(lease);
             return WriteGate::Open;
         }
-        let committed_async = view.committed_sync == Some(false);
-        if !writes_may_open(
-            state.sync_list_empty,
-            state.sync_standbys,
-            required,
-            committed_async,
-        ) || !lease_valid
-            || held
-        {
+        let stays_closed = if !lease_valid {
+            Some(StaysClosed::NoLease)
+        } else if held {
+            Some(StaysClosed::HoldDown)
+        } else {
+            opening::undelivered(state, holders, required, committed_async)
+        };
+        self.closed_for.note(stays_closed);
+        if stays_closed.is_some() {
             return waiting;
         }
         // Traced as the gate admits it: the fence can see writes open before
@@ -755,7 +782,9 @@ impl NodeReconciler {
         spec_trace::record(SpecEvent::Open);
         match tokio::time::timeout(TICK_SQL_BUDGET, pg.set_readonly(false)).await {
             Ok(Ok(())) => {
-                self.lease.write().spend_failover_anchor(anchor);
+                let mut lease = self.lease.write();
+                lease.saw_writes_open(exposures);
+                lease.spend_failover_anchor(anchor);
                 WriteGate::Open
             }
             Ok(Err(e)) => {
@@ -1246,6 +1275,95 @@ mod tests {
         let out = node.pass(&mut pg, &view).await;
         assert!(!pg.is_readonly(), "a sync standby is holding commits");
         assert_eq!(out.again_in, None);
+    }
+
+    /// A lease lapsed and came back with no election. The fence released the
+    /// commits that were waiting, so they are readable here, and the standby
+    /// they waited for streams but has yet to flush them.
+    #[tokio::test]
+    async fn a_returned_lease_serves_nobody_until_a_standby_holds_what_was_released() {
+        let mut pg = ModelPg {
+            sync_standbys: 1,
+            wal_end: 20,
+            standbys_flushed: 10,
+            ..ModelPg::default().starting_readonly()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let view = leading();
+
+        let out = node.pass(&mut pg, &view).await;
+        assert!(pg.is_readonly(), "opened over commits only this node holds");
+        assert!(!node.lease.read().relays(), "relayed reads of them");
+        assert_eq!(out.again_in, Some(OPENING_INTERVAL));
+
+        // A closed primary goes on writing WAL that shows nobody anything.
+        pg.wal_end = 40;
+        pg.standbys_flushed = 20;
+        node.pass(&mut pg, &view).await;
+        assert!(!pg.is_readonly(), "chased an end that keeps moving");
+        assert!(node.lease.read().relays());
+
+        // The next lapse releases commits of its own.
+        node.lease.write().expose();
+        let pg = &mut pg.starting_readonly();
+        node.pass(pg, &view).await;
+        assert!(pg.is_readonly(), "held a new lapse to the last one's end");
+    }
+
+    /// Nothing is promised of a standby then, so none is waited for.
+    #[tokio::test]
+    async fn a_returned_lease_waits_for_no_standby_under_committed_async() {
+        let mut view = leading();
+        view.committed_sync = Some(false);
+        // One streams again, and sync is about to be committed.
+        let returning = ModelPg {
+            sync_standbys: 1,
+            wal_end: 20,
+            standbys_flushed: 10,
+            ..ModelPg::default().starting_readonly()
+        };
+        // None does.
+        let away = ModelPg {
+            wal_end: 20,
+            ..ModelPg::default().starting_readonly()
+        };
+        for (mut pg, grace) in [(returning, Duration::from_secs(5)), (away, Duration::ZERO)] {
+            let mut node = reconciler(grace);
+            node.pass(&mut pg, &view).await;
+            assert!(!pg.is_readonly());
+            assert!(node.lease.read().relays());
+        }
+    }
+
+    /// The pass began under async, and the return to sync was applied before it
+    /// came to open.
+    #[tokio::test]
+    async fn async_that_ended_during_the_pass_excuses_nothing() {
+        let mut view = leading();
+        view.committed_sync = Some(false);
+        let mut pg = ModelPg {
+            sync_standbys: 1,
+            wal_end: 20,
+            standbys_flushed: 10,
+            ..ModelPg::default().starting_readonly()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        node.cluster_state.write().sync_replication_active = Some(true);
+        node.pass(&mut pg, &view).await;
+        assert!(pg.is_readonly(), "opened on a mode no longer in force");
+    }
+
+    /// A lapse too short for the fence to see closed nothing.
+    #[tokio::test]
+    async fn a_lapse_the_fence_missed_ends_with_the_next_pass() {
+        let mut pg = ModelPg {
+            sync_standbys: 1,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        assert!(!node.lease.read().relays());
+        node.pass(&mut pg, &leading()).await;
+        assert!(node.lease.read().relays());
     }
 
     /// The new primary opens writes only once a standby streams from it, so a

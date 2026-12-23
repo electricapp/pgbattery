@@ -55,6 +55,14 @@ pub(super) struct Observation {
     pub committed_async: bool,
 }
 
+/// What a primary showed its readers as it opened.
+pub(super) struct Shown {
+    pub node: NodeId,
+    pub writes: Vec<u64>,
+    /// How many standbys a commit waits for.
+    pub required: usize,
+}
+
 #[derive(Default)]
 struct Record {
     lines: Vec<String>,
@@ -75,6 +83,8 @@ struct Record {
     turned: bool,
     /// When each node was first seen writable without a lease.
     unfenced: BTreeMap<NodeId, Duration>,
+    /// Openings not yet held to the disks.
+    shown: Vec<Shown>,
     violation: Option<String>,
     tally: Tally,
 }
@@ -197,6 +207,50 @@ impl History {
                 "L3",
                 format_args!("node{node} opened without acknowledged write {lost}"),
             );
+        }
+    }
+
+    /// L4: gateways relay reads to a primary once it opens, so what it shows
+    /// then must outlive it, on the disks of as many others as a commit waits
+    /// for.
+    pub(super) fn showed(&self, shown: Shown) {
+        self.0.lock().shown.push(shown);
+    }
+
+    /// Hold what primaries showed as they opened to the `disks` of the nodes:
+    /// a standby that has stopped since still has it.
+    pub(super) fn hold_shown(&self, at: Duration, disks: impl Fn() -> Vec<(NodeId, Vec<u64>)>) {
+        let shown = std::mem::take(&mut self.0.lock().shown);
+        if shown.is_empty() {
+            return;
+        }
+        let disks: Vec<(NodeId, BTreeSet<u64>)> = disks()
+            .into_iter()
+            .map(|(node, writes)| (node, writes.into_iter().collect()))
+            .collect();
+        for Shown {
+            node,
+            writes,
+            required,
+        } in shown
+        {
+            let holding = disks
+                .iter()
+                .filter(|(other, disk)| {
+                    *other != node && writes.iter().all(|write| disk.contains(write))
+                })
+                .count();
+            if holding < required {
+                self.violate(
+                    at,
+                    "L4",
+                    format_args!(
+                        "node{node} opened over {} writes that {holding} other nodes have on \
+                         disk, not {required}",
+                        writes.len()
+                    ),
+                );
+            }
         }
     }
 

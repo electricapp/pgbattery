@@ -295,6 +295,12 @@ impl World {
             .filter_map(|host| host.step(self.now))
             .collect();
         self.history.observe(self.now, &seen);
+        self.history.hold_shown(self.now, || {
+            let disks = MEMBERS.into_iter().zip(&self.hosts);
+            disks
+                .map(|(node, host)| (node, host.data().writes()))
+                .collect()
+        });
         if self.history.turned()
             && self.rng.random_bool(0.4)
             && let Some(number) = self.ambushes.next()

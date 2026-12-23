@@ -23,7 +23,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout, timeout_at};
 
 use super::Sabotage;
-use super::history::History;
+use super::history::{History, Shown};
 use super::net::{Net, Stream, node_at, pg_addr};
 use super::runtime::HostClock;
 use super::wal::{Record, Wal};
@@ -158,6 +158,17 @@ impl Postgres {
             .flat_map(connections)
             .take(required)
             .collect()
+    }
+
+    /// How many of those have flushed this server's WAL up to `end`.
+    fn sync_standbys_holding(&self, end: u64) -> usize {
+        let Some(server) = &self.server else {
+            return 0;
+        };
+        let sync = self.sync_standbys().into_iter();
+        sync.filter_map(|connection| server.standbys.get(&connection))
+            .filter(|standby| standby.flushed >= end)
+            .count()
     }
 
     /// Up to where every commit is acknowledged, and whether a standby holds
@@ -541,7 +552,8 @@ impl Pg {
                 task.abort();
                 drop(task.await);
             }
-            self.log("PostgreSQL stopped");
+            let WalEnd { timeline, lsn } = self.data.0.lock().wal.end();
+            self.log(format_args!("PostgreSQL stopped at {timeline}/{lsn:X}"));
         }
     }
 
@@ -733,6 +745,9 @@ impl PgControl for Pg {
     }
 
     async fn set_readonly(&self, readonly: bool) -> Result<()> {
+        // As the caller could last see it.
+        let log = self.log_state.get();
+        let by_async = log.is_some_and(|log| log.read().sync_replication_active == Some(false));
         self.query(|pg| {
             if pg.standby || pg.readonly == readonly {
                 return;
@@ -741,8 +756,15 @@ impl PgControl for Pg {
             if readonly {
                 self.log("writes closed");
             } else {
+                let writes = pg.wal.writes();
                 self.history
-                    .opened(self.clock.elapsed(), self.node, &pg.wal.writes());
+                    .opened(self.clock.elapsed(), self.node, &writes);
+                let list = pg.sync_list().filter(|_| !by_async);
+                self.history.showed(Shown {
+                    node: self.node,
+                    writes,
+                    required: list.map_or(0, |(required, _)| required),
+                });
             }
         })
         .await
@@ -769,6 +791,20 @@ impl PgControl for Pg {
             sync_standbys: pg.sync_standbys().len(),
         })
         .await
+    }
+
+    async fn released_wal_end(&self) -> Result<Option<u64>> {
+        self.query(|pg| {
+            let committing = pg.server.as_ref().is_some_and(|s| !s.waiting.is_empty());
+            (!committing).then(|| pg.wal.end().lsn)
+        })
+        .await
+    }
+
+    async fn sync_standbys_holding(&self, end: u64) -> Result<usize> {
+        let level = self.sabotage == Some(Sabotage::StandbysTakenAsLevel);
+        self.query(|pg| pg.sync_standbys_holding(if level { 0 } else { end }))
+            .await
     }
 
     async fn terminate_client_backends(&self) -> Result<String> {

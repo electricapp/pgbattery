@@ -4,7 +4,7 @@
  * (contract L4).
  *
  * Machine-checked: `make -C tla check` (CI: .github/workflows/tla.yml), with the
- * two counterexamples this spec exists to produce.
+ * counterexamples this spec exists to produce.
  *
  * === THE PROBLEM ===
  *
@@ -24,13 +24,21 @@
  * CODE: governor/leader_lease.rs Asker; governor/lease.rs fence_free, relays;
  * gateway/handlers/lease_gate.rs.
  *
- * Both halves are load-bearing, and each has a constant that removes it:
+ * A lease can lapse and come back with no election, over a primary that shows the
+ * commits its fence released. Such a leader answers "nothing" until it has seen
+ * its writes open again, which takes standbys that have flushed all it shows.
+ * CODE: governor/lease.rs expose, saw_writes_open; governor/reconciler/mod.rs
+ * open_writes.
+ *
+ * Every part is load-bearing, and each has a constant that removes it:
  *
  *   EvidenceFromAsking = FALSE  measures from the answer's ARRIVAL. A question
  *     and its answer may take any time at all here, and an answer that sat in a
  *     buffer would then look fresh.
  *   AnswerRunsToFence = FALSE   answers with the end of the LEASE, which comes
  *     LeaseDuration - QuorumTimeout after the leader may fence itself.
+ *   AnswerWaitsForReopening = FALSE   answers for the lease alone once a quorum
+ *     acks again.
  *
  * === WHAT IS TAKEN FROM lease_fencing.tla ===
  *
@@ -42,9 +50,9 @@
  *
  * One leader and one follower: evidence for a leader no longer followed is
  * dropped, so no two are ever weighed. Time is relative, as in lease_fencing: one
- * Tick ages every counter, and each is capped where it stops mattering. A leader
- * that regains its quorum is modeled as serving again at once. Whether the
- * commits its fence released have reached its standbys by then is not modeled.
+ * Tick ages every counter, and each is capped where it stops mattering. That
+ * writes open again only over standbys that hold what the primary shows is the
+ * write gate's to ensure (reconciler/opening.rs) and is taken as given by Reopen.
  *)
 
 EXTENDS Naturals
@@ -53,14 +61,15 @@ CONSTANTS
     QuorumTimeout,       \* QUORUM_TIMEOUT_MS, in ticks; must be < LeaseDuration
     LeaseDuration,       \* DEFAULT_LEASE_DURATION, in ticks
     EvidenceFromAsking,  \* models Asker reading its clock before it asks
-    AnswerRunsToFence    \* models fence_free, against the whole lease
+    AnswerRunsToFence,   \* models fence_free, against the whole lease
+    AnswerWaitsForReopening  \* models fence_free asking shows_only_held_commits
 
 ASSUME QuorumTimeout < LeaseDuration
 
 VARIABLES
     ackAge,     \* ticks since the leader's last quorum ack (capped at QuorumTimeout)
     deposed,    \* a majority has moved past the leader's term: no more acks
-    fenced,     \* the leader's fence has fired since its last quorum ack
+    fenced,     \* the leader's fence has fired since its writes last opened
     successor,  \* another node has opened its primary
     phase,      \* the follower's question: "idle", "asked" or "answered"
     asked,      \* ticks since that question was asked (capped at LeaseDuration)
@@ -105,8 +114,7 @@ Tick ==
 QuorumAck ==
     /\ ~deposed
     /\ ackAge' = 0
-    /\ fenced' = FALSE
-    /\ UNCHANGED <<deposed, successor, phase, asked, told, shown>>
+    /\ UNCHANGED <<deposed, fenced, successor, phase, asked, told, shown>>
 
 (* The majority elects another leader. *)
 Depose ==
@@ -119,6 +127,13 @@ Fence ==
     /\ ackAge = QuorumTimeout
     /\ ~fenced
     /\ fenced' = TRUE
+    /\ UNCHANGED <<ackAge, deposed, successor, phase, asked, told, shown>>
+
+(* CODE: governor/reconciler/mod.rs open_writes, under a valid lease. *)
+Reopen ==
+    /\ fenced
+    /\ ackAge < QuorumTimeout
+    /\ fenced' = FALSE
     /\ UNCHANGED <<ackAge, deposed, successor, phase, asked, told, shown>>
 
 OpenSuccessor ==
@@ -134,11 +149,12 @@ Ask ==
     /\ asked' = 0
     /\ UNCHANGED <<ackAge, deposed, fenced, successor, told, shown>>
 
-(* The leader answers from its own clock: nothing, without a valid lease. *)
+(* The leader answers from its own clock: nothing, without a valid lease or
+ * before its writes are open under it. *)
 Answer ==
     /\ phase = "asked"
     /\ phase' = "answered"
-    /\ told' = IF ackAge = QuorumTimeout THEN 0
+    /\ told' = IF ackAge = QuorumTimeout \/ (AnswerWaitsForReopening /\ fenced) THEN 0
                ELSE (IF AnswerRunsToFence THEN QuorumTimeout ELSE LeaseDuration) - ackAge
     /\ UNCHANGED <<ackAge, deposed, fenced, successor, asked, shown>>
 
@@ -159,6 +175,7 @@ Next ==
     \/ QuorumAck
     \/ Depose
     \/ Fence
+    \/ Reopen
     \/ OpenSuccessor
     \/ Ask
     \/ Answer

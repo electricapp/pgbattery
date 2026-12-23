@@ -62,6 +62,7 @@ does not — a target that silently skipped one would read as coverage.
 | `lease_fencing`         | hold-down anchored at the campaign it wins               | `AtMostOneWriteAuthority`       |
 | `read_lease`            | evidence counted from the asking, not the answer         | `RelaysOnlyUnderTheLease`       |
 | `read_lease`            | the answer runs to the leader's fence, not its lease     | `RelaysOnlyUnderTheLease`       |
+| `read_lease`            | no answer until writes are open again                    | `RelaysOnlyUnderTheLease`       |
 | `raft_lsn`              | one vote per term                                        | `ElectionSafety`                |
 | `sync_return`           | the candidate, not the voter, says async is in force     | `AckedSurvives`                 |
 | `timeline_verification` | pg_rewind's divergence gate                              | `TimelineMonotonic`             |
@@ -128,12 +129,13 @@ the donor does not hold authority, so it still cannot arm.
 **`read_lease.tla`**
 
 - `RelaysOnlyUnderTheLease` — whenever a follower's evidence of its leader's lease
-  still holds, the leader has not fenced itself and no successor has opened. The
-  question and its answer may each take any time, and either process may freeze.
+  still holds, the leader has not fenced itself since its writes last opened, and
+  no successor has opened. The question and its answer may each take any time, and
+  either process may freeze.
 - Takes one thing from `lease_fencing.tla`: a successor opens no earlier than
   `QuorumTimeout` after the deposed leader's last quorum ack.
-- Scope: a leader that regains its quorum serves again at once here. Whether the
-  commits its fence released have reached a standby by then is not modeled.
+- Scope: that writes open again only over standbys that hold what the primary
+  shows is taken as given. The simulation holds the write gate to it.
 
 **`raft_lsn.tla`** — passes (33,957 distinct states tight, 112,053 loose)
 

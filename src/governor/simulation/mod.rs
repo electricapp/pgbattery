@@ -10,9 +10,9 @@
 //!
 //! Every step is held to the contracts of `docs/CONTRACTS.md`: L1 (one node
 //! with a valid lease over a writable primary), L2 (a lapsed lease closes
-//! writes), L3 (a primary that opens holds every acknowledged write), R2 (a
-//! standby holds what is acknowledged under sync), and at the end W1, W2, V1
-//! and V2.
+//! writes), L3 (a primary that opens holds every acknowledged write), L4 (its
+//! sync standbys hold all it shows), R2 (a standby holds what is acknowledged
+//! under sync), and at the end W1, W2, V1 and V2.
 //!
 //! What a run reads from its environment:
 //!
@@ -59,6 +59,8 @@ enum Sabotage {
     CommitWaitsForNobody,
     /// The sync list is reported set and never is.
     SyncListNeverLands,
+    /// Every sync standby is taken to hold what its primary shows.
+    StandbysTakenAsLevel,
 }
 
 /// The leader returns to sync, and dies before its standby has heard.
@@ -349,6 +351,7 @@ fn every_sabotage_is_caught() {
         (Sabotage::VotesIgnoreWal, "L3"),
         (Sabotage::CommitWaitsForNobody, "R2"),
         (Sabotage::SyncListNeverLands, "V1"),
+        (Sabotage::StandbysTakenAsLevel, "L4"),
     ] {
         let Some(caught) = first_caught(200, contract, sabotage) else {
             panic!("200 seeds of {sabotage:?} did not break {contract}");

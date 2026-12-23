@@ -15,19 +15,15 @@ use crate::governor::raft::FenceState;
 
 impl ConnectionHandler {
     /// When the lease this gateway relays under runs out: its own if it leads,
-    /// else its leader's as far as it is shown. A follower relaying to another
-    /// cluster relays under no lease of this one.
+    /// else its leader's as far as it is shown.
     pub(super) fn lease_until(&self, fence: &FenceState) -> Option<Instant> {
-        let lease = self.lease.read();
-        if fence.authority_pg_addr.is_some() && !lease.is_leader() {
-            return None;
-        }
-        Some(lease.relays_until())
+        let elsewhere = fence.authority_pg_addr.is_some();
+        self.lease.read().relay_bound(elsewhere)
     }
 
     fn lease_holds(&self) -> bool {
-        let fence = *self.fence_rx.borrow();
-        self.lease_until(&fence).is_none() || self.lease.read().relays()
+        let elsewhere = self.fence_rx.borrow().authority_pg_addr.is_some();
+        self.lease.read().allows_relay(elsewhere)
     }
 
     /// Hold what the client sent until the lease is shown to hold, on the
@@ -117,6 +113,30 @@ mod tests {
             client.read_exact(&mut seen).await.unwrap();
             assert_eq!(seen == sent, passes, "left {left:?}");
         }
+    }
+
+    /// The leader's own gateway is held to the rule a follower's is: neither
+    /// relays under a lease that came back until writes are open under it.
+    #[tokio::test]
+    async fn the_leaders_own_client_waits_for_its_writes_to_open() {
+        let (mut handler, mut backend, _client, _backend_peer) = proxied(session()).await;
+        let lease = handler.lease.clone();
+        lease.write().update_from_raft(true, true, Duration::ZERO);
+        let mut backend_buf = BytesMut::new();
+        let mut held = Box::pin(handler.hold_for_lease(&mut backend, &mut backend_buf));
+        let early = tokio::time::timeout(LEASE_CHECK_INTERVAL * 3, &mut held).await;
+        assert!(early.is_err(), "forwarded what the fence released");
+
+        {
+            let mut lease = lease.write();
+            lease.update_from_raft(true, true, Duration::ZERO);
+            let exposures = lease.exposures();
+            lease.saw_writes_open(exposures);
+        }
+        tokio::time::timeout(Duration::from_secs(10), held)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// Late evidence delays a session; it does not end one.

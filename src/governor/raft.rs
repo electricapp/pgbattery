@@ -532,25 +532,6 @@ impl Governor {
     }
 
     fn update_fencing_state(&self, leader_id: Option<NodeId>, has_quorum: bool, current_term: u64) {
-        // A leader serves while its lease holds, a follower's gateway while
-        // there is a leader to route to and that leader's lease is shown to
-        // hold (`leader_lease`).
-        let fenced = !has_quorum || !self.lease.read().relays();
-        if self.fence_tx.borrow().fenced != fenced {
-            tracing::info!(
-                has_quorum,
-                fenced,
-                current_leader = ?leader_id,
-                "Fence state changed"
-            );
-            let ran_out = self.lease.read().ran_out();
-            if let Some((leader, ago)) = ran_out.filter(|_| fenced) {
-                spec_trace::record(SpecEvent::Unshown {
-                    leader,
-                    ago_ms: u64::try_from(ago.as_millis()).unwrap_or(u64::MAX),
-                });
-            }
-        }
         // Read before the watch lock is taken, never under it.
         let (client_write_authority, authority_pg_addr, upgrade_frozen, primary_open) = {
             let state = self.state.read();
@@ -566,6 +547,26 @@ impl Governor {
                 state.routes_to_leader(current_term),
             )
         };
+        // A leader serves while its lease holds, a follower's gateway while
+        // there is a leader to route to and that leader's lease is shown to
+        // hold (`leader_lease`).
+        let elsewhere = authority_pg_addr.is_some();
+        let fenced = !has_quorum || !self.lease.read().allows_relay(elsewhere);
+        if self.fence_tx.borrow().fenced != fenced {
+            tracing::info!(
+                has_quorum,
+                fenced,
+                current_leader = ?leader_id,
+                "Fence state changed"
+            );
+            let ran_out = self.lease.read().ran_out();
+            if let Some((leader, ago)) = ran_out.filter(|_| fenced) {
+                spec_trace::record(SpecEvent::Unshown {
+                    leader,
+                    ago_ms: u64::try_from(ago.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
+        }
         // Every parked session wakes on a store, so only a change is stored.
         self.fence_tx.send_if_modified(|current| {
             let new_fence = FenceState {
@@ -2777,6 +2778,8 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let governor = lone_governor(dir.path(), shutdown_rx).await;
         governor.update_lease_state(true, true, Duration::ZERO);
+        let exposures = governor.lease.read().exposures();
+        governor.lease.write().saw_writes_open(exposures);
         governor.update_fencing_state(Some(1), true, 1);
         assert!(!governor.fence_tx.borrow().fenced);
 
