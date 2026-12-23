@@ -843,6 +843,30 @@ mod tests {
         ));
     }
 
+    /// Word for word from a former primary whose crash recovery had ended at a
+    /// damaged record. Started on it, `PostgreSQL` waited for WAL for ever.
+    #[test]
+    fn a_rewind_that_needs_damaged_wal_is_a_rebuild() {
+        assert!(local_wal_is_gone(
+            "pg_rewind: connected to server\n\
+             pg_rewind: servers diverged at WAL location 0/71992F8 on timeline 2\n\
+             pg_rewind: error: could not read WAL record at 0/70D7120: \
+             invalid resource manager ID 44 at 0/70D7120\n"
+        ));
+    }
+
+    /// The same node one step earlier, when `pg_rewind` said "no rewind
+    /// required" of WAL that ended before the fork and was not the leader's.
+    #[test]
+    fn a_former_primary_that_ends_before_the_fork_is_a_rebuild() {
+        let refused = former_primary_rewound(RewindOutcome::OnLeaderHistory).unwrap_err();
+        assert_eq!(rewind_recovery(&refused), RewindRecovery::Reprovision);
+        assert_eq!(
+            former_primary_rewound(RewindOutcome::Rewound).unwrap(),
+            RewindOutcome::Rewound
+        );
+    }
+
     /// What `pg_rewind` 13 to 15 says of a diverged former primary, word for
     /// word, before and after the new one's first checkpoint. Believing the
     /// first starts a standby on WAL the leader does not have, and the leader
