@@ -826,6 +826,46 @@ mod tests {
         ));
     }
 
+    /// What `pg_rewind` 13 to 15 says of a diverged former primary, word for
+    /// word, before and after the new one's first checkpoint. Believing the
+    /// first starts a standby on WAL the leader does not have, and the leader
+    /// takes its position there for a flush of its own commits.
+    #[tokio::test]
+    async fn a_leader_yet_to_checkpoint_is_asked_to_before_it_is_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = super::super::fakes::supervisor_running(
+            dir.path(),
+            &[
+                (
+                    "psql",
+                    "case \"$*\" in\n\
+                     *CHECKPOINT*) touch \"$(dirname \"$0\")/checkpointed\" ;;\n\
+                     *pg_is_in_recovery*) echo f ;;\n\
+                     esac",
+                ),
+                (
+                    "pg_rewind",
+                    "if [ -e \"$(dirname \"$0\")/checkpointed\" ]; then\n\
+                     echo 'pg_rewind: servers diverged at WAL location 0/7BCA030 on timeline 1' >&2\n\
+                     echo 'pg_rewind: Done!' >&2\n\
+                     else\n\
+                     echo 'pg_rewind: source and target cluster are on the same timeline' >&2\n\
+                     echo 'pg_rewind: no rewind required' >&2\n\
+                     fi",
+                ),
+            ],
+        );
+        let leader = "127.0.0.1:5434".parse().unwrap();
+        let past_the_fork = Some(0x07BD_DA28);
+        assert_eq!(
+            supervisor
+                .run_pg_rewind(leader, past_the_fork, 0)
+                .await
+                .unwrap(),
+            RewindOutcome::Rewound
+        );
+    }
+
     #[test]
     fn unreadable_dry_run_output_is_not_a_plan() {
         assert_eq!(parse_rewind_plan("pg_rewind: Done!\n"), None);

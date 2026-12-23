@@ -13,6 +13,12 @@ use crate::session::{
 
 mod config_files;
 mod controldata;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "a fake that cannot be set up is a failed test"
+)]
+mod fakes;
 mod follow;
 mod locks;
 mod postmaster;
