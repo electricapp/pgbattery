@@ -195,22 +195,21 @@ itself stops existing.
 
 ## Tier 4 — Deterministic simulation
 
-Multi-week, and the actual next level. It is what buys reproducibility and
-schedule coverage that Docker structurally cannot.
+The main test this project is moving to, in the style of TigerBeetle's
+simulator: every ordering and every fault comes from a seed. It buys
+reproducibility and schedule coverage that Docker structurally cannot.
 
 The seams exist: `LeaseState` reads time through an injectable `Clock`,
 `src/governor/network.rs` is the transport seam, and `PgControl` makes
 the node reconciler's pass and the lease fence drivable against a model
 PostgreSQL with no database at all.
 
-What is missing is running the governor and `app.rs` orchestration against a
-seeded network controlling delay, reorder, drop, and clock advance. `madsim`
-fits better than `turmoil` because time control is required, not just network
-control.
+PostgreSQL is not ours to simulate, so the simulation runs against a model of
+it and is only as true as that model. A conformance test holds the model to a
+real server, and Jepsen runs on the real thing (Tier 6).
 
-Payoff: thousands of failover schedules per second, seed-reproducible failures,
-and interleavings the OS will never pick. What no seam gives is the orderings:
-every test fixes the one it asserts (Class C).
+The Docker suites remain as checks of the real servers and shrink as the
+simulation covers what they were written for.
 
 ## Tier 5 — Connect the specs to the binary
 
@@ -230,19 +229,23 @@ record no transitions, and one run sees one scenario (a Raft-only partition of
 the leader). Write state is observed at the fence's 100 ms tick, so a writable
 interval shorter than a tick can pass unrecorded.
 
-## Tier 6 — Real Jepsen, or autonomous exploration
+## Tier 6 — Real Jepsen
 
-A real Jepsen run is a moderate lift rather than a rewrite: the histories are
-already in Jepsen format and Elle is already the checker. What is missing is a
-`jepsen.db` setup/teardown harness, 5 nodes on LXC or VMs, and Jepsen's own
-nemesis library.
+Strict serializability of multi-key transactions, through the gateway and across
+failover, tested with Jepsen's own clients, nemeses and checkers on five Linux
+hosts, sharing nothing with the harnesses here. A plain PostgreSQL under the
+same workload is the control: an anomaly it shows too is not ours.
 
-Antithesis-style autonomous exploration under a deterministic hypervisor is the
-commercial shortcut to the same place.
+## Tier 7 — Proofs of the shipped code
 
-Full FoundationDB-style simulation — all IO behind swappable traits from the
-start — is the one thing not worth retrofitting at this stage; Tier 4 captures
-most of its value.
+A test samples; a proof covers every input within its stated bounds. The
+decisions that carry the contracts are small pure functions, which is what
+[Kani](https://github.com/model-checking/kani) checks. The rules are
+[pgrust](https://github.com/malisper/pgrust/tree/main/proofs)'s: prove the
+shipped function and never a copy of it; where PostgreSQL has the same function,
+prove the two equal; keep one ledger that states each proof's bounds and never
+calls a test a proof; keep proofs that must fail, so that a broken rig cannot
+pass; and treat every counterexample as a finding.
 
 ## Accepted risks
 
@@ -330,25 +333,53 @@ Rules that apply to every task, so they are not repeated per line:
   the register if it retires or changes a risk window. The commit message is
   where the account of the work goes.
 
-Effort: **S** hours · **M** one to two days · **L** about a week · **XL**
-multi-week.
+Tasks carry no size estimate: every one of them is in scope now.
 
-- [ ] **Run the governor and `app.rs` orchestration under `madsim`** with a
+- [ ] **Run the governor and `app.rs` orchestration in the simulation** with a
       seeded network and clock: delay, reorder, drop, partition, clock advance.
       **Done when** a seed reproduces a failover schedule end to end and the
       suite runs thousands per minute in CI.
-      _Effort_ XL
 
-- [ ] **Make CI failures replayable from a seed.** Emit the seed on every run and
-      accept it as input, so a red CI run replays locally.
-      **Done when** a failing CI run prints a command that reproduces it.
-      _Closes_ exit criterion 3 · _Blocked by_ the `madsim` runtime · _Effort_ M
+- [ ] **Check strict serializability in the simulation.** Clients read and run
+      multi-key transactions, and every history is checked against real time.
+      **Done when** a sweep checks every history, and a planted stale read, lost
+      update and write skew are each caught from a printed seed.
 
-- [ ] **Write a `jepsen.db` setup and teardown harness**, run on 5 nodes on LXC
-      or VMs, and adopt Jepsen's own nemesis library.
-      **Done when** a real Jepsen run reproduces our existing L1 and W1 results
-      independently.
-      _Effort_ XL
+- [ ] **Run the supervisor's own decisions in the simulation** instead of the
+      model's copy of them: what a demotion does, and what a rewind may discard.
+      **Done when** the model decides nothing that `process/follow.rs` or
+      `process/rewind.rs` does, and a wrong `StandbyAction` breaks a contract.
+
+- [ ] **Simulate the gateway, joining and membership**, at three and five nodes.
+      **Done when** clients go through the gateway, nodes join, leave and return
+      emptied in a sweep, and a planted bug in each is caught.
+
+- [ ] **Inject storage faults from the seed** into Raft's store and the WAL: lost,
+      torn and misdirected writes, flipped bits, slow and full disks.
+      **Done when** each fault is shown to have happened, no contract breaks while
+      a quorum's disks are sound, and removing a protection is caught.
+
+- [ ] **Search with random seeds every night**, with random mixes of faults and a
+      liveness phase that heals a quorum and requires progress.
+      **Done when** a failure prints a one-line replay, and every seed that has
+      failed runs on every push. _Closes_ exit criterion 3.
+
+- [ ] **Hold the model PostgreSQL to a real one.** Run the same operations against
+      both and compare what the simulation relies on.
+      **Done when** each behaviour the model claims is compared, and changing the
+      model in any of them fails the test.
+
+- [ ] **Prove the decisions that carry the contracts** with Kani (Tier 7): the
+      vote gate, the lease and the hold-down, what a rewind may discard, the sync
+      quorum, LSN and timeline parsing, and the frame codec.
+      **Done when** a ledger lists each with its bounds, CI checks them, and each
+      family has a proof that must fail.
+
+- [ ] **Test strict serializability with Jepsen** (Tier 6) on five Linux hosts,
+      with Jepsen's own nemesis library.
+      **Done when** a run checks multi-key transactions through failovers, the
+      control on a plain PostgreSQL is reported beside it, and a deliberately
+      broken cluster is caught.
 
 - [ ] **Prove the red-nightly issue live.** `red-nightly.yml` keeps one issue
       per scheduled workflow whose newest scheduled run is not green, and only
@@ -358,32 +389,21 @@ multi-week.
       finish, must close it.
       **Done when** a deliberately failed scheduled run opens the issue and
       the following green run closes it.
-      _Effort_ S
 
 - [ ] **Derive the older suites' fault timing from the lease and election
       constants** instead of hand-tuned sleeps (Class B), and sweep the
       boundary regime around them.
       **Done when** no fault offset in `ci_matrix.yaml` or the harnesses is a
       literal, and a sweep case places faults at each boundary.
-      _Effort_ M
 
 - [ ] **Record `timeline_verification` and `cutover_authority` transitions**
       in the binary's trace and hold a run to them in `trace-validation`, as
       `lease_fencing` and `raft_lsn` already are (Tier 5).
       **Done when** both specs have rules in `trace_check.py` that decide
       instances in a live run, each with a drift that trips it.
-      _Effort_ M
-
-- [ ] **Finish the five-node suite**: membership chaos, 2-sync/2-async
-      replication, and Elle at five nodes, which `five_node_suite.py` reports
-      as not implemented.
-      **Done when** the nightly `five-node-nightly` job runs all three and each
-      has an inversion that goes red.
-      _Effort_ L
 
 - [ ] **Implement the `fsync_drop` and `bit_flip` attacks** in
       `linearizability_register.py` on the LazyFS or dm-flakey image, and add
       them to `ALL_ATTACKS`.
       **Done when** both run in the Elle matrix and each fault verifies its own
       effect before the history is checked.
-      _Effort_ M
