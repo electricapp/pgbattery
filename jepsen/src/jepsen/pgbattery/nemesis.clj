@@ -11,7 +11,8 @@
             [clj-commons.slingshot :refer [try+ throw+]]
             [jepsen [control :as c]
                     [db :as db]
-                    [nemesis :as n]]
+                    [nemesis :as n]
+                    [util :refer [real-pmap]]]
             [jepsen.nemesis [combined :as nc]
                             [time :as nt]]
             [jepsen.pgbattery.db :as pdb]))
@@ -22,6 +23,11 @@
    :pause     :pause
    :partition :start-partition
    :clock     :bump-clock})
+
+(def partition-targets
+  "The shapes of partition to choose from: a primary alone, a random node
+  alone, a majority from the rest, and overlapping majorities in a ring."
+  [:primaries :one :majority :majorities-ring])
 
 (defn reachable?
   "Does this node get an answer from a peer? Asked with ICMP, so that a dead
@@ -36,7 +42,8 @@
   [test grudge]
   (->> (c/on-nodes test
                    (keys (filter (comp seq val) grudge))
-                   (fn [_ node] (not-any? reachable? (get grudge node))))
+                   (fn [_ node]
+                     (not-any? true? (real-pmap reachable? (get grudge node)))))
        (filter val)
        (map key)))
 
@@ -128,12 +135,13 @@
 
 (defn package
   "The combined nemesis package for the test's faults."
-  [{:keys [db faults interval]}]
+  [{:keys [db faults interval partition-targets]}]
   (update (nc/nemesis-package
-            {:db       db
-             :faults   faults
-             :interval interval
-             :kill     {:targets [:primaries :one :minority :majority :all]}
-             :pause    {:targets [:primaries :one :minority :majority]}
-             :clock    {:targets [:primaries :one :minority :majority]}})
+            {:db        db
+             :faults    faults
+             :interval  interval
+             :partition {:targets partition-targets}
+             :kill      {:targets [:primaries :one :minority :majority :all]}
+             :pause     {:targets [:primaries :one :minority :majority]}
+             :clock     {:targets [:primaries :one :minority :majority]}})
           :nemesis (partial witnessed db)))

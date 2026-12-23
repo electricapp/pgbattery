@@ -71,7 +71,7 @@ up() {
   for node in "${nodes[@]}"; do
     i=$((i + 1))
     [ "$node" = "$first" ] || sudo incus copy "$first" "$node"
-    sudo incus config device override "$node" eth0 ipv4.address="$subnet.1$i"
+    sudo incus config device set "$node" eth0 ipv4.address="$subnet.1$i"
     hosts+="$subnet.1$i $node # jepsen"$'\n'
   done
   for node in "${nodes[@]}"; do sudo incus start "$node"; done

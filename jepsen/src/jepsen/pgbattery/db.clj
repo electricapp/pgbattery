@@ -22,6 +22,7 @@
 (def raft-port 5433)
 (def postgres-port "PostgreSQL's own port, behind the gateway." 5434)
 (def mgmt-port 9091)
+(def token "Opens the management API of these test clusters." "jepsen")
 
 (def pg-version 18)
 (def pg-bin (str "/usr/lib/postgresql/" pg-version "/bin"))
@@ -45,6 +46,7 @@
   answer."
   []
   (try+ (-> (c/exec :curl :-sf :--max-time 2
+                    :-H (str "x-pgbattery-token: " token)
                     (str "http://127.0.0.1:" mgmt-port "/debug/state"))
             (json/parse-string true))
         (catch [:type :jepsen.control/nonzero-exit] _ nil)))
@@ -141,7 +143,8 @@
   (when (cu/exists? unit-file)
     (kill-unit!))
   (c/su (c/exec :rm :-rf state-dir "/opt/pgbattery" "/etc/pgbattery"
-                "/var/log/pgbattery" unit-file)
+                "/var/log/pgbattery" unit-file
+                (c/lit (str "/var/run/postgresql/.s.PGSQL." postgres-port "*")))
         (c/exec :systemctl :daemon-reload)
         (meh (c/exec :systemctl :reset-failed unit))))
 
@@ -179,7 +182,7 @@
   "Sets the pgbattery subcommand the next start runs."
   [& args]
   (cu/write-file! (str "PGBATTERY_ARGS=" (str/join " " args) "\n"
-                       "PGBATTERY_MANAGEMENT_API_TOKEN=jepsen\n"
+                       "PGBATTERY_MANAGEMENT_API_TOKEN=" token "\n"
                        "RUST_LOG=info\n"
                        "NO_COLOR=1\n")
                   env-file))
@@ -256,6 +259,8 @@
           (write-args! "run" "--bootstrap")
           (write-args! "join" "--peer"
                        (str (ip (jepsen/primary test)) ":" mgmt-port)
+                       ; Left out, the cluster assigns one of its own.
+                       "--node-id" (node-id test node)
                        "--voter")))
       (jepsen/synchronize test 600)
       (start-unit!)

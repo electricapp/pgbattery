@@ -37,6 +37,11 @@
     :parse-fn parse-long
     :validate [pos? "Must be positive"]]
 
+   [nil "--partition-targets SHAPES" "Comma-separated shapes of partition to choose from."
+    :default  pn/partition-targets
+    :parse-fn cli/parse-comma-kws
+    :validate [(partial every? (set pn/partition-targets)) (cli/one-of pn/partition-targets)]]
+
    [nil "--isolation LEVEL" "Isolation level of every transaction."
     :default  :serializable
     :parse-fn keyword
@@ -103,9 +108,10 @@
         db       (if control? (db/postgres) (db/pgbattery opts))
         workload ((workload/workloads name) opts)
         package  (when (seq faults)
-                   (pn/package {:db       db
-                                :faults   faults
-                                :interval (:nemesis-interval opts)}))]
+                   (pn/package {:db                db
+                                :faults            faults
+                                :interval          (:nemesis-interval opts)
+                                :partition-targets (:partition-targets opts)}))]
     (merge tests/noop-test
            opts
            (dissoc workload :generator :final-generator :wrap-generator :checker)
