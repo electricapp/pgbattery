@@ -57,16 +57,24 @@ docker build --target runtime-prebuilt -t pgbattery-dev-prebuilt .
 # a per-run COMPOSE_PROJECT_NAME, and a hardcoded name would tag an image
 # nothing runs while the run silently tested the previous binary.
 images=$(docker compose config --format json |
-  jq -r '.name as $p | .services | to_entries[] | select(.value.build) | "\($p)-\(.key)"')
+  jq -r '.name as $p | .services | to_entries[] | select(.value.build)
+    | "\($p)-\(.key) \(.value.build.target // "runtime")"')
 
 if [ -z "$images" ]; then
   echo "dev-image: compose reported no buildable services — refusing to leave stale images in place" >&2
   exit 1
 fi
 
-for image in $images; do
-  docker tag pgbattery-dev-prebuilt "$image"
+while read -r image target; do
+  built=pgbattery-dev-prebuilt
+  if [ "$target" = runtime-lazyfs ]; then
+    # That stage builds on `runtime`, so the prebuilt image stands in for it.
+    built=pgbattery-dev-lazyfs
+    docker build -q --target runtime-lazyfs -t "$built" \
+      --build-context runtime=docker-image://pgbattery-dev-prebuilt . >/dev/null
+  fi
+  docker tag "$built" "$image"
   echo "  tagged $image"
-done
+done <<<"$images"
 
 echo "dev-image: done — run cases with --no-build so they use these images"
