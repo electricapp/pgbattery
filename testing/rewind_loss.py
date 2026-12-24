@@ -34,6 +34,7 @@ from rich.console import Console
 from rich.table import Table
 
 import fault_primitives as fp
+import settle
 
 app = typer.Typer(add_completion=False)
 console = Console()
@@ -112,21 +113,6 @@ def _psql(node: str, sql: str, timeout: float = 30.0) -> tuple[int, str]:
     return proc.returncode, proc.stdout.strip()
 
 
-def await_healthy(timeout_s: float) -> str:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        leader = fp.find_raft_leader()
-        if leader is not None and all(_pg_answers(n) for n in fp.NODES):
-            return leader
-        time.sleep(2.0)
-    raise RewindError(f"cluster did not become healthy within {timeout_s:.0f}s")
-
-
-def _pg_answers(node: str) -> bool:
-    rc, out = _psql(node, "SELECT 1", timeout=20.0)
-    return rc == 0 and out.strip() == "1"
-
-
 def await_async_fallback(leader: str, timeout_s: float) -> bool:
     """Wait until the reconciler has emptied the sync list."""
     deadline = time.monotonic() + timeout_s
@@ -168,7 +154,7 @@ def run(
     ),
 ) -> None:
     """Force the async fallback, depose the leader, and count what rewind ate."""
-    leader = await_healthy(RECOVERY_TIMEOUT_S)
+    leader = settle.healthy_leader(RECOVERY_TIMEOUT_S)
     standbys = [n for n in fp.NODES if n != leader]
     console.print(f"[bold]rewind loss[/] — leader {leader}, standbys {', '.join(standbys)}")
 
@@ -189,8 +175,7 @@ def run(
 
     def keep_writing() -> None:
         # Bulk, not row-at-a-time: one INSERT per `docker exec` is about one a
-        # second and produces too little WAL for the DROP rule to see anything
-        # inside its settle window.
+        # second and produces too little WAL for the DROP rule to see anything.
         while not stop_load.is_set():
             try:
                 _psql(
@@ -215,8 +200,8 @@ def run(
     # every wal_receiver_status_interval, so a rule on the leader matches
     # nothing and partitions nothing.
     with (
-        fp.partition_channel(standbys[0], [leader], fp.Channel.REPLICATION, settle_s=15.0),
-        fp.partition_channel(standbys[1], [leader], fp.Channel.REPLICATION, settle_s=15.0),
+        fp.partition_channel(standbys[0], [leader], fp.Channel.REPLICATION),
+        fp.partition_channel(standbys[1], [leader], fp.Channel.REPLICATION),
     ):
         fallback = await_async_fallback(leader, fallback_timeout)
         stop_load.set()
@@ -228,18 +213,15 @@ def run(
         # The survivors have to elect before the partition heals, or the old
         # leader's WAL never diverges and there is nothing for rewind to eat.
         deadline = time.monotonic() + 120.0
-        new_leader: str | None = None
-        while time.monotonic() < deadline and new_leader is None:
-            candidate = fp.find_raft_leader(standbys)
-            if candidate is not None and candidate != leader:
-                new_leader = candidate
-            else:
-                time.sleep(1.0)
+        while (new_leader := fp.find_lease_holder(standbys)) is None:
+            if time.monotonic() > deadline:
+                break
+            time.sleep(1.0)
 
     fp.start_container(leader)
     try:
-        await_healthy(RECOVERY_TIMEOUT_S)
-    except RewindError as exc:
+        settle.healthy_leader(RECOVERY_TIMEOUT_S)
+    except settle.ClusterNotSettled as exc:
         console.print(f"[yellow]cluster did not fully recover: {exc}[/]")
 
     survived = count_rows(new_leader or standbys[0])

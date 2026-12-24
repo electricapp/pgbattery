@@ -36,12 +36,9 @@ NOTPROMOTED|2026-08-19 00:17:44.61205+00||0
 ERROR:  cannot execute INSERT in a read-only transaction
 """
 
-# The commit refused to acknowledge: promoted under a real sync list with no
-# standby yet connected, so it waited until statement_timeout cancelled it.
-BLOCKED_PROBE = """PROMOTED|2026-08-19 01:02:03.1+00|FIRST 1 (pgbattery_node_1, pgbattery_node_2)|0
-SET
-ERROR:  canceling statement due to statement timeout
-"""
+# Promoted under a real sync list with no standby connected, and still waiting
+# for one when the session was given up on.
+UNFINISHED_PROBE = "PROMOTED|2026-08-19 01:02:03.1+00|FIRST 1 (pgbattery_node_1)|0\n"
 
 # The primary refused the write outright: promoted, but fenced read-only until
 # its synchronous configuration is in force.
@@ -86,14 +83,14 @@ class ClassifierTests(unittest.TestCase):
         self.assertFalse(verdict.is_pass)
         self.assertIn("no standby held", detail)
 
-    def test_a_blocked_commit_passes(self) -> None:
+    def test_a_commit_nobody_saw_end_is_no_verdict(self) -> None:
         results = [
-            ppsg.parse_probe("node3", BLOCKED_PROBE),
+            ppsg.parse_probe("node3", UNFINISHED_PROBE),
             ppsg.parse_probe("node1", NOT_PROMOTED_PROBE),
         ]
         verdict, detail = ppsg.classify(results)
-        self.assertIs(verdict, ppsg.Verdict.BLOCKED, detail)
-        self.assertTrue(verdict.is_pass)
+        self.assertIs(verdict, ppsg.Verdict.INDETERMINATE, detail)
+        self.assertFalse(verdict.is_pass)
 
     def test_a_read_only_refusal_passes(self) -> None:
         """A refusal is the strongest safe outcome, not an incomplete run."""
@@ -184,12 +181,6 @@ class ParserTests(unittest.TestCase):
         probe = ppsg.parse_probe("node1", NOT_PROMOTED_PROBE)
         self.assertFalse(probe.promoted)
         self.assertFalse(probe.entered_empty_window)
-
-    def test_a_timed_out_commit_is_recorded(self) -> None:
-        probe = ppsg.parse_probe("node3", BLOCKED_PROBE)
-        self.assertTrue(probe.promoted)
-        self.assertFalse(probe.acked)
-        self.assertTrue(probe.timed_out)
 
 
 if __name__ == "__main__":

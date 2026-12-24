@@ -10,9 +10,9 @@ The window measured ~120 ms on a live cluster, so a `sleep` cannot reach it. A
 session opened on each standby before the failover parks on
 `pg_is_in_recovery()` and commits the instant it flips.
 
-Verdicts: BLOCKED (waited), REFUSED (fenced read-only), SYNC_ACK (a sync standby
-held it) all pass; UNBACKED is RW-2 open. No promotion observed is
-INDETERMINATE, never a pass.
+Verdicts: REFUSED (fenced read-only) and SYNC_ACK (however long the commit
+waited, a sync standby held it) pass; UNBACKED is RW-2 open. No promotion
+observed is INDETERMINATE, never a pass.
 
 `classify` is pure and tested in `test_post_promotion_sync_gap.py`, including
 that it calls the unfixed behaviour a violation.
@@ -22,8 +22,6 @@ from __future__ import annotations
 
 import subprocess
 import threading
-import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -34,6 +32,8 @@ from rich.console import Console
 from rich.table import Table
 
 import fault_primitives as fp
+import settle
+from waiting import await_until
 
 app = typer.Typer(add_completion=False)
 console = Console()
@@ -45,17 +45,9 @@ PROBE_SQL: Final[Path] = (
 
 INTERNAL_PG_PORT: Final[int] = fp.PG_INTERNAL_PORT
 
-# The probe parks on pg_is_in_recovery() with its own 90 s deadline and then
-# bounds only the commit at 20 s, so a probe process is done well inside this.
-PROBE_TIMEOUT_S: Final[float] = 150.0
-
-# A promotion this cluster cannot complete inside is a failed run, not a slow
-# one: the observed failover on an idle three-node cluster is under ten seconds.
-PROMOTION_TIMEOUT_S: Final[float] = 120.0
-
-RECOVERY_TIMEOUT_S: Final[float] = 180.0
-
-TIMEOUT_MARKER: Final[str] = "canceling statement due to statement timeout"
+# Ends a hang: the standby nobody promotes parks for 90 s, and a commit waits
+# only until the other one follows the new primary.
+PROBE_TIMEOUT_S: Final[float] = 300.0
 
 # The primary refused the write outright rather than acknowledging it. This is
 # the strongest safe outcome: a node that is primary but not yet honouring its
@@ -70,7 +62,6 @@ class GapError(RuntimeError):
 
 
 class Verdict(StrEnum):
-    BLOCKED = "BLOCKED"
     REFUSED = "REFUSED"
     SYNC_ACK = "SYNC_ACK"
     UNBACKED = "UNBACKED"
@@ -78,7 +69,7 @@ class Verdict(StrEnum):
 
     @property
     def is_pass(self) -> bool:
-        return self in (Verdict.BLOCKED, Verdict.REFUSED, Verdict.SYNC_ACK)
+        return self in (Verdict.REFUSED, Verdict.SYNC_ACK)
 
 
 @dataclass(frozen=True)
@@ -92,7 +83,6 @@ class ProbeResult:
     acked: bool
     sync_list_at_ack: str | None
     sync_acks: int | None
-    timed_out: bool
     refused_read_only: bool
     sync_standbys_at_ack: int | None = None
     read_only_at_promotion: str | None = None
@@ -152,7 +142,6 @@ def parse_probe(service: str, text: str) -> ProbeResult:
         read_only_at_ack=read_only_at_ack,
         sync_standbys_at_ack=sync_standbys_at_ack,
         sync_acks=sync_acks,
-        timed_out=TIMEOUT_MARKER in text,
         refused_read_only=READ_ONLY_MARKER in text,
         raw=text,
     )
@@ -171,8 +160,6 @@ def _acked_cell(probe: ProbeResult) -> str:
         return "yes"
     if probe.refused_read_only:
         return "refused (read-only)"
-    if probe.timed_out:
-        return "timed out"
     return "no"
 
 
@@ -212,17 +199,10 @@ def classify(results: list[ProbeResult]) -> tuple[Verdict, str]:
                 f"force (sync list at promotion: {probe.sync_list_at_promotion!r}, "
                 f"{probe.standbys_at_promotion} standbys connected)",
             )
-        if probe.timed_out:
-            return (
-                Verdict.BLOCKED,
-                f"{probe.service} refused to acknowledge the commit "
-                f"(sync list at promotion: {probe.sync_list_at_promotion!r}, "
-                f"{probe.standbys_at_promotion} standbys connected)",
-            )
         return (
             Verdict.INDETERMINATE,
-            f"{probe.service} was promoted but the commit neither acknowledged, "
-            "timed out, nor was refused; the probe session did not run to "
+            f"{probe.service} was promoted but the commit was neither "
+            "acknowledged nor refused; the probe session did not run to "
             "completion",
         )
 
@@ -326,41 +306,6 @@ def _sh(cmd: str, timeout: float = 60.0) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
-def _await(predicate: Callable[[], bool], *, timeout_s: float, what: str) -> None:
-    """Poll until `predicate` holds, or raise.
-
-    A precondition that never holds has to end the run: the alternative is a
-    test that proceeds against a cluster it never confirmed, which is how a
-    harness reports coverage it does not have.
-    """
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.5)
-    raise GapError(f"timed out after {timeout_s:.0f}s waiting for {what}")
-
-
-def await_healthy_cluster(timeout_s: float) -> None:
-    """Every voter answering, one leader, before the run means anything."""
-
-    def _ready() -> bool:
-        leader = fp.find_raft_leader()
-        if leader is None:
-            return False
-        for node in fp.NODES:
-            rc, out, _ = _sh(
-                f"docker compose exec -T {node} psql -U postgres -h 127.0.0.1 "
-                f"-p {INTERNAL_PG_PORT} -d postgres -At -c 'SELECT 1'",
-                timeout=20.0,
-            )
-            if rc != 0 or out.strip() != "1":
-                return False
-        return True
-
-    _await(_ready, timeout_s=timeout_s, what="a healthy cluster")
-
-
 @app.command()
 def run(
     restore: bool = typer.Option(
@@ -372,10 +317,7 @@ def run(
     """Enter the post-promotion window on protocol state and judge the commit."""
     console.print("[bold]RW-2 — post-promotion sync gap[/]")
 
-    await_healthy_cluster(RECOVERY_TIMEOUT_S)
-    leader = fp.find_raft_leader()
-    if leader is None:
-        raise typer.Exit(code=2)
+    leader = settle.healthy_leader()
     console.print(f"leader: [bold]{leader}[/]")
 
     ensure_probe_table(leader)
@@ -424,8 +366,8 @@ def run(
         console.print(f"restoring {leader}")
         fp.start_container(leader)
         try:
-            await_healthy_cluster(RECOVERY_TIMEOUT_S)
-        except (GapError, fp.FaultError) as exc:
+            settle.healthy_leader()
+        except settle.ClusterNotSettled as exc:
             console.print(f"[yellow]cluster did not fully recover: {exc}[/]")
 
     style = "green" if verdict.is_pass else "red"
@@ -437,7 +379,7 @@ def run(
 def _await_probes_parked(services: list[str]) -> None:
     """Wait until every probe session is in `pg_stat_activity` — a missing one must fail loudly."""
 
-    def _parked() -> bool:
+    def _parked() -> bool | None:
         for service in services:
             rc, out, _ = _sh(
                 f"docker compose exec -T {service} psql -U postgres -h 127.0.0.1 "
@@ -447,10 +389,10 @@ def _await_probes_parked(services: list[str]) -> None:
                 timeout=20.0,
             )
             if rc != 0 or _maybe_int(out) in (None, 0):
-                return False
+                return None
         return True
 
-    _await(_parked, timeout_s=60.0, what="the probe sessions to park")
+    await_until(_parked, budget=60.0, describe="every probe session parked")
 
 
 if __name__ == "__main__":

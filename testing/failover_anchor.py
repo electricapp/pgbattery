@@ -9,200 +9,142 @@ leaves an ancient anchor, which reads as "the lease expired long ago" and lets
 a promotion through while the deposed leader may still hold write authority.
 
 The pure functions are unit-tested. This drives the live lifecycle: rapid
-leadership churn is what makes the watch coalesce, and `/debug/state` now
-reports the anchor's age so the assertion is on the anchor itself rather than
-on whether a hold-down happened to fire.
+leadership churn is what makes the watch coalesce, and `/debug/state` reports
+the anchor's age so the assertion is on the anchor itself rather than on
+whether a hold-down happened to fire.
 
 Three properties:
 
+  stamped   each node that lost its leader carries an anchor no older than the
+            failover it belongs to, never one inherited from an earlier one
   settled   a cluster with a stable leader carries no anchor anywhere — one
             left behind is the stale-anchor bug, and it would be read as
             ancient at the next failover
-  bounded   an anchor observed during a failover is younger than the failover
-            it belongs to, never inherited from an earlier one
   isolated  a stranded follower keeps its term (`isolated` below), so nobody
             re-anchors on its account and its return deposes no leader
 """
 
 from __future__ import annotations
 
-import subprocess
 import time
-from dataclasses import dataclass, field
-from pathlib import Path
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Final
 
 import typer
 from rich.console import Console
-from rich.table import Table
 
 import api_models
 import fault_primitives as fp
+import settle
+from fault_timing import hold
+from waiting import T, WaitTimeout, await_until
 
 app = typer.Typer(add_completion=False)
 console = Console()
 
-PROJECT_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
-RECOVERY_TIMEOUT_S: Final[float] = 240.0
-SAMPLE_INTERVAL_S: Final[float] = 0.2
-
-# An anchor older than this while a leader is stable was not cleared. One lease
-# duration is the window the hold-down actually consults; anything past it is
-# indistinguishable from "ancient" to the gate.
-STALE_ANCHOR_FACTOR: Final[float] = 3.0
+STATE_TIMEOUT_S: Final[float] = 120.0
+"""Ends a hang. An anchor still there by then was never cleared."""
 
 
 class AnchorError(RuntimeError):
-    """The run could not be carried out as specified."""
+    """The lifecycle is broken, or the run could not be carried out."""
 
 
 @dataclass(frozen=True)
 class Sample:
     node: str
     leader_id: int | None
-    is_leader: bool
     anchor_age_ms: int | None
-    at: float
-
-
-@dataclass(frozen=True)
-class IsolatedRun:
-    """One stranded-follower window."""
-
-    target: str
-    lost_leader: bool
-    """The stranded node came to report no leader: the cut took effect."""
-    terms: list[int]
-    """Its term, before the cut and throughout it."""
-    leader_before: str
-    leader_after: str | None
-
-    @property
-    def verdict(self) -> str:
-        if not self.lost_leader:
-            return f"FAIL: {self.target} never lost its leader, so the cut did nothing"
-        if len(self.terms) < 2:
-            return f"FAIL: {self.target}'s term was not readable across the cut"
-        if max(self.terms) > self.terms[0]:
-            return f"FAIL: {self.target} raised its term from {self.terms[0]} to {max(self.terms)}"
-        if self.leader_after != self.leader_before:
-            return (
-                f"FAIL: {self.leader_before} led before the cut and "
-                f"{self.leader_after} after {self.target} returned"
-            )
-        return f"PASS: {self.target} stayed at term {self.terms[0]}"
-
-    @property
-    def ok(self) -> bool:
-        return self.verdict.startswith("PASS")
-
-
-@dataclass
-class Round:
-    index: int
-    killed: str
-    samples: list[Sample] = field(default_factory=list)
-    settled_with_anchor: list[tuple[str, int]] = field(default_factory=list)
-
-    @property
-    def verdict(self) -> str:
-        if self.settled_with_anchor:
-            worst = ", ".join(f"{n} held {age} ms" for n, age in self.settled_with_anchor)
-            return f"FAIL: anchor survived a settled cluster ({worst})"
-        return "PASS"
-
-    @property
-    def ok(self) -> bool:
-        return self.verdict == "PASS"
-
-
-def _sh(cmd: str, timeout: float = 30.0) -> tuple[int, str]:
-    import os
-
-    env = dict(os.environ)
-    env.setdefault("PGBATTERY_MANAGEMENT_API_TOKEN", "ci-token")
-    proc = subprocess.run(
-        cmd,
-        shell=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        cwd=PROJECT_ROOT,
-        env=env,
-        check=False,
-    )
-    return proc.returncode, proc.stdout.strip()
 
 
 def read_state(node: str, token: str) -> Sample | None:
     """`/debug/state` on one node, including the anchor's age."""
-    index = int(node.removeprefix("node"))
-    rc, out = _sh(
-        f"curl -s -m 3 -H 'x-pgbattery-token: {token}' http://127.0.0.1:908{index}/debug/state",
-        timeout=10.0,
+    result = fp.run(
+        f"curl -s -m 3 -H 'x-pgbattery-token: {token}' "
+        f"http://127.0.0.1:{fp.MGMT_PORTS[node]}/debug/state"
     )
-    if rc != 0:
-        return None
-    state = api_models.parse_or_none(api_models.DebugState, out)
-    if state is None:
-        return None
-    return Sample(
-        node=node,
-        leader_id=state.leader_id,
-        is_leader=state.is_leader,
-        anchor_age_ms=state.failover_anchor_age_ms,
-        at=time.monotonic(),
-    )
+    state = api_models.parse_or_none(api_models.DebugState, result.stdout) if result.ok else None
+    return None if state is None else Sample(node, state.leader_id, state.failover_anchor_age_ms)
 
 
-def sample_all(token: str) -> list[Sample]:
-    return [s for s in (read_state(n, token) for n in fp.NODES) if s is not None]
+def _await(probe: Callable[[], T | None], what: str) -> T:
+    try:
+        return await_until(probe, budget=STATE_TIMEOUT_S, describe=what, interval=0.2)
+    except WaitTimeout as exc:
+        raise AnchorError(f"no {exc}") from exc
 
 
-def cluster_settled(samples: list[Sample]) -> bool:
-    """Every node answered and they all name the same leader.
-
-    Requires the full set: two agreeing while a third is unreachable is not
-    agreement, it is a smaller cluster.
-    """
-    return len(samples) >= len(fp.NODES) and quorum_agrees(samples)
-
-
-def quorum_agrees(samples: list[Sample]) -> bool:
-    """The nodes that answered name one leader.
-
-    Used while a node is deliberately down, where waiting for the full set
-    would wait forever — the earlier version did exactly that and burned the
-    whole window every round.
-    """
-    if not samples:
-        return False
-    leaders = {s.leader_id for s in samples}
-    return len(leaders) == 1 and next(iter(leaders)) is not None
-
-
-def await_settled(token: str, timeout_s: float) -> list[Sample]:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        samples = sample_all(token)
-        if cluster_settled(samples):
-            return samples
-        time.sleep(1.0)
-    raise AnchorError(f"cluster did not settle within {timeout_s:.0f}s")
-
-
-def stale_anchors(samples: list[Sample], lease_ms: int) -> list[tuple[str, int]]:
-    """Anchors still held on a settled cluster, past the window that matters.
-
-    Pure, so the self-test can hand it a settled cluster carrying an ancient
-    anchor and require it back.
-    """
-    limit = lease_ms * STALE_ANCHOR_FACTOR
+def anchor_problems(samples: list[Sample | None]) -> list[str]:
+    """Why these are not every node of a settled cluster with its anchors cleared."""
     return [
-        (s.node, s.anchor_age_ms)
+        "a node does not answer" if s is None else f"{s.node} holds one of {s.anchor_age_ms} ms"
         for s in samples
-        if s.anchor_age_ms is not None and s.anchor_age_ms > limit
+        if s is None or s.anchor_age_ms is not None
     ]
+
+
+def await_no_anchor(read: Callable[[], list[Sample | None]]) -> None:
+    """Wait until a settled cluster has cleared every anchor."""
+    problems: list[str] = []
+
+    def cleared() -> bool | None:
+        problems[:] = anchor_problems(read())
+        return None if problems else True
+
+    try:
+        _await(cleared, "end to the anchors")
+    except AnchorError as exc:
+        raise AnchorError(f"an anchor survived a settled cluster: {'; '.join(problems)}") from exc
+
+
+def inherited(samples: list[Sample], failover_ms: float) -> list[str]:
+    """Nodes whose anchor is older than the failover it is meant to belong to."""
+    return [s.node for s in samples if (s.anchor_age_ms or 0) > failover_ms]
+
+
+def run_round(token: str) -> None:
+    """Depose the leader with no quorum to replace it, so that the survivors
+    stay anchored for as long as it takes to look; then let them elect."""
+
+    def everyone() -> list[Sample | None]:
+        return [read_state(node, token) for node in fp.NODES]
+
+    leader = settle.healthy_leader()
+    await_no_anchor(everyone)
+    survivors = [n for n in fp.NODES if n != leader]
+    cut, other = survivors
+
+    def anchored() -> list[Sample] | None:
+        samples = [read_state(node, token) for node in survivors]
+        stamped = [s for s in samples if s is not None and s.anchor_age_ms is not None]
+        return stamped if len(stamped) == len(survivors) else None
+
+    began = time.monotonic()
+    with fp.partition_channel(cut, [leader, other], fp.Channel.RAFT):
+        fp.kill_container(leader)
+        stamped = _await(anchored, f"anchor on each of {survivors}")
+        if old := inherited(stamped, (time.monotonic() - began) * 1_000):
+            raise AnchorError(f"{old} hold an anchor older than the loss of {leader}: {stamped}")
+    heir = _await(lambda: fp.find_lease_holder(survivors), f"leader but {leader}")
+    fp.start_container(leader)
+    settle.healthy_leader()
+    await_no_anchor(everyone)
+    console.print(f"[green]{leader} -> {heir}[/]: both survivors anchored, then every anchor gone")
+
+
+def isolation_problem(terms: tuple[int | None, int | None], leaders: tuple[str, str]) -> str | None:
+    """What a stranded follower did wrong, given its term and the cluster's
+    leader before and after."""
+    term, term_after = terms
+    leader, leader_after = leaders
+    if term is None or term_after is None:
+        return "its term was not readable across the cut"
+    if term_after > term:
+        return f"it raised its term from {term} to {term_after}"
+    if leader_after != leader:
+        return f"{leader} led before the cut and {leader_after} after it returned"
+    return None
 
 
 def read_term(node: str) -> int | None:
@@ -210,137 +152,56 @@ def read_term(node: str) -> int | None:
     return None if term is None else int(term)
 
 
-def run_isolated(token: str, window_s: float) -> IsolatedRun:
-    """Drop one follower's Raft port for `window_s`, then let it back.
+def run_isolated(token: str) -> None:
+    """Drop one follower's Raft port past several of its election timeouts,
+    then let it back.
 
     Only the Raft port is dropped, so the node stays readable from the host.
     """
-    settled = await_settled(token, RECOVERY_TIMEOUT_S)
-    leader = next((s.node for s in settled if s.is_leader), None)
-    if leader is None:
-        raise AnchorError("settled cluster with no node claiming leadership")
-    target = next((n for n in fp.NODES if n != leader), None)
-    if target is None:
-        raise AnchorError("no follower to strand")
+    leader = settle.healthy_leader()
+    target = next(n for n in fp.NODES if n != leader)
+    term = read_term(target)
 
-    terms = [read_term(target)]
-    lost_leader = False
-    peers = [n for n in fp.NODES if n != target]
-    with fp.partition_channel(target, peers, fp.Channel.RAFT):
-        deadline = time.monotonic() + window_s
-        while time.monotonic() < deadline:
-            sample = read_state(target, token)
-            lost_leader |= sample is not None and sample.leader_id is None
-            terms.append(read_term(target))
-            time.sleep(SAMPLE_INTERVAL_S)
+    def leaderless() -> bool | None:
+        sample = read_state(target, token)
+        return True if sample is not None and sample.leader_id is None else None
 
-    returned = await_settled(token, RECOVERY_TIMEOUT_S)
-    return IsolatedRun(
-        target=target,
-        lost_leader=lost_leader,
-        terms=[term for term in terms if term is not None],
-        leader_before=leader,
-        leader_after=next((s.node for s in returned if s.is_leader), None),
-    )
+    with fp.partition_channel(target, [n for n in fp.NODES if n != target], fp.Channel.RAFT):
+        _await(leaderless, f"end to {target}'s leader")
+        hold("4 x election_max")
+        term_after = read_term(target)
+    if problem := isolation_problem((term, term_after), (leader, settle.healthy_leader())):
+        raise AnchorError(f"{target} was stranded: {problem}")
+    console.print(f"[green]{target} stayed at term {term}[/], and {leader} led on")
 
 
-def run_round(index: int, token: str, timings: fp.SystemTimings) -> Round:
-    """One churn round: depose the leader, watch the anchor through recovery."""
-    settled = await_settled(token, RECOVERY_TIMEOUT_S)
-    leader = next((s.node for s in settled if s.is_leader), None)
-    if leader is None:
-        raise AnchorError("settled cluster with no node claiming leadership")
-
-    rnd = Round(index=index, killed=leader)
-    fp.kill_container(leader)
+def _checked(run_it: Callable[[], None]) -> None:
     try:
-        # Sample across the whole failover, so an anchor that is stamped,
-        # cleared, and re-stamped is seen in every state it passes through.
-        deadline = time.monotonic() + 60.0
-        while time.monotonic() < deadline:
-            samples = sample_all(token)
-            rnd.samples.extend(samples)
-            # The killed node cannot answer, so the survivors agreeing on a new
-            # leader is what "the failover finished" means here.
-            if quorum_agrees(samples) and any(s.is_leader for s in samples):
-                break
-            time.sleep(SAMPLE_INTERVAL_S)
-    finally:
-        fp.start_container(leader)
+        run_it()
+    except (AnchorError, fp.FaultError) as exc:
+        console.print(f"[red]FAIL: {exc}[/]")
+        raise typer.Exit(code=1) from None
 
-    final = await_settled(token, RECOVERY_TIMEOUT_S)
-    rnd.samples.extend(final)
-    rnd.settled_with_anchor = stale_anchors(final, timings.lease_duration_ms)
-    return rnd
+
+TOKEN: Final[str] = typer.Option(
+    ..., "--token", envvar="PGBATTERY_MANAGEMENT_API_TOKEN", help="Management API token."
+)
 
 
 @app.command()
 def run(
     rounds: int = typer.Option(2, "--rounds", help="Churn rounds to drive."),
-    token: str = typer.Option(
-        ..., "--token", envvar="PGBATTERY_MANAGEMENT_API_TOKEN", help="Management API token."
-    ),
+    token: str = TOKEN,
 ) -> None:
     """Force leadership churn and assert the anchor lifecycle, not its arithmetic."""
-    timings = fp.read_system_timings()
-    console.print(f"[bold]failover anchor[/] — lease {timings.lease_duration_ms} ms")
-
-    results: list[Round] = []
-    for index in range(rounds):
-        try:
-            results.append(run_round(index, token, timings))
-        except (AnchorError, fp.FaultError) as exc:
-            console.print(f"[red]round {index}: {exc}[/]")
-            raise typer.Exit(code=1) from None
-
-    table = Table(title="Failover anchor lifecycle")
-    table.add_column("Round", justify="right")
-    table.add_column("Deposed")
-    table.add_column("Samples", justify="right")
-    table.add_column("Anchors seen", justify="right")
-    table.add_column("Verdict")
-    for r in results:
-        seen = sum(1 for s in r.samples if s.anchor_age_ms is not None)
-        table.add_row(
-            str(r.index),
-            r.killed,
-            str(len(r.samples)),
-            str(seen),
-            "[green]PASS[/]" if r.ok else f"[red]{r.verdict}[/]",
-        )
-    console.print(table)
-
-    observed = sum(1 for r in results for s in r.samples if s.anchor_age_ms is not None)
-    if [r for r in results if not r.ok]:
-        raise typer.Exit(code=1)
-    if observed == 0:
-        # A settled cluster with no anchor proves nothing unless an anchor was
-        # there to clear: the failovers completed between samples.
-        console.print(
-            "[red]no anchor was ever observed: the lifecycle was not exercised, "
-            "so this run cannot say whether it is cleared[/]"
-        )
-        raise typer.Exit(code=1)
-    console.print(f"[green]anchor cleared on every settled cluster across {len(results)} rounds[/]")
+    for _ in range(rounds):
+        _checked(lambda: run_round(token))
 
 
 @app.command()
-def isolated(
-    window_s: float = typer.Option(20.0, "--window", help="Seconds to keep the follower stranded."),
-    token: str = typer.Option(
-        ..., "--token", envvar="PGBATTERY_MANAGEMENT_API_TOKEN", help="Management API token."
-    ),
-) -> None:
+def isolated(token: str = TOKEN) -> None:
     """A stranded follower must keep its term and depose nobody on its return."""
-    console.print(f"[bold]isolated follower[/] — {window_s:.0f} s stranded")
-    try:
-        run = run_isolated(token, window_s)
-    except (AnchorError, fp.FaultError) as exc:
-        console.print(f"[red]{exc}[/]")
-        raise typer.Exit(code=1) from None
-    console.print(run.verdict if run.ok else f"[red]{run.verdict}[/]")
-    if not run.ok:
-        raise typer.Exit(code=1)
+    _checked(lambda: run_isolated(token))
 
 
 if __name__ == "__main__":

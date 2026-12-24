@@ -8,9 +8,6 @@
 -- Every marker is proof of what it names. The first column is derived from
 -- pg_is_in_recovery() at the moment it prints, so a probe on the node that was
 -- never promoted says NOTPROMOTED and can never be mistaken for a verdict.
--- statement_timeout is deliberately not set until after the wait: bounding the
--- wait loop with it would cancel the loop and leave the following statements
--- reporting a promotion that never happened.
 --
 -- Markers:
 --   PROMOTED|<clock>|<synchronous_standby_names>|<connected standbys>|<read_only>
@@ -18,8 +15,8 @@
 --   ACKED|<clock>|<commit lsn>|<synchronous_standby_names at ack>|<read_only>
 --   SYNCNOW|<standbys designated sync at ack — the durability answer>
 --   SYNCACK|<sync standbys whose flush_lsn covers the commit — corroboration>
--- A commit that never acknowledges produces no ACKED line; psql reports the
--- statement timeout instead — the safe outcome, and the point of the test.
+-- A refused commit produces no ACKED line; psql reports the read-only
+-- transaction instead — the safe outcome, and the point of the test.
 
 \set ON_ERROR_STOP off
 \timing off
@@ -54,13 +51,10 @@ SELECT CASE WHEN pg_is_in_recovery() THEN 'NOTPROMOTED' ELSE 'PROMOTED' END,
        current_setting('default_transaction_read_only')
          || '/' || current_setting('transaction_read_only');
 
--- Bound the commit only. A commit that waits this long has demonstrably
--- refused to acknowledge without a standby, which is the passing behaviour.
-SET statement_timeout = '20s';
-
--- The commit under test. The LSN comes back from the INSERT itself, not from a
--- following statement: a refused write leaves `commit_lsn` unset, so the ACKED
--- marker below cannot print. Read separately it would still have succeeded —
+-- The commit under test. It waits for as long as it takes a standby to follow,
+-- and no statement_timeout ends that wait. The LSN comes back from the INSERT
+-- itself, not from a following statement: a refused write leaves `commit_lsn`
+-- unset, so the ACKED marker below cannot print. Read separately it would still have succeeded —
 -- a read-only transaction happily runs a SELECT — and the probe would announce
 -- an acknowledgement for a commit that never happened.
 INSERT INTO rw2_probe(tag) VALUES ('gap-write')

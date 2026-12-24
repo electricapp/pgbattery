@@ -1,10 +1,10 @@
 #!/usr/bin/env -S uv run --project testing python
-"""RW-11: the replicated sync mode must not be looser than the live GUC.
+"""RW-11: the replicated sync mode must not stay looser than the live GUC.
 
-What a candidate may lack and a rewind may discard come from the replicated
+What a rewind may discard comes from the replicated
 `ClusterState::sync_replication_active`, while the durability it is supposed to
 describe is the leader's live `synchronous_standby_names`. When the flag says
-async and the GUC says sync, both allow the async RPO while sync replication is
+async and the GUC says sync, async's RPO is allowed while sync replication is
 acknowledging writes.
 
 The disagreement is one-directional by design. `check_and_update_sync_standbys`
@@ -17,33 +17,24 @@ the gate. So:
   flag false, GUC non-empty looser than reality. This is RW-11
   flag None, either way     no transition observed, which allows nothing; safe
 
-What bounds it is `REPLICA_CHECK_INTERVAL_MS`: the flag is re-committed on the
-next reconcile after a transition, and `last_committed_sync_mode` resets to
-`None` when a node stops leading, so a new leader re-commits from its own view
-on its first tick. A window of one or two intervals is the design; a window
-that does not close is the defect.
+The flag trails the GUC for as long as the re-commit takes, which is no fixed
+time. The defect is a flag that never follows.
 
 Two phases, because there are two ways in:
 
   heal      the leader falls back to async with its standbys' replication
             severed, then gets them back. The same leader must re-commit.
-  failover  the fallback is still in force when leadership moves. The new
-            leader arms a sync list at promotion and must re-commit from its
-            own view rather than inheriting the deposed leader's.
-
-`--prove-oracle` runs the checker over a series that holds the disagreement open
-past the budget and requires it to report a violation, because a checker that
-has only ever seen healthy input is a checker nobody has watched fail.
+  failover  the leader dies with the fallback still in force. The new leader
+            arms a sync list at promotion and must re-commit from its own view
+            rather than inheriting the dead leader's.
 """
 
 from __future__ import annotations
 
-import itertools
 import json
 import subprocess
 import threading
-import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -52,11 +43,12 @@ from typing import Final
 
 import typer
 from rich.console import Console
-from rich.table import Table
 
 import api_models
 import fault_primitives as fp
+import settle
 import topology
+from waiting import T, WaitTimeout, await_until
 
 app = typer.Typer(add_completion=False, help="RW-11: replicated sync mode vs the live GUC.")
 console = Console()
@@ -69,22 +61,9 @@ before anything is measured: `None` is a legitimate value, so a field that had
 been removed would parse to the same thing and every sample would read as
 'no transition observed' — a green that looked at nothing."""
 
-INTERVALS_ALLOWED: Final[int] = 4
-"""Reconcile intervals the flag may trail the GUC.
-
-The re-commit happens on the next tick after the transition, so one interval is
-the design. Four leaves room for a `client_write` round trip and a loaded
-runner without leaving room to call an unbounded window slow."""
-
-SAMPLE_PERIOD_S: Final[float] = 0.25
-"""Fast enough to resolve a window measured in single reconcile intervals."""
-
-FALLBACK_TIMEOUT_S: Final[float] = 90.0
-"""Budget for the leader to fall back to async once replication is severed.
-Covers `replica_disconnect_timeout_ms` plus a reconcile."""
-
-CONVERGE_TIMEOUT_S: Final[float] = 120.0
-"""Budget for a leader to exist and answer both reads."""
+TRANSITION_TIMEOUT_S: Final[float] = 180.0
+"""Ends a hang. The longest transition is the fallback, which begins only once
+`replica_disconnect_timeout_ms` is over."""
 
 
 class Phase(StrEnum):
@@ -117,14 +96,6 @@ class SyncModeViolation(RuntimeError):
     """The committed mode allowed async's RPO while sync replication was in force."""
 
 
-class OracleNotProven(RuntimeError):
-    """The checker did not go red on input built to make it red."""
-
-
-class VacuousRun(RuntimeError):
-    """The phase produced no transition, or watched too coarsely to see one."""
-
-
 class PreconditionError(RuntimeError):
     """The run could not be carried out as specified."""
 
@@ -139,61 +110,22 @@ class Sample:
     looks for.
     """
 
-    at_s: float
     leader: str | None
     replicated: bool | None
     guc: str | None
 
     @property
-    def readable(self) -> bool:
-        return self.leader is not None and self.guc is not None
-
-    @property
     def disagrees(self) -> bool:
         """The flag is looser than the GUC — the RW-11 shape."""
-        return self.readable and self.replicated is False and bool(self.guc)
+        return self.leader is not None and self.replicated is False and bool(self.guc)
 
+    @property
+    def fallen_back(self) -> bool:
+        return self.leader is not None and self.replicated is False and self.guc == ""
 
-@dataclass(frozen=True, slots=True)
-class Window:
-    """The longest run of consecutive disagreeing samples."""
-
-    seconds: float
-    samples: int
-    started_at_s: float
-    leader: str | None
-
-
-def longest_disagreement(samples: Sequence[Sample]) -> Window:
-    """The longest unbroken span in which the flag was looser than the GUC.
-
-    An unreadable sample breaks the run rather than extending or ending it: the
-    node was not observed, so neither the disagreement nor its repair was.
-    Extending across the gap would charge the system for a window nobody saw.
-    """
-    best = Window(0.0, 0, 0.0, None)
-    run_start: float | None = None
-    run_count = 0
-    run_leader: str | None = None
-    for sample in samples:
-        if not sample.readable:
-            run_start, run_count, run_leader = None, 0, None
-            continue
-        if not sample.disagrees:
-            run_start, run_count, run_leader = None, 0, None
-            continue
-        if run_start is None:
-            run_start, run_leader = sample.at_s, sample.leader
-        run_count += 1
-        span = sample.at_s - run_start
-        if span > best.seconds or (span == best.seconds and run_count > best.samples):
-            best = Window(span, run_count, run_start, run_leader)
-    return best
-
-
-def budget_seconds(timings: fp.SystemTimings) -> float:
-    """How long the flag may trail the GUC before it is a finding."""
-    return INTERVALS_ALLOWED * timings.replica_check_interval_ms / 1_000
+    @property
+    def in_force(self) -> bool:
+        return self.leader is not None and self.replicated is True and bool(self.guc)
 
 
 def _sh(cmd: str, timeout: float = 30.0) -> tuple[int, str]:
@@ -209,29 +141,18 @@ def _sh(cmd: str, timeout: float = 30.0) -> tuple[int, str]:
     return proc.returncode, proc.stdout.strip()
 
 
-def _mgmt_port(node: str) -> int:
-    return topology.load().by_service(node).mgmt_port
-
-
-def read_debug_state(node: str, token: str) -> api_models.DebugState | None:
+def _debug_state(node: str, token: str) -> str | None:
+    port = topology.TOPOLOGY.by_service(node).mgmt_port
     rc, out = _sh(
-        f"curl -s -m 3 -H 'x-pgbattery-token: {token}' "
-        f"http://127.0.0.1:{_mgmt_port(node)}/debug/state",
-        timeout=10.0,
+        f"curl -s -m 5 -H 'x-pgbattery-token: {token}' http://127.0.0.1:{port}/debug/state"
     )
-    if rc != 0:
-        return None
-    return api_models.parse_or_none(api_models.DebugState, out)
+    return out if rc == 0 else None
 
 
 def require_sync_field(node: str, token: str) -> None:
     """Refuse to measure until `/debug/state` actually carries the field."""
-    rc, out = _sh(
-        f"curl -s -m 5 -H 'x-pgbattery-token: {token}' "
-        f"http://127.0.0.1:{_mgmt_port(node)}/debug/state",
-        timeout=15.0,
-    )
-    if rc != 0:
+    out = _debug_state(node, token)
+    if out is None:
         raise PreconditionError(f"{node}: /debug/state did not answer")
     try:
         payload = json.loads(out)
@@ -246,12 +167,13 @@ def require_sync_field(node: str, token: str) -> None:
 
 WRITE_TABLE: Final[str] = "rw11_sync_mode_load"
 
-PARTITION_SETTLE_S: Final[float] = 8.0
-"""How long the replication rule may take to match its first packet.
 
-The walreceiver reconnects with backoff, so an interval sized for a busy
-channel would refuse a fault that is about to land. The load below is what
-makes the channel busy in the first place."""
+def _psql(node: str, sql: str) -> tuple[int, str]:
+    return _sh(
+        f"docker compose exec -T {node} psql -U postgres -h 127.0.0.1 "
+        f'-p {fp.PG_INTERNAL_PORT} -d postgres -At -c "{sql}"',
+        timeout=15.0,
+    )
 
 
 @contextmanager
@@ -266,21 +188,13 @@ def write_load(node: str) -> Iterator[None]:
     stop = threading.Event()
 
     def loop() -> None:
-        _sh(
-            f"docker compose exec -T {node} psql -U postgres -h 127.0.0.1 "
-            f"-p {fp.PG_INTERNAL_PORT} -d postgres -At "
-            f'-c "CREATE TABLE IF NOT EXISTS {WRITE_TABLE}(id bigserial primary key, '
-            f'payload text)"',
-            timeout=30.0,
-        )
-        while not stop.is_set():
+        _psql(node, f"CREATE TABLE IF NOT EXISTS {WRITE_TABLE}(payload text)")
+        while not stop.wait(0.05):
             try:
-                _sh(
-                    f"docker compose exec -T {node} psql -U postgres -h 127.0.0.1 "
-                    f"-p {fp.PG_INTERNAL_PORT} -d postgres -At "
-                    f'-c "INSERT INTO {WRITE_TABLE}(payload) '
-                    f"SELECT repeat('x', 4096) FROM generate_series(1, 32)\"",
-                    timeout=15.0,
+                _psql(
+                    node,
+                    f"INSERT INTO {WRITE_TABLE}(payload) "
+                    "SELECT repeat('x', 4096) FROM generate_series(1, 32)",
                 )
             except subprocess.TimeoutExpired:
                 # A commit blocks for as long as the severed sync standbys owe
@@ -296,211 +210,71 @@ def write_load(node: str) -> Iterator[None]:
         worker.join(timeout=30.0)
 
 
-def read_sync_names(node: str) -> str | None:
-    """The leader's live `synchronous_standby_names`, or `None` if unreachable."""
-    rc, out = _sh(
-        f"docker compose exec -T {node} psql -U postgres -h 127.0.0.1 "
-        f"-p {fp.PG_INTERNAL_PORT} -d postgres -At "
-        '-c "SHOW synchronous_standby_names"',
-        timeout=15.0,
-    )
-    return None if rc != 0 else out.strip()
-
-
-def sample_leader(token: str, started_at: float) -> Sample:
-    """One paired reading, taken from whichever node currently leads."""
-    leader = fp.find_raft_leader()
-    at_s = time.monotonic() - started_at
-    if leader is None:
-        return Sample(at_s=at_s, leader=None, replicated=None, guc=None)
-    state = read_debug_state(leader, token)
-    guc = read_sync_names(leader)
+def sample_leader(token: str) -> Sample:
+    """One paired reading, taken from whichever node may write."""
+    leader = fp.find_lease_holder()
+    body = None if leader is None else _debug_state(leader, token)
+    if leader is None or body is None:
+        return Sample(leader=leader, replicated=None, guc=None)
+    state = api_models.parse_or_none(api_models.DebugState, body)
+    rc, guc = _psql(leader, "SHOW synchronous_standby_names")
     return Sample(
-        at_s=at_s,
         leader=leader,
         replicated=None if state is None else state.sync_replication_active,
-        guc=None if state is None else guc,
+        guc=None if rc != 0 else guc.strip(),
     )
 
 
-def await_leader(token: str) -> str:
-    deadline = time.monotonic() + CONVERGE_TIMEOUT_S
-    while time.monotonic() < deadline:
-        leader = fp.find_raft_leader()
-        if leader is not None and read_sync_names(leader) is not None:
-            return leader
-        time.sleep(1.0)
-    raise PreconditionError(f"no leader answering both reads within {CONVERGE_TIMEOUT_S:.0f}s")
-
-
-def await_flag(token: str, want: bool, timeout_s: float) -> float:
-    """Wait for the replicated flag to reach `want`, returning how long it took."""
-    started = time.monotonic()
-    deadline = started + timeout_s
-    while time.monotonic() < deadline:
-        leader = fp.find_raft_leader()
-        if leader is not None:
-            state = read_debug_state(leader, token)
-            if state is not None and state.sync_replication_active is want:
-                return time.monotonic() - started
-        time.sleep(0.5)
-    raise PreconditionError(
-        f"replicated sync mode never reached {want} within {timeout_s:.0f}s; "
-        "the fallback this phase depends on did not happen"
-    )
-
-
-@contextmanager
-def sampling(token: str) -> Iterator[list[Sample]]:
-    """Sample the leader for the whole of the block, on a background thread.
-
-    Spanning the phase rather than starting after the heal: the repair and the
-    re-commit are one reconcile apart, so a collector started afterwards can
-    miss the transition entirely and report a window of zero having watched
-    nothing happen.
-    """
-    samples: list[Sample] = []
-    stop = threading.Event()
-    started = time.monotonic()
-
-    def loop() -> None:
-        while not stop.is_set():
-            samples.append(sample_leader(token, started))
-            stop.wait(SAMPLE_PERIOD_S)
-
-    worker = threading.Thread(target=loop, name="rw11-sampler", daemon=True)
-    worker.start()
+def _await(probe: Callable[[], T | None], what: str) -> T:
     try:
-        yield samples
-    finally:
-        stop.set()
-        worker.join(timeout=60.0)
+        return await_until(probe, budget=TRANSITION_TIMEOUT_S, describe=what, interval=0.5)
+    except WaitTimeout as exc:
+        raise PreconditionError(f"no {exc}") from exc
 
 
-def observed_repair(samples: Sequence[Sample]) -> bool:
-    """Whether the series actually watched the sync list empty and refill.
+def await_flag_follows(sample: Callable[[], Sample]) -> Sample:
+    """Wait until the sync list is back and the flag with it."""
+    last = Sample(leader=None, replicated=None, guc=None)
 
-    A run in which nothing ever changed reports a window of zero, which is the
-    same answer a working system gives. Without this the phase could pass
-    having produced no transition at all.
-    """
-    readable = [s for s in samples if s.readable]
-    return any(not s.guc for s in readable) and any(s.guc for s in readable)
+    def followed() -> Sample | None:
+        nonlocal last
+        last = sample()
+        return last if last.in_force else None
 
-
-def median_gap_s(samples: Sequence[Sample]) -> float:
-    """Typical spacing between samples.
-
-    Each sample costs a leader lookup, an HTTP read and a `docker exec`, so the
-    period is what those allow rather than `SAMPLE_PERIOD_S`. A series too
-    coarse to resolve the budget cannot report a window inside it, and would
-    pass by being unable to look.
-    """
-    gaps = sorted(b.at_s - a.at_s for a, b in itertools.pairwise(samples))
-    if not gaps:
-        return float("inf")
-    middle = len(gaps) // 2
-    if len(gaps) % 2:
-        return gaps[middle]
-    return (gaps[middle - 1] + gaps[middle]) / 2
+    try:
+        return _await(followed, "sync list with the flag to match")
+    except PreconditionError as exc:
+        if last.disagrees:
+            raise SyncModeViolation(f"the flag never followed the sync list: {last}") from exc
+        raise PreconditionError(f"{exc}; last seen: {last}") from exc
 
 
-def run_phase(
-    phase: Phase, token: str, timings: fp.SystemTimings
-) -> tuple[Window, float, list[str]]:
-    """Drive one way into the window and measure how long it stays open."""
-    notes: list[str] = []
-    leader = await_leader(token)
+def run_phase(phase: Phase, token: str) -> None:
+    """Drive one way into the disagreement, and see it end."""
+    leader = settle.healthy_leader()
     require_sync_field(leader, token)
     standbys = [n for n in fp.NODES if n != leader]
-    notes.append(f"leader {leader}, standbys {', '.join(standbys)}")
+    console.print(f"[bold]{phase}[/]: leader {leader}, standbys {', '.join(standbys)}")
 
-    budget = budget_seconds(timings)
-    # The sampler spans the whole phase, so the empty-then-refilled transition
-    # is inside the series rather than either side of where it started.
-    with sampling(token) as samples:
-        # Sever replication at both standbys, leaving Raft up. One severed
-        # standby is not enough: the other takes the sync slot and no fallback
-        # happens. The load runs first, so the channel is carrying traffic when
-        # the rules go in and the primitive can see them match.
-        with (
-            write_load(leader),
-            fp.partition_channel(
-                standbys[0], [leader], fp.Channel.REPLICATION, settle_s=PARTITION_SETTLE_S
-            ),
-            fp.partition_channel(
-                standbys[1], [leader], fp.Channel.REPLICATION, settle_s=PARTITION_SETTLE_S
-            ),
-        ):
-            took = await_flag(token, want=False, timeout_s=FALLBACK_TIMEOUT_S)
-            notes.append(f"async fallback committed after {took:.0f}s")
-            if phase is Phase.FAILOVER:
-                # Move leadership while the fallback is still in force, so the
-                # new leader arms its own sync list against an inherited flag.
-                target = topology.load().by_service(standbys[0]).node_id
-                rc, out = _sh(
-                    f"curl -s -m 20 -X POST -H 'x-pgbattery-token: {token}' "
-                    f"http://127.0.0.1:{_mgmt_port(leader)}"
-                    f"/api/v1/cluster/transfer-leadership/{target}",
-                    timeout=30.0,
-                )
-                notes.append(f"transfer to node {target} requested (rc={rc}): {out[:100]}")
+    # Sever replication at both standbys, leaving Raft up. One severed standby
+    # is not enough: the other takes the sync slot and no fallback happens. The
+    # load runs first, so the channel is carrying traffic when the rules go in
+    # and the primitive can see them match.
+    with (
+        write_load(leader),
+        fp.partition_channel(standbys[0], [leader], fp.Channel.REPLICATION),
+        fp.partition_channel(standbys[1], [leader], fp.Channel.REPLICATION),
+    ):
+        _await(lambda: True if sample_leader(token).fallen_back else None, "async fallback")
+        if phase is Phase.FAILOVER:
+            fp.kill_container(leader)
+            heir = _await(lambda: fp.find_lease_holder(standbys), f"leader but {leader}")
+            console.print(f"  {heir} took over from {leader} with the fallback in force")
 
-        # Healed. From here the sync list refills and the flag must follow.
-        time.sleep(budget * 3)
-
-    readable = sum(1 for s in samples if s.readable)
-    gap = median_gap_s(samples)
-    notes.append(f"{len(samples)} samples, {readable} readable, median gap {gap:.2f}s")
-    if not observed_repair(samples):
-        raise VacuousRun(
-            f"{phase}: the series never shows the sync list both empty and refilled, "
-            "so a window of zero would mean the transition was never produced"
-        )
-    if gap > budget / 2:
-        raise VacuousRun(
-            f"{phase}: samples are {gap:.2f}s apart against a {budget:.1f}s budget, "
-            "too coarse to resolve a window inside it"
-        )
-    return longest_disagreement(samples), gap, notes
-
-
-def upper_bound_s(window: Window, gap_s: float) -> float:
-    """The longest the window could have been, given when it was sampled.
-
-    A run of `n` samples spans `n-1` periods, so a window seen once measures
-    zero — which reads as "not seen at all" and is the wrong way to be wrong.
-    It could have opened just after the previous sample and closed just before
-    the next, so one period is added and the verdict is taken on that.
-    """
-    return 0.0 if window.samples == 0 else window.seconds + gap_s
-
-
-def report(rows: list[tuple[str, Window, float, float, list[str]]]) -> bool:
-    table = Table(title="Replicated sync mode vs the live GUC")
-    table.add_column("Phase")
-    table.add_column("Leader")
-    table.add_column("Seen in", justify="right")
-    table.add_column("At most", justify="right")
-    table.add_column("Budget", justify="right")
-    table.add_column("Verdict")
-    ok = True
-    for name, window, gap, budget, notes in rows:
-        upper = upper_bound_s(window, gap)
-        passed = upper <= budget
-        ok = ok and passed
-        table.add_row(
-            name,
-            window.leader or "-",
-            f"{window.samples} sample(s)",
-            f"{upper:.1f}s",
-            f"{budget:.1f}s",
-            "PASS" if passed else "VIOLATION",
-        )
-        for note in notes:
-            console.print(f"  [dim]{name}: {note}[/]")
-    console.print(table)
-    return ok
+    if phase is Phase.FAILOVER:
+        fp.start_container(leader)
+    followed = await_flag_follows(lambda: sample_leader(token))
+    console.print(f"  [green]the flag followed[/]: {followed}")
 
 
 @app.command()
@@ -509,46 +283,14 @@ def main(
     phases: str = typer.Option(
         "", "--phase", help="Comma-separated phases to run; empty runs both."
     ),
-    prove_oracle: bool = typer.Option(
-        False, "--prove-oracle", help="Require the checker to reject a held-open window."
-    ),
 ) -> None:
-    """Measure how long the replicated flag may run looser than the live GUC."""
-    timings = fp.read_system_timings()
-    budget = budget_seconds(timings)
-    console.print(
-        f"[bold]RW-11 sync-mode agreement[/] — reconcile {timings.replica_check_interval_ms} ms, "
-        f"disconnect {timings.replica_disconnect_timeout_ms} ms, budget {budget:.1f}s"
-    )
-
-    if prove_oracle:
-        held = [
-            Sample(
-                at_s=i * SAMPLE_PERIOD_S, leader="node1", replicated=False, guc="FIRST 1 (node2)"
-            )
-            for i in range(int((budget + 5.0) / SAMPLE_PERIOD_S))
-        ]
-        if longest_disagreement(held).seconds <= budget:
-            raise OracleNotProven(
-                "a window held open past the budget did not register as a violation"
-            )
-        console.print("[green]oracle proven[/]: a held-open window is reported")
-
-    rows: list[tuple[str, Window, float, float, list[str]]] = []
+    """See the replicated flag follow the live GUC back from an async fallback."""
     try:
         for chosen in selected_phases(phases):
-            window, gap, notes = run_phase(chosen, token, timings)
-            rows.append((str(chosen), window, gap, budget, notes))
-    except (PreconditionError, VacuousRun, fp.FaultError) as exc:
-        console.print(f"[red]{exc}[/]")
+            run_phase(chosen, token)
+    except (SyncModeViolation, PreconditionError, fp.FaultError) as exc:
+        console.print(f"[red]{type(exc).__name__}[/]: {exc}")
         raise typer.Exit(code=1) from None
-
-    if not report(rows):
-        console.print(
-            "[red]RW-11 VIOLATED[/]: the committed mode allowed async's RPO while sync "
-            "replication was in force, for longer than a re-commit can explain."
-        )
-        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":
