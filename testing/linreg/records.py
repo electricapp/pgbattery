@@ -45,10 +45,6 @@ class Op:
     #   - None  for pending or unobserved reads
     micro_ops: list[tuple[str, int, object]] = field(default_factory=list)
 
-    @property
-    def is_completed(self) -> bool:
-        return self.return_ts is not None
-
     def to_jsonable(self) -> dict[str, object]:
         return {
             "op_id": self.op_id,
@@ -113,6 +109,8 @@ class History:
     ops: list[Op] = field(default_factory=list)
     jepsen: list[JepsenRecord] = field(default_factory=list)
     gateway_switches: int = 0
+    effective: int = 0
+    """Operations and transactions that are known to have taken effect."""
     _counter: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -134,12 +132,14 @@ class History:
     def append(self, op: Op) -> None:
         with self._lock:
             self.ops.append(op)
+            self.effective += op.result is not None and op.result is not False
 
     def append_jepsen(self, record: JepsenRecord) -> None:
         """Per-process monotonicity is the caller's responsibility (use
         `time.monotonic_ns()` and don't reorder)."""
         with self._lock:
             self.jepsen.append(record)
+            self.effective += record.type == "ok"
 
     def per_key(self, num_keys: int) -> dict[int, list[Op]]:
         out: dict[int, list[Op]] = {k: [] for k in range(num_keys)}

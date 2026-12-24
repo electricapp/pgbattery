@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 import aggregate_elle_results as agg
+import artifact_models as am
 
 
 class NoShardReported(unittest.TestCase):
@@ -37,18 +38,23 @@ class NoShardReported(unittest.TestCase):
             self.assertIn("**partition**", summary)
 
 
-class FaultWaveEvidence(unittest.TestCase):
-    def test_a_wave_that_did_not_land_is_an_error_and_not_counted(self) -> None:
-        landed = {"offset_s": 11.0, "mode": "overlap", "effective": True, "error": None}
-        missed = {"offset_s": 31.0, "mode": "recover", "effective": False, "error": "node1 is up"}
-        waves = {"marker_seen": True, "planned": [landed, missed], "injected": [landed, missed]}
-        row = agg.AttackRow(attack="kill")
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "fault_waves.json").write_text(json.dumps(waves), encoding="utf-8")
-            agg._check_fault_waves(Path(tmp), None, row)
-        self.assertEqual(row.faults, "2/3")
-        self.assertEqual(len(row.errors), 1)
-        self.assertIn("t=31.0s did not land: node1 is up", row.errors[0])
+class Evidence(unittest.TestCase):
+    def test_fewer_faults_than_asked_for_is_an_error(self) -> None:
+        for fired, asked, errors in ((4, 4, 0), (3, 4, 1), (0, 0, 1)):
+            with self.subTest(fired=fired, asked=asked):
+                row = agg.AttackRow(attack="kill")
+                agg._check_faults(am.RunResults(waves=fired), am.MatrixMeta(waves=asked), row)
+                self.assertEqual(row.faults, f"{fired}/{asked}")
+                self.assertEqual(len(row.errors), errors)
+
+    def test_a_history_with_hardly_a_commit_is_an_error(self) -> None:
+        for ok, errors in ((agg.MIN_OK_TXNS, 0), (agg.MIN_OK_TXNS - 1, 1)):
+            row = agg.AttackRow(attack="kill")
+            with tempfile.TemporaryDirectory() as tmp:
+                stats = {"total": 2 * ok, "ok": ok}
+                (Path(tmp) / "history_stats.json").write_text(json.dumps(stats), encoding="utf-8")
+                agg._check_history_volume(Path(tmp), row)
+            self.assertEqual(len(row.errors), errors)
 
 
 if __name__ == "__main__":

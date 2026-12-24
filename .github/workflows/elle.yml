@@ -61,21 +61,14 @@ jobs:
           IN_SEED: ${{ inputs.seed }}
         run: |
           # PR and push-to-main run the `kill` smoke at `smoke` density: one
-          # fault, 30 s of workload, ~45 s end to end. Nothing here may grow
-          # PR latency.
+          # fault, and as few operations as the checker needs. Nothing here may
+          # grow PR latency.
           #
           # Everything else (nightly, manual dispatch) runs the full matrix at
-          # `full` density. Budget, from the timings of run 30495947519
-          # (bring-up 550 s, one `kill` attack at 30 s workload = 43 s):
-          #   per attack, full density ~= 90 s workload + ~50 s setup, recovery,
-          #     scrub and Elle = ~140 s; hard cap ELLE_TIMEOUT=600 s.
-          #   one job, 15 attacks: 550 + 15*140 = 2650 s (44 min) typical, but
-          #     550 + 15*600 = 159 min worst case — past the 60 min job timeout,
-          #     which would kill the job mid-matrix and silently skip attacks.
-          #   4 shards of at most 4: 550 + 4*140 = 19 min typical and 550 + 4*600 =
-          #     49 min worst case, so even an all-timeouts nightly finishes and
-          #     reports instead of being cut off. Shards run in parallel, so
-          #     wall clock stays where it is today at 4x the per-attack depth.
+          # `full` density. Each attack may take ELLE_TIMEOUT=600 s, and the
+          # bring-up took 550 s in run 30495947519: one job of 15 attacks could
+          # take 159 min and be killed at 60, silently skipping attacks. Four
+          # shards of at most 4 finish within 49 min even if every attack hangs.
           if [ "$EVENT" = "pull_request" ] || [ "$EVENT" = "push" ]; then
             attacks="kill"
             profile="smoke"
@@ -231,30 +224,9 @@ jobs:
       - name: Show Docker Compose version
         run: docker compose version
 
-      - name: Write .env for the harness's management-API calls
-        # The `transfer` attack reads the token out of .env
-        # (transfer_leader_after in linearizability_register.py) rather than the
-        # environment, so without this file its POST is unauthenticated and the
-        # attack silently transfers nothing. Same value compose already uses.
-        run: echo "PGBATTERY_MANAGEMENT_API_TOKEN=$PGBATTERY_MANAGEMENT_API_TOKEN" > .env
-
+      # The harness waits for the cluster to settle itself, before each attack.
       - name: Bring up pgbattery cluster
-        run: |
-          docker compose up -d --build
-          # The cluster self-heals through join/election restarts, so a node can
-          # be transiently unhealthy during bring-up — `--wait` treats that as
-          # fatal (it flagged node2 unhealthy seconds in). Poll the leader
-          # endpoint instead, matching correctness-lite; the management API
-          # answers 200 once a leader is elected.
-          for i in $(seq 1 90); do
-            if curl -sf http://localhost:9081/api/v1/cluster/leader >/dev/null 2>&1; then
-              echo "cluster ready after ${i}s"
-              break
-            fi
-            sleep 1
-          done
-          # Brief settle so all followers have applied the first cluster-state update.
-          sleep 5
+        run: docker compose up -d --build
 
       - name: Run Elle matrix
         run: |
@@ -273,7 +245,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # Seeds (matrix_meta.json), fault-wave evidence, per-attack verdicts
+          # Seeds (matrix_meta.json), per-attack verdicts
           # and the history's record-type counts. Small, always kept, and what
           # the verdict job re-aggregates. Raw histories are excluded here and
           # uploaded separately on failure — at full density they are hundreds

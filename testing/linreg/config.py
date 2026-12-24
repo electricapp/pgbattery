@@ -15,11 +15,8 @@ DEFAULT_NUM_KEYS: Final[int] = 3
 DEFAULT_NUM_WORKERS: Final[int] = 2
 """Concurrent client threads."""
 
-DEFAULT_WORKLOAD_DURATION_SECONDS: Final[float] = 6.0
-"""Total wall-clock time the workload runs."""
-
-DEFAULT_KILL_LEADER_AFTER_SECONDS: Final[float] = 2.0
-"""When (relative to workload start) to inject the failover."""
+DEFAULT_CLEAN_OPS: Final[int] = 60
+"""Operations that take effect in each clean stretch of the workload."""
 
 GATEWAY_RETRY_BACKOFF_BASE: Final[float] = 0.05
 """Per-consecutive-failure backoff after an indeterminate op, in seconds."""
@@ -27,9 +24,6 @@ GATEWAY_RETRY_BACKOFF_BASE: Final[float] = 0.05
 GATEWAY_RETRY_BACKOFF_MAX: Final[float] = 0.5
 """Cap on that backoff, so a fully-down cluster neither spins nor sleeps past
 its own recovery."""
-
-CHAOS_STORM_DURATION: Final[float] = 25.0
-"""Window the `chaos_storm` attack spreads its 3-5 faults across."""
 
 PSQL_TIMEOUT_SECONDS: Final[int] = 4
 
@@ -46,5 +40,5 @@ class WorkloadConfig:
 
     workers: int = DEFAULT_NUM_WORKERS
     keys: int = DEFAULT_NUM_KEYS
-    duration_s: float = DEFAULT_WORKLOAD_DURATION_SECONDS
-    fault_at: float = DEFAULT_KILL_LEADER_AFTER_SECONDS
+    clean_ops: int = DEFAULT_CLEAN_OPS
+    waves: int = 1

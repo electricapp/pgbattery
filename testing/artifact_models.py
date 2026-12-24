@@ -33,20 +33,21 @@ class MatrixMeta(BaseModel):
     workload: str = ""
     workers: float = 0.0
     keys: int = 0
-    duration_s: float = 0.0
-    fault_waves_planned: int = 0
-    fault_waves_dropped: int = 0
+    clean_ops: int = 0
+    waves: int = 0
 
 
 class RunResults(BaseModel):
-    """`results.json`, written by `linearizability_register.py` when it ends."""
+    """`results.json`, written by `linearizability_register.py` when it ends,
+    and not at all by a run one of whose faults did not land."""
 
     model_config = ConfigDict(extra="allow")
 
     seed: int | None = None
     workers: float = 0.0
     keys: int = 0
-    duration_s: float = 0.0
+    clean_ops: int = 0
+    waves: int = 0
     verdict: str = ""
 
 
@@ -59,34 +60,6 @@ class ElleArtifact(BaseModel):
     anomaly_summary: dict[str, int] = {}
     elapsed_ms: float = 0.0
     op_count: int | None = None
-
-
-class FaultWave(BaseModel):
-    """One entry of `fault_waves.json`'s `planned` or `injected` list."""
-
-    model_config = ConfigDict(extra="allow")
-
-    offset_s: float | None = None
-    mode: str = ""
-    effective: bool = False
-    error: str | None = None
-
-
-class FaultWaves(BaseModel):
-    """`fault_waves.json`, rewritten by the fault-wave driver after each wave."""
-
-    model_config = ConfigDict(extra="allow")
-
-    attack: str = ""
-    marker_seen: bool = False
-    planned: list[FaultWave] = []
-    injected: list[FaultWave] = []
-    notes: list[str] = []
-
-    @property
-    def ineffective(self) -> list[FaultWave]:
-        """Waves that were attempted and did not take effect."""
-        return [w for w in self.injected if not w.effective]
 
 
 class HistoryStats(BaseModel):

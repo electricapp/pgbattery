@@ -10,17 +10,13 @@ Primitives (short):
 - ``partition_lossy`` — degraded egress (loss+latency); not asymmetric.
 - ``partition_asymmetric`` — one-direction packet drop (tc counters both ways).
   App-layer request/response still breaks both ways.
-- ``fsync_stall`` — node alive but WAL durability stalls. Not a real hung
-  ``fsync()`` syscall; use ``crash_losing_unsynced_writes`` / LazyFS for that.
-- ``clock_skew_at_lease_boundary`` — wall-clock skew inside the promotion
-  hold-down window (raises if the skew misses the window).
 - ``sigstop_checkpointer`` — checkpoints stop; commits may still complete.
 - ``disk_full_during_wal`` — ENOSPC at next WAL segment; requires
   ``PGBATTERY_STATE_SUFFIX=_bounded``.
 
 Timings that must straddle a system boundary come from
-:func:`read_system_timings` / :func:`sweep_around` (Rust constants + node1.toml),
-not hand-tuned sleeps.
+:func:`read_system_timings` (Rust constants + node1.toml), not hand-tuned
+sleeps.
 
 Substrate: no ``iptables`` or ``ping`` in the image — use ``tc`` (as ``--user
 root``) and ``curl`` to mgmt ports. libfaketime offsets are fractional seconds
@@ -42,7 +38,6 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import tomllib
 import uuid
@@ -59,6 +54,7 @@ from rich.console import Console
 
 import api_models
 import topology
+from waiting import T, WaitTimeout, await_until
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Topology & substrate constants
@@ -111,11 +107,6 @@ LEASE_METRIC: Final[str] = "pgbattery_has_lease"
 RAFT_LEADER_METRIC: Final[str] = "pgbattery_raft_is_leader"
 """1 iff that node holds Raft leadership, which it can do before its PG is
 promoted — that gap is the promotion hold-down window."""
-
-PROMOTION_HOLDDOWN_METRIC: Final[str] = "pgbattery_promotion_lease_holddowns"
-"""Counter incremented every reconcile pass that refuses to promote because the
-deposed leader's lease may still be valid. A rise in this counter is direct
-evidence that ``promotion_lease_holddown`` engaged."""
 
 NET_DEVICE: Final[str] = "eth0"
 """The container-side interface on ``raft_net``."""
@@ -194,24 +185,6 @@ data directory for PG to complain about."""
 
 LEGACY_FILLER_PATH: Final[str] = f"{PG_DATA_DIR}/_chaos_fill.bin"
 """``linearizability_register.py``'s filler. Scrubbed here too."""
-
-WAL_DURABILITY_PROCESSES: Final[tuple[str, ...]] = (
-    "checkpointer",
-    "walwriter",
-    "background writer",
-    "walreceiver",
-)
-"""Auxiliary processes on the path from "WAL written" to "WAL durable and
-replayed". ``walreceiver`` exists only on a standby."""
-
-REQUIRED_WAL_PROCESSES: Final[tuple[str, ...]] = ("checkpointer",)
-"""Present on every healthy postmaster, primary or standby."""
-
-REQUIRED_WAL_PATH_PROCESSES: Final[tuple[str, ...]] = ("walwriter", "walreceiver")
-"""At least one must be present, and which one says what the node is: a primary
-has ``walwriter`` and no ``walreceiver``, a standby in recovery has
-``walreceiver`` and no ``walwriter``. Requiring both would make
-:func:`fsync_stall` refuse to run on every follower."""
 
 LAZYFS_CONFIG_RELOAD_TIMEOUT_S: Final[float] = 90.0
 """How long to wait for a restarted LazyFS to reprint its config.
@@ -715,7 +688,6 @@ class SystemTimings:
     election_timeout_ms: int
     heartbeat_interval_ms: int
     quorum_timeout_ms: int
-    slot_ensure_interval_ms: int
     replica_check_interval_ms: int
     """How often the reconciler levels the sync list. Also the
     period in which it re-commits `SetSyncMode` after a leadership change or a
@@ -743,8 +715,7 @@ class SystemTimings:
     @property
     def promotion_holddown_ms(self) -> int:
         """How long ``promote_local_postgres`` withholds promotion after the
-        locally-observed leaderless edge. Exactly one lease duration — that is
-        the window ``clock_skew_at_lease_boundary`` aims at."""
+        locally-observed leaderless edge. Exactly one lease duration."""
         return self.lease_duration_ms
 
     @property
@@ -757,13 +728,6 @@ class SystemTimings:
     def latest_campaign_ms(self) -> int:
         """Latest a voter first campaigns after it last heard its leader."""
         return 2 * self.election_timeout_max_ms
-
-    @property
-    def max_stale_write_window_ms(self) -> int:
-        """Upper bound on a deposed leader's write authority: the lease, which
-        :meth:`LeaseState::renew` anchors on the quorum ack rather than on now,
-        so quorum staleness does not stack on top of it."""
-        return self.lease_duration_ms
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -913,10 +877,6 @@ def read_system_timings(repo_root: Path | None = None) -> SystemTimings:
         election_timeout_ms=election_ms,
         heartbeat_interval_ms=heartbeat_ms,
         quorum_timeout_ms=parse_rust_u64_const(constants, "QUORUM_TIMEOUT_MS"),
-        slot_ensure_interval_ms=parse_rust_u64_const(
-            constants, "REPLICATION_SLOT_ENSURE_INTERVAL_SECS"
-        )
-        * 1_000,
         replica_check_interval_ms=parse_rust_u64_const(constants, "REPLICA_CHECK_INTERVAL_MS"),
         replica_disconnect_timeout_ms=disconnect_ms,
         election_timeout_max_ms=election_ms
@@ -930,26 +890,6 @@ def read_system_timings(repo_root: Path | None = None) -> SystemTimings:
         ),
         election_timeout_source=election_source,
     )
-
-
-DEFAULT_SWEEP_FACTORS: Final[tuple[float, ...]] = (0.5, 0.9, 1.0, 1.1, 2.0)
-"""Straddles a boundary: two values that should be tolerated, the boundary
-itself, and two that should trip it."""
-
-
-def sweep_around(
-    boundary_ms: int,
-    factors: Sequence[float] = DEFAULT_SWEEP_FACTORS,
-) -> list[int]:
-    """Fault durations either side of `boundary_ms`, deduped and sorted.
-
-    Callers sweep a system boundary — lease duration, election timeout, quorum
-    timeout — instead of hand-tuning a magic number that silently stops
-    straddling anything the moment the constant is retuned.
-    """
-    if boundary_ms <= 0:
-        raise ValueError(f"boundary_ms must be positive, got {boundary_ms}")
-    return sorted({max(1, round(boundary_ms * factor)) for factor in factors})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2116,19 +2056,6 @@ class Direction(StrEnum):
     the sender's side of the wire."""
 
 
-class Aim(StrEnum):
-    """Where inside the live failover window a clock skew is placed."""
-
-    HOLDDOWN_START = "holddown_start"
-    """As soon as the leaderless edge is observed — maximum exposure, because
-    the entire remaining hold-down is skipped if the guard is wall-clock."""
-
-    LEASE_EXPIRY = "lease_expiry"
-    """At ``leaderless + lease_duration``, i.e. the boundary itself, within
-    ``window_ms / 2``. Distinguishes "releases early" from "releases at the
-    boundary anyway"."""
-
-
 @dataclass(frozen=True)
 class ChannelPartitionHandle:
     """Live state of a :func:`partition_channel` window."""
@@ -2192,47 +2119,6 @@ class StoppedProcessHandle:
 
 
 @dataclass
-class LeaseBoundarySkew:
-    """Where, relative to the live failover window, the skew actually landed."""
-
-    container: str
-    aim: Aim
-    skew_ms: int
-    observed_skew_ms: float
-    lease_ms: int
-    leaderless_at: float
-    """Monotonic instant at which no node held a valid lease any more."""
-    injected_at: float
-    promotion_holddowns_before: float | None = None
-    promotion_holddowns_after: float | None = None
-    """``pgbattery_promotion_lease_holddowns`` on the skewed node, sampled either
-    side of the window. Filled in on close."""
-
-    @property
-    def offset_into_window_ms(self) -> float:
-        """Milliseconds from the lease edge to the injection."""
-        return (self.injected_at - self.leaderless_at) * 1000.0
-
-    @property
-    def releases_holddown_early(self) -> bool:
-        """Whether this skew is large enough to satisfy a *wall-clock*
-        hold-down that the monotonic lease has not actually outlived."""
-        return self.observed_skew_ms + self.offset_into_window_ms >= self.lease_ms
-
-    @property
-    def holddown_engaged(self) -> bool | None:
-        """Whether the hold-down actually refused a promotion in this window.
-
-        ``None`` when the counter could not be read on both sides. A window in
-        which it never rose means the skew arrived after promotion had already
-        happened, so the experiment says nothing about the guard.
-        """
-        if self.promotion_holddowns_before is None or self.promotion_holddowns_after is None:
-            return None
-        return self.promotion_holddowns_after > self.promotion_holddowns_before
-
-
-@dataclass
 class DiskFullHandle:
     """Live state of a :func:`disk_full_during_wal` window."""
 
@@ -2256,7 +2142,6 @@ def partition_channel(
     channel: Channel,
     *,
     require_traffic: bool = True,
-    settle_s: float = 2.0,
 ) -> Iterator[ChannelPartitionHandle]:
     """Drop inbound traffic to one protocol port from `peers`, leaving the rest.
 
@@ -2294,19 +2179,13 @@ def partition_channel(
                     f"({'sport' if from_listener else 'dport'}) after insert"
                 )
 
-        # Raft heartbeats and WAL streaming are continuous, so a live rule starts
-        # counting within a tick or two; no synthetic traffic needed.
+        def dropped() -> int | None:
+            counters = exec_in(container, iptables_rules_cmd()).output
+            return sum(parse_port_drop_packets(counters, ip, port) for ip in peer_ips) or None
+
         matched = 0
         if require_traffic:
-            time.sleep(settle_s)
-            counters = exec_in(container, iptables_rules_cmd()).output
-            matched = sum(parse_port_drop_packets(counters, ip, port) for ip in peer_ips)
-            if matched == 0:
-                raise FaultEffectNotObserved(
-                    f"{container}: {channel} DROP rules matched no packets in "
-                    f"{settle_s}s; nothing was partitioned. "
-                    f"{_CHANNEL_SIDE_HINT.get(channel, '')}".strip()
-                )
+            matched = _await_drops(dropped, lambda: f"at {container}", channel)
 
         yield ChannelPartitionHandle(
             container=container,
@@ -2340,24 +2219,20 @@ def partition_channel_both_ways(
     center: str,
     peers: Sequence[str],
     channel: Channel,
-    *,
-    settle_s: float = 2.0,
 ) -> Iterator[None]:
     """Cut `channel` between `center` and each of `peers`, on both sides.
 
     The effect is checked per pair once every rule is in: a pair is cut when
     either side dropped its traffic. Checking each side alone cannot work,
     because the first side's drops make the other end back off its
-    retransmits and reconnects, so a later rule can see nothing in a window
-    of its own while its pair is already cut.
+    retransmits and reconnects, so a later rule can see nothing while its
+    pair is already cut.
     """
-    with ExitStack() as stack:
-        stack.enter_context(partition_channel(center, peers, channel, require_traffic=False))
-        for peer in peers:
-            stack.enter_context(partition_channel(peer, [center], channel, require_traffic=False))
-        time.sleep(settle_s)
+    uncut = list(peers)
+
+    def every_pair_cut() -> bool | None:
         at_center = exec_in(center, iptables_rules_cmd()).output
-        uncut = [
+        uncut[:] = [
             peer
             for peer in peers
             if parse_port_drop_packets(at_center, _resolve_ip(peer), channel.port)
@@ -2366,13 +2241,31 @@ def partition_channel_both_ways(
             )
             == 0
         ]
-        if uncut:
-            raise FaultEffectNotObserved(
-                f"{channel} DROP rules between {center} and {uncut} matched no packets on "
-                f"either side in {settle_s}s; nothing was partitioned. "
-                f"{_CHANNEL_SIDE_HINT.get(channel, '')}".strip()
-            )
+        return None if uncut else True
+
+    with ExitStack() as stack:
+        stack.enter_context(partition_channel(center, peers, channel, require_traffic=False))
+        for peer in peers:
+            stack.enter_context(partition_channel(peer, [center], channel, require_traffic=False))
+        _await_drops(every_pair_cut, lambda: f"between {center} and {uncut}", channel)
         yield
+
+
+DROP_BUDGET_S: Final[float] = 60.0
+"""Ends the wait for a DROP rule's first packet."""
+
+
+def _await_drops(probe: Callable[[], T | None], where: Callable[[], str], channel: Channel) -> T:
+    """Wait until the rules have dropped traffic: one that matches nothing
+    partitions nothing. Heartbeats, WAL streaming and the retries of either
+    never stop, so no synthetic traffic is needed."""
+    try:
+        return await_until(probe, budget=DROP_BUDGET_S, describe="a dropped packet", interval=0.2)
+    except WaitTimeout as exc:
+        raise FaultEffectNotObserved(
+            f"{channel} DROP rules {where()} never matched: no {exc}. "
+            f"{_CHANNEL_SIDE_HINT.get(channel, '')}".strip()
+        ) from exc
 
 
 @contextmanager
@@ -2809,39 +2702,24 @@ def _partition_asymmetric_held(
 
 
 @contextmanager
-def _stop_pg_processes(
-    container: str,
-    titles: Sequence[str],
-    required_all: Sequence[str],
-    required_any: Sequence[str],
-    duration_s: float,
-    primitive: str,
-) -> Iterator[StoppedProcessHandle]:
-    """Shared machinery for the two signal-stall primitives.
+def sigstop_checkpointer(container: str) -> Iterator[StoppedProcessHandle]:
+    """SIGSTOP `container`'s checkpointer for the length of the block.
 
-    Selects PG auxiliary processes by title, SIGSTOPs them, proves every one
-    reached state ``T`` while something else in the container kept running,
-    holds for at least `duration_s`, then SIGCONTs and proves none is stopped.
+    PROVES: the "PG is alive but unhealthy" branch of the lease tick.
+    Checkpoints stop, so ``pg_wal`` grows without recycling and restart
+    recovery lengthens, while the postmaster keeps answering.
 
-    `required_all` must all be present; `required_any`, when non-empty, needs at
-    least one — that is how a primary (``walwriter``) and a standby
-    (``walreceiver``) both qualify without either being demanded of the other.
+    DOES NOT PROVE: that commits stall. With ``synchronous_commit=on`` each
+    backend fsyncs WAL itself, so transactions keep committing with the
+    checkpointer stopped.
     """
-    processes = read_processes(container)
-    targets = select_pg_processes(processes, titles)
-    found = {process.pg_title or "" for process in targets}
-    missing = [name for name in required_all if not any(t.startswith(name) for t in found)]
-    if missing:
+    primitive = "sigstop_checkpointer"
+    targets = select_pg_processes(read_processes(container), ("checkpointer",))
+    if not targets:
         raise FaultPreconditionError(
-            f"{primitive}({container}): PG auxiliary process(es) {missing} not running. "
-            "Every healthy postmaster has them, so PG is down or still starting; "
+            f"{primitive}({container}): the checkpointer is not running. "
+            "Every healthy postmaster has one, so PG is down or still starting; "
             "stalling nothing would look like a passing test."
-        )
-    if required_any and not any(t.startswith(name) for name in required_any for t in found):
-        raise FaultPreconditionError(
-            f"{primitive}({container}): none of {list(required_any)} is running, so this "
-            "node has no live WAL path to stall. PG is down, still starting, or wedged "
-            "before recovery — stalling nothing would look like a passing test."
         )
     pids = [process.pid for process in targets]
 
@@ -2861,13 +2739,10 @@ def _stop_pg_processes(
         "fault.open",
         primitive,
         container,
-        {"detail": {"pids": pids, "titles": handle.titles, "duration_s": duration_s}},
+        {"detail": {"pids": pids, "titles": handle.titles}},
     )
     try:
         yield handle
-        remaining = duration_s - (time.monotonic() - opened_at)
-        if remaining > 0:
-            time.sleep(remaining)
     finally:
         failures = _heal_steps(
             primitive,
@@ -2887,63 +2762,6 @@ def _stop_pg_processes(
             container,
             {"held_ms": round((time.monotonic() - opened_at) * 1000), "residue": residue},
         )
-
-
-@contextmanager
-def fsync_stall(container: str, duration_s: float) -> Iterator[StoppedProcessHandle]:
-    """Stall `container`'s durable-WAL path for at least `duration_s` seconds.
-
-    PROVES: what happens when a node cannot advance its durable WAL position
-    while its supervisor, Raft loop and lease tick keep ticking. The whole
-    WAL-durability auxiliary set is stopped — checkpointer, walwriter,
-    background writer, and walreceiver when the node is a standby. On the
-    cluster's *sync* standby this also blocks the leader's commit path, since
-    commits wait for that standby's ack, which is the closest a signal can get
-    to a hung ``fsync()``.
-
-    DOES NOT PROVE: that a hung ``fsync()`` syscall is survivable. Commit-time
-    fsyncs run inside the backend process, which stays running on purpose —
-    stopping backends would hang the client rather than the durability path.
-    Nothing here touches the kernel or disk-controller path, fsync error (EIO)
-    handling is untested, and this cannot produce the "fsync returned success
-    without flushing" violation — :func:`crash_losing_unsynced_writes` is the
-    primitive that can.
-
-    Distinct from :func:`sigstop_checkpointer`, which stops the checkpointer
-    alone and leaves the WAL write path intact.
-    """
-    with _stop_pg_processes(
-        container,
-        WAL_DURABILITY_PROCESSES,
-        REQUIRED_WAL_PROCESSES,
-        REQUIRED_WAL_PATH_PROCESSES,
-        duration_s,
-        "fsync_stall",
-    ) as handle:
-        yield handle
-
-
-@contextmanager
-def sigstop_checkpointer(container: str, duration_s: float) -> Iterator[StoppedProcessHandle]:
-    """SIGSTOP `container`'s checkpointer for at least `duration_s` seconds.
-
-    PROVES: the "PG is alive but unhealthy" branch of the lease tick.
-    Checkpoints stop, so ``pg_wal`` grows without recycling and restart
-    recovery lengthens, while the postmaster keeps answering.
-
-    DOES NOT PROVE: that commits stall. With ``synchronous_commit=on`` each
-    backend fsyncs WAL itself, so transactions keep committing with the
-    checkpointer stopped — use :func:`fsync_stall` for the durability path.
-    """
-    with _stop_pg_processes(
-        container,
-        ("checkpointer",),
-        ("checkpointer",),
-        (),
-        duration_s,
-        "sigstop_checkpointer",
-    ) as handle:
-        yield handle
 
 
 def read_lazyfs_mounted(container: str, mount_dir: str = PG_DATA_DIR) -> bool:
@@ -3319,19 +3137,6 @@ def _await_lazyfs_received(
     )
 
 
-def lazyfs_unsynced_bytes(container: str, path: str) -> int:
-    """Size of `path` as the *backing store* has it, in bytes.
-
-    Reads through ``LAZYFS_ROOT_DIR`` rather than the mount, and the
-    distinction is the whole point: the mount serves un-fsynced data out of
-    LazyFS's cache and would report it as present. Only the backing store
-    knows what a power loss would leave behind.
-    """
-    rel = path[len(PG_DATA_DIR) :].lstrip("/") if path.startswith(PG_DATA_DIR) else path
-    result = exec_in(container, f"stat -c %s {LAZYFS_ROOT_DIR}/{rel} 2>/dev/null || echo -1")
-    return int(result.stdout.strip() or -1)
-
-
 @contextmanager
 def crash_losing_unsynced_writes(
     containers: Sequence[str], *, mount_dir: str = PG_DATA_DIR
@@ -3614,9 +3419,8 @@ def find_lease_holder(nodes: Sequence[str] = NODES) -> str | None:
     """The node that currently holds valid write authority, if any.
 
     ``None`` means the cluster is inside a failover window: no node may accept
-    writes. This is the edge :func:`clock_skew_at_lease_boundary` aims at, and
-    it is read from each node's own ``pgbattery_has_lease`` gauge rather than
-    from the management API's cached leader.
+    writes. It is read from each node's own ``pgbattery_has_lease`` gauge rather
+    than from the management API's cached leader.
     """
     for node in nodes:
         if read_metric(node, LEASE_METRIC) == 1.0:
@@ -3635,263 +3439,6 @@ def find_raft_leader_by_metric(nodes: Sequence[str] = NODES) -> str | None:
         if read_metric(node, RAFT_LEADER_METRIC) == 1.0:
             return node
     return None
-
-
-def _wait_for(
-    predicate: Callable[[], str | None],
-    *,
-    timeout_s: float,
-    poll_interval_s: float,
-) -> tuple[str | None, float]:
-    """Poll `predicate` until it reports a value, returning it and the instant."""
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        value = predicate()
-        if value is not None:
-            return value, time.monotonic()
-        time.sleep(poll_interval_s)
-    return None, time.monotonic()
-
-
-@contextmanager
-def clock_skew_at_lease_boundary(
-    container: str | None = None,
-    skew_ms: int | None = None,
-    window_ms: int = 100,
-    *,
-    aim: Aim = Aim.HOLDDOWN_START,
-    trigger: Callable[[], None] | None = None,
-    timings: SystemTimings | None = None,
-    settle_ms: int | None = None,
-    timeout_s: float = 30.0,
-    repo_root: Path | None = None,
-) -> Iterator[LeaseBoundarySkew]:
-    """Step a node's wall clock inside the live promotion hold-down window.
-
-    PROVES: whether a decision the lease guards is taken on the monotonic clock
-    or on the wall clock. ``promote_local_postgres`` withholds promotion
-    until one full lease duration has passed since the newest observed term.
-    That hold-down measures with ``Instant`` and
-    ``checked_duration_since(...).unwrap_or(ZERO)``
-    (``promotion_lease_holddown``, ``src/governor/reconciler/follow.rs``), and
-    the lease's failover anchor is an ``Instant`` too — so a wall-clock step of
-    either sign cannot shorten it. It was not always so: the guard once
-    compared ``unix_now_ms()`` against a wall-clock anchor while the lease it
-    stood in for was monotonic, and a
-    forward step of one lease duration applied to the election winner inside
-    that window satisfied the guard while the deposed leader's lease was still
-    genuinely valid — two writable primaries. This primitive is what keeps that
-    conversion honest, so it is a regression guard rather than a live exploit.
-
-    libfaketime is ``LD_PRELOAD``ed into pgbattery, so the step reaches every
-    wall-clock read the process makes. None of them decides write authority:
-    a leader is cleared by positions its voters read when asked, not by stamps.
-
-    ``skew_ms`` defaults to exactly one lease duration, the magnitude that used
-    to be sufficient; sweep it — both signs — with
-    ``sweep_around(timings.lease_duration_ms)``. ``clock_skew_sweep.py`` drives
-    that sweep with the dual-writability prober attached.
-
-    Timing comes from the system's own constants, not from sleeps: the window is
-    ``[lease_edge, lease_edge + lease_duration]`` with ``lease_duration`` read via
-    :func:`read_system_timings`, and polling runs at ``LEASE_CHECK_INTERVAL``.
-    The edge is taken from ``pgbattery_has_lease`` going to zero cluster-wide,
-    not from the management API's leader endpoint — that endpoint serves the last
-    leader it knew about, so it never reports a leaderless cluster (measured: it
-    named a killed node as leader for the whole 2.5 s failover).
-
-    The winner is identified by its own ``pgbattery_raft_is_leader`` gauge, which
-    goes to 1 while its PostgreSQL is still un-promoted; that gap *is* the
-    hold-down. The winner's ``pgbattery_promotion_lease_holddowns`` counter is
-    sampled either side of the window, so a caller can assert whether the
-    hold-down engaged at all or was skipped.
-
-    Args:
-        container: node to skew. ``None`` waits for the winner to identify
-            itself, which only lands inside the window on a cluster whose
-            election completes in under one lease duration; when it does not,
-            the primitive raises rather than pretending. Naming a candidate up
-            front is the reliable mode for hitting the window — the skew applies
-            to the node that runs the hold-down if that candidate wins, and
-            ``holddown_engaged`` on the handle reports whether it did, so a
-            caller can retry or skew every candidate rather than read an
-            inconclusive run as a pass.
-        skew_ms: forward step in milliseconds; defaults to one lease duration.
-        window_ms: targeting tolerance around the aim point.
-        aim: see :class:`Aim`.
-        trigger: optional failover trigger, run in a daemon thread on entry so
-            one call performs the whole experiment.
-        settle_ms: delay from the lease edge before skewing a named container,
-            defaulting to one election timeout: the derived upper bound on how
-            long a voter takes to observe leader loss and anchor its hold-down,
-            which still leaves most of the lease-length window. A skew applied
-            before the anchor would not land inside the hold-down it targets.
-        timeout_s: how long to wait for the failover window to open.
-
-    Raises:
-        FaultPreconditionError: no failover window appeared, or no node took
-            leadership inside it.
-        FaultEffectNotObserved: the container clock did not move as requested
-            (libfaketime inactive or literal misparsed), or the skew landed
-            outside the window and therefore proves nothing about the boundary.
-    """
-    resolved = timings or read_system_timings(repo_root)
-    lease_ms = resolved.lease_duration_ms
-    skew = lease_ms if skew_ms is None else skew_ms
-    poll_s = resolved.lease_check_interval_ms / 1000.0
-
-    if trigger is not None:
-        threading.Thread(target=trigger, daemon=True).start()
-
-    # The edge is the *observation* that nobody holds write authority. Re-polling
-    # after the wait would race the next election and lose the edge, so the
-    # verdict comes from what the wait itself saw.
-    edge, edge_at = _wait_for(
-        lambda: "no-lease-holder" if find_lease_holder() is None else None,
-        timeout_s=timeout_s,
-        poll_interval_s=poll_s,
-    )
-    if edge is None:
-        raise FaultPreconditionError(
-            f"clock_skew_at_lease_boundary: no node lost its lease within {timeout_s}s "
-            f"({LEASE_METRIC} never went to zero cluster-wide). The window this "
-            "primitive aims at only exists during a failover — pass trigger= or arm "
-            "one concurrently."
-        )
-
-    target = container
-    if target is None:
-        # Wait for the winner, bounded by the whole failover rather than by the
-        # hold-down: the election comes first, and the hold-down only starts once
-        # the winner's reconcile loop runs.
-        winner, _ = _wait_for(
-            find_raft_leader_by_metric,
-            timeout_s=timeout_s,
-            poll_interval_s=poll_s,
-        )
-        if winner is None:
-            raise FaultPreconditionError(
-                f"clock_skew_at_lease_boundary: no node reported {RAFT_LEADER_METRIC}=1 "
-                f"within {timeout_s}s, so there was nothing to skew. Pass container= to "
-                "target a node unconditionally."
-            )
-        target = winner
-    else:
-        # Let the target's governor record failover_started_at_unix_ms first;
-        # skewing before that write cancels out. See `settle_ms`.
-        settle_s = (resolved.election_timeout_ms if settle_ms is None else settle_ms) / 1000.0
-        pause = edge_at + settle_s - time.monotonic()
-        if pause > 0:
-            time.sleep(pause)
-    _resolve_ip(target)
-    holddowns_before = read_metric(target, PROMOTION_HOLDDOWN_METRIC)
-
-    if aim is Aim.LEASE_EXPIRY:
-        aim_at = edge_at + (lease_ms - window_ms / 2.0) / 1000.0
-        pause = aim_at - time.monotonic()
-        if pause > 0:
-            time.sleep(pause)
-
-    # Difference-of-differences against the host clock: cancels any constant
-    # host/VM clock disagreement, so what is left is the injected step.
-    local_before_ms = time.time() * 1000.0
-    container_before_ms = read_container_unix_ms(target)
-    local_mid_ms = time.time() * 1000.0
-
-    write = exec_in(target, faketime_write_cmd(skew), as_root=False)
-    if not write.ok:
-        raise FaultInjectionError(
-            f"clock_skew_at_lease_boundary({target}): could not write {FAKETIME_FILE}: "
-            f"{write.stderr.strip()}"
-        )
-    injected_at = time.monotonic()
-
-    local_after_ms = time.time() * 1000.0
-    container_after_ms = read_container_unix_ms(target)
-    local_end_ms = time.time() * 1000.0
-
-    host_elapsed_ms = (local_after_ms + local_end_ms) / 2.0 - (local_before_ms + local_mid_ms) / 2.0
-    observed_skew_ms = (container_after_ms - container_before_ms) - host_elapsed_ms
-    read_jitter_ms = (local_mid_ms - local_before_ms) + (local_end_ms - local_after_ms)
-    verify_clock_offset(
-        target=target,
-        observed_ms=observed_skew_ms,
-        expected_ms=skew,
-        tolerance_ms=max(window_ms, 250.0) + read_jitter_ms,
-    )
-
-    handle = LeaseBoundarySkew(
-        container=target,
-        aim=aim,
-        skew_ms=skew,
-        observed_skew_ms=observed_skew_ms,
-        lease_ms=lease_ms,
-        leaderless_at=edge_at,
-        injected_at=injected_at,
-        promotion_holddowns_before=holddowns_before,
-    )
-    offset_ms = handle.offset_into_window_ms
-    if aim is Aim.HOLDDOWN_START and offset_ms > lease_ms:
-        raise FaultEffectNotObserved(
-            f"clock_skew_at_lease_boundary({target}): skew landed {offset_ms:.0f}ms after "
-            f"the lease edge, past the {lease_ms}ms hold-down window. The hold-down had "
-            "already released on its own, so this skew proves nothing about the boundary. "
-            "Election latency on this cluster exceeded the window — aim at a node "
-            "explicitly, or widen the workload so the window is reachable."
-        )
-    if aim is Aim.LEASE_EXPIRY and abs(offset_ms - lease_ms) > window_ms / 2.0 + read_jitter_ms:
-        raise FaultEffectNotObserved(
-            f"clock_skew_at_lease_boundary({target}): skew landed {offset_ms:.0f}ms after "
-            f"the lease edge, outside the {lease_ms}ms +/- {window_ms / 2:.0f}ms target "
-            "window; a skew off the boundary proves nothing about it."
-        )
-
-    _emit(
-        "fault.open",
-        "clock_skew_at_lease_boundary",
-        target,
-        {
-            "detail": {
-                "aim": aim.value,
-                "skew_ms": skew,
-                "observed_skew_ms": round(observed_skew_ms),
-                "lease_ms": lease_ms,
-                "offset_into_window_ms": round(offset_ms),
-                "releases_holddown_early": handle.releases_holddown_early,
-                "promotion_holddowns_before": holddowns_before,
-            }
-        },
-    )
-    try:
-        yield handle
-    finally:
-        handle.promotion_holddowns_after = read_metric(target, PROMOTION_HOLDDOWN_METRIC)
-        failures = _heal_steps(
-            "clock_skew_at_lease_boundary", target, [(target, faketime_write_cmd(0))]
-        )
-        residue = list(failures)
-        try:
-            healed_local_ms = time.time() * 1000.0
-            healed_container_ms = read_container_unix_ms(target)
-            verify_clock_offset(
-                target=target,
-                observed_ms=healed_container_ms - healed_local_ms,
-                expected_ms=0,
-                tolerance_ms=max(window_ms, 1000.0) + abs(observed_skew_ms) * 0.0,
-            )
-        except FaultError as exc:
-            residue.append(str(exc))
-        _emit(
-            "fault.close",
-            "clock_skew_at_lease_boundary",
-            target,
-            {
-                "held_ms": round((time.monotonic() - injected_at) * 1000),
-                "residue": residue,
-                "promotion_holddowns_after": handle.promotion_holddowns_after,
-                "holddown_engaged": handle.holddown_engaged,
-            },
-        )
 
 
 @contextmanager
@@ -4119,10 +3666,8 @@ app = typer.Typer(
 console = Console()
 
 _PRIMITIVE_SUMMARY: Final[tuple[tuple[str, str], ...]] = (
-    ("fsync_stall", "stop the WAL-durability aux set; durable LSN cannot advance"),
     ("partition_lossy", "tc netem combined packet loss + latency (+ jitter)"),
     ("partition_asymmetric", "one-directional packet drop, inbound or outbound"),
-    ("clock_skew_at_lease_boundary", "wall-clock step inside the live promotion hold-down"),
     ("sigstop_checkpointer", "SIGSTOP the checkpointer; PG alive but not checkpointing"),
     ("disk_full_during_wal", "ENOSPC at the next WAL segment (needs a bounded volume)"),
 )
@@ -4142,10 +3687,6 @@ def timings() -> None:
     resolved = read_system_timings()
     for key, value in resolved.as_dict().items():
         console.print(f"  {key} = {value}")
-    console.print(
-        f"\n  lease sweep (ms): {sweep_around(resolved.lease_duration_ms)}"
-        f"\n  election sweep (ms): {sweep_around(resolved.election_timeout_ms)}"
-    )
 
 
 @app.command(name="scrub")

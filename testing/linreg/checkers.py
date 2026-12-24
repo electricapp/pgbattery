@@ -121,7 +121,7 @@ def _is_linearizable(
             return None, (
                 f"UNCHECKED: search exceeded {max_states:,} states on {len(history)} ops "
                 f"({ends.count(math.inf)} pending). "
-                "Shorten --duration, lower --workers, or use --check weak."
+                "Lower --clean-ops or --workers, or use --check weak."
             )
         # Next can be any op invoked before every remaining one has returned.
         first_return = math.inf

@@ -2,7 +2,7 @@
 """Aggregate per-attack Elle results into a single Markdown summary table.
 
 Reads testing/artifacts/elle-*/ (matrix_meta.json, results.json,
-elle_result.json, fault_waves.json, history.elle.json) and writes
+elle_result.json, history.elle.json) and writes
 testing/artifacts/elle-summary.md with one row per attack.
 
 This is also the evidence gate: a green summary has to mean "the cluster was
@@ -10,9 +10,8 @@ tortured and Elle could not falsify it", never "nothing ran". A row is an
 infrastructure ERROR — not a PASS — when
 
   - artifacts are missing, or an expected attack has no directory at all;
-  - the history is empty or implausibly thin for the configured workload
-    (see MIN_OK_TXNS_PER_WORKER_SECOND);
-  - the fault waves the run planned never landed;
+  - the history is empty or too thin (see MIN_OK_TXNS);
+  - the faults the run planned never landed;
   - the run used a different density profile than the caller expected.
 
 Elle's `:unknown` verdict is a failure, not a pass: an indeterminate history
@@ -22,12 +21,6 @@ Environment:
   ELLE_EXPECT_ATTACKS  Space-separated attacks that MUST have artifacts.
                        Absent ones become ERROR rows instead of vanishing.
   ELLE_EXPECT_PROFILE  Density profile every attack must have run with.
-  ELLE_MIN_OK_PER_WORKER_SECOND
-                       Override the committed-transaction floor. The default is
-                       calibrated for CI (Linux, native docker); Docker
-                       Desktop's loopback proxy is roughly 50x slower, so a
-                       healthy laptop run needs a lower floor rather than a
-                       silently disabled one.
 
 Exit codes:
   0 - every attack passed on usable evidence
@@ -52,29 +45,14 @@ import artifact_models as am
 ARTIFACT_ROOT = Path("testing/artifacts")
 SUMMARY_OUT = ARTIFACT_ROOT / "elle-summary.md"
 
-MIN_OK_TXNS_PER_WORKER_SECOND: Final[float] = 0.5
-"""Completed-transaction floor, per worker per second of workload.
+MIN_OK_TXNS: Final[int] = 80
+"""Committed-transaction floor, whatever `--clean-ops` a run asked for.
 
 Elle can only find a cycle among transactions that actually committed, so the
 meaningful floor is on `:ok` records, not on the raw record count — a run where
 every worker is wedged against a dead gateway emits tens of thousands of
 `:invoke`/`:info` pairs per second and would sail past any total-ops check.
-
-Measured healthy rate (CI run 30495947519, list-append, 2 keys per txn,
-SERIALIZABLE, synchronous replication, GitHub 2-core runner): 12.5 committed
-txns per worker-second. The floor is 0.5 — one commit every two worker-seconds,
-4% of the measured rate — so it trips only when the cluster was unavailable for
-essentially the whole workload, not because a runner was slow or a chaos window
-ran long.
-
-Calibrated for CI. Docker Desktop on macOS routes the workload through its
-loopback proxy and measures ~0.22 commits per worker-second on the same
-workload, so local runs need ELLE_MIN_OK_PER_WORKER_SECOND rather than a
-weaker gate in CI.
 """
-
-MIN_OK_TXNS_FLOOR: Final[int] = 20
-"""Absolute floor, so a very short manual run can't derive its way to zero."""
 
 THIN_OK_FRACTION: Final[float] = 0.25
 """Below this share of completed transactions the history is mostly
@@ -169,33 +147,6 @@ def _history_stats(d: Path) -> am.HistoryStats | None:
     return am.load(am.HistoryStats, cache)
 
 
-def _min_ok_rate() -> float:
-    raw = os.environ.get("ELLE_MIN_OK_PER_WORKER_SECOND", "").strip()
-    if not raw:
-        return MIN_OK_TXNS_PER_WORKER_SECOND
-    try:
-        rate = float(raw)
-    except ValueError:
-        print(
-            f"ELLE_MIN_OK_PER_WORKER_SECOND={raw!r} is not a number; "
-            f"using {MIN_OK_TXNS_PER_WORKER_SECOND}",
-            file=sys.stderr,
-        )
-        return MIN_OK_TXNS_PER_WORKER_SECOND
-    if rate <= 0:
-        print(
-            f"ELLE_MIN_OK_PER_WORKER_SECOND={rate} would disable the floor; "
-            f"using {MIN_OK_TXNS_PER_WORKER_SECOND}",
-            file=sys.stderr,
-        )
-        return MIN_OK_TXNS_PER_WORKER_SECOND
-    return rate
-
-
-def _ok_floor(workers: float, duration: float) -> int:
-    return max(MIN_OK_TXNS_FLOOR, round(_min_ok_rate() * workers * duration))
-
-
 @dataclass
 class AttackRow:
     """One matrix cell: what Elle said, plus whether we believe the evidence."""
@@ -212,47 +163,19 @@ class AttackRow:
     notes: list[str] = field(default_factory=list)
 
 
-def _check_fault_waves(d: Path, meta: am.MatrixMeta | None, row: AttackRow) -> None:
-    """Assert the run injected the faults it planned.
-
-    Wave 1 is the harness's own injector. It leaves no artifact of its own, and
-    a run in which it did not land has no verdict, so it is counted as landed.
-    Waves 2..N come from run_elle_matrix.sh's sibling driver, which records
-    every injection in fault_waves.json.
-    """
-    waves = am.load(am.FaultWaves, d / "fault_waves.json")
-    if waves is None:
-        row.errors.append("missing fault_waves.json — the fault-wave driver never ran")
-        return
-
-    landed = len(waves.injected) - len(waves.ineffective)
-    row.faults = f"{landed + 1}/{len(waves.planned) + 1}"
-
-    if not waves.marker_seen:
-        row.errors.append(
-            "fault-wave driver never saw the workload start; extra fault waves did not run"
-        )
-    elif len(waves.injected) != len(waves.planned):
-        row.errors.append(
-            f"only {len(waves.injected)} of {len(waves.planned)} extra fault waves were injected"
-        )
-
-    for wave in waves.ineffective:
-        row.errors.append(f"the fault wave at t={wave.offset_s}s did not land: {wave.error}")
-
-    if meta is not None and meta.fault_waves_dropped > 0:
-        row.notes.append(
-            f"{meta.fault_waves_dropped} fault wave(s) were dropped at plan time because the "
-            "workload duration was too short for them"
-        )
-
-
-def _check_history_volume(
-    d: Path,
-    results: am.RunResults | None,
-    meta: am.MatrixMeta | None,
-    row: AttackRow,
+def _check_faults(
+    results: am.RunResults | None, meta: am.MatrixMeta | None, row: AttackRow
 ) -> None:
+    """Assert the run fired the faults it was asked for. One that did not land
+    ends the harness before it writes any result."""
+    if results is None or meta is None:
+        return
+    row.faults = f"{results.waves}/{meta.waves}"
+    if results.waves != meta.waves or results.waves < 1:
+        row.errors.append(f"{results.waves} of {meta.waves} faults were fired")
+
+
+def _check_history_volume(d: Path, row: AttackRow) -> None:
     """Assert the history is big enough to have been able to falsify anything."""
     stats = _history_stats(d)
     if stats is None:
@@ -264,28 +187,13 @@ def _check_history_volume(
     row.ops = str(total)
     row.ok = str(ok)
 
-    # results.json is what the harness actually ran with; matrix_meta.json is
-    # what the matrix asked for, and is still there when the harness died.
-    workers = (results.workers if results is not None else 0.0) or (
-        meta.workers if meta is not None else 0.0
-    )
-    duration = (results.duration_s if results is not None else 0.0) or (
-        meta.duration_s if meta is not None else 0.0
-    )
-    if workers <= 0 or duration <= 0:
-        row.errors.append("no workers/duration_s recorded — cannot derive a committed-txn floor")
-        return
-
-    floor = _ok_floor(workers, duration)
     if total == 0:
         row.errors.append("history is empty — the workload recorded nothing")
         return
-    if ok < floor:
+    if ok < MIN_OK_TXNS:
         row.errors.append(
-            f"only {ok} committed txns in the history; floor for "
-            f"{workers:.0f} workers x {duration:.0f}s is {floor} "
-            f"({_min_ok_rate()}/worker-second). Too few committed transactions for "
-            "Elle to have been able to falsify anything"
+            f"only {ok} committed txns in the history, of {MIN_OK_TXNS}. Too few "
+            "for Elle to have been able to falsify anything"
         )
         return
     if ok < total * THIN_OK_FRACTION:
@@ -322,8 +230,8 @@ def _row_for(attack: str, d: Path | None, expect_profile: str) -> AttackRow:
     if results is None:
         row.errors.append("missing results.json — the harness never finished")
 
-    _check_fault_waves(d, meta, row)
-    _check_history_volume(d, results, meta, row)
+    _check_faults(results, meta, row)
+    _check_history_volume(d, row)
 
     if elle is None:
         row.errors.append("missing elle_result.json — Elle never produced a verdict")
@@ -350,18 +258,17 @@ def _density_line(metas: list[am.MatrixMeta]) -> str:
             m.profile,
             f"{m.workers:g}",
             str(m.keys),
-            f"{m.duration_s:g}",
-            str(m.fault_waves_planned),
+            str(m.clean_ops),
+            str(m.waves),
         )
         for m in metas
     }
     if len(shapes) != 1:
         return f"Density: mixed across {len(shapes)} configurations — see each matrix_meta.json."
-    profile, workers, keys, duration, waves = shapes.pop()
-    instants = "fault instant" if waves == "1" else "fault instants"
+    profile, workers, keys, clean_ops, waves = shapes.pop()
     return (
-        f"Profile `{profile}` — {workers} workers, {keys} keys, {duration}s workload, "
-        f"{waves} {instants} per run."
+        f"Profile `{profile}` — {workers} workers, {keys} keys, {clean_ops} commits in each "
+        f"clean stretch, {waves} fault(s) per run."
     )
 
 

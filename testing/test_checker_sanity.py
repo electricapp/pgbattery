@@ -24,12 +24,8 @@ import itertools
 import random
 import unittest
 from collections.abc import Callable
-from inspect import signature
-from threading import Thread
 from typing import Final
 
-from fault_primitives import FaultInjectionError
-from linreg.attacks import ATTACK_DISPATCH, SEEDED_ATTACKS, InjectorOutcome, _settle_storm
 from linreg.checkers import _is_linearizable, _is_weakly_consistent
 from linreg.cluster import GATEWAY_PORTS
 from linreg.records import History, Op
@@ -438,55 +434,6 @@ class GatewayRotationTests(unittest.TestCase):
         history.record_gateway_switch()
         history.record_gateway_switch()
         self.assertEqual(history.gateway_switches, 2)
-
-
-class SeededAttackTests(unittest.TestCase):
-    """chaos_storm draws its fault schedule from an RNG, so replaying a failure
-    by seed only reproduces it if the seed reaches the injector."""
-
-    def test_chaos_storm_is_declared_seeded(self) -> None:
-        self.assertIn("chaos_storm", SEEDED_ATTACKS)
-
-    def test_deterministic_attacks_are_not_declared_seeded(self) -> None:
-        for attack in ("kill", "partition", "freeze", "transfer"):
-            self.assertNotIn(attack, SEEDED_ATTACKS)
-
-    def test_seeded_attacks_accept_the_injector_argument_shape(self) -> None:
-        """The injector runs in a daemon thread, where a signature mismatch dies
-        silently and the run still reports PASS. Bind the call here instead."""
-        for attack in SEEDED_ATTACKS:
-            signature(ATTACK_DISPATCH[attack]).bind(2.0, 25.0, 12345)
-
-    def test_unseeded_attacks_accept_a_lone_delay(self) -> None:
-        for attack, fn in ATTACK_DISPATCH.items():
-            if attack not in SEEDED_ATTACKS:
-                signature(fn).bind(2.0)
-
-
-class StormSettleTests(unittest.TestCase):
-    """chaos_storm ran its faults in bare threads, so a fault that crashed
-    (one left a node off the network) vanished and the storm passed."""
-
-    @staticmethod
-    def _storm(
-        *kinds: tuple[str, BaseException | None],
-    ) -> list[tuple[str, InjectorOutcome, Thread]]:
-        faults = []
-        for kind, error in kinds:
-            outcome = InjectorOutcome(error=error, finished=True)
-            thread = Thread(target=lambda: None)
-            thread.start()
-            faults.append((kind, outcome, thread))
-        return faults
-
-    def test_a_storm_in_which_nothing_landed_fails(self) -> None:
-        missed = RuntimeError("service node1 is not running")
-        with self.assertRaises(FaultInjectionError):
-            _settle_storm(self._storm(("kill", missed), ("partition", missed)))
-
-    def test_one_landed_fault_is_a_storm(self) -> None:
-        missed = RuntimeError("service node1 is not running")
-        _settle_storm(self._storm(("kill", None), ("partition", missed)))
 
 
 class StateBudgetTests(unittest.TestCase):

@@ -39,18 +39,18 @@ def next_gateway_port(current: int) -> int:
 def rebind_after_indeterminate(
     client: PsycopgWorkerClient,
     history: History,
+    stop_event: threading.Event,
     consecutive: int,
 ) -> None:
     """Rotate `client` to another gateway and back off, after an `:info`.
 
     Called only once the op has been recorded, so recovery never changes what
     the history says. Backoff is capped so a fully-down cluster does not spin
-    either, and is bounded well under the workload duration so a recovered
-    cluster is picked up promptly.
+    either, and a recovered one is picked up promptly.
     """
     history.record_gateway_switch()
     client.switch_port(next_gateway_port(client.port))
-    time.sleep(min(GATEWAY_RETRY_BACKOFF_BASE * consecutive, GATEWAY_RETRY_BACKOFF_MAX))
+    stop_event.wait(min(GATEWAY_RETRY_BACKOFF_BASE * consecutive, GATEWAY_RETRY_BACKOFF_MAX))
 
 
 def setup_table(num_keys: int) -> bool:
@@ -297,7 +297,7 @@ def txn_worker_loop(
                 # Recover only after the op is recorded, so chasing the leader
                 # never changes what the history says happened.
                 consecutive_indeterminate += 1
-                rebind_after_indeterminate(client, history, consecutive_indeterminate)
+                rebind_after_indeterminate(client, history, stop_event, consecutive_indeterminate)
     finally:
         client.close()
 
@@ -383,7 +383,7 @@ def list_append_worker_loop(
                 # Recover only after the op is recorded, so chasing the leader
                 # never changes what the history says happened.
                 consecutive_indeterminate += 1
-                rebind_after_indeterminate(client, history, consecutive_indeterminate)
+                rebind_after_indeterminate(client, history, stop_event, consecutive_indeterminate)
     finally:
         client.close()
 

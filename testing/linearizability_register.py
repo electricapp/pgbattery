@@ -27,31 +27,15 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from linreg.attacks import (
-    ATTACK_DISPATCH,
-    SCAFFOLD_ATTACKS,
-    SEEDED_ATTACKS,
-    STORM_JOIN_TIMEOUT_S,
-    InjectorOutcome,
-    run_injector,
-    scrub_chaos_residue,
-    start_killed_nodes,
-)
+from linreg.attacks import ATTACKS, NO_VERDICT, attack_named, drive, recover
 from linreg.checkers import (
     _is_linearizable,
     _is_weakly_consistent,
 )
-
-# `find_leader` is re-exported, not used here: the Elle matrix's fault-wave
-# driver reaches it through this module. `lint_matrix.py` pins that.
-from linreg.cluster import find_leader as find_leader
-from linreg.cluster import wait_cluster_healthy
 from linreg.config import (
-    CHAOS_STORM_DURATION,
-    DEFAULT_KILL_LEADER_AFTER_SECONDS,
+    DEFAULT_CLEAN_OPS,
     DEFAULT_NUM_KEYS,
     DEFAULT_NUM_WORKERS,
-    DEFAULT_WORKLOAD_DURATION_SECONDS,
     WorkloadConfig,
 )
 from linreg.records import History, Op
@@ -62,47 +46,6 @@ from linreg.workload import (
     txn_worker_loop,
     worker_loop,
 )
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Configuration
-# ─────────────────────────────────────────────────────────────────────────────
-
-# Topology constants live in `linreg.cluster` (imported above): one source of
-# truth, so the two cannot drift.
-
-# Workload configuration lives in `linreg.config`; re-exported below so the
-# CLI signature and the tests keep one import site.
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Operation history
-# ─────────────────────────────────────────────────────────────────────────────
-# Records live in `linreg.records`; re-exported here for the same reason.
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Shell helpers
-# ─────────────────────────────────────────────────────────────────────────────
-
-# Cluster helpers live in `linreg.cluster`; re-exported below.
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Workload
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-# Table setup, op helpers, and the worker loops live in `linreg.workload`.
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# WGL linearizability checker — register model
-# ─────────────────────────────────────────────────────────────────────────────
-# Checkers live in `linreg.checkers`; re-exported here because the matrix,
-# the tests, and the CLI all reach them through this module.
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# CLI
-# ─────────────────────────────────────────────────────────────────────────────
-
 
 app = typer.Typer(
     add_completion=False,
@@ -127,7 +70,7 @@ def run(
     attack: str = typer.Option(
         "kill",
         "--attack",
-        help=f"One of: {', '.join(ATTACK_DISPATCH)}",
+        help=f"One of: {', '.join(ATTACKS)}",
     ),
     check: str = typer.Option(
         "wgl",
@@ -147,25 +90,25 @@ def run(
         DEFAULT_NUM_WORKERS, "--workers", help="Concurrent client threads."
     ),
     keys: int = typer.Option(DEFAULT_NUM_KEYS, "--keys", help="Number of register keys."),
-    duration: float = typer.Option(
-        DEFAULT_WORKLOAD_DURATION_SECONDS, "--duration", help="Workload runtime (s)."
+    clean_ops: int = typer.Option(
+        DEFAULT_CLEAN_OPS,
+        "--clean-ops",
+        help="Operations that take effect before a fault, and again after the last.",
     ),
-    fault_at: float = typer.Option(
-        DEFAULT_KILL_LEADER_AFTER_SECONDS, "--fault-at", help="When to inject the fault (s)."
-    ),
+    waves: int = typer.Option(1, "--waves", help="How many times the attack is fired."),
 ) -> None:
-    """Run a concurrent register workload with leader-kill mid-flight.
+    """Run a concurrent register workload with faults mid-flight.
 
     Spawns `--workers` threads issuing reads / writes / CAS across `--keys`
-    keys. Kills the leader at `--fault-at`. After `--duration` total, stops
-    workers, waits for cluster recovery, then checks each key's op history for
-    linearizability.
+    keys, fires `--attack` into them, and stops them once the cluster has
+    recovered and served `--clean-ops` more. Then checks each key's op history
+    for linearizability.
     """
     artifact_path = Path(artifact_dir)
     artifact_path.mkdir(parents=True, exist_ok=True)
 
     actual_seed = seed if seed != 0 else int(time.time())
-    cfg = WorkloadConfig(workers=workers, keys=keys, duration_s=duration, fault_at=fault_at)
+    cfg = WorkloadConfig(workers=workers, keys=keys, clean_ops=clean_ops, waves=waves)
     # Validate workload / check combo before the run kicks off.
     valid_workloads = {"register", "txn", "list-append"}
     valid_checks = {"wgl", "weak", "elle"}
@@ -174,6 +117,9 @@ def run(
         raise typer.Exit(code=2)
     if check not in valid_checks:
         console.print(f"[bold red]Unknown check:[/] {check}")
+        raise typer.Exit(code=2)
+    if attack not in ATTACKS:
+        console.print(f"[bold red]Unknown attack:[/] {attack}")
         raise typer.Exit(code=2)
     if check == "elle" and workload not in {"txn", "list-append"}:
         console.print(
@@ -188,12 +134,14 @@ def run(
     console.rule(f"[bold]LINEARIZABILITY (workload={workload}, check={check})")
     console.print(
         f"[dim]Seed: {actual_seed}  (replay with --seed {actual_seed})"
-        f" | workers={workers} keys={keys} duration={duration}s fault_at={fault_at}s[/]"
+        f" | workers={workers} keys={keys} clean_ops={clean_ops} waves={waves}[/]"
     )
 
-    if not wait_cluster_healthy(timeout=120):
-        console.print("[bold red]FATAL:[/] cluster not healthy after 120s")
-        raise typer.Exit(code=2)
+    try:
+        recover()
+    except NO_VERDICT as exc:
+        console.print(f"[bold red]FATAL:[/] no healthy cluster to attack: {exc}")
+        raise typer.Exit(code=2) from exc
     table_setup_ok = (
         setup_list_append_table(cfg.keys) if workload == "list-append" else setup_table(cfg.keys)
     )
@@ -220,54 +168,21 @@ def run(
         )
         worker_threads.append(t)
 
-    if attack not in ATTACK_DISPATCH:
-        console.print(f"[bold red]Unknown attack:[/] {attack}")
-        raise typer.Exit(code=2)
-    if attack in SCAFFOLD_ATTACKS:
-        # Surface the precondition before the workload starts. The
-        # NotImplementedError raised inside the injector thread would
-        # otherwise die silently and the run would falsely report PASS.
-        try:
-            ATTACK_DISPATCH[attack](0.0)
-        except NotImplementedError as e:
-            console.print(f"[bold red]{attack} is a scaffold attack:[/]\n{e}")
-            raise typer.Exit(code=2) from e
-    console.print(f"[dim]Attack mode: {attack}[/]")
-    # chaos_storm picks its faults, ordering, and offsets from an RNG. Without
-    # the run's seed it falls back to wall-clock time, so replaying a failure
-    # with the recorded seed would reproduce the workload but not the fault
-    # schedule. Attacks that take no seed keep the plain (delay,) signature.
-    injector_args: tuple[object, ...] = (cfg.fault_at,)
-    if attack in SEEDED_ATTACKS:
-        injector_args = (cfg.fault_at, CHAOS_STORM_DURATION, actual_seed)
-    injector = InjectorOutcome()
-    killer = threading.Thread(
-        target=run_injector,
-        args=(ATTACK_DISPATCH[attack], injector_args, injector),
-        daemon=True,
-        name="injector",
+    console.print(
+        f"Running workload ({cfg.workers} workers, {cfg.keys} keys, "
+        f"{cfg.waves} x {attack}, {cfg.clean_ops} operations before and after)..."
     )
-    killer.start()
+    failure: Exception | None = None
     for t in worker_threads:
         t.start()
-
-    console.print(
-        f"Running workload for {cfg.duration_s:.0f}s "
-        f"({cfg.workers} workers, {cfg.keys} keys, "
-        f"leader-kill at {cfg.fault_at:.0f}s)..."
-    )
-    time.sleep(cfg.duration_s)
-    stop_event.set()
-    for t in worker_threads:
-        t.join(timeout=10)
-    # A storm waits for each of its faults to settle, up to its own bound.
-    killer.join(timeout=STORM_JOIN_TIMEOUT_S + 10)
-
-    start_killed_nodes()
-    residue = scrub_chaos_residue()
-    console.print("Waiting for cluster recovery…")
-    wait_cluster_healthy(timeout=90)
-    time.sleep(2)
+    try:
+        drive(history, attack_named(attack, actual_seed), cfg)
+    except NO_VERDICT as exc:
+        failure = exc
+    finally:
+        stop_event.set()
+        for t in worker_threads:
+            t.join(timeout=10)
 
     # ── Persist raw history first (always, even if check fails) ─────────────
     history_path = artifact_path / "history.json"
@@ -276,27 +191,11 @@ def run(
         encoding="utf-8",
     )
 
-    # An injector that raised leaves a history with no fault in it. Checking that
-    # history would find no anomaly and report PASS, so refuse a verdict instead.
+    # A fault that did not land leaves a history with no fault in it. Checking
+    # that would find no anomaly and report PASS, so refuse a verdict instead.
     # Exit 2 (infra), not 1 (violation): the run proves nothing either way.
-    if injector.error is not None:
-        console.print(
-            f"[bold red]FATAL:[/] the {attack} injector failed, so no fault was "
-            f"injected for at least part of the run:\n  "
-            f"{type(injector.error).__name__}: {injector.error}"
-        )
-        raise typer.Exit(code=2)
-    if not injector.finished:
-        console.print(
-            f"[bold red]FATAL:[/] the {attack} injector did not finish within the "
-            "join timeout; the fault window is unknown, so no verdict is possible."
-        )
-        raise typer.Exit(code=2)
-    if residue:
-        console.print(
-            "[bold red]FATAL:[/] fault residue survived the scrub, so this run "
-            "would poison the next one:\n  " + "\n  ".join(residue)
-        )
+    if failure is not None:
+        console.print(f"[bold red]FATAL:[/] {attack}: {type(failure).__name__}: {failure}")
         raise typer.Exit(code=2)
 
     any_failure = False
@@ -419,7 +318,8 @@ def run(
                 "seed": actual_seed,
                 "workers": cfg.workers,
                 "keys": cfg.keys,
-                "duration_s": cfg.duration_s,
+                "clean_ops": cfg.clean_ops,
+                "waves": cfg.waves,
                 "workload": workload,
                 "check": check,
                 "attack": attack,

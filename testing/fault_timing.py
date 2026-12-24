@@ -37,8 +37,6 @@ class Timer(StrEnum):
     """PostgreSQL drops a peer that has been silent this long."""
     POSITION_FRESHNESS = "position_freshness"
     """A reported WAL position older than this no longer counts."""
-    SLOT_ENSURE = "slot_ensure"
-    """The reconciler's pass over replication slots."""
 
 
 _TIMER_MS: Final[Mapping[Timer, Callable[[fp.SystemTimings], int]]] = {
@@ -49,7 +47,6 @@ _TIMER_MS: Final[Mapping[Timer, Callable[[fp.SystemTimings], int]]] = {
     Timer.REPLICA_CHECK: lambda t: t.replica_check_interval_ms,
     Timer.PEER_LIVENESS: lambda t: t.peer_liveness_ms,
     Timer.POSITION_FRESHNESS: lambda t: t.position_freshness_ms,
-    Timer.SLOT_ENSURE: lambda t: t.slot_ensure_interval_ms,
 }
 
 _TERM: Final[re.Pattern[str]] = re.compile(r"(\d+(?:\.\d+)?) x ([a-z_]+)")

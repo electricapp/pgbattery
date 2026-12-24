@@ -2,7 +2,8 @@
 
 An attack raises unless its fault took effect: a run whose fault hit nothing
 finds no anomaly and would report PASS. `fault_primitives` verifies the effects
-and resolves docker names against the active compose project.
+and resolves docker names against the active compose project. It returns once
+the fault it was meant to provoke has been seen, or was held for its span.
 """
 
 from __future__ import annotations
@@ -13,58 +14,60 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Final
 
+import api_models
 import fault_primitives as fp
-from linreg.cluster import MGMT_PORTS, NODES, run_cmd
-from linreg.config import CHAOS_STORM_DURATION
+import settle
+import topology
+from fault_timing import Span, hold
+from linreg.cluster import NODES
+from linreg.config import WorkloadConfig
+from linreg.records import History
+from waiting import T, WaitTimeout, await_until
 
 
 @dataclass
 class InjectorOutcome:
-    """Whether the fault injector finished, and why not if it did not.
+    """Whether a fault fired from a thread finished, and why not if it did not.
 
-    The injector is a daemon thread, so an exception raised inside it is printed
-    to stderr and then discarded: the run continues, finds no anomaly in a
-    workload that was never faulted, and reports PASS. The fault primitives raise
-    rather than no-op, which only helps if somebody reads the exception, so
-    `run()` checks this before computing a verdict.
+    An exception raised in a daemon thread is printed to stderr and then
+    discarded: the run continues, finds no anomaly in a workload that was never
+    faulted, and reports PASS. So whoever started the thread reads this.
     """
 
     error: BaseException | None = None
     finished: bool = False
 
 
-def run_injector(
-    fn: Callable[..., None],
-    args: tuple[object, ...],
-    outcome: InjectorOutcome,
-) -> None:
-    """Call `fn(*args)`, recording the outcome for `run()` to inspect."""
+def run_injector(inject: Callable[[], None], outcome: InjectorOutcome) -> None:
+    """Call `inject`, recording how it ended."""
     try:
-        fn(*args)
+        inject()
     except BaseException as exc:
         outcome.error = exc
     finally:
         outcome.finished = True
 
 
-# Past the longest failover: two nodes restarted at once, an election, the
-# hold-down and a promotion.
-LEADER_WAIT_S: Final[float] = 30.0
+EFFECT_TIMEOUT_S: Final[float] = 120.0
+"""Ends a hang. The longest failover takes a small part of it."""
 
 
-def _leader(delay: float) -> str:
-    """Whoever may write once `delay` seconds are over. Each node is asked of
-    its own lease: the management API names a dead leader until there is a new
-    one, and a fault aimed at that one hits nothing."""
-    time.sleep(delay)
-    deadline = time.monotonic() + LEADER_WAIT_S
-    while (holder := fp.find_lease_holder()) is None:
-        if time.monotonic() >= deadline:
-            raise fp.FaultPreconditionError(f"no node held the lease for {LEADER_WAIT_S:.0f}s")
-        time.sleep(0.2)
-    return holder
+def _await(probe: Callable[[], T | None], what: str) -> T:
+    try:
+        return await_until(probe, budget=EFFECT_TIMEOUT_S, describe=what, interval=0.2)
+    except WaitTimeout as exc:
+        raise fp.FaultEffectNotObserved(f"no {exc}") from exc
+
+
+def _leader(*instead_of: str) -> str:
+    """Whoever may write, once that is none of `instead_of`. Each node is asked
+    of its own lease: the management API names a dead leader until there is a
+    new one, and a fault aimed at that one hits nothing."""
+    others = [node for node in NODES if node not in instead_of]
+    return _await(lambda: fp.find_lease_holder(others), f"lease held by one of {others}")
 
 
 def _must(cmd: str, timeout_s: float = 10.0) -> None:
@@ -74,21 +77,35 @@ def _must(cmd: str, timeout_s: float = 10.0) -> None:
         raise fp.FaultInjectionError(f"{cmd!r} failed ({result.rc}): {result.output.strip()}")
 
 
-def kill_leader_after(delay: float) -> None:
+def _api(node: str) -> str:
+    return f"http://localhost:{fp.MGMT_PORTS[node]}/api/v1"
+
+
+def _post(node: str) -> str:
+    """The start of a command that posts to `node`, with the token `.env` or
+    the environment gives. It fails on any answer but a success."""
+    return (
+        "[ ! -f .env ] || . ./.env; curl -sS --fail-with-body -X POST --max-time 30 "
+        f'-H "x-pgbattery-token: $PGBATTERY_MANAGEMENT_API_TOKEN" {_api(node)}'
+    )
+
+
+def kill_leader() -> None:
     """Kill the leader's container, and see it down."""
-    fp.kill_container(_leader(delay))
+    fp.kill_container(_leader())
 
 
-def partition_leader_after(delay: float, heal_after: float = 4.0) -> None:
-    """Detach the leader from the cluster network, reattach after `heal_after`."""
-    with fp.network_detached(_leader(delay)):
-        time.sleep(heal_after)
+def partition_leader() -> None:
+    """Detach the leader from the cluster network until another node leads."""
+    leader = _leader()
+    with fp.network_detached(leader):
+        _leader(leader)
 
 
-def freeze_leader_after(delay: float, hold: float = 3.0) -> None:
-    """SIGSTOP pgbattery on the leader, SIGCONT after `hold` seconds. Its
-    PostgreSQL runs on."""
-    leader = _leader(delay)
+def freeze_leader() -> None:
+    """SIGSTOP pgbattery on the leader until another node leads. Its PostgreSQL
+    runs on, and is a primary still when pgbattery wakes."""
+    leader = _leader()
     pids = [p.pid for p in fp.read_processes(leader) if p.args.split()[:1] == ["pgbattery"]]
     if not pids:
         raise fp.FaultPreconditionError(f"{leader} runs no pgbattery to freeze")
@@ -96,54 +113,54 @@ def freeze_leader_after(delay: float, hold: float = 3.0) -> None:
     _must(fp.compose_exec(leader, f"kill -STOP {signalled}"))
     try:
         fp.verify_processes_stopped(fp.read_processes(leader), target=leader, expected_pids=pids)
-        time.sleep(hold)
+        _leader(leader)
     finally:
         _must(fp.compose_exec(leader, f"kill -CONT {signalled}"))
 
 
-def transfer_leader_after(delay: float) -> None:
+def transfer_leader() -> None:
     """Have the leader hand over to the next node. The endpoint answers with
     success only once somebody else leads."""
-    leader = _leader(delay)
-    target = (NODES.index(leader) + 1) % len(NODES) + 1
-    api = f"http://localhost:{MGMT_PORTS[NODES.index(leader)]}/api/v1"
-    _must(
-        "[ ! -f .env ] || . ./.env; curl -sS --fail-with-body -X POST --max-time 10 "
-        '-H "x-pgbattery-token: $PGBATTERY_MANAGEMENT_API_TOKEN" '
-        f"{api}/cluster/transfer-leadership/{target}",
-        timeout_s=15.0,
-    )
+    leader = _leader()
+    target = NODES[(NODES.index(leader) + 1) % len(NODES)]
+    _must(f"{_post(leader)}/cluster/transfer-leadership/{fp.NODE_IDS[target]}", 35.0)
 
 
-def cascade_kill_after(delay: float, kills: int = 2, gap: float = 1.5) -> None:
-    """Kill the leader, start it again, and `gap` later kill whoever leads next."""
-    for _ in range(kills):
-        leader = _leader(delay)
+def cascade_kill() -> None:
+    """Kill the leader and start it again, and kill whoever leads next."""
+    for _ in range(2):
+        leader = _leader()
         fp.kill_container(leader)
         fp.start_container(leader)
-        delay = gap
 
 
-def quorum_loss_after(delay: float, restore_after: float = 4.0) -> None:
-    """Kill both followers to lose quorum; restore one to regain it."""
-    leader = _leader(delay)
-    followers = [node for node in NODES if node != leader]
+def quorum_loss() -> None:
+    """Kill the followers that are up until the leader has given up its lease;
+    restore one to regain quorum."""
+    leader = _leader()
+    states = {node: fp.read_container_runstate(node) for node in NODES if node != leader}
+    followers = [node for node, state in states.items() if state and state.status == "running"]
+    if not followers:
+        raise fp.FaultPreconditionError(f"{leader} leads with no follower up to kill")
     for node in followers:
         fp.kill_container(node)
-    time.sleep(restore_after)
+    _await(
+        lambda: True if fp.read_metric(leader, fp.LEASE_METRIC) == 0.0 else None,
+        f"end to {leader}'s lease",
+    )
     fp.start_container(followers[0])
 
 
-def asymmetric_partition_after(delay: float, hold: float = 4.0) -> None:
-    """One-way packet drop: leader can SEND to followers but can't RECEIVE
-    from them. iptables INPUT DROP on the leader for each peer IP.
+def asymmetric_partition() -> None:
+    """One-way packet drop until another node leads: the leader can SEND to its
+    followers but can't RECEIVE from them.
 
     Classic split-brain pattern: leader continues sending AppendEntries
     that go unacknowledged (heartbeats blackholed at the inbound side),
     while followers see no leader and start an election. Tests pre-vote +
     lease-step-down logic against bidirectional-reachability assumptions.
     """
-    leader = _leader(delay)
+    leader = _leader()
     # One window per peer, each verified: the primitive confirms the rule is
     # installed *and* matched packets, so a rule that exists but drops nothing
     # is a failure rather than a quiet pass.
@@ -152,135 +169,138 @@ def asymmetric_partition_after(delay: float, hold: float = 4.0) -> None:
             stack.enter_context(
                 fp.partition_asymmetric(peer, leader, direction=fp.Direction.INBOUND)
             )
-        time.sleep(hold)
+        _leader(leader)
 
 
-def network_slow_after(delay: float, hold: float = 5.0, delay_ms: int = 250) -> None:
-    """Inject `delay_ms` of latency on leader's eth0 via tc netem.
+def network_slow() -> None:
+    """Hold 250 ms of latency on the leader's eth0 across several leases.
 
     Tests Raft heartbeat / lease-renewal tolerance to slow links. A
     leader whose AppendEntries take longer than the election timeout to
     arrive at a follower will be deposed even if nothing is actually
     broken.
     """
-    leader = _leader(delay)
-    with fp.partition_lossy(leader, drop_pct=0.0, latency_ms=delay_ms):
-        time.sleep(hold)
+    with fp.partition_lossy(_leader(), drop_pct=0.0, latency_ms=250):
+        hold("2.5 x lease")
 
 
-def network_loss_after(delay: float, hold: float = 5.0, loss_pct: int = 30) -> None:
-    """Drop `loss_pct`% of packets on leader's eth0 via tc netem.
+def network_loss() -> None:
+    """Drop 30% of the packets on the leader's eth0 across several leases.
 
     Different failure mode from full partition: some RPCs get through
     after retries, some don't. Exposes resends, idempotency, and
     duplicate-handling bugs that clean disconnects can't.
     """
-    leader = _leader(delay)
-    with fp.partition_lossy(leader, drop_pct=float(loss_pct), latency_ms=0):
-        time.sleep(hold)
+    with fp.partition_lossy(_leader(), drop_pct=30.0, latency_ms=0):
+        hold("2.5 x lease")
 
 
-def clock_skew_after(delay: float, skew_s: int = 30, hold: float = 5.0) -> None:
-    """Jump leader's clock forward by `skew_s` via libfaketime.
+CLOCK_SKEW_MS: Final[int] = 30_000
+
+
+def clock_skew() -> None:
+    """Jump the leader's clock forward via libfaketime, across several leases.
 
     The container's libfaketime reads `/tmp/faketime` every call (no
     cache) and applies the offset. Tests `LeaseState`'s claim of
     monotonic-clock immunity: even if wall time jumps, the lease's
     Instant-based math should still expire at the right monotonic moment.
     """
-    leader = _leader(delay)
+    leader = _leader()
 
     def ahead_of_host_ms() -> float:
         return fp.read_container_unix_ms(leader) - time.time() * 1_000
 
     before = ahead_of_host_ms()
     try:
-        _must(fp.compose_exec(leader, fp.faketime_write_cmd(skew_s * 1_000), as_root=False))
+        _must(fp.compose_exec(leader, fp.faketime_write_cmd(CLOCK_SKEW_MS), as_root=False))
         fp.verify_clock_offset(
             target=leader,
             observed_ms=ahead_of_host_ms() - before,
-            expected_ms=skew_s * 1_000,
+            expected_ms=CLOCK_SKEW_MS,
             tolerance_ms=2_000,
         )
-        time.sleep(hold)
+        hold("2.5 x lease")
     finally:
         _must(fp.compose_exec(leader, fp.faketime_write_cmd(0), as_root=False))
 
 
-def pg_only_kill_after(delay: float) -> None:
+def pg_only_kill() -> None:
     """Kill the leader's postgres processes, leaving pgbattery alive.
 
     Tests the supervisor's PG-death detection in isolation. Different
-    from `kill_leader_after` (which terminates the whole container):
+    from `kill_leader` (which terminates the whole container):
     here, pgbattery sees PG die and must restart it without losing
     leadership unnecessarily, or step down cleanly if restart fails.
     """
     # pkill fails when it finds none to kill.
-    _must(fp.compose_exec(_leader(delay), "pkill -KILL postgres"))
+    _must(fp.compose_exec(_leader(), "pkill -KILL postgres"))
 
 
-def fsync_stall_after(delay: float, hold: float = 3.0) -> None:
-    """Stop the leader's checkpointer for `hold` seconds: its PostgreSQL is
-    alive but unhealthy. Commits go on, since each backend flushes its own."""
-    with fp.sigstop_checkpointer(_leader(delay), hold):
-        pass
+def fsync_stall() -> None:
+    """Stop the leader's checkpointer: its PostgreSQL is alive but unhealthy.
+    Commits go on, since each backend flushes its own."""
+    with fp.sigstop_checkpointer(_leader()):
+        hold("1.5 x lease")
 
 
-def flap_partition_after(delay: float, cycles: int = 8, period_s: float = 0.6) -> None:
+def flap_partition() -> None:
     """Repeatedly partition then heal the leader on tight intervals.
 
-    Each cycle: disconnect leader from raft_net for `period_s/2` s, then
-    reconnect for `period_s/2` s. Stresses election storm + leader
-    oscillation: every break may trigger a new election; every heal may
-    cause the deposed leader to fight back.
+    Each cycle cuts whoever leads for one heartbeat, and leaves it be for
+    another. Stresses election storm + leader oscillation: every break may
+    trigger a new election; every heal may cause the deposed leader to fight
+    back.
     """
-    for _ in range(cycles):
-        with fp.network_detached(_leader(delay)):
-            time.sleep(period_s / 2)
-        delay = period_s / 2
+    for _ in range(8):
+        with fp.network_detached(_leader()):
+            hold("1 x heartbeat")
+        hold("1 x heartbeat")
 
 
-def membership_change_after(delay: float) -> None:
-    """Kill the leader while a node (the witness) joins.
+WITNESS: Final[str] = "docker compose --profile witness"
+EMPTY_WITNESS: Final[str] = (
+    f"{WITNESS} run --rm --no-deps --entrypoint sh witness -c "
+    f"'rm -rf {fp.PG_DATA_DIR}/* {fp.PG_STATE_DIR}/raft/*'"
+)
+
+
+def membership_change() -> None:
+    """Kill the leader while a node (the witness) joins, see the join finish
+    under whoever leads next, and take the witness out again.
 
     Two correctness-critical state machines interact: Raft membership change
-    and Raft leader election. The suite's teardown removes the witness.
+    and Raft leader election. How far the join has come when the leader dies
+    cannot be chosen from out here.
     """
-    time.sleep(delay)
-    join = InjectorOutcome()
-    joining = threading.Thread(
-        target=run_injector,
-        args=(_must, ("docker compose --profile witness up -d witness", 60.0), join),
-        daemon=True,
-    )
-    joining.start()
-    # Tiny gap so the join request is in-flight when we kill the leader.
-    fp.kill_container(_leader(0.5))
-    joining.join()
-    if join.error is not None:
-        raise join.error
+    witness = topology.TOPOLOGY.by_service("witness")
+    _must(f"{WITNESS} up -d witness", 60.0)
+    leader = _leader()
+    fp.kill_container(leader)
+    fp.start_container(leader)
+
+    def joined_under() -> str | None:
+        # It gives up when the peer it asked is gone, and nothing restarts it.
+        fp.run(f"{WITNESS} up -d witness", 60.0)
+        now = _leader()
+        listed = fp.run(f"curl -sf --max-time 2 {_api(now)}/cluster/members")
+        members = api_models.parse_or_none(api_models.Members, listed.stdout)
+        return now if members and witness.node_id in members.node_ids else None
+
+    now = _await(joined_under, "end to the witness's join")
+    _must(f"{_post(now)}/cluster/remove/{witness.node_id}", 35.0)
+    _must(f"{WITNESS} stop witness", 60.0)
+    _must(EMPTY_WITNESS, 60.0)
+    _must(f"{WITNESS} rm -sf witness", 60.0)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# TODO — disk-layer chaos primitives (NOT YET IMPLEMENTED)
+# Disk-layer attacks, not implemented
 # ─────────────────────────────────────────────────────────────────────────────
 #
-# These two attack types are deliberately scaffolded as NotImplementedError
-# stubs. They require infrastructure changes (PG image rebuild, sidecar
-# block-device) that cross the "no env mutation in a test script" line. The
-# scaffolds exist so:
-#
-#   1. Anyone running `--attack fsync_drop` or `--attack bit_flip` gets a
-#      precise error pointing at exactly what to add, instead of a silent
-#      no-op or a mysterious crash.
-#
-#   2. The shape of the call (delay, return) matches `ATTACK_DISPATCH`, so
-#      enabling them later is a `raise NotImplementedError` → real code
-#      swap with no churn at the call sites.
-#
-#   3. `chaos_storm` deliberately does *not* include these in its random
-#      pick list. The matrix in `run_elle_matrix.sh` also omits them. When
-#      either fault is enabled, also add it back to those two surfaces.
+# Both need changes to the image or to compose. They are registered so that
+# `--attack fsync_drop` names what is missing, and are in neither
+# `run_elle_matrix.sh`'s ALL_ATTACKS nor the storm's pool until they work.
 
 
 _FSYNC_DROP_PRECONDITION = (
@@ -300,27 +320,13 @@ _FSYNC_DROP_PRECONDITION = (
 )
 
 
-def fsync_drop_after(delay: float, hold: float = 3.0) -> None:
-    """[SCAFFOLD] True fsync drop via libeatmydata LD_PRELOAD.
+def fsync_drop() -> None:
+    """True fsync drop via libeatmydata LD_PRELOAD.
 
-    Distinct from `fsync_stall_after` (SIGSTOP the checkpointer): a real
+    Distinct from `fsync_stall` (SIGSTOP the checkpointer): a real
     fsync drop returns success immediately *without* flushing, so PG
-    acks the commit but the data isn't durable. Kill the host right after
-    and any acked-but-not-flushed write disappears -- the classic
-    durability-violation test.
-
-    Why scaffold-only: requires libeatmydata in the PG image and a
-    pgbattery config change to start postgres with LD_PRELOAD. Cross-cuts
-    Dockerfile + config; not safe to enable from a test script.
+    acks the commit but the data isn't durable.
     """
-    # When enabling, replace this raise with the sentinel toggle:
-    #   run_cmd(f"docker compose exec -T {leader} touch /tmp/fsync_drop_enabled")
-    #   run_cmd(f"docker compose exec -T --user root {leader} kill -HUP $(pgrep postgres)")
-    #   time.sleep(hold)
-    #   run_cmd(f"docker compose exec -T {leader} rm -f /tmp/fsync_drop_enabled")
-    #   run_cmd(f"docker compose exec -T --user root {leader} kill -HUP $(pgrep postgres)")
-    # Reference the time of `delay` and `hold` to keep mypy/ruff quiet.
-    _ = (delay, hold)
     raise NotImplementedError(_FSYNC_DROP_PRECONDITION)
 
 
@@ -329,7 +335,7 @@ _BIT_FLIP_PRECONDITION = (
     "  Approach A (recommended): docker-compose sidecar exposing an `nbd-server`\n"
     "  backed by a file. The nbd-client in each pgbattery container mounts it\n"
     "  at /var/lib/postgresql. At fault time, send the nbd-server a SIGUSR1 to\n"
-    "  enter corrupt-on-write mode for `hold` s, then SIGUSR2 to restore.\n"
+    "  enter corrupt-on-write mode, then SIGUSR2 to restore.\n"
     "  Approach B: dmsetup `flakey` target wrapping a loop device. Requires\n"
     "  privileged: true and CAP_SYS_ADMIN in compose; less portable but no\n"
     "  sidecar.\n"
@@ -339,69 +345,75 @@ _BIT_FLIP_PRECONDITION = (
 )
 
 
-def bit_flip_after(delay: float, hold: float = 2.0) -> None:
-    """[SCAFFOLD] Random bit-flip on writes to leader's PG data volume.
-
-    Tests PG page checksum + Raft log integrity. Lower yield than the
-    process/network faults because hardware bit-flips are rare in
-    practice, but this is the only test that exercises the
-    detection+recovery path for on-disk corruption.
-
-    Why scaffold-only: requires either an nbd sidecar in docker-compose
-    or `privileged: true` for dmsetup. Both are real infra changes.
-    """
-    # When enabling, replace this raise with:
-    #   leader, _ = find_leader()
-    #   send_corrupt_signal_to_nbd_server(leader)  # or dmsetup load_table
-    #   time.sleep(hold)
-    #   send_restore_signal_to_nbd_server(leader)
-    _ = (delay, hold)
+def bit_flip() -> None:
+    """Random bit-flip on writes to the leader's PG data volume: the only test
+    of detecting and recovering from on-disk corruption."""
     raise NotImplementedError(_BIT_FLIP_PRECONDITION)
 
 
-def chaos_storm_after(
-    delay: float,
-    duration: float = CHAOS_STORM_DURATION,
-    seed: int | None = None,
-) -> None:
-    """Fire 3-5 random faults at random times within `duration` seconds.
+ATTACK_DISPATCH: Final[dict[str, Callable[[], None]]] = {
+    "kill": kill_leader,
+    "partition": partition_leader,
+    "freeze": freeze_leader,
+    "transfer": transfer_leader,
+    "cascade": cascade_kill,
+    "quorum_loss": quorum_loss,
+    "asymmetric_partition": asymmetric_partition,
+    "network_slow": network_slow,
+    "network_loss": network_loss,
+    "clock_skew": clock_skew,
+    "pg_only_kill": pg_only_kill,
+    "fsync_stall": fsync_stall,
+    "flap_partition": flap_partition,
+    "membership_change": membership_change,
+    "fsync_drop": fsync_drop,
+    "bit_flip": bit_flip,
+}
 
-    Mixes every attack type so a single run exercises the full surface.
-    Times are chosen by an independent RNG so behavior depends on `seed`.
-    After each fault, sleeps a random interval before the next so the
-    cluster sometimes has time to settle and sometimes doesn't.
-    """
-    storm_kinds = [
-        "kill",
-        "partition",
-        "freeze",
-        "transfer",
-        "asymmetric_partition",
-        "network_slow",
-        "network_loss",
-        "clock_skew",
-        "pg_only_kill",
-        "fsync_stall",
-        "flap_partition",
-    ]
-    rng = random.Random(seed if seed is not None else int(time.time()))
-    time.sleep(delay)
-    num_faults = rng.randint(3, 5)
-    fault_times = sorted(rng.uniform(0, duration) for _ in range(num_faults))
-    fault_kinds = [rng.choice(storm_kinds) for _ in range(num_faults)]
+STORM_KINDS: Final[tuple[str, ...]] = (
+    "kill",
+    "partition",
+    "freeze",
+    "transfer",
+    "asymmetric_partition",
+    "network_slow",
+    "network_loss",
+    "clock_skew",
+    "pg_only_kill",
+    "fsync_stall",
+    "flap_partition",
+)
+
+ATTACKS: Final[tuple[str, ...]] = (*ATTACK_DISPATCH, "chaos_storm")
+
+
+def attack_named(name: str, seed: int) -> Callable[[], None]:
+    """The storm is the one attack that draws, so the run's seed reaches it."""
+    return partial(chaos_storm, seed) if name == "chaos_storm" else ATTACK_DISPATCH[name]
+
+
+def storm_plan(seed: int) -> list[tuple[float, str]]:
+    """The (offset, fault) schedule of a storm: 3-5 faults, drawn from `seed`
+    alone, so that a failed run can be replayed."""
+    rng = random.Random(seed)
+    window = Span.parse("12 x lease").seconds()
+    offsets = sorted(rng.uniform(0, window) for _ in range(rng.randint(3, 5)))
+    return [(at, rng.choice(STORM_KINDS)) for at in offsets]
+
+
+def chaos_storm(seed: int) -> None:
+    """Fire the faults `seed` draws, so that some overlap and some do not."""
     start = time.monotonic()
     faults: list[tuple[str, InjectorOutcome, threading.Thread]] = []
-    for ft, kind in zip(fault_times, fault_kinds, strict=True):
-        elapsed = time.monotonic() - start
-        if ft > elapsed:
-            time.sleep(ft - elapsed)
+    for at, kind in storm_plan(seed):
+        time.sleep(max(0.0, start + at - time.monotonic()))  # input: the drawn schedule
         # Each fault runs in its own thread so a slow one (partition heal)
         # does not hold up the next, and records how it ended: a bare thread
         # drops its exception, and the storm then passed with nothing landed.
         outcome = InjectorOutcome()
         worker_thread = threading.Thread(
             target=run_injector,
-            args=(ATTACK_DISPATCH[kind], (0.0,), outcome),
+            args=(ATTACK_DISPATCH[kind], outcome),
             daemon=True,
             name=f"storm-{kind}",
         )
@@ -410,8 +422,8 @@ def chaos_storm_after(
     _settle_storm(faults)
 
 
-# Long enough for the slowest fault to heal (a flap partition's cycles).
-STORM_JOIN_TIMEOUT_S: Final[float] = 120.0
+# Ends a hang: a fault gives up on its effect well before.
+STORM_JOIN_TIMEOUT_S: Final[float] = 2 * EFFECT_TIMEOUT_S
 
 
 def _settle_storm(faults: list[tuple[str, InjectorOutcome, threading.Thread]]) -> None:
@@ -439,70 +451,51 @@ def _settle_storm(faults: list[tuple[str, InjectorOutcome, threading.Thread]]) -
         )
 
 
-def start_killed_nodes() -> None:
-    """Bring back any nodes that were killed during the workload."""
-    for n in NODES:
-        run_cmd(f"docker compose start {n}", timeout=15)
+NO_VERDICT: Final[tuple[type[Exception], ...]] = (
+    fp.FaultError,
+    WaitTimeout,
+    NotImplementedError,
+)
+"""What ends a run that then says nothing about consistency either way."""
+
+CLEAN_STRETCH_TIMEOUT_S: Final[float] = 300.0
 
 
-def scrub_chaos_residue() -> list[str]:
-    """Clear fault residue, returning whatever survived.
+def drive(history: History, inject: Callable[[], None], cfg: WorkloadConfig) -> None:
+    """Fire `inject` `cfg.waves` times into the workload that fills `history`.
 
-    Each fault heals its own scope in its own `finally`; this is the backstop for
-    a fault that crashed or a run that was interrupted. The primitive layer
-    clears more than this used to — notably it resumes any postgres process left
-    in state ``T``, which otherwise survives the whole run and poisons every
-    later case.
-
-    Residue is returned rather than raised because the caller runs this before
-    persisting the history, and losing that artifact costs more than the delay
-    in reporting.
+    Every second fault follows the one before it at once, while the cluster is
+    still broken. The others hit a recovered one, after `cfg.clean_ops`
+    operations took effect: a checker needs a committed prefix to hang its
+    edges on. As many end the run, and close the cycles a fault opened.
     """
-    residue: list[str] = []
-    try:
-        residue.extend(fp.scrub().residue)
-    except fp.FaultError as exc:
-        residue.append(str(exc))
-    # Witness: tear it down so the next run starts from the canonical
-    # 3-node topology.
-    run_cmd("docker compose --profile witness rm -sf witness", timeout=30)
-    return residue
+    for wave in range(cfg.waves):
+        if wave % 2 == 0:
+            _clean_stretch(history, cfg.clean_ops)
+        inject()
+    _clean_stretch(history, cfg.clean_ops)
 
 
-ATTACK_DISPATCH: dict[str, Callable[[float], None]] = {
-    "kill": kill_leader_after,
-    "partition": partition_leader_after,
-    "freeze": freeze_leader_after,
-    "transfer": transfer_leader_after,
-    "cascade": cascade_kill_after,
-    "quorum_loss": quorum_loss_after,
-    "asymmetric_partition": asymmetric_partition_after,
-    "network_slow": network_slow_after,
-    "network_loss": network_loss_after,
-    "clock_skew": clock_skew_after,
-    "pg_only_kill": pg_only_kill_after,
-    "fsync_stall": fsync_stall_after,
-    "flap_partition": flap_partition_after,
-    "membership_change": membership_change_after,
-    "chaos_storm": chaos_storm_after,
-    # SCAFFOLD ATTACKS — raise NotImplementedError until prerequisites are
-    # added (PG image rebuild for fsync_drop, nbd sidecar for bit_flip).
-    # Registered here so `--attack fsync_drop` fails with a precise message
-    # instead of "unknown attack". Intentionally absent from
-    # `run_elle_matrix.sh` ALL_ATTACKS and from `chaos_storm`'s random pool.
-    "fsync_drop": fsync_drop_after,
-    "bit_flip": bit_flip_after,
-}
+def _clean_stretch(history: History, ops: int) -> None:
+    recover()
+    goal = history.effective + ops
+    await_until(
+        lambda: True if history.effective >= goal else None,
+        budget=CLEAN_STRETCH_TIMEOUT_S,
+        describe=f"{ops} operations to take effect on a settled cluster",
+        interval=0.1,
+    )
 
 
-SCAFFOLD_ATTACKS: set[str] = {"fsync_drop", "bit_flip"}
-"""Attacks registered for discoverability but not yet implemented. Calling
-one of these raises NotImplementedError with the prereq doc. The CLI also
-checks this set before launching the injector thread so the user gets a
-clear failure instead of a silent daemon-thread death."""
+def recover() -> None:
+    """Bring back what the attacks left down, and see the cluster settled.
 
-
-SEEDED_ATTACKS: Final[frozenset[str]] = frozenset({"chaos_storm"})
-"""Attacks whose fault schedule comes from an RNG and so must receive the run's
-seed to be replayable. The injector passes `(delay, duration, seed)` for these
-and `(delay,)` for everything else."""
+    Each fault heals its own scope in its own `finally`; the scrub is the
+    backstop for a fault that crashed or a run that was interrupted, and raises
+    if any residue survives it.
+    """
+    for node in NODES:
+        fp.start_container(node)
+    fp.scrub(verify=False)
+    settle.healthy_leader()
+    fp.scrub()

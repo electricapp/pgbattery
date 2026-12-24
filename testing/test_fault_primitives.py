@@ -36,7 +36,6 @@ import fault_primitives as fp
 import harness_fakes as hf
 from fault_primitives import (
     DEFAULT_COMPOSE_PROJECT,
-    Aim,
     Channel,
     CommandResult,
     Direction,
@@ -45,7 +44,6 @@ from fault_primitives import (
     FaultInjectionError,
     FaultPreconditionError,
     FilterMatch,
-    LeaseBoundarySkew,
     NetemState,
     ProcessInfo,
     cluster_network,
@@ -61,7 +59,6 @@ from fault_primitives import (
     egress_drop_cmds,
     faketime_offset_literal,
     faketime_write_cmd,
-    fsync_stall,
     ingress_filter_add_cmd,
     ingress_filter_del_cmd,
     ingress_qdisc_add_cmd,
@@ -91,7 +88,6 @@ from fault_primitives import (
     set_command_runner,
     set_event_sink,
     sigstop_checkpointer,
-    sweep_around,
     verify_added_latency,
     verify_attached,
     verify_bounded_filesystem,
@@ -313,18 +309,6 @@ class SystemTimingsTests(unittest.TestCase):
     def test_missing_repo_root_raises(self) -> None:
         with self.assertRaises(FaultPreconditionError):
             read_system_timings(Path("/nonexistent/pgbattery"))
-
-
-class SweepTests(unittest.TestCase):
-    def test_sweep_straddles_the_boundary(self) -> None:
-        self.assertEqual(sweep_around(2000), [1000, 1800, 2000, 2200, 4000])
-
-    def test_sweep_is_deduped_and_sorted(self) -> None:
-        self.assertEqual(sweep_around(1000, (1.0, 1.0, 0.5)), [500, 1000])
-
-    def test_sweep_rejects_nonpositive_boundary(self) -> None:
-        with self.assertRaises(ValueError):
-            sweep_around(0)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -895,17 +879,19 @@ class PartitionLossyTests(RunnerFixture):
                 pass
             finished.set()
 
+        # It pauses only once it has found the device taken.
+        refused = threading.Event()
         worker = threading.Thread(target=second_fault, daemon=True)
-        worker.start()
-        try:
-            self.assertFalse(
-                finished.wait(timeout=0.5),
-                "the second fault ran to completion while the device was held",
-            )
-            self.assertEqual(runner.calls, [], "the second fault ran tc before it owned the device")
-        finally:
-            device.close()
-        worker.join(timeout=5.0)
+        with mock.patch("time.sleep", lambda _s: refused.set()):
+            worker.start()
+            try:
+                self.assertTrue(refused.wait(timeout=60.0), "the second fault took a held device")
+                self.assertEqual(
+                    runner.calls, [], "the second fault ran tc before it owned the device"
+                )
+            finally:
+                device.close()
+            worker.join(timeout=60.0)
         self.assertTrue(finished.is_set(), "the second fault never ran after the device freed")
         self.assertTrue(
             runner.matching("netem delay 200ms"),
@@ -1010,7 +996,7 @@ class SigstopCheckpointerTests(RunnerFixture):
         self.install(ScriptedRunner([("ps -eo", ok(PS_STANDBY.replace("checkpointer", "io w9")))]))
         with (
             self.assertRaises(FaultPreconditionError) as caught,
-            sigstop_checkpointer("node3", duration_s=0.0),
+            sigstop_checkpointer("node3"),
         ):
             self.fail("body must not run")
         self.assertIn("not running", str(caught.exception))
@@ -1019,7 +1005,7 @@ class SigstopCheckpointerTests(RunnerFixture):
         self.install(ScriptedRunner([("ps -eo", ok(PS_LEADER))]))
         with (
             self.assertRaises(FaultEffectNotObserved) as caught,
-            sigstop_checkpointer("node1", duration_s=0.0),
+            sigstop_checkpointer("node1"),
         ):
             self.fail("body must not run")
         self.assertIn("SIGSTOP did not take effect", str(caught.exception))
@@ -1050,75 +1036,11 @@ class SigstopCheckpointerTests(RunnerFixture):
         previous_sink = set_event_sink(self.events.append)
         self.addCleanup(set_event_sink, previous_sink)
 
-        with sigstop_checkpointer("node1", duration_s=0.0) as handle:
+        with sigstop_checkpointer("node1") as handle:
             self.assertEqual(handle.pids, [25])
             self.assertEqual(handle.titles, ["checkpointer"])
         self.assertFalse(state["stopped"])
         self.assertEqual(self.events[-1]["residue"], [])
-
-
-class FsyncStallTests(RunnerFixture):
-    """A standby has no walwriter and a primary has no walreceiver, so the
-    durability set is required as "checkpointer AND (walwriter OR walreceiver)".
-    Demanding both makes the primitive refuse to run on every follower."""
-
-    def _stateful_runner(self, ps_running: str) -> dict[str, bool]:
-        state = {"stopped": False}
-
-        def runner(cmd: str, timeout_s: float) -> CommandResult:
-            if "kill -STOP" in cmd:
-                state["stopped"] = True
-                return ok()
-            if "kill -CONT" in cmd:
-                state["stopped"] = False
-                return ok()
-            if "ps -eo" in cmd:
-                if state["stopped"]:
-                    return ok(re.sub(r"(\d+) Ss ", r"\1 Ts ", ps_running))
-                return ok(ps_running)
-            return ok()
-
-        previous = set_command_runner(runner)
-        self.addCleanup(set_command_runner, previous)
-        self.events = []
-        previous_sink = set_event_sink(self.events.append)
-        self.addCleanup(set_event_sink, previous_sink)
-        return state
-
-    def test_green_on_a_primary_stops_walwriter_not_walreceiver(self) -> None:
-        state = self._stateful_runner(PS_LEADER)
-        with fsync_stall("node1", duration_s=0.0) as handle:
-            self.assertEqual(
-                sorted(handle.titles), ["background writer", "checkpointer", "walwriter"]
-            )
-        self.assertFalse(state["stopped"])
-        self.assertEqual(self.events[-1]["residue"], [])
-
-    def test_green_on_a_standby_stops_walreceiver(self) -> None:
-        self._stateful_runner(PS_STANDBY)
-        with fsync_stall("node2", duration_s=0.0) as handle:
-            titles = sorted(handle.titles)
-            self.assertIn("checkpointer", titles)
-            self.assertTrue(any(title.startswith("walreceiver") for title in titles))
-            self.assertNotIn("walwriter", titles)
-
-    def test_red_when_the_node_has_no_live_wal_path(self) -> None:
-        # checkpointer up but neither walwriter nor walreceiver: PG is wedged
-        # before recovery, so there is nothing to stall.
-        wedged = (
-            "   19 S    /usr/lib/postgresql/18/bin/postgres -D /d -p 5434\n"
-            "   24 Ss   postgres: checkpointer\n"
-        )
-        self.install(ScriptedRunner([("ps -eo", ok(wedged))]))
-        with self.assertRaises(FaultPreconditionError) as caught, fsync_stall("node2", 0.0):
-            self.fail("body must not run")
-        self.assertIn("no live WAL path to stall", str(caught.exception))
-
-    def test_red_when_the_checkpointer_is_absent(self) -> None:
-        self.install(ScriptedRunner([("ps -eo", ok(PS_STANDBY.replace("checkpointer", "io w9")))]))
-        with self.assertRaises(FaultPreconditionError) as caught, fsync_stall("node2", 0.0):
-            self.fail("body must not run")
-        self.assertIn("checkpointer", str(caught.exception))
 
 
 class DiskFullTests(RunnerFixture):
@@ -1283,39 +1205,9 @@ class ScrubTests(RunnerFixture):
 class DataclassContractTests(unittest.TestCase):
     """The handles other harnesses read; their fields are the public surface."""
 
-    def test_lease_boundary_skew_detects_an_early_holddown_release(self) -> None:
-        # Skew of one full lease, injected 100ms into a 2000ms window: the
-        # wall-clock guard sees 2100ms elapsed and releases, while the monotonic
-        # lease has only actually run for 100ms.
-        skew = LeaseBoundarySkew(
-            container="node2",
-            aim=Aim.HOLDDOWN_START,
-            skew_ms=2000,
-            observed_skew_ms=2000.0,
-            lease_ms=2000,
-            leaderless_at=100.0,
-            injected_at=100.1,
-        )
-        self.assertAlmostEqual(skew.offset_into_window_ms, 100.0, places=3)
-        self.assertTrue(skew.releases_holddown_early)
-
-    def test_sub_lease_skew_does_not_release_the_holddown(self) -> None:
-        skew = LeaseBoundarySkew(
-            container="node2",
-            aim=Aim.HOLDDOWN_START,
-            skew_ms=1000,
-            observed_skew_ms=1000.0,
-            lease_ms=2000,
-            leaderless_at=100.0,
-            injected_at=100.1,
-        )
-        self.assertFalse(skew.releases_holddown_early)
-
     def test_direction_values_are_stable_strings(self) -> None:
         self.assertEqual(Direction.INBOUND.value, "inbound")
         self.assertEqual(Direction.OUTBOUND.value, "outbound")
-        self.assertEqual(Aim.HOLDDOWN_START.value, "holddown_start")
-        self.assertEqual(Aim.LEASE_EXPIRY.value, "lease_expiry")
 
     def test_disk_usage_byte_conversions(self) -> None:
         usage = DiskUsage("tmpfs", 4_194_304, 90_112, 4_104_192, "/var/lib/postgresql")
@@ -1760,6 +1652,7 @@ class PortDropRunner:
         return [c for c in self.calls if needle in c]
 
 
+@mock.patch.object(fp, "DROP_BUDGET_S", 0.0)
 class PartitionChannelTests(unittest.TestCase):
     def install(self, runner: PortDropRunner) -> PortDropRunner:
         previous = set_command_runner(runner)
@@ -1771,7 +1664,7 @@ class PartitionChannelTests(unittest.TestCase):
 
     def test_severs_only_the_named_channel(self) -> None:
         runner = self.install(PortDropRunner())
-        with partition_channel("node1", ["node2"], Channel.REPLICATION, settle_s=0.0) as handle:
+        with partition_channel("node1", ["node2"], Channel.REPLICATION) as handle:
             self.assertEqual(handle.port, 5434)
             # Two rules per peer (dport + sport), so the counter sums both.
             self.assertEqual(handle.dropped_packets, 34)
@@ -1784,7 +1677,7 @@ class PartitionChannelTests(unittest.TestCase):
 
     def test_heals_every_rule_it_installed(self) -> None:
         runner = self.install(PortDropRunner())
-        with partition_channel("node1", ["node2", "node3"], Channel.RAFT, settle_s=0.0):
+        with partition_channel("node1", ["node2", "node3"], Channel.RAFT):
             self.assertEqual(len(runner.rules), 4)
         self.assertEqual(len(runner.matching("iptables -D INPUT")), 4)
         self.assertEqual(runner.rules, set())
@@ -1794,7 +1687,7 @@ class PartitionChannelTests(unittest.TestCase):
         self.install(PortDropRunner(packets=0))
         with (
             self.assertRaises(FaultEffectNotObserved),
-            partition_channel("node1", ["node2"], Channel.REPLICATION, settle_s=0.0),
+            partition_channel("node1", ["node2"], Channel.REPLICATION),
         ):
             pass
 
@@ -1803,7 +1696,7 @@ class PartitionChannelTests(unittest.TestCase):
         runner.insert_result = CommandResult(1, "", "iptables: Permission denied")
         with (
             self.assertRaises(FaultInjectionError),
-            partition_channel("node1", ["node2"], Channel.REPLICATION, settle_s=0.0),
+            partition_channel("node1", ["node2"], Channel.REPLICATION),
         ):
             pass
 
@@ -1812,7 +1705,7 @@ class PartitionChannelTests(unittest.TestCase):
         runner = self.install(PortDropRunner())
         with (
             self.assertRaises(FaultEffectNotObserved),
-            partition_channel("node1", ["node2"], Channel.REPLICATION, settle_s=0.0),
+            partition_channel("node1", ["node2"], Channel.REPLICATION),
         ):
             runner.refuse_delete = True
 
@@ -1820,13 +1713,13 @@ class PartitionChannelTests(unittest.TestCase):
         """Only for channels with no steady traffic to wait for."""
         self.install(PortDropRunner(packets=0))
         with partition_channel(
-            "node1", ["node2"], Channel.GATEWAY, require_traffic=False, settle_s=0.0
+            "node1", ["node2"], Channel.GATEWAY, require_traffic=False
         ) as handle:
             self.assertEqual(handle.dropped_packets, 0)
 
     def test_emits_inject_and_heal_events(self) -> None:
         self.install(PortDropRunner())
-        with partition_channel("node1", ["node2"], Channel.RAFT, settle_s=0.0):
+        with partition_channel("node1", ["node2"], Channel.RAFT):
             pass
         kinds = [(e.get("event"), e.get("primitive")) for e in self.events]
         self.assertIn(("inject", "partition_channel"), kinds)
@@ -1845,6 +1738,7 @@ class PerNodePortDropRunner:
         return self.nodes[match.group(1)](cmd, timeout_s)
 
 
+@mock.patch.object(fp, "DROP_BUDGET_S", 0.0)
 class PartitionChannelBothWaysTests(unittest.TestCase):
     def install(self, nodes: dict[str, PortDropRunner]) -> PerNodePortDropRunner:
         runner = PerNodePortDropRunner(nodes)
@@ -1864,7 +1758,7 @@ class PartitionChannelBothWaysTests(unittest.TestCase):
                 "node3": PortDropRunner(packets=0),
             }
         )
-        with partition_channel_both_ways("node1", ["node2", "node3"], Channel.RAFT, settle_s=0.0):
+        with partition_channel_both_ways("node1", ["node2", "node3"], Channel.RAFT):
             self.assertEqual(len(runner.nodes["node1"].rules), 4)
             self.assertEqual(len(runner.nodes["node2"].rules), 2)
             self.assertEqual(len(runner.nodes["node3"].rules), 2)
@@ -1880,7 +1774,7 @@ class PartitionChannelBothWaysTests(unittest.TestCase):
         )
         with (
             self.assertRaisesRegex(FaultEffectNotObserved, r"\['node3'\]"),
-            partition_channel_both_ways("node1", ["node2", "node3"], Channel.RAFT, settle_s=0.0),
+            partition_channel_both_ways("node1", ["node2", "node3"], Channel.RAFT),
         ):
             pass
         self.assertTrue(all(not node.rules for node in runner.nodes.values()))
@@ -1892,7 +1786,7 @@ class PartitionChannelBothWaysTests(unittest.TestCase):
                 "node2": PortDropRunner(packets=5),
             }
         )
-        with partition_channel_both_ways("node1", ["node2"], Channel.RAFT, settle_s=0.0):
+        with partition_channel_both_ways("node1", ["node2"], Channel.RAFT):
             pass
 
 

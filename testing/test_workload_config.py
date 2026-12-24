@@ -13,7 +13,7 @@ threaded explicitly, that no module-level config global remains for a future
 module to read by accident, and that `--keys` measurably governs the workers and
 the table setup.
 
-`--workers`, `--duration`, and `--fault-at` are consumed only inside `run()`,
+`--workers`, `--clean-ops`, and `--waves` are consumed only inside `run()`,
 which needs a live cluster, so they are covered structurally: the CLI default is
 the module constant, and the frozen config carries the value. `--keys` is
 covered behaviourally because it reaches workers, setup, and checkers.
@@ -52,8 +52,7 @@ RETIRED_GLOBALS: Final[tuple[str, ...]] = (
 CLI_FLAG_TO_DEFAULT: Final[dict[str, str]] = {
     "workers": "DEFAULT_NUM_WORKERS",
     "keys": "DEFAULT_NUM_KEYS",
-    "duration": "DEFAULT_WORKLOAD_DURATION_SECONDS",
-    "fault_at": "DEFAULT_KILL_LEADER_AFTER_SECONDS",
+    "clean_ops": "DEFAULT_CLEAN_OPS",
 }
 
 WORKER_LOOPS: Final[tuple[str, ...]] = (
@@ -188,14 +187,13 @@ class TestConfigObject(unittest.TestCase):
             cfg.keys = 99  # type: ignore[misc]
 
     def test_config_carries_non_defaults(self) -> None:
-        cfg = WorkloadConfig(workers=9, keys=11, duration_s=13.5, fault_at=0.25)
-        self.assertEqual((cfg.workers, cfg.keys), (9, 11))
-        self.assertEqual((cfg.duration_s, cfg.fault_at), (13.5, 0.25))
+        cfg = WorkloadConfig(workers=9, keys=11, clean_ops=13, waves=4)
+        self.assertEqual((cfg.workers, cfg.keys, cfg.clean_ops, cfg.waves), (9, 11, 13, 4))
 
     def test_every_cli_flag_has_a_config_field(self) -> None:
         """A flag with nowhere to land would be silently discarded."""
         field_names = {f.name for f in fields(WorkloadConfig)}
-        self.assertEqual(field_names, {"workers", "keys", "duration_s", "fault_at"})
+        self.assertEqual(field_names, {"workers", "keys", "clean_ops", "waves"})
 
     def test_cli_defaults_are_the_module_constants(self) -> None:
         params = signature(lr.run).parameters
