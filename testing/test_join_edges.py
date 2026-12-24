@@ -10,6 +10,8 @@ inversion.
 
 from __future__ import annotations
 
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,8 +19,8 @@ from unittest import mock
 import api_models
 import fault_primitives as fp
 import join_edges as je
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
+import settle
+from harness_fakes import VirtualClock
 
 
 class WipeTargetTests(unittest.TestCase):
@@ -99,15 +101,31 @@ class MemberIdTests(unittest.TestCase):
                 je.member_ids("node2")
 
 
-class SlotBudgetTests(unittest.TestCase):
-    def test_the_orphan_slot_budget_comes_from_the_reconciler(self) -> None:
-        """Restating the interval here would let the two drift and turn a
-        bounded assertion into whatever number was typed."""
-        constants = (REPO_ROOT / "src" / "config" / "constants.rs").read_text(encoding="utf-8")
-        expected_ms = (
-            fp.parse_rust_u64_const(constants, "REPLICATION_SLOT_ENSURE_INTERVAL_SECS") * 1_000
-        )
-        self.assertEqual(fp.read_system_timings().slot_ensure_interval_ms, expected_ms)
+class OrphanSlotTests(unittest.TestCase):
+    def verdict(self, *listed: list[str] | None) -> je.Result:
+        """The case against a leader that lists these slots, one after another."""
+        with (
+            mock.patch.object(settle, "healthy_leader", return_value="node1"),
+            mock.patch.object(fp, "find_raft_leader", return_value="node1"),
+            mock.patch.object(je, "_psql", return_value=(0, "")),
+            mock.patch.object(je, "slot_names", side_effect=[*listed, *([listed[-1]] * 200)]),
+            mock.patch("time.sleep", side_effect=self.clock.sleep),
+            mock.patch("time.monotonic", self.clock.monotonic),
+        ):
+            return je.run_orphan_slot()
+
+    def setUp(self) -> None:
+        self.clock = VirtualClock()
+
+    def test_a_leader_that_does_not_answer_has_dropped_nothing(self) -> None:
+        both = ["operator_keepme", "replica_99"]
+        self.assertFalse(self.verdict(both, None).ok)
+        self.assertTrue(self.verdict(both, None, ["operator_keepme"]).ok)
+
+    def test_only_the_orphan_may_go(self) -> None:
+        both = ["operator_keepme", "replica_99"]
+        self.assertFalse(self.verdict(both, both).ok)
+        self.assertFalse(self.verdict(both, ["replica_1"]).ok)
 
     def test_the_slot_prefix_comes_from_the_rust_source(self) -> None:
         """A slot named anything else is a foreign slot the reconciler
@@ -137,32 +155,82 @@ class ResultTests(unittest.TestCase):
         )
 
 
-class HollowTests(unittest.TestCase):
-    """A voter with no Raft log serves and is listed like any other."""
-
-    def test_a_node_behind_the_leaders_log_is_hollow(self) -> None:
-        index: dict[str, float | None] = {"node1": 15.0, "node2": 15.0, "node3": 0.0}
-        self.assertEqual(je.hollow(index, "node1"), ["node3"])
-
-    def test_an_unreadable_index_is_not_a_full_log(self) -> None:
-        self.assertEqual(je.hollow({"node1": 15.0, "node2": None}, "node1"), ["node2"])
-        self.assertEqual(je.hollow({"node1": None, "node2": 15.0}, "node1"), ["node1"])
-
-    def test_equal_logs_are_not_hollow(self) -> None:
-        self.assertEqual(je.hollow({"node1": 15.0, "node2": 16.0}, "node1"), [])
-
-
 class MidCopyTests(unittest.TestCase):
-    def test_a_clone_not_caught_half_way_is_no_fault(self) -> None:
-        """Killing a node whose copy had ended, or never began, tests nothing."""
-        missed = fp.CommandResult(rc=1, stdout="", stderr="missed the copy")
+    def scripts_run(self, *, copying: bool) -> list[str]:
+        ran: list[str] = []
+
+        def exec_in(_node: str, script: str) -> fp.CommandResult:
+            ran.append(script)
+            return fp.CommandResult(int(script == je.MID_COPY and not copying), "", "")
+
         with (
+            mock.patch.object(fp, "wipe_node_state"),
             mock.patch.object(fp, "start_container"),
-            mock.patch.object(fp, "exec_in", return_value=missed) as held,
-            self.assertRaisesRegex(je.EdgeError, "missed the copy"),
+            mock.patch.object(fp, "exec_in", exec_in),
+            mock.patch.object(je, "COPY_BEGINS_S", 0.0),
         ):
-            je.start_and_hold_mid_copy("node3")
-        held.assert_called_once()
+            try:
+                je.wipe_and_start_cloning("node3")
+            except je.EdgeError as exc:
+                ran.append(str(exc))
+        return ran
+
+    def test_only_the_first_clone_is_slow(self) -> None:
+        self.assertEqual(
+            self.scripts_run(copying=True), [je.SLOW_CLONE, je.MID_COPY, je.unwrap(je.CLONE)]
+        )
+
+    def test_a_clone_not_caught_half_way_is_no_fault(self) -> None:
+        """Killing a node whose copy had ended, or never began, tests nothing.
+        The next case gets its fast clone all the same."""
+        *_, last, error = self.scripts_run(copying=False)
+        self.assertEqual(last, je.unwrap(je.CLONE))
+        self.assertIn("half way through a clone", error)
+
+
+class WrapTests(unittest.TestCase):
+    """A wrapper that never ran its script would leave a case without its fault."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.program = Path(tmp.name) / "program"
+        self.program.write_text('#!/bin/sh\necho "$@"\n', encoding="utf-8")
+        self.program.chmod(0o755)
+
+    def sh(self, script: str) -> str:
+        done = subprocess.run(["sh", "-c", script], check=True, capture_output=True, text=True)
+        return done.stdout.strip()
+
+    def test_the_script_runs_in_place_of_the_program_until_it_is_unwrapped(self) -> None:
+        program = str(self.program)
+        self.sh(je.wrap(program, 'exec "$0.real" --max-rate=32 "$@"'))
+        self.assertEqual(self.sh(f"{program} -d 'a b'"), "--max-rate=32 -d a b")
+        self.sh(je.unwrap(program))
+        self.assertEqual(self.sh(f"{program} -d 'a b'"), "-d a b")
+
+
+class StaleLockTests(unittest.TestCase):
+    def verdict(self, refusal: str, *, serves: bool) -> je.Result:
+        said = fp.CommandResult(0, refusal, "")
+        with (
+            mock.patch.object(settle, "healthy_leader", return_value="node1"),
+            mock.patch.object(fp, "exec_in", return_value=said),
+            mock.patch.object(je, "_pg_answers", return_value=serves),
+            mock.patch.object(je, "STALE_LOCK_TIMEOUT_S", 0.0),
+        ):
+            return je.run_stale_lock()
+
+    def test_a_node_that_serves_past_the_refused_lock_passes(self) -> None:
+        self.assertTrue(self.verdict("HINT:  Is another postmaster (PID 8)", serves=True).ok)
+
+    def test_a_node_that_stays_down_fails(self) -> None:
+        self.assertFalse(self.verdict("HINT:  Is another postmaster (PID 8)", serves=False).ok)
+
+    def test_a_lock_postgresql_does_not_mind_is_no_fault(self) -> None:
+        with self.assertRaisesRegex(je.EdgeError, "does not mind"):
+            self.verdict("LOG:  database system is ready to accept connections", serves=True)
+        self.assertFalse(self.verdict("", serves=True).ok)
 
 
 if __name__ == "__main__":

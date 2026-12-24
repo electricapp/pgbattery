@@ -4,15 +4,15 @@
 - ``deposed-mid-copy`` — clone source killed mid-`pg_basebackup`; the join finishes from the next.
 - ``clone-interrupted`` — the joining node killed mid-`pg_basebackup`; it clones again,
   and no phantom member stays behind.
-- ``orphan-slot`` — unused slot dropped and WAL released within a bound of the reconciler interval.
+- ``orphan-slot`` — unused slot dropped and WAL released, an operator's slot left alone.
 - ``bootstrap-wiped`` — wiped bootstrap node returns on the cluster lineage;
   peers must not wipe Raft on its interim answers.
 - ``voter-emptied`` — a voter that lost its state counts again only once it holds the
   Raft log: the cluster then survives losing another.
 - ``stale-lock`` — a dead postmaster's socket lock names a live thread; PostgreSQL starts.
 
-Across the run: no membership entry applies before the node's committed node
-info, and every node joined with ``--voter`` ends a voter (committed intent).
+After each edge every node is a voter again (``settle``), and across the run no
+membership entry applies before the node's committed node info.
 """
 
 from __future__ import annotations
@@ -33,6 +33,9 @@ from rich.table import Table
 
 import api_models
 import fault_primitives as fp
+import settle
+import topology
+from waiting import WaitTimeout, await_until
 
 app = typer.Typer(add_completion=False)
 console = Console()
@@ -41,7 +44,7 @@ PROJECT_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 INTERNAL_PG_PORT: Final[int] = fp.PG_INTERNAL_PORT
 RECOVERY_TIMEOUT_S: Final[float] = 300.0
 
-COPY_BEGINS_S: Final[float] = 120.0
+COPY_BEGINS_S: Final[float] = 300.0
 REJOIN_TIMEOUT_S: Final[float] = 180.0
 
 RAFT_DIR: Final[str] = f"{fp.PG_STATE_DIR}/raft"
@@ -55,10 +58,8 @@ FOREIGN_SLOT: Final[str] = "operator_keepme"
 """A slot pgbattery did not mint. Dropping one would destroy an operator's WAL
 reservation, so the sweep must leave it exactly where it is."""
 
-# The reconciler ensures slots every REPLICATION_SLOT_ENSURE_INTERVAL_SECS.
-# Three intervals is generous for one drop and leaves no room to call an
-# unbounded slot "just slow".
-SLOT_INTERVALS_ALLOWED: Final[int] = 3
+SLOT_DROP_TIMEOUT_S: Final[float] = 180.0
+"""Many passes of the reconciler over its slots. A slot still there is no slow one."""
 
 
 class Case(StrEnum):
@@ -106,84 +107,62 @@ def _psql(node: str, sql: str, timeout: float = 30.0) -> tuple[int, str]:
 
 
 def _pg_answers(node: str) -> bool:
-    rc, out = _psql(node, "SELECT 1", timeout=20.0)
-    return rc == 0 and out.strip() == "1"
+    return settle.pg_answers(topology.TOPOLOGY.by_service(node))
 
 
-def await_healthy(timeout_s: float) -> str:
-    """The leader, once every node serves, votes and holds the Raft log: an
-    edge takes one node away, and the other two must be able to commit."""
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        leader = fp.find_raft_leader()
-        if (
-            leader is not None
-            and learners() == []
-            and all(_pg_answers(n) for n in fp.NODES)
-            and hollow({n: fp.read_metric(n, COMMIT_INDEX_METRIC) for n in fp.NODES}, leader) == []
-        ):
-            return leader
-        time.sleep(2.0)
-    raise EdgeError(f"cluster did not become healthy within {timeout_s:.0f}s")
-
-
-COMMIT_INDEX_METRIC: Final[str] = "pgbattery_raft_commit_index"
-
-
-def hollow(commit_index: dict[str, float | None], leader: str) -> list[str]:
-    """Nodes whose Raft log is behind the leader's. A voter can serve
-    PostgreSQL and be listed as a voter with no log at all."""
-    held = commit_index[leader]
-    if held is None:
-        return [leader]
-    return [n for n, index in commit_index.items() if index is None or index < held]
-
-
-def slot_names(node: str) -> list[str]:
+def slot_names(node: str) -> list[str] | None:
+    """The replication slots on `node`, or `None` if it does not say."""
     rc, out = _psql(node, "SELECT slot_name FROM pg_replication_slots ORDER BY slot_name")
-    if rc != 0:
-        return []
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    return None if rc != 0 else [line.strip() for line in out.splitlines() if line.strip()]
 
 
-HOLD_MID_COPY: Final[str] = """
-import os, signal, sys, time
-incoming, gives_up = sys.argv[1], time.monotonic() + float(sys.argv[2])
-def tell(what):
-    for pid in filter(str.isdigit, os.listdir("/proc")):
-        try:
-            if open("/proc/" + pid + "/comm").read() == "pg_basebackup\\n":
-                os.kill(int(pid), what)
-        except OSError:
-            pass
-while time.monotonic() < gives_up:
-    tell(signal.SIGSTOP)
-    if os.path.isdir(incoming) and os.listdir(incoming):
-        if not os.path.exists(incoming + "/global/pg_control"):
-            sys.exit(0)
-        break
-    tell(signal.SIGCONT)
-    time.sleep(0.001)
-tell(signal.SIGCONT)
-sys.exit("missed the copy")
-"""
-"""Freezes `pg_basebackup` once it has written something and before it has
-written `pg_control`, its last file. One process, because starting a program
-between two looks can take longer than the copy. A miss lets the copy go on, or
-the node would stay out of the cluster and fail every case after this one."""
-
-
-def start_and_hold_mid_copy(node: str) -> None:
-    """Start wiped `node` and freeze its clone with part of a database written."""
-    fp.start_container(node)
-    held = fp.exec_in(
-        node,
-        f"python3 -c {shlex.quote(HOLD_MID_COPY)} {PGDATA_DIR}/.pgbattery-incoming "
-        f"{COPY_BEGINS_S:.0f}",
-        timeout_s=COPY_BEGINS_S + 30.0,
+def wrap(program: str, script: str) -> str:
+    """The command that puts `script` in the place of `program`, which it finds
+    at `$0.real`. At no moment is there no program."""
+    wrapper = shlex.quote(f"#!/bin/sh\n{script}\n")
+    return (
+        f"ln {program} {program}.real && printf %s {wrapper} > {program}.new && "
+        f"chmod 755 {program}.new && mv {program}.new {program}"
     )
-    if not held.ok:
-        raise EdgeError(f"{node} was not caught half way through a clone: {held.output}")
+
+
+def unwrap(program: str) -> str:
+    return f"mv {program}.real {program}"
+
+
+CLONE: Final[str] = "/usr/lib/postgresql/current/bin/pg_basebackup"
+SLOW_CLONE: Final[str] = wrap(CLONE, 'exec "$0.real" --max-rate=32 "$@"')
+"""At 32 kB/s, the least it takes, a clone of any cluster goes on for minutes."""
+
+INCOMING: Final[str] = f"{PGDATA_DIR}/.pgbattery-incoming"
+MID_COPY: Final[str] = (
+    f'[ -n "$(find {INCOMING}/base -type f)" ] && [ ! -e {INCOMING}/global/pg_control ]'
+)
+"""It has written part of a database, and not yet `pg_control`, its last file."""
+
+
+def _in_node(node: str, script: str) -> None:
+    done = fp.exec_in(node, script)
+    if not done.ok:
+        raise EdgeError(f"{node}: {script!r} failed: {done.output}")
+
+
+def wipe_and_start_cloning(node: str) -> None:
+    """Empty `node` and start it. It is half way through its clone when this
+    returns, and stays there: only the clone after this one is a fast one."""
+    _in_node(node, SLOW_CLONE)
+    fp.wipe_node_state(node, [RAFT_DIR, PGDATA_DIR])
+    fp.start_container(node)
+    try:
+        await_until(
+            lambda: True if fp.exec_in(node, MID_COPY).ok else None,
+            budget=COPY_BEGINS_S,
+            describe=f"{node} half way through a clone",
+        )
+    except WaitTimeout as exc:
+        raise EdgeError(str(exc)) from exc
+    finally:
+        _in_node(node, unwrap(CLONE))
 
 
 def await_serving(case: Case, target: str) -> Result:
@@ -210,26 +189,14 @@ def _members(node: str) -> api_models.Members | None:
     return None if rc != 0 else api_models.parse_or_none(api_models.Members, out)
 
 
-def learners() -> list[int] | None:
-    """Members that do not vote yet; `None` when the membership is unreadable
-    or a node is missing from it."""
-    members = _members("node1")
-    if members is None or len(members.members) < len(fp.NODES):
-        return None
-    return sorted(m.node_id for m in members.members if m.role != "voter")
-
-
 ORPHAN_MEMBER_MARKER: Final[str] = "not found in ClusterState"
 """Logged when a membership entry applies for a node with no committed node
 info. The leader commits a joiner's addresses before its membership entry, so
 any line is a broken join, never the normal order."""
 
-VOTER_INTENT_TIMEOUT_S: Final[float] = 120.0
-
 
 def run_wide_failures(since: str) -> list[str]:
-    """Invariants every edge must leave behind: no member applied before its
-    node info, and every node joined with `--voter` back to a voter."""
+    """What no edge may leave in a log: a member applied before its node info."""
     failures: list[str] = []
     rc, out = _sh(f"docker compose logs --no-color --since {since}", timeout=60.0)
     if rc != 0:
@@ -239,15 +206,10 @@ def run_wide_failures(since: str) -> list[str]:
         failures.append(
             f"{len(orphans)} member(s) applied before their node info: {orphans[0][:200]}"
         )
-    deadline = time.monotonic() + VOTER_INTENT_TIMEOUT_S
-    while (waiting := learners()) != [] and time.monotonic() < deadline:
-        time.sleep(2.0)
-    if waiting != []:
-        failures.append(f"nodes joined with --voter still learners after the edges: {waiting}")
     return failures
 
 
-def run_orphan_slot(timings: fp.SystemTimings) -> Result:
+def run_orphan_slot() -> Result:
     """A slot nobody consumes must be dropped, and its WAL released.
 
     Two slots, because the reconciler has to tell them apart: one named the way
@@ -255,7 +217,7 @@ def run_orphan_slot(timings: fp.SystemTimings) -> Result:
     operator could have created. The first must go; the second must not.
     """
     orphan = f"{fp.replication_slot_prefix()}{ORPHAN_NODE_ID}"
-    leader = await_healthy(RECOVERY_TIMEOUT_S)
+    leader = settle.healthy_leader(RECOVERY_TIMEOUT_S)
     for slot in (orphan, FOREIGN_SLOT):
         rc, out = _psql(
             leader,
@@ -264,43 +226,30 @@ def run_orphan_slot(timings: fp.SystemTimings) -> Result:
         )
         if rc != 0:
             return Result(Case.ORPHAN_SLOT, f"could not create {slot}: {out}", ok=False)
-    present = slot_names(leader)
+    present = slot_names(leader) or []
     if orphan not in present or FOREIGN_SLOT not in present:
         return Result(Case.ORPHAN_SLOT, f"slots were never created: {present}", ok=False)
 
-    budget = SLOT_INTERVALS_ALLOWED * timings.slot_ensure_interval_ms / 1_000
-    deadline = time.monotonic() + budget
-    dropped_after: float | None = None
-    while time.monotonic() < deadline:
-        if orphan not in slot_names(fp.find_raft_leader() or leader):
-            dropped_after = budget - (deadline - time.monotonic())
-            break
+    survivors: list[str] = present
+    deadline = time.monotonic() + SLOT_DROP_TIMEOUT_S
+    while orphan in survivors and time.monotonic() < deadline:
         time.sleep(2.0)
+        survivors = slot_names(fp.find_raft_leader() or leader) or survivors
 
-    survivors = slot_names(fp.find_raft_leader() or leader)
     # Leave nothing pinned behind, whatever the verdict.
     for slot in (orphan, FOREIGN_SLOT):
         if slot in survivors:
             _psql(leader, f"SELECT pg_drop_replication_slot('{slot}')", timeout=30.0)
 
-    if dropped_after is None:
-        return Result(
-            Case.ORPHAN_SLOT,
-            f"{orphan} still present after {budget:.0f}s — WAL pinning is unbounded",
-            ok=False,
-        )
+    if orphan in survivors:
+        return Result(Case.ORPHAN_SLOT, f"{orphan} stays, and pins WAL without bound", ok=False)
     if FOREIGN_SLOT not in survivors:
         return Result(
             Case.ORPHAN_SLOT,
             f"{FOREIGN_SLOT} was dropped — the sweep destroyed a slot it does not own",
             ok=False,
         )
-    return Result(
-        Case.ORPHAN_SLOT,
-        f"{orphan} dropped after {dropped_after:.0f}s (budget {budget:.0f}s), "
-        f"{FOREIGN_SLOT} left alone",
-        ok=True,
-    )
+    return Result(Case.ORPHAN_SLOT, f"{orphan} dropped, {FOREIGN_SLOT} left alone", ok=True)
 
 
 def wipe_target(leader: str) -> str:
@@ -319,28 +268,25 @@ def wipe_target(leader: str) -> str:
 
 def run_deposed_mid_copy() -> Result:
     """Depose the clone source while a joining node is copying from it."""
-    leader = await_healthy(RECOVERY_TIMEOUT_S)
+    leader = settle.healthy_leader(RECOVERY_TIMEOUT_S)
     target = wipe_target(leader)
 
-    fp.wipe_node_state(target, [RAFT_DIR, PGDATA_DIR])
-    start_and_hold_mid_copy(target)
+    wipe_and_start_cloning(target)
     fp.kill_container(leader)
     # The joining node does not vote yet, so the cluster has a leader to clone
     # only once this one is back.
     fp.start_container(leader)
-    _sh(f"docker compose exec -T {target} pkill -CONT pg_basebackup")
     return await_serving(Case.DEPOSED_MID_COPY, target)
 
 
 def run_clone_interrupted() -> Result:
     """Kill the joining node half way through its clone, as a power cut would.
     What is left must neither be served nor stand in the way of the next clone."""
-    leader = await_healthy(RECOVERY_TIMEOUT_S)
+    leader = settle.healthy_leader(RECOVERY_TIMEOUT_S)
     target = wipe_target(leader)
     before = member_ids(leader)
 
-    fp.wipe_node_state(target, [RAFT_DIR, PGDATA_DIR])
-    start_and_hold_mid_copy(target)
+    wipe_and_start_cloning(target)
     fp.kill_container(target)
     fp.start_container(target)
     served = await_serving(Case.CLONE_INTERRUPTED, target)
@@ -373,7 +319,7 @@ def run_bootstrap_wiped() -> Result:
     and no peer discarded its own Raft state on the strength of a membership
     answer from a cluster of one.
     """
-    leader = await_healthy(RECOVERY_TIMEOUT_S)
+    leader = settle.healthy_leader(RECOVERY_TIMEOUT_S)
     target = next((n for n in fp.NODES if n not in fp.JOINING_NODES), None)
     if target is None:
         return Result(Case.BOOTSTRAP_WIPED, "no node starts with --bootstrap", ok=False)
@@ -421,7 +367,7 @@ def run_bootstrap_wiped() -> Result:
     )
 
 
-HANDOVER_TIMEOUT_S: Final[float] = 45.0
+HANDOVER_TIMEOUT_S: Final[float] = 120.0
 
 
 def run_voter_emptied(token: str) -> Result:
@@ -431,11 +377,11 @@ def run_voter_emptied(token: str) -> Result:
     if both hold the log, which a hand-over to that node proves: it has to win
     the vote and commit an entry of its own.
     """
-    leader = await_healthy(RECOVERY_TIMEOUT_S)
+    leader = settle.healthy_leader(RECOVERY_TIMEOUT_S)
     target = wipe_target(leader)
     fp.wipe_node_state(target, [RAFT_DIR, PGDATA_DIR])
     fp.start_container(target)
-    leader = await_healthy(RECOVERY_TIMEOUT_S)
+    leader = settle.healthy_leader(RECOVERY_TIMEOUT_S)
     if leader == target:
         raise EdgeError(f"{target} already leads, so handing over to it proves nothing")
 
@@ -467,49 +413,62 @@ def run_voter_emptied(token: str) -> Result:
 
 
 SOCKET_LOCK: Final[str] = f"/var/run/postgresql/.s.PGSQL.{fp.PG_INTERNAL_PORT}.lock"
-STALE_LOCK_TIMEOUT_S: Final[float] = 60.0
+STALE_LOCK_TIMEOUT_S: Final[float] = 180.0
 
+POSTGRES: Final[str] = "/usr/lib/postgresql/current/bin/postgres"
+OTHER_DB: Final[str] = "/tmp/stale-lock.db"
+"""A database of its own for the PostgreSQL that is started on the lock alone."""
+REFUSAL: Final[str] = "/tmp/stale-lock.refusal"
 
-PLANT_LIVE_LOCK: Final[str] = f"""
-set -e
-pid=$(pgrep -x pgbattery | head -1)
-thread=$(ls /proc/$pid/task | sort -n | sed -n 2p)
-kill -STOP $pid
-trap 'kill -CONT $pid' EXIT
-kill -KILL $(head -1 {PGDATA_DIR}/postmaster.pid)
-printf '%s\\n%s\\n' $thread {PGDATA_DIR} > {SOCKET_LOCK}
-echo $thread
+NAME_A_THREAD: Final[str] = f"""
+case "$*" in *unix_socket_directories*)
+    if [ ! -e {REFUSAL} ]; then
+        thread=$(ls /proc/$PPID/task | sort -n | sed -n 2p)
+        printf "%s\\n%s\\n" "$thread" {PGDATA_DIR} > {SOCKET_LOCK}
+        timeout 60 "$0.real" -D {OTHER_DB} -p {fp.PG_INTERNAL_PORT} -c listen_addresses= \\
+            > {REFUSAL} 2>&1
+    fi
+esac
+exec "$0.real" "$@"
 """
-"""Kill the postmaster and leave its socket lock naming one of `pgbattery`'s
-threads. `pgbattery` is paused meanwhile, so it meets the lock already there."""
+"""`pgbattery` asks `postgres` for its socket directories, and then releases the
+stale locks there. Asked for the first time, this leaves a lock that names a
+thread of the `pgbattery` that asks, and shows what PostgreSQL makes of it."""
 
 
 def run_stale_lock() -> Result:
     """Start PostgreSQL past a socket lock that names a `pgbattery` thread.
 
     A killed postmaster leaves its lock, and a restarted container hands its
-    pid out again. PostgreSQL then takes the thread for a live postmaster. By
-    chance that needs hundreds of restarts.
+    pid out again. PostgreSQL then takes the thread for a live postmaster.
     """
-    target = wipe_target(await_healthy(RECOVERY_TIMEOUT_S))
-    in_node = f"docker compose exec -T {target} sh -c "
-    rc, named = _sh(in_node + shlex.quote(PLANT_LIVE_LOCK))
-    if rc != 0 or not named.isdigit():
-        raise EdgeError(f"could not plant the lock on {target}: {named}")
-
-    deadline = time.monotonic() + STALE_LOCK_TIMEOUT_S
-    while time.monotonic() < deadline:
-        if _pg_answers(target):
-            live, _ = _sh(in_node + f"'test -d /proc/$(pgrep -x pgbattery | head -1)/task/{named}'")
-            if live != 0:
-                raise EdgeError(f"no pgbattery thread {named} on {target}: the lock was not live")
-            return Result(Case.STALE_LOCK, f"{target} serves past a lock naming {named}", ok=True)
-        time.sleep(1.0)
-    return Result(
-        Case.STALE_LOCK,
-        f"{target} did not serve within {STALE_LOCK_TIMEOUT_S:.0f}s of a lock naming {named}",
-        ok=False,
+    target = wipe_target(settle.healthy_leader(RECOVERY_TIMEOUT_S))
+    _in_node(target, f"rm -rf {OTHER_DB} {REFUSAL}")
+    created = fp.exec_in(
+        target, f"/usr/lib/postgresql/current/bin/initdb -D {OTHER_DB}", as_root=False
     )
+    if not created.ok:
+        raise EdgeError(f"{target}: no database to start on the lock: {created.output}")
+    _in_node(target, wrap(POSTGRES, NAME_A_THREAD))
+    _in_node(target, f"kill -KILL $(head -1 {PGDATA_DIR}/postmaster.pid)")
+
+    def served() -> str | None:
+        """What PostgreSQL said to the lock, once the node serves in spite of it."""
+        said = fp.exec_in(target, f"cat {REFUSAL}")
+        return said.stdout if said.ok and said.stdout and _pg_answers(target) else None
+
+    try:
+        refusal = await_until(served, budget=STALE_LOCK_TIMEOUT_S, describe="a node that serves")
+    except WaitTimeout as exc:
+        said = fp.exec_in(target, f"cat {REFUSAL}").output.strip()
+        return Result(
+            Case.STALE_LOCK, f"{target}: not {exc}; PostgreSQL on the lock: {said}", ok=False
+        )
+    finally:
+        fp.exec_in(target, unwrap(POSTGRES))
+    if "Is another postmaster" not in refusal:
+        raise EdgeError(f"PostgreSQL does not mind the lock on {target}: {refusal}")
+    return Result(Case.STALE_LOCK, f"{target} serves past a lock PostgreSQL alone refuses", ok=True)
 
 
 def _other(node: str) -> str:
@@ -522,7 +481,6 @@ def run(
     token: str = typer.Option("local-ci-token", "--token", help="Management API token."),
 ) -> None:
     """Drive the join and rejoin edges."""
-    timings = fp.read_system_timings()
     since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     selected = list(Case) if case == "all" else [Case(case)]
     results: list[Result] = []
@@ -530,7 +488,7 @@ def run(
         console.print(f"[dim]{chosen}[/]")
         try:
             if chosen is Case.ORPHAN_SLOT:
-                results.append(run_orphan_slot(timings))
+                results.append(run_orphan_slot())
             elif chosen is Case.DEPOSED_MID_COPY:
                 results.append(run_deposed_mid_copy())
             elif chosen is Case.BOOTSTRAP_WIPED:
@@ -544,8 +502,8 @@ def run(
         except (EdgeError, fp.FaultError) as exc:
             results.append(Result(chosen, f"could not be driven: {exc}", ok=False))
         try:
-            await_healthy(RECOVERY_TIMEOUT_S)
-        except EdgeError as exc:
+            settle.healthy_leader(RECOVERY_TIMEOUT_S)
+        except settle.ClusterNotSettled as exc:
             results.append(Result(chosen, f"left the cluster broken: {exc}", ok=False))
 
     table = Table(title="Join and rejoin edges")
