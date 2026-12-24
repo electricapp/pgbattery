@@ -24,17 +24,22 @@ Run with:
 
 from __future__ import annotations
 
-import json
-import os
 import random
 import subprocess
 import tempfile
 import unittest
 from collections.abc import Callable
+from itertools import islice
 from pathlib import Path
 from unittest import mock
 
+from rich.console import Console
+from typer.testing import CliRunner
+
 import correctness_lite as cl
+import fault_primitives as fp
+import settle
+from waiting import WaitTimeout
 
 REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 
@@ -479,42 +484,6 @@ class LogGrepTests(unittest.TestCase):
     def test_healthy_log_passes(self) -> None:
         self.assertEqual(_ids(self._check(HEALTHY_LOG)), [])
 
-    def test_a_failover_length_disagreement_is_not_a_violation(self) -> None:
-        """A deposed leader names itself until it learns better, so the nodes
-        disagree for the length of a failover. Flagging that made I4 fire on
-        every run that moved leadership — see docs/STATE_MACHINE.md section 1,
-        where write authority is the lease's business, not the poll's."""
-        rounds = [
-            cl.LeaderPollRound(ts=float(i), responses={9081: 2, 9082: 2, 9083: 3})
-            for i in range(20)
-        ]
-        self.assertEqual(cl.unconverged_leader_rounds(rounds), [])
-
-    def test_a_disagreement_that_never_resolves_is_a_violation(self) -> None:
-        """Past the convergence budget the cluster is not electing, it has
-        stopped — which the poll can legitimately say."""
-        span = cl.CONVERGENCE_BUDGET_S + 10.0
-        rounds = [
-            cl.LeaderPollRound(ts=t / 2.0, responses={9081: 2, 9082: 2, 9083: 3})
-            for t in range(int(span * 2) + 1)
-        ]
-        self.assertTrue(cl.unconverged_leader_rounds(rounds))
-
-    def test_agreement_between_two_long_disagreements_breaks_the_run(self) -> None:
-        """Two separate failovers are not one stuck cluster, however close
-        together they land."""
-        half = cl.CONVERGENCE_BUDGET_S * 0.75
-        first = [
-            cl.LeaderPollRound(ts=t / 2.0, responses={9081: 2, 9082: 2, 9083: 3})
-            for t in range(int(half * 2))
-        ]
-        agreed = cl.LeaderPollRound(ts=half + 0.5, responses={9081: 2, 9082: 2, 9083: 2})
-        second = [
-            cl.LeaderPollRound(ts=half + 1.0 + t / 2.0, responses={9081: 1, 9082: 1, 9083: 3})
-            for t in range(int(half * 2))
-        ]
-        self.assertEqual(cl.unconverged_leader_rounds([*first, agreed, *second]), [])
-
     def test_split_brain_signal_flags_l2(self) -> None:
         findings = self._check(
             HEALTHY_LOG + "node2-1  | ERROR Promotion safety check failed - potential split-brain\n"
@@ -596,87 +565,97 @@ class RustMarkerStringTests(unittest.TestCase):
         )
 
 
-class ComposeNameResolutionTests(unittest.TestCase):
-    """Docker object names must follow the active compose project.
+class FaultsAreCarriedOut(unittest.TestCase):
+    """A step whose fault did not land must not leave a history that reads as
+    one that survived it."""
 
-    `docker-compose.yml` sets `name: pgbattery`, so literal names work locally
-    and only break under the per-run `COMPOSE_PROJECT_NAME` every CI workflow
-    sets — which is why the partition fault no-opped in CI undetected.
-    """
+    def setUp(self) -> None:
+        self.history = cl.History()
+        self.console = Console(quiet=True)
+        self.recover = mock.Mock()
+        for target, new in (("recover", self.recover), ("set_up", mock.Mock())):
+            patcher = mock.patch.object(cl, target, new)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
-    def test_project_defaults_to_compose_file_name(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("COMPOSE_PROJECT_NAME", None)
-            self.assertEqual(cl.compose_project(), "pgbattery")
+    def bank_step(self, attack: Callable[[], None], outcome: str = "acked") -> None:
+        def transfer(transfer_id: int, *_: int) -> cl.TransferRecord:
+            return _transfer(transfer_id, outcome)
 
-    def test_project_honours_environment_override(self) -> None:
-        with mock.patch.dict(os.environ, {"COMPOSE_PROJECT_NAME": "pgbha_correctness_42_1"}):
-            self.assertEqual(cl.compose_project(), "pgbha_correctness_42_1")
-
-    def test_network_name_tracks_the_project(self) -> None:
-        with mock.patch.dict(os.environ, {"COMPOSE_PROJECT_NAME": "pgbha_correctness_42_1"}):
-            self.assertEqual(cl.raft_network_name(), "pgbha_correctness_42_1_raft_net")
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("COMPOSE_PROJECT_NAME", None)
-            self.assertEqual(cl.raft_network_name(), "pgbattery_raft_net")
-
-    def test_container_name_raises_when_service_cannot_be_resolved(self) -> None:
         with (
-            mock.patch.object(cl, "docker_compose", return_value=(0, "\n", "")),
-            self.assertRaises(RuntimeError) as caught,
+            mock.patch.object(cl, "attack_named", return_value=attack),
+            mock.patch.object(cl, "bank_transfer", transfer),
         ):
-            cl.container_name("node1")
-        self.assertIn("cannot resolve container", str(caught.exception))
+            cl.step_bank_transfer(self.history, self.console, random.Random(1), "kill", 5)
 
-    def test_container_name_returns_resolved_id(self) -> None:
-        with mock.patch.object(cl, "docker_compose", return_value=(0, "abc123\n", "")):
-            self.assertEqual(cl.container_name("node1"), "abc123")
+    def test_transfers_are_acked_on_either_side_of_the_fault(self) -> None:
+        before: list[int] = []
+        self.bank_step(lambda: before.append(len(self.history.transfers)))
+        self.assertGreaterEqual(before[0], 5)
+        self.assertGreaterEqual(len(self.history.transfers), before[0] + 5)
+        self.recover.assert_called_once()
+        self.assertGreater(self.history.faults[0].end_ts, 0.0)
+
+    def test_an_attack_that_did_not_land_ends_the_run(self) -> None:
+        with self.assertRaises(fp.FaultInjectionError):
+            self.bank_step(mock.Mock(side_effect=fp.FaultInjectionError("no such leader")))
+        self.assertEqual(self.history.faults[0].end_ts, 0.0)
+
+    def test_a_cluster_that_acks_nothing_ends_the_run(self) -> None:
+        with (
+            mock.patch.object(cl, "UNTIL_TIMEOUT_S", 0.0),
+            self.assertRaisesRegex(WaitTimeout, "5 more transfers acked"),
+        ):
+            self.bank_step(mock.Mock(), outcome="rejected")
+
+    def exit_code(self, **patches: mock.Mock) -> int:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.multiple(cl, **patches),
+            mock.patch.object(cl, "check_bank_invariants", return_value=[]),
+            mock.patch.object(cl, "run_cmd", return_value=(0, "", "")),
+            mock.patch.object(cl, "console", self.console),
+        ):
+            args = ["--bank-only", "--artifact-dir", td]
+            return CliRunner().invoke(cl.app, args).exit_code
+
+    def test_the_exit_code_tells_a_violation_from_no_verdict(self) -> None:
+        unsettled = settle.ClusterNotSettled("node2 names node3")
+        missed = fp.FaultInjectionError("no such leader")
+        for error, code in ((None, 0), (unsettled, 1), (missed, 2)):
+            with self.subTest(error):
+                step = mock.Mock(side_effect=error)
+                self.assertEqual(self.exit_code(step_bank_transfer=step), code)
+
+    def test_an_unknown_attack_is_refused(self) -> None:
+        refused = CliRunner().invoke(cl.app, ["--attack", "no_such_fault"])
+        self.assertEqual(refused.exit_code, 2)
+
+
+class SetUpTests(unittest.TestCase):
+    def test_a_table_no_gateway_creates_ends_the_run(self) -> None:
+        with (
+            mock.patch.object(cl, "run_cmd", return_value=(1, "", "read-only")),
+            self.assertRaisesRegex(fp.FaultPreconditionError, "read-only"),
+        ):
+            cl.set_up("CREATE TABLE t ()")
 
 
 class ReplayFromSeedTests(unittest.TestCase):
-    """A recorded seed is only worth recording if it reproduces the run.
-
-    Every random choice this harness makes is drawn from one seeded generator,
-    so the artifact's `replay` line reconstructs the same paused node, the same
-    storm schedule, and the same transfer sequence. Before this, the storm
-    seeded itself from the wall clock and the rest used the global generator:
-    a failure could be seen once and never again.
-    """
-
-    def test_a_storm_schedule_is_reproduced_by_its_seed(self) -> None:
-        first = cl.chaos_storm_plan(random.Random(4_242))
-        second = cl.chaos_storm_plan(random.Random(4_242))
-        self.assertEqual(first, second)
-        self.assertTrue(first, "a storm that fires nothing tests nothing")
-
-    def test_different_seeds_give_different_storms(self) -> None:
-        """Otherwise the seed is decoration and every run is the same run."""
-        plans = {tuple(cl.chaos_storm_plan(random.Random(s))) for s in range(40)}
-        self.assertGreater(len(plans), 1)
-
-    def test_every_storm_fault_is_dispatchable(self) -> None:
-        """A kind with no dispatch entry would raise inside a daemon thread and
-        be recorded as a fault that never fired."""
-        for kind in cl.STORM_KINDS:
-            self.assertIn(kind, cl._FAULT_DISPATCH)
-
-    def test_storm_offsets_fall_inside_the_window(self) -> None:
-        plan = cl.chaos_storm_plan(random.Random(9), duration=8.0)
-        self.assertTrue(all(0.0 <= at <= 8.0 for at, _ in plan))
-        self.assertEqual([at for at, _ in plan], sorted(at for at, _ in plan))
+    """A recorded seed is only worth recording if it reproduces the run."""
 
     def test_a_transfer_sequence_is_reproduced_by_its_seed(self) -> None:
-        first = cl.bank_transfer_plan(random.Random(77), 40, cl.BANK_ACCOUNTS)
-        second = cl.bank_transfer_plan(random.Random(77), 40, cl.BANK_ACCOUNTS)
-        self.assertEqual(first, second)
-        self.assertEqual(len(first), 40)
+        def drawn(seed: int) -> list[tuple[int, int, int]]:
+            return list(islice(cl.bank_transfers(random.Random(seed), cl.BANK_ACCOUNTS), 40))
+
+        self.assertEqual(drawn(77), drawn(77))
+        self.assertNotEqual(drawn(77), drawn(78))
 
     def test_a_transfer_never_moves_money_to_itself(self) -> None:
         """A self-transfer conserves the total whatever happens to it, so it
         cannot witness B1 and would quietly weaken the workload."""
-        for source, target, amount in cl.bank_transfer_plan(
-            random.Random(5), 200, cl.BANK_ACCOUNTS
-        ):
+        drawn = cl.bank_transfers(random.Random(5), cl.BANK_ACCOUNTS)
+        for source, target, amount in islice(drawn, 200):
             self.assertNotEqual(source, target)
             self.assertTrue(1 <= source <= cl.BANK_ACCOUNTS)
             self.assertTrue(1 <= target <= cl.BANK_ACCOUNTS)
@@ -685,30 +664,19 @@ class ReplayFromSeedTests(unittest.TestCase):
     def test_the_paused_node_is_reproduced_by_its_seed(self) -> None:
         self.assertEqual(random.Random(31).choice(cl.NODES), random.Random(31).choice(cl.NODES))
 
-    def test_a_skipped_contention_step_is_not_a_c1_violation(self) -> None:
-        """The step gives up when the cluster will not accept its table, and
-        `counters` then does not exist — so the checker's read fails on every
-        port and its unreadable-counters branch fires. That reported a setup
-        the cluster was too busy recovering to accept as a lost update, and
-        failed a nightly run seventeen cases in on it."""
-        history = cl.History()
-        history.contention = cl.ContentionRun(skipped=True)
-        with mock.patch.object(cl, "_LAST_HISTORY", history):
-            findings = cl.check_contention_invariant()
-        self.assertEqual(_fatal_ids(findings), [])
-        self.assertEqual(_warn_ids(findings), ["C1-WARN"])
 
-    def test_a_skipped_contention_step_never_reaches_the_database(self) -> None:
-        """Not merely tolerated — the read is not attempted, so the verdict
-        cannot turn on whether a gateway happened to answer."""
-        history = cl.History()
-        history.contention = cl.ContentionRun(skipped=True)
+class ContentionVerdictTests(unittest.TestCase):
+    def test_a_step_that_never_ran_is_no_c1_violation(self) -> None:
+        """There may be no `counters` to read, and an absent table is no lost
+        update. The read is not attempted at all."""
         with (
-            mock.patch.object(cl, "_LAST_HISTORY", history),
+            mock.patch.object(cl, "_LAST_HISTORY", cl.History()),
             mock.patch.object(cl, "run_cmd") as run_cmd,
         ):
-            cl.check_contention_invariant()
+            findings = cl.check_contention_invariant()
         run_cmd.assert_not_called()
+        self.assertEqual(_fatal_ids(findings), [])
+        self.assertEqual(_warn_ids(findings), ["C1-WARN"])
 
     def test_a_step_that_ran_still_reports_unreadable_counters(self) -> None:
         """The FATAL branch stays for the case it was written for: the step ran
@@ -722,44 +690,6 @@ class ReplayFromSeedTests(unittest.TestCase):
         ):
             findings = cl.check_contention_invariant()
         self.assertEqual(_fatal_ids(findings), ["C1"])
-
-    def test_a_leader_without_a_synced_replica_is_not_yet_healthy(self) -> None:
-        """A freshly bootstrapped primary answers `/cluster/leader` before its
-        synchronous standby is in force. A workload that starts there measures
-        the bootstrap gap and reports it as lost acknowledged writes — which is
-        what the weekly job, whose only readiness gate is this one, has been
-        doing."""
-
-        def lag_reply(is_synced: bool) -> Callable[..., subprocess.CompletedProcess[str]]:
-            def run(*args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
-                argv = args[0]
-                assert isinstance(argv, list)
-                assert "/lag" in argv[-1], argv
-                body = json.dumps({"lag_bytes": 0, "is_synced": is_synced})
-                return subprocess.CompletedProcess(args=argv, returncode=0, stdout=body, stderr="")
-
-            return run
-
-        with (
-            mock.patch.object(cl, "find_leader", return_value=("node1", 5432)),
-            mock.patch("subprocess.run", side_effect=lag_reply(False)),
-            mock.patch("time.sleep"),
-        ):
-            self.assertFalse(cl.wait_cluster_healthy(timeout=1))
-
-        with (
-            mock.patch.object(cl, "find_leader", return_value=("node1", 5432)),
-            mock.patch("subprocess.run", side_effect=lag_reply(True)),
-            mock.patch("time.sleep"),
-        ):
-            self.assertTrue(cl.wait_cluster_healthy(timeout=1))
-
-    def test_every_attack_name_is_fireable(self) -> None:
-        """`FAULT_KINDS` is what `--attack` is validated against, so a name in
-        it that `fire_fault` cannot fire falls back to 'kill' and the run
-        reports on an attack nobody asked for."""
-        for kind in cl.FAULT_KINDS:
-            self.assertTrue(kind == "chaos_storm" or kind in cl._FAULT_DISPATCH)
 
 
 if __name__ == "__main__":

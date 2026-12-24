@@ -4,13 +4,13 @@
 Does **not** check linearizability or multi-statement isolation — see
 `linearizability_register.py` for register linearizability.
 
-**Does check** (against a full attempt history + leader polls):
+**Does check** (against a full attempt history):
 
 - I1 acked writes survive faults
 - I2 no phantoms (db is a subset of acked plus indeterminate)
 - I3 no duplicate primary keys
-- I4 single leader per poll round (control-plane; not L1 — see
-  `dual_writability_prober.py`)
+- I4 after each fault every node names the same leader again (control-plane; not
+  L1 — see `dual_writability_prober.py`)
 - I5 no acks strictly inside a quorum-loss window (L2); overlaps give I5-WARN
 - I6 post-recovery snapshots retain prior acks
 - I7 causal monotonicity in `db_final`
@@ -32,17 +32,13 @@ Findings: FATAL (exit 1) or WARN. Exit 0 pass, 1 fail, 2 infrastructure.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
-import os
 import random
-import shlex
 import subprocess
 import threading
 import time
-from collections import Counter
-from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import wait as futures_wait
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -52,6 +48,17 @@ from rich.console import Console
 from rich.table import Table
 
 import fault_primitives as fp
+import settle
+from linreg.attacks import (
+    ATTACKS,
+    NO_VERDICT,
+    InjectorOutcome,
+    attack_named,
+    recover,
+    run_injector,
+)
+from linreg.cluster import run_cmd
+from waiting import WaitTimeout, await_until
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Configuration
@@ -71,9 +78,6 @@ NODES: Final[list[str]] = list(fp.NODES)
 than restated. Never container names: those carry the project prefix, which CI
 overrides per run."""
 
-MGMT_PORTS: Final[list[int]] = [fp.MGMT_PORTS[node] for node in NODES]
-"""Host-published management API ports, in the same order as `NODES`."""
-
 GATEWAY_PORTS: Final[list[int]] = [fp.GATEWAY_PORT_BY_NODE[node] for node in NODES]
 """Host-published gateway ports, in the same order as `NODES`. Each proxies to
 the current leader.
@@ -86,16 +90,8 @@ would pass while blind."""
 PSQL_TIMEOUT: Final[int] = 5
 """Seconds before a psql write attempt is classified as indeterminate."""
 
-LEADER_POLL_INTERVAL: Final[float] = 0.5
-"""Seconds between background leader-poll rounds."""
-
-CONVERGENCE_BUDGET_S: Final[float] = 30.0
-"""How long the nodes may name different leaders before it stops being a
-failover in progress.
-
-An attempt takes a follower's lease plus an election timeout, 4 s at the
-defaults, so this is several failed attempts. A disagreement shorter than that
-is a cluster converging; one longer is a cluster that has stopped."""
+UNTIL_TIMEOUT_S: Final[float] = 300.0
+"""Ends a hang: an attack gives up on its effect well before."""
 
 BANK_LEDGER_TABLE: Final[str] = "bank_ledger"
 """Table recording one row per *applied* transfer, keyed by transfer id."""
@@ -283,42 +279,6 @@ class FaultWindow:
 
 
 @dataclass
-class LeaderPollRound:
-    """Results of one concurrent poll of all three management nodes."""
-
-    ts: float  # monotonic time when the round was issued
-    responses: dict[int, int | None]  # mgmt_port → leader_id (None = no response)
-
-    @property
-    def unique_leaders(self) -> set[int]:
-        """Non-None leader IDs seen in this round."""
-        return {v for v in self.responses.values() if v is not None}
-
-    @property
-    def leaders_disagree(self) -> bool:
-        """The responding nodes named more than one leader this round.
-
-        Not split-brain on its own. `RaftMetrics::current_leader` is a local
-        belief and an isolated node cannot refresh it, so a deposed leader keeps
-        naming itself until it hears otherwise — with its lease already expired
-        and writes already refused. See docs/STATE_MACHINE.md section 1: the
-        only reliable reading is agreement across a majority, and write
-        authority is what L1 is about, which `dual_writability_prober.py`
-        measures directly.
-        """
-        return len(self.unique_leaders) > 1
-
-    @property
-    def quorum_leader(self) -> int | None:
-        """The leader a majority of *all* nodes named, or None without one."""
-        counts = Counter(v for v in self.responses.values() if v is not None)
-        if not counts:
-            return None
-        leader, votes = counts.most_common(1)[0]
-        return leader if votes * 2 > len(self.responses) else None
-
-
-@dataclass
 class SnapshotRecord:
     """A point-in-time DB read taken immediately after a fault heals."""
 
@@ -375,14 +335,8 @@ class Violation:
 
 @dataclass
 class ContentionRun:
-    """What the contention burst (step 9) acked, per key.
+    """What the contention burst (step 9) acked, per key."""
 
-    `skipped` is not the same as empty: a step that could not set its table up
-    has nothing to say about the counters, while one that ran and acked nothing
-    does.
-    """
-
-    skipped: bool = False
     acked: dict[int, int] = field(default_factory=dict)
     indeterminate: dict[int, int] = field(default_factory=dict)
 
@@ -391,7 +345,6 @@ class ContentionRun:
 class MonotonicRun:
     """The reads step 10 recorded, and the writes it got acks for."""
 
-    skipped: bool = False
     observations: list[tuple[int, int]] = field(default_factory=list)
     acked: list[int] = field(default_factory=list)
 
@@ -402,7 +355,6 @@ class History:
 
     ops: list[OpRecord] = field(default_factory=list)
     faults: list[FaultWindow] = field(default_factory=list)
-    leader_polls: list[LeaderPollRound] = field(default_factory=list)
     snapshots: list[SnapshotRecord] = field(default_factory=list)
     transfers: list[TransferRecord] = field(default_factory=list)
 
@@ -455,10 +407,6 @@ class History:
         with self._lock:
             self.unclassified_attempts += 1
 
-    def record_poll(self, round_: LeaderPollRound) -> None:
-        with self._lock:
-            self.leader_polls.append(round_)
-
     def open_fault(self, kind: str, detail: str = "") -> FaultWindow:
         fw = FaultWindow(kind=kind, start_ts=time.monotonic(), end_ts=0.0, detail=detail)
         with self._lock:
@@ -489,205 +437,18 @@ are unit-tested without a cluster.
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Background leader sampler
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-class LeaderSampler:
-    """Daemon thread: polls all three mgmt nodes concurrently every 0.5s.
-
-    Each round issues three concurrent HTTP requests and records a
-    LeaderPollRound.  Split-brain is detectable if two ports return
-    different non-None leader IDs in the same round.
-    """
-
-    def __init__(self, history: History) -> None:
-        self._history = history
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True, name="leader-sampler")
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        self._thread.join(timeout=5)
-
-    def _poll_one(self, port: int) -> int | None:
-        try:
-            r = subprocess.run(
-                [
-                    "curl",
-                    "-sf",
-                    "--max-time",
-                    "1",
-                    f"http://localhost:{port}/api/v1/cluster/leader",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
-            if r.returncode == 0:
-                result: int | None = json.loads(r.stdout).get("leader_id")
-                return result
-        except Exception:
-            pass
-        return None
-
-    def _run(self) -> None:
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="lsamp") as ex:
-            while not self._stop.is_set():
-                ts = time.monotonic()
-                futures = {ex.submit(self._poll_one, p): p for p in MGMT_PORTS}
-                done, _ = futures_wait(futures, timeout=2.0)
-                responses: dict[int, int | None] = {futures[f]: None for f in futures}
-                for f in done:
-                    with contextlib.suppress(Exception):
-                        responses[futures[f]] = f.result()
-                self._history.record_poll(LeaderPollRound(ts=ts, responses=responses))
-                self._stop.wait(LEADER_POLL_INTERVAL)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Shell helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def run_cmd(cmd: str, timeout: int = 30) -> tuple[int, str, str]:
-    """Run a shell command; return (returncode, stdout, stderr).
-
-    Returns (-1, "", "timeout") if the command exceeds *timeout* seconds.
-    """
-    try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
-        return r.returncode, r.stdout, r.stderr
-    except subprocess.TimeoutExpired:
-        return -1, "", "timeout"
-
-
-def docker_compose(*args: str) -> tuple[int, str, str]:
-    return run_cmd("docker compose " + " ".join(args), timeout=60)
-
-
-def compose_project() -> str:
-    """Active compose project name.
-
-    ``docker-compose.yml`` sets ``name: pgbattery``, but ``COMPOSE_PROJECT_NAME``
-    overrides it and every CI workflow sets a per-run value. Literal
-    ``pgbattery-node1-1`` / ``pgbattery_raft_net`` names therefore do not exist
-    in CI, which silently turned the partition fault into a no-op.
-    """
-    return os.environ.get("COMPOSE_PROJECT_NAME", "pgbattery")
-
-
-def container_name(service: str) -> str:
-    """Resolve a compose service to its container name.
-
-    Asks docker rather than string-building, so a change to compose's naming
-    convention cannot silently reintroduce an unresolvable name.
-    """
-    rc, out, err = docker_compose("ps", "-q", service)
-    cid = out.strip().split("\n")[-1].strip() if rc == 0 else ""
-    if not cid:
-        raise RuntimeError(
-            f"cannot resolve container for service {service!r} in project "
-            f"{compose_project()!r}: {err.strip() or 'no container id'}"
-        )
-    return cid
-
-
-def raft_network_name() -> str:
-    """Resolve the cluster network name for the active project."""
-    return f"{compose_project()}_raft_net"
-
-
-def find_leader() -> tuple[str | None, int | None]:
-    """Return (node_name, gateway_port) for the current leader, or (None, None)."""
-    for port in MGMT_PORTS:
-        try:
-            r = subprocess.run(
-                ["curl", "-sf", f"http://localhost:{port}/api/v1/cluster/leader"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if r.returncode == 0:
-                data = json.loads(r.stdout)
-                lid = data.get("leader_id")
-                if lid is not None:
-                    return NODES[lid - 1], GATEWAY_PORTS[lid - 1]
-        except Exception:
-            continue
-    return None, None
-
-
-def synced_replica_count() -> int:
-    """How many peers the leader currently counts as synchronously replicated."""
-    synced = 0
-    for index, port in enumerate(MGMT_PORTS, start=1):
-        try:
-            r = subprocess.run(
-                ["curl", "-sf", f"http://localhost:{port}/api/v1/cluster/node/{index}/lag"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except (subprocess.SubprocessError, OSError):
-            continue
-        if r.returncode != 0:
-            continue
-        try:
-            if json.loads(r.stdout).get("is_synced"):
-                synced += 1
-        except json.JSONDecodeError:
-            continue
-    return synced
-
-
-def wait_cluster_healthy(timeout: int = 60) -> bool:
-    """Poll until the cluster is *serving*, or *timeout* seconds pass.
-
-    A discoverable leader is not enough. A freshly bootstrapped primary answers
-    `/cluster/leader` before its synchronous standby is in force, and a write
-    acknowledged in that window is durable on one node — so a workload that
-    starts there measures the bootstrap gap and reports it as lost
-    acknowledged writes. `ci_runner` learned the same thing and now waits on
-    replication health before its first case; a run driven straight from a
-    workflow has only this gate.
-    """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        leader, _ = find_leader()
-        if leader is not None and synced_replica_count() >= 1:
-            return True
-        time.sleep(2)
-    return False
-
-
-SYNC_IN_FORCE_SQL: Final[str] = (
-    "SELECT current_setting('synchronous_standby_names') <> '' "
-    "AND EXISTS (SELECT 1 FROM pg_stat_replication WHERE sync_state = 'sync')"
-)
-
-
-def await_sync_in_force(timeout_s: float) -> str | None:
-    """The node that takes writes, once each one waits for a standby.
-
-    I5 holds only then. In a committed async fallback the leader needs nobody,
-    and may acknowledge until its lease runs out.
-    """
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        holder = fp.find_lease_holder()
-        if holder is not None:
-            rc, out, _ = docker_compose(
-                f"exec -T {holder} psql -h 127.0.0.1 -p {fp.PG_INTERNAL_PORT} -U postgres "
-                f"-Atc {shlex.quote(SYNC_IN_FORCE_SQL)}"
-            )
-            if rc == 0 and out.strip() == "t":
-                return holder
-        time.sleep(1.0)
-    return None
+def until(done: Callable[[], bool], attempt: Callable[[], object], what: str) -> None:
+    """Make attempts until `done`: what a fault was to do has been seen then,
+    however many it took. A cluster that never gets there ends the run."""
+    deadline = time.monotonic() + UNTIL_TIMEOUT_S
+    while not done():
+        if time.monotonic() > deadline:
+            raise WaitTimeout(f"{what} within {UNTIL_TIMEOUT_S:.0f}s")
+        attempt()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -746,13 +507,22 @@ def try_insert(value: int, history: History) -> str:
     return record("errored", ports[-1])
 
 
-def do_inserts(n: int, history: History, console: Console) -> None:
-    """Insert *n* integers sequentially, logging each to *history*."""
-    for _ in range(n):
-        value = history.total_attempted + 1
-        result = try_insert(value, history)
-        console.print(f"  {value:>4} → {result}", highlight=False)
-        time.sleep(0.05)
+def insert_next(history: History, console: Console) -> None:
+    """Attempt the next integer, logging the outcome to *history*."""
+    value = history.total_attempted + 1
+    result = try_insert(value, history)
+    console.print(f"  {value:>4} → {result}", highlight=False)
+
+
+def insert_acked(n: int, history: History, console: Console) -> None:
+    """Insert until *n* more integers are acked. With a fault in force that
+    takes a cluster which works around it."""
+    goal = len(history.acked_set) + n
+    until(
+        lambda: len(history.acked_set) >= goal,
+        lambda: insert_next(history, console),
+        f"{n} more writes acked",
+    )
 
 
 def read_all_from_db() -> set[int] | None:
@@ -770,6 +540,13 @@ def read_all_from_db() -> set[int] | None:
                     ids.add(int(line))
             return ids
     return None
+
+
+def await_all_from_db() -> set[int]:
+    """`read_all_from_db`, from a cluster that has settled and has to answer."""
+    return await_until(
+        read_all_from_db, budget=UNTIL_TIMEOUT_S, describe="answer to a read of every row"
+    )
 
 
 def check_duplicates() -> tuple[int | None, int | None]:
@@ -792,12 +569,7 @@ def take_snapshot(history: History, after_fault: str, console: Console) -> None:
     console.print(f"  [dim]snapshot after '{after_fault}'…[/]")
     with history._lock:
         acked_copy = history.acked_set.copy()
-    db = read_all_from_db()
-    if db is None:
-        console.print(
-            f"  [yellow]WARNING:[/] snapshot after '{after_fault}' failed - no DB response"
-        )
-        return
+    db = await_all_from_db()
     snap = SnapshotRecord(
         ts=time.monotonic(),
         after_fault=after_fault,
@@ -1067,360 +839,144 @@ def _check_bank_against_db(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Reusable fault injectors (parity with testing/linearizability_register.py)
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-def _kill_leader_now() -> str | None:
-    leader, _ = find_leader()
-    if leader is None:
-        return None
-    docker_compose("kill", leader)
-    return leader
-
-
-def _partition_leader_now(heal_after: float = 4.0) -> str | None:
-    """Detach the leader now; heal in the background after `heal_after`.
-
-    The window is opened synchronously so the caller's writes land inside it, and
-    closed from a thread. Both halves are verified by the primitive, including
-    the reattach — which restores the address read off the container rather than
-    one derived from a node index, so it cannot put a node back somewhere else.
-    """
-    leader, _ = find_leader()
-    if leader is None:
-        return None
-    # enter_context injects and verifies synchronously, raising if the detach did
-    # not land: an empty fault window otherwise reads as "no violations during
-    # the partition" rather than "the partition never happened".
-    stack = contextlib.ExitStack()
-    stack.enter_context(fp.network_detached(leader))
-
-    def _heal() -> None:
-        time.sleep(heal_after)
-        stack.close()
-
-    _spawn_fault_thread(_heal, f"heal-partition-{leader}")
-    return leader
-
-
-def _freeze_leader_now(hold: float = 3.0) -> str | None:
-    leader, _ = find_leader()
-    if leader is None:
-        return None
-    rc, out, _ = run_cmd(
-        f"docker compose exec -T {leader} sh -c 'pgrep -x pgbattery | head -1'",
-        timeout=5,
-    )
-    pid = out.strip().split("\n")[-1].strip() if rc == 0 else ""
-    if not pid.isdigit():
-        return None
-    run_cmd(f"docker compose exec -T --user root {leader} kill -STOP {pid}", timeout=5)
-
-    def _thaw() -> None:
-        time.sleep(hold)
-        run_cmd(f"docker compose exec -T --user root {leader} kill -CONT {pid}", timeout=5)
-
-    threading.Thread(target=_thaw, daemon=True).start()
-    return leader
-
-
-def _transfer_leader_now() -> str | None:
-    leader, _ = find_leader()
-    if leader is None:
-        return None
-    idx = NODES.index(leader) + 1
-    target = (idx % len(NODES)) + 1
-    mgmt = MGMT_PORTS[idx - 1]
-    _, tok, _ = run_cmd("grep PGBATTERY_MANAGEMENT_API_TOKEN .env | cut -d= -f2", timeout=5)
-    token = tok.strip()
-    run_cmd(
-        f"curl -s -X POST --max-time 10 "
-        f"-H 'x-pgbattery-token: {token}' "
-        f"http://localhost:{mgmt}/api/v1/cluster/transfer-leadership/{target}",
-        timeout=15,
-    )
-    return leader
-
-
-def _cascade_kill_now(kills: int = 2, gap: float = 1.5) -> str | None:
-    last: str | None = None
-    for _ in range(kills):
-        leader, _ = find_leader()
-        if leader is None:
-            time.sleep(gap)
-            continue
-        last = leader
-        docker_compose("kill", leader)
-        docker_compose("start", leader)
-        time.sleep(gap)
-    return last
-
-
-def _quorum_loss_now(restore_after: float = 4.0) -> str | None:
-    leader, _ = find_leader()
-    if leader is None:
-        return None
-    others = [n for n in NODES if n != leader]
-    for n in others:
-        docker_compose("kill", n)
-
-    def _restore() -> None:
-        time.sleep(restore_after)
-        docker_compose("start", others[0])
-
-    _spawn_fault_thread(_restore, "restore-quorum")
-    return leader
-
-
-STORM_KINDS: Final[tuple[str, ...]] = ("kill", "partition", "freeze", "transfer")
-
-
-def chaos_storm_plan(rng: random.Random, duration: float = 8.0) -> list[tuple[float, str]]:
-    """The (offset, fault) schedule a storm will fire, drawn but not executed.
-
-    Pure, so the same seed provably yields the same storm — which is what makes
-    a failed run replayable — and so the plan can be asserted without a cluster.
-    """
-    n = rng.randint(2, 4)
-    times = sorted(rng.uniform(0, duration) for _ in range(n))
-    kinds = [rng.choice(STORM_KINDS) for _ in range(n)]
-    return list(zip(times, kinds, strict=True))
-
-
-def _chaos_storm_now(rng: random.Random, duration: float = 8.0) -> str | None:
-    """Fire 2-4 random faults at random times within `duration` seconds.
-
-    Mixes kill, partition, freeze, transfer. Returns the leader observed
-    when the storm started.
-    """
-    leader, _ = find_leader()
-    start = time.monotonic()
-    for ft, kind in chaos_storm_plan(rng, duration):
-        elapsed = time.monotonic() - start
-        if ft > elapsed:
-            time.sleep(ft - elapsed)
-        _spawn_fault_thread(_FAULT_DISPATCH[kind], f"chaos-{kind}")
-    return leader
-
-
-_FAULT_THREAD_ERRORS: list[str] = []
-"""Failures raised inside fault threads, for `main` to fail the run on.
-
-Faults are fired from daemon threads, so an exception in one is printed to stderr
-and then discarded: the run continues, finds no violation in a window where no
-fault was ever injected, and reports PASS. The primitives raise rather than
-no-op, which only helps if somebody reads the exception."""
-
-_FAULT_THREAD_LOCK: Final[threading.Lock] = threading.Lock()
-
-
-def _spawn_fault_thread(target: Callable[[], object], name: str) -> threading.Thread:
-    """Run `target` in a daemon thread, recording any failure it raises."""
-
-    def _wrapped() -> None:
-        try:
-            target()
-        except BaseException as exc:
-            with _FAULT_THREAD_LOCK:
-                _FAULT_THREAD_ERRORS.append(f"{name}: {type(exc).__name__}: {exc}")
-
-    thread = threading.Thread(target=_wrapped, name=name, daemon=True)
-    thread.start()
-    return thread
-
-
-def _record_fault_error(where: str, detail: str) -> None:
-    """Record a fault that could not be injected, for `main` to fail on."""
-    with _FAULT_THREAD_LOCK:
-        _FAULT_THREAD_ERRORS.append(f"{where}: {detail}")
-
-
-def fault_thread_errors() -> list[str]:
-    """Snapshot of failures raised inside fault threads."""
-    with _FAULT_THREAD_LOCK:
-        return list(_FAULT_THREAD_ERRORS)
-
-
-_FAULT_DISPATCH: dict[str, Callable[[], str | None]] = {
-    "kill": _kill_leader_now,
-    "partition": _partition_leader_now,
-    "freeze": _freeze_leader_now,
-    "transfer": _transfer_leader_now,
-    "cascade": _cascade_kill_now,
-    "quorum_loss": _quorum_loss_now,
-}
-
-FAULT_KINDS: Final[tuple[str, ...]] = (*_FAULT_DISPATCH, "chaos_storm")
-
-
-def fire_fault(kind: str, rng: random.Random) -> str | None:
-    """Fire one named fault, returning the leader it aimed at.
-
-    Only the storm draws, so the run's seed reaches exactly the fault that
-    needs it and the others stay fixed sequences.
-    """
-    if kind == "chaos_storm":
-        return _chaos_storm_now(rng)
-    return _FAULT_DISPATCH[kind]()
-
-
-def _restore_killed_nodes() -> None:
-    """Bring back any nodes that an attack may have left down."""
-    for n in NODES:
-        docker_compose("start", n)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Fault injection steps
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+@contextlib.contextmanager
+def fault_window(history: History, kind: str, detail: str) -> Iterator[None]:
+    """From before the fault until the cluster has settled again. One whose
+    fault or recovery failed stays open."""
+    window = history.open_fault(kind, detail)
+    yield
+    recover()
+    history.close_fault(window)
+
+
+def set_up(sql: str) -> None:
+    """Run `sql` through a gateway of the settled cluster."""
+    refusals: list[str] = []
+    for port in GATEWAY_PORTS:
+        rc, out, err = run_cmd(
+            f'psql -h localhost -p {port} -U postgres -v ON_ERROR_STOP=1 -c "{sql}"', timeout=15
+        )
+        if rc == 0:
+            return
+        refusals.append(f"{port}: {(out + err).strip()}")
+    raise fp.FaultPreconditionError(f"no gateway ran the setup of a step: {refusals}")
+
+
 def step_baseline(history: History, console: Console) -> None:
-    """Step 1: 50 inserts with no faults (baseline)."""
+    """Step 1: 50 acked inserts with no faults (baseline)."""
     console.print("[bold]Step 1:[/] baseline — 50 inserts, no faults")
-    do_inserts(50, history, console)
+    insert_acked(50, history, console)
 
 
 def step_kill_leader(history: History, console: Console) -> None:
-    """Step 2: Kill the leader, insert 50 values during failover, recover."""
-    console.print("[bold]Step 2:[/] kill leader")
-    leader, _ = find_leader()
-    if leader is None:
-        console.print("  [yellow]WARNING:[/] no leader found — inserting without fault")
-        do_inserts(50, history, console)
-        return
-
-    console.print(f"  killing {leader}")
-    fw = history.open_fault("kill_leader", f"killed {leader}")
-    docker_compose("kill", leader)
-    do_inserts(50, history, console)
-    docker_compose("start", leader)
-    wait_cluster_healthy(timeout=60)
-    history.close_fault(fw)
+    """Step 2: Kill the leader and insert until its successor has acked 50."""
+    leader = settle.healthy_leader()
+    console.print(f"[bold]Step 2:[/] kill the leader, {leader}")
+    with fault_window(history, "kill_leader", f"killed {leader}"):
+        fp.kill_container(leader)
+        insert_acked(50, history, console)
     take_snapshot(history, "kill_leader", console)
 
 
 def step_pause_random(history: History, console: Console, rng: random.Random) -> None:
-    """Step 3: Pause a random node for the duration of 50 inserts, then resume."""
+    """Step 3: Pause a random node until 50 inserts are acked without it."""
     node = rng.choice(NODES)
     console.print(f"[bold]Step 3:[/] pause {node}")
-    fw = history.open_fault("pause_node", f"paused {node}")
-    docker_compose("pause", node)
-    do_inserts(50, history, console)
-    docker_compose("unpause", node)
-    wait_cluster_healthy(timeout=60)
-    history.close_fault(fw)
+    with fault_window(history, "pause_node", f"paused {node}"):
+        fp.pause_container(node)
+        try:
+            insert_acked(50, history, console)
+        finally:
+            fp.unpause_container(node)
     take_snapshot(history, f"pause_{node}", console)
 
 
 def step_network_partition_leader(history: History, console: Console) -> None:
-    """Step 4: Detach the leader from the raft overlay network during 50 inserts.
-
-    Previously this reattached with a bare ``docker network connect``, which
-    assigns a fresh address instead of the compose-pinned one, leaving every
-    later step addressing the node at an IP it no longer held. The primitive
-    restores the address it read.
-
-    A missing leader is recorded as a fault error rather than degrading to 50
-    unfaulted inserts: those would enter the history labelled as a partition
-    window and read as coverage of a fault that never happened.
-    """
-    console.print("[bold]Step 4:[/] network-disconnect leader")
-    leader, _ = find_leader()
-    if leader is None:
-        _record_fault_error("step_network_partition_leader", "no leader to detach")
-        return
-
-    console.print(f"  detaching {leader} from {raft_network_name()}")
-    fw = history.open_fault("network_partition", f"partitioned {leader}")
-    try:
-        with fp.network_detached(leader):
-            do_inserts(50, history, console)
-    except fp.FaultError as exc:
-        _record_fault_error("step_network_partition_leader", str(exc))
-        return
-    finally:
-        wait_cluster_healthy(timeout=60)
-        history.close_fault(fw)
+    """Step 4: Detach the leader from the cluster network until 50 inserts are
+    acked without it."""
+    leader = settle.healthy_leader()
+    console.print(f"[bold]Step 4:[/] detach the leader, {leader}")
+    with (
+        fault_window(history, "network_partition", f"partitioned {leader}"),
+        fp.network_detached(leader),
+    ):
+        insert_acked(50, history, console)
     take_snapshot(history, "network_partition", console)
 
 
 def step_majority_loss(history: History, console: Console) -> None:
-    """Step 5: Kill 2 of 3 nodes (quorum loss), insert 20 values, recover."""
-    console.print("[bold]Step 5:[/] kill 2 of 3 nodes (majority loss)")
-    leader = await_sync_in_force(timeout_s=90.0)
-    if leader is None:
-        _record_fault_error("step_majority_loss", "sync replication never came into force")
-        return
+    """Step 5: Kill 2 of 3 nodes, and insert until the leader has given up its
+    lease and 20 times more. A settled leader waits for a standby on each write,
+    which is what I5 rests on."""
+    leader = settle.healthy_leader()
     victims = [n for n in NODES if n != leader]
-    console.print(f"  killing {victims}")
-    fw = history.open_fault("quorum_loss", f"killed {victims}")
-    for v in victims:
-        docker_compose("kill", v)
-    do_inserts(20, history, console)
-    for v in victims:
-        docker_compose("start", v)
-    wait_cluster_healthy(timeout=90)
-    history.close_fault(fw)
+    console.print(f"[bold]Step 5:[/] kill 2 of 3 nodes, {victims}")
+    with fault_window(history, "quorum_loss", f"killed {victims}"):
+        for victim in victims:
+            fp.kill_container(victim)
+        until(
+            lambda: fp.read_metric(leader, fp.LEASE_METRIC) == 0.0,
+            lambda: insert_next(history, console),
+            f"end to {leader}'s lease",
+        )
+        for _ in range(20):
+            insert_next(history, console)
     take_snapshot(history, "majority_loss", console)
 
 
 def step_full_restart(history: History, console: Console) -> None:
-    """Step 6: Restart the entire cluster, wait for leader election, insert 50 values."""
+    """Step 6: Restart the entire cluster at once, then have 50 inserts acked."""
     console.print("[bold]Step 6:[/] full cluster restart")
-    fw = history.open_fault("full_restart", "docker compose restart")
-    docker_compose("restart")
-    wait_cluster_healthy(timeout=90)
-    history.close_fault(fw)
+    before = {node: fp.read_container_runstate(node) for node in NODES}
+    with fault_window(history, "full_restart", "docker compose restart"):
+        fp.run("docker compose restart", 120.0)
+        for node, state in before.items():
+            fp.verify_incarnation_changed(
+                state, fp.read_container_runstate(node), target=node, action="full restart"
+            )
     take_snapshot(history, "full_restart", console)
-    do_inserts(50, history, console)
+    insert_acked(50, history, console)
 
 
 def step_final_steady(history: History, console: Console) -> None:
-    """Step 7: 50 inserts in steady state (post-fault baseline)."""
+    """Step 7: 50 acked inserts in steady state (post-fault baseline)."""
     console.print("[bold]Step 7:[/] final steady-state — 50 inserts")
-    do_inserts(50, history, console)
+    insert_acked(50, history, console)
 
 
-def bank_transfer_plan(rng: random.Random, count: int, accounts: int) -> list[tuple[int, int, int]]:
-    """The (from, to, amount) each transfer attempt will use.
-
-    Drawn up front and pure, so a run that finds a ledger violation can be
-    replayed from its seed against the same sequence of transfers.
-    """
-    plan: list[tuple[int, int, int]] = []
-    for _ in range(count):
+def bank_transfers(rng: random.Random, accounts: int) -> Iterator[tuple[int, int, int]]:
+    """The (from, to, amount) each transfer attempt will use, drawn from `rng`
+    alone, so that a failed run can be replayed."""
+    while True:
         source, target = rng.sample(range(1, accounts + 1), 2)
-        plan.append((source, target, rng.randint(1, 100)))
-    return plan
+        yield source, target, rng.randint(1, 100)
 
 
 def step_bank_transfer(
     history: History,
     console: Console,
     rng: random.Random,
-    attack: str = "kill",
-    num_transfers: int = 40,
+    attack: str,
+    each_side: int,
 ) -> None:
     """Step 8: bank transfer workload — B1-B4.
 
     Creates BANK_ACCOUNTS accounts plus the transfer ledger, then runs
-    `num_transfers` uniquely-identified transfer attempts while injecting the
-    named `attack` mid-workload. Every attempt is recorded on the history with
-    its outcome, so the post-recovery checks in run() can bound the ledger:
-    conservation (B1), non-negativity (B2), at-most-once application (B3) and
-    balance/ledger reconciliation (B4).
-
-    `attack` is one of: kill, partition, freeze, transfer, cascade,
-    quorum_loss, chaos_storm — see `_FAULT_DISPATCH`.
+    uniquely-identified transfers: until `each_side` are acked, while the named
+    `attack` runs, and until as many again are acked after it. Every attempt is
+    recorded on the history with its outcome, so the post-recovery checks in
+    run() can bound the ledger: conservation (B1), non-negativity (B2),
+    at-most-once application (B3) and balance/ledger reconciliation (B4).
     """
     console.print(
         f"[bold]Step 8:[/] bank transfer workload (attack={attack}, "
         f"B1-B4, total must equal {BANK_TOTAL})"
     )
-
-    setup_sql = (
+    set_up(
         "DROP TABLE IF EXISTS bank_accounts; "
         f"DROP TABLE IF EXISTS {BANK_LEDGER_TABLE}; "
         "CREATE TABLE bank_accounts "
@@ -1431,63 +987,38 @@ def step_bank_transfer(
         f"INSERT INTO bank_accounts "
         f"SELECT generate_series(1, {BANK_ACCOUNTS}), {BANK_INITIAL_BALANCE};"
     )
-    setup_ok = False
-    for port in GATEWAY_PORTS:
-        rc, _, _ = run_cmd(
-            f'psql -h localhost -p {port} -U postgres -v ON_ERROR_STOP=1 -c "{setup_sql}"',
-            timeout=15,
-        )
-        if rc == 0:
-            setup_ok = True
-            break
-    if not setup_ok:
-        console.print(
-            f"  [yellow]WARNING:[/] could not create bank_accounts / {BANK_LEDGER_TABLE} "
-            f"- skipping bank workload"
-        )
-        return
+    outcome = InjectorOutcome()
+    inject = attack_named(attack, rng.randrange(1, 2**31))
+    injector = threading.Thread(target=run_injector, args=(inject, outcome), daemon=True)
+    # Transfer ids are 1-based and unique per attempt: they are the key the
+    # ledger and B3/B4 count applications by.
+    plan = enumerate(bank_transfers(rng, BANK_ACCOUNTS), start=1)
 
-    if attack not in FAULT_KINDS:
-        console.print(f"  [red]Unknown attack '{attack}', falling back to 'kill'[/]")
-        attack = "kill"
-
-    # Fire the attack about 25% into the workload so we have transfers
-    # before and during the fault.
-    kickoff_at = max(2, num_transfers // 4)
-    plan = bank_transfer_plan(rng, num_transfers, BANK_ACCOUNTS)
-    fw: FaultWindow | None = None
-    tally: dict[str, int] = {"acked": 0, "rejected": 0, "indeterminate": 0}
-    fired_leader: str | None = None
-    for i in range(num_transfers):
-        if i == kickoff_at:
-            console.print(f"  injecting attack: {attack}")
-            fw = history.open_fault(
-                f"bank_attack_{attack}", f"injecting {attack} mid-bank-workload"
-            )
-            fired_leader = fire_fault(attack, rng)
-        source, target, amount = plan[i]
-        # Transfer ids are 1-based and unique per attempt: they are the key the
-        # ledger and B3/B4 count applications by.
-        record = bank_transfer(i + 1, source, target, amount)
+    def transfer_next() -> None:
+        transfer_id, (source, target, amount) = next(plan)
+        record = bank_transfer(transfer_id, source, target, amount)
         history.record_transfer(record)
         if record.reason == "unclassified":
             history.note_unclassified()
-        tally[record.outcome] += 1
-        time.sleep(0.05)
 
-    # Restore any nodes that may still be down; the dispatch's auto-heal
-    # threads cover network partitions and freezes, but kill / cascade /
-    # quorum_loss leave containers dead.
-    _restore_killed_nodes()
-    wait_cluster_healthy(timeout=60)
-    if fw is not None:
-        history.close_fault(fw)
+    def tally(outcome: str) -> int:
+        return sum(transfer.outcome == outcome for transfer in history.transfers)
+
+    def transfer_acked() -> None:
+        goal = tally("acked") + each_side
+        until(lambda: tally("acked") >= goal, transfer_next, f"{each_side} more transfers acked")
+
+    transfer_acked()
+    with fault_window(history, f"bank_attack_{attack}", f"{attack} mid-bank-workload"):
+        injector.start()
+        until(lambda: outcome.finished, transfer_next, f"end to {attack}")
+        if outcome.error is not None:
+            raise outcome.error
+        transfer_acked()
 
     console.print(
-        f"  {tally['acked']}/{num_transfers} transfers acked, "
-        f"{tally['rejected']} rejected, {tally['indeterminate']} indeterminate "
-        f"(indeterminate transfers are never retried)"
-        + (f" (attack fired against {fired_leader})" if fired_leader else "")
+        f"  {tally('acked')} transfers acked, {tally('rejected')} rejected, "
+        f"{tally('indeterminate')} indeterminate (indeterminate transfers are never retried)"
     )
 
 
@@ -1502,8 +1033,8 @@ CONTENTION_KEYS: Final[int] = 3
 CONTENTION_WORKERS: Final[int] = 3
 """Concurrent client threads hammering the shared rows."""
 
-CONTENTION_INCREMENTS_PER_WORKER: Final[int] = 60
-"""How many UPDATE-by-1 attempts each worker issues."""
+CONTENTION_ACKED: Final[int] = 60
+"""Increments acked before the leader dies, and again after."""
 
 
 @dataclass
@@ -1542,22 +1073,20 @@ def _try_increment(port: int, key: int) -> str:
 def _contention_worker(
     worker_id: int,
     results: list[IncrementOp],
-    results_lock: threading.Lock,
+    stop: threading.Event,
     rng: random.Random,
 ) -> None:
-    """Hammer CONTENTION_KEYS rows for CONTENTION_INCREMENTS_PER_WORKER iterations.
+    """Hammer CONTENTION_KEYS rows until stopped.
 
     Rotates through gateway ports so each worker probes leader and follower
     routes during the failover window.
     """
     port_idx = worker_id
-    for _ in range(CONTENTION_INCREMENTS_PER_WORKER):
+    while not stop.is_set():
         port = GATEWAY_PORTS[port_idx % len(GATEWAY_PORTS)]
         port_idx += 1
         key = rng.randrange(CONTENTION_KEYS)
-        outcome = _try_increment(port, key)
-        with results_lock:
-            results.append(IncrementOp(key=key, outcome=outcome))
+        results.append(IncrementOp(key=key, outcome=_try_increment(port, key)))
 
 
 def step_concurrent_contention(history: History, console: Console) -> None:
@@ -1577,63 +1106,52 @@ def step_concurrent_contention(history: History, console: Console) -> None:
     ghost-write under split-brain). Indeterminate ops are allowed to have
     either landed or not.
     """
+    leader = settle.healthy_leader()
     console.print(
-        f"[bold]Step 9:[/] concurrent contention "
-        f"({CONTENTION_WORKERS} workers x {CONTENTION_INCREMENTS_PER_WORKER} increments)"
+        f"[bold]Step 9:[/] concurrent contention ({CONTENTION_WORKERS} workers, "
+        f"{CONTENTION_ACKED} increments acked on either side of the death of {leader})"
     )
-    setup_sql = (
+    set_up(
         "DROP TABLE IF EXISTS counters; "
         "CREATE TABLE counters (id INTEGER PRIMARY KEY, val INTEGER NOT NULL); "
         f"INSERT INTO counters SELECT generate_series(0, {CONTENTION_KEYS - 1}), 0;"
     )
-    setup_ok = False
-    for port in GATEWAY_PORTS:
-        rc, _, _ = run_cmd(
-            f'psql -h localhost -p {port} -U postgres -v ON_ERROR_STOP=1 -c "{setup_sql}"',
-            timeout=15,
-        )
-        if rc == 0:
-            setup_ok = True
-            break
-    if not setup_ok:
-        console.print("  [yellow]WARNING:[/] could not create counters table — skipping step 9")
-        history.contention = ContentionRun(skipped=True)
-        return
-
-    leader, _ = find_leader()
-    fw = None
-    if leader is not None:
-        console.print(f"  killing {leader} during contention burst")
-        fw = history.open_fault("kill_leader_contention", f"killed {leader} during contention")
 
     increments: list[IncrementOp] = []
-    increments_lock = threading.Lock()
+    stop = threading.Event()
     workers = [
         threading.Thread(
             target=_contention_worker,
-            args=(i, increments, increments_lock, random.Random(7919 + i)),
+            args=(i, increments, stop, random.Random(7919 + i)),
             name=f"contention-w{i}",
             daemon=True,
         )
         for i in range(CONTENTION_WORKERS)
     ]
+
+    def acked() -> int:
+        return sum(op.outcome == "acked" for op in list(increments))
+
+    def await_acked() -> None:
+        goal = acked() + CONTENTION_ACKED
+        await_until(
+            lambda: True if acked() >= goal else None,
+            budget=UNTIL_TIMEOUT_S,
+            describe=f"{CONTENTION_ACKED} more increments acked",
+            interval=0.1,
+        )
+
     for t in workers:
         t.start()
-
-    # Kill the leader ~25% through the workload — gives each worker enough
-    # acks before the fault to make lost-update violations detectable.
-    if leader is not None:
-        time.sleep(0.5)
-        docker_compose("kill", leader)
-
-    for t in workers:
-        t.join(timeout=60)
-
-    if leader is not None:
-        docker_compose("start", leader)
-        wait_cluster_healthy(timeout=60)
-        if fw is not None:
-            history.close_fault(fw)
+    try:
+        await_acked()
+        with fault_window(history, "kill_leader_contention", f"killed {leader} during contention"):
+            fp.kill_container(leader)
+            await_acked()
+    finally:
+        stop.set()
+        for t in workers:
+            t.join(timeout=60)
 
     # Persist the per-key acked/indeterminate counts for the checker.
     acked_per_key: dict[int, int] = {k: 0 for k in range(CONTENTION_KEYS)}
@@ -1654,13 +1172,11 @@ def step_concurrent_contention(history: History, console: Console) -> None:
 def check_contention_invariant() -> list[Violation]:
     """C1: NO_LOST_UPDATE — db_val[key] in [acked, acked + indeterminate].
 
-    A step that could not set its table up is answered before the read, not
-    after: `counters` does not exist, so the read fails on every port and the
-    unreadable-counters branch below fires. That reported a setup the cluster
-    was too busy recovering to accept as a FATAL lost-update violation.
+    A run that never got to the step is answered before the read: there may be
+    no `counters`, and an absent table is no lost update.
     """
     run = _LAST_HISTORY.contention if _LAST_HISTORY is not None else None
-    if run is None or run.skipped:
+    if run is None:
         return [
             Violation(
                 "C1-WARN",
@@ -1691,7 +1207,7 @@ def _check_contention_against_db(db_val: dict[int, int]) -> list[Violation]:
     """Compare DB values against the in-memory acked / indeterminate counts."""
     violations: list[Violation] = []
     run = _LAST_HISTORY.contention if _LAST_HISTORY is not None else None
-    if run is None or run.skipped:
+    if run is None:
         return violations  # step itself didn't run
     acked, indet = run.acked, run.indeterminate
     if not acked and not indet:
@@ -1725,11 +1241,8 @@ def _check_contention_against_db(db_val: dict[int, int]) -> list[Violation]:
 # Step 10 — monotonic-read session (M1: NO_READ_REGRESSION_ACROSS_FAILOVER)
 # ─────────────────────────────────────────────────────────────────────────────
 
-MONOTONIC_WRITES: Final[int] = 30
-"""How many monotonic values to write across the failover window."""
-
-MONOTONIC_KILL_AT: Final[int] = 15
-"""Which iteration triggers the leader kill (mid-sequence)."""
+MONOTONIC_ACKED: Final[int] = 15
+"""Monotonic values acked before the leader dies, and again after."""
 
 
 def _try_write_monotonic(value: int) -> str:
@@ -1775,10 +1288,9 @@ def _try_read_max_monotonic() -> int | None:
 def step_monotonic_read_session(history: History, console: Console) -> None:
     """Step 10: monotonic-read session test — verify M1.
 
-    Issues `MONOTONIC_WRITES` writes of strictly increasing values (1, 2, …)
-    through the gateway. After each write, performs a read of MAX(val).
-    Triggers a leader kill at `MONOTONIC_KILL_AT` to force a failover
-    mid-sequence. Records every (read_index, observed_max) pair so the
+    Writes strictly increasing values (1, 2, …) through the gateway. After each
+    write, performs a read of MAX(val). Kills the leader mid-sequence, and goes
+    on until the next one has acked. Records every (read_index, observed_max) pair so the
     checker can verify that the observed-max sequence is non-decreasing
     — i.e. no read sees an older max than a prior read did.
 
@@ -1789,55 +1301,37 @@ def step_monotonic_read_session(history: History, console: Console) -> None:
     (split-brain accepting writes that get rolled back) or routing to a
     severely lagging follower.
     """
+    leader = settle.healthy_leader()
     console.print(
         f"[bold]Step 10:[/] monotonic-read session "
-        f"({MONOTONIC_WRITES} writes, kill leader at iter {MONOTONIC_KILL_AT})"
+        f"({MONOTONIC_ACKED} writes acked on either side of the death of {leader})"
     )
-    setup_sql = "DROP TABLE IF EXISTS monotonic; CREATE TABLE monotonic (val INTEGER PRIMARY KEY);"
-    setup_ok = False
-    for port in GATEWAY_PORTS:
-        rc, _, _ = run_cmd(
-            f'psql -h localhost -p {port} -U postgres -v ON_ERROR_STOP=1 -c "{setup_sql}"',
-            timeout=15,
-        )
-        if rc == 0:
-            setup_ok = True
-            break
-    if not setup_ok:
-        console.print("  [yellow]WARNING:[/] could not create monotonic table — skipping step 10")
-        history.monotonic = MonotonicRun(skipped=True)
-        return
+    set_up("DROP TABLE IF EXISTS monotonic; CREATE TABLE monotonic (val INTEGER PRIMARY KEY);")
+    session = history.monotonic = MonotonicRun()
+    values = itertools.count(1)
 
-    observations: list[tuple[int, int]] = []  # (write_iter, observed_max_after_read)
-    acked: list[int] = []
-    leader_killed = False
-    fw = None
-    leader, _ = find_leader()
-
-    for i in range(1, MONOTONIC_WRITES + 1):
-        if i == MONOTONIC_KILL_AT and leader is not None:
-            console.print(f"  killing {leader} at iter {i}")
-            fw = history.open_fault("kill_leader_monotonic", f"killed {leader} at iter {i}")
-            docker_compose("kill", leader)
-            leader_killed = True
-
-        outcome = _try_write_monotonic(i)
-        if outcome == "acked":
-            acked.append(i)
+    def write_and_read() -> None:
+        value = next(values)
+        if _try_write_monotonic(value) == "acked":
+            session.acked.append(value)
         observed_max = _try_read_max_monotonic()
         if observed_max is not None:
-            observations.append((i, observed_max))
-        time.sleep(0.05)
+            session.observations.append((value, observed_max))
 
-    if leader_killed and leader is not None:
-        docker_compose("start", leader)
-        wait_cluster_healthy(timeout=60)
-        if fw is not None:
-            history.close_fault(fw)
+    def write_acked() -> None:
+        goal = len(session.acked) + MONOTONIC_ACKED
+        until(
+            lambda: len(session.acked) >= goal,
+            write_and_read,
+            f"{MONOTONIC_ACKED} more values acked",
+        )
 
-    # Persist for the checker.
-    history.monotonic = MonotonicRun(observations=observations, acked=acked)
-    console.print(f"  acked {len(acked)}/{MONOTONIC_WRITES}, recorded {len(observations)} reads")
+    write_acked()
+    with fault_window(history, "kill_leader_monotonic", f"killed {leader}"):
+        fp.kill_container(leader)
+        write_acked()
+
+    console.print(f"  acked {len(session.acked)}, recorded {len(session.observations)} reads")
 
 
 def check_monotonic_read_invariant() -> list[Violation]:
@@ -1849,7 +1343,7 @@ def check_monotonic_read_invariant() -> list[Violation]:
     """
     violations: list[Violation] = []
     run = _LAST_HISTORY.monotonic if _LAST_HISTORY is not None else None
-    if run is None or run.skipped:
+    if run is None:
         return violations
     obs = run.observations
     if not obs:
@@ -1919,40 +1413,13 @@ def classify_ack_vs_quorum_loss(
     return ACK_OUTSIDE, None
 
 
-def unconverged_leader_rounds(rounds: Sequence[LeaderPollRound]) -> list[LeaderPollRound]:
-    """Rounds inside a disagreement that outlasted `CONVERGENCE_BUDGET_S`.
-
-    Pure, so the self-test can hand it a failover-length disagreement and
-    require silence, then a stuck one and require it back.
-
-    Any single round of disagreement is expected: a deposed leader keeps naming
-    itself until it learns better, and the poll is not synchronised with the
-    cluster's own convergence. What is not expected is disagreement that never
-    resolves — a cluster that has stopped electing rather than one mid-election.
-    """
-    runs: list[list[LeaderPollRound]] = []
-    current: list[LeaderPollRound] = []
-    for r in rounds:
-        if r.leaders_disagree:
-            current.append(r)
-            continue
-        runs.append(current)
-        current = []
-    runs.append(current)
-    return [r for run in runs if _run_span_s(run) > CONVERGENCE_BUDGET_S for r in run]
-
-
-def _run_span_s(run: Sequence[LeaderPollRound]) -> float:
-    return 0.0 if len(run) < 2 else run[-1].ts - run[0].ts
-
-
 def check_invariants(
     history: History,
     db_final: set[int],
     db_total: int | None,
     db_distinct: int | None,
 ) -> list[Violation]:
-    """Check invariants I1-I7 against the complete history.
+    """Check every invariant but I4 of I1-I7 against the complete history.
 
     Returns a (possibly empty) list of findings: FATAL violations plus any
     labelled WARN observations (currently I5-WARN).
@@ -1988,19 +1455,6 @@ def check_invariants(
                 "I3",
                 f"PRIMARY KEY violation: {db_total} rows, {db_distinct} distinct",
                 {"total": db_total, "distinct": db_distinct},
-            )
-        )
-
-    # I4: SINGLE_LEADER
-    split_rounds = unconverged_leader_rounds(history.leader_polls)
-    if split_rounds:
-        example = split_rounds[0]
-        violations.append(
-            Violation(
-                "I4",
-                f"{len(split_rounds)} poll round(s) in a run of leader disagreement "
-                f"longer than a failover can explain",
-                {"example_ts": example.ts, "example_responses": example.responses},
             )
         )
 
@@ -2193,13 +1647,12 @@ def run(
     attack: str = typer.Option(
         "kill",
         "--attack",
-        help="Fault to inject during the bank-transfer step. One of: "
-        "kill, partition, freeze, transfer, cascade, quorum_loss, chaos_storm.",
+        help=f"Fault to inject during the bank-transfer step. One of: {', '.join(ATTACKS)}.",
     ),
     transfers: int = typer.Option(
-        40,
+        20,
         "--transfers",
-        help="Number of bank-transfer attempts in step 8.",
+        help="Bank transfers acked before the fault of step 8, and again after it.",
     ),
     seed: int = typer.Option(
         0,
@@ -2213,9 +1666,8 @@ def run(
 ) -> None:
     """Execute the fault schedule, record full history, check all invariants.
 
-    Runs 10 fault injection steps (~360 write attempts, ~3-5 min wall clock).
-    Layer 1 (I1-I7): checked against the timestamped operation history and
-    background leader polls (0.5s granularity).
+    Runs 10 steps, each of which starts and ends on a settled cluster.
+    Layer 1 (I1-I7): checked against the timestamped operation history.
     Layer 2 (L0, L2-L3): substring presence checks on the collected container log.
     Layer 3 (B1-B4, C1, M1): workload invariants over the bank, counter and
     monotonic tables.
@@ -2223,6 +1675,9 @@ def run(
     Exits 1 if any FATAL finding was produced. WARN observations are printed
     and written to the artifact but do not change the exit code.
     """
+    if attack not in ATTACKS:
+        console.print(f"[bold red]Unknown attack:[/] {attack}")
+        raise typer.Exit(code=2)
     artifact_path = Path(artifact_dir)
     artifact_path.mkdir(parents=True, exist_ok=True)
 
@@ -2235,35 +1690,23 @@ def run(
     console.rule("[bold]CORRECTNESS LITE START")
     console.print(f"seed {run_seed} — replay this run with:\n  {replay}")
 
-    if not wait_cluster_healthy(timeout=120):
-        console.print("[bold red]FATAL:[/] cluster not healthy after 120s")
-        raise typer.Exit(code=2)
-
-    table_created = False
-    for port in GATEWAY_PORTS:
-        rc, _, _ = run_cmd(
-            f"psql -h localhost -p {port} -U postgres -c "
-            f"'CREATE TABLE IF NOT EXISTS jepsen (id INTEGER PRIMARY KEY)'",
-            timeout=10,
-        )
-        if rc == 0:
-            table_created = True
-            break
-    if not table_created:
-        console.print("[bold red]FATAL:[/] could not create jepsen table")
-        raise typer.Exit(code=2)
-
     history = History()
     global _LAST_HISTORY
     _LAST_HISTORY = history
-    sampler = LeaderSampler(history)
-    sampler.start()
+    try:
+        recover()
+        set_up("CREATE TABLE IF NOT EXISTS jepsen (id INTEGER PRIMARY KEY)")
+    except NO_VERDICT as exc:
+        console.print(f"[bold red]FATAL:[/] no healthy cluster to attack: {exc}")
+        raise typer.Exit(code=2) from exc
 
+    findings: list[Violation] = []
+    failure: Exception | None = None
     t0 = time.time()
     try:
         if bank_only:
             console.print(f"[bold yellow]--bank-only:[/] running step 8 with attack={attack} only")
-            step_bank_transfer(history, console, rng, attack=attack, num_transfers=transfers)
+            step_bank_transfer(history, console, rng, attack, transfers)
         else:
             step_baseline(history, console)
             step_kill_leader(history, console)
@@ -2272,17 +1715,18 @@ def run(
             step_majority_loss(history, console)
             step_full_restart(history, console)
             step_final_steady(history, console)
-            step_bank_transfer(history, console, rng, attack=attack, num_transfers=transfers)
+            step_bank_transfer(history, console, rng, attack, transfers)
             step_concurrent_contention(history, console)
             step_monotonic_read_session(history, console)
-    finally:
-        sampler.stop()
+    except settle.ClusterNotSettled as exc:
+        findings.append(Violation("I4", f"The nodes never came to agree again: {exc}"))
+    except NO_VERDICT as exc:
+        failure = exc
+        with contextlib.suppress(*NO_VERDICT):
+            recover()
 
     elapsed = time.time() - t0
-
-    console.print(f"\nFault schedule complete in {elapsed:.0f}s. Waiting for cluster recovery…")
-    wait_cluster_healthy(timeout=60)
-    time.sleep(3)
+    console.print(f"\nFault schedule ended after {elapsed:.0f}s.")
 
     if bank_only:
         # In bank-only mode the `jepsen` table is empty, so the regular
@@ -2293,24 +1737,23 @@ def run(
         db_final: set[int] = set()
         db_total: int | None = 0
         db_distinct: int | None = 0
-        findings: list[Violation] = []
         findings.extend(check_bank_invariants())
         logs_path = artifact_path / "docker-compose.log"
         run_cmd(f"docker compose logs --no-color > {logs_path} 2>&1", timeout=30)
         console.print(f"Logs written to {logs_path}")
     else:
         console.print("Reading final DB state…")
-        maybe_db_final = read_all_from_db()
-        if maybe_db_final is None:
-            console.print("[bold red]FATAL:[/] could not read from database after recovery")
+        try:
+            db_final = await_all_from_db()
+        except WaitTimeout as exc:
+            console.print(f"[bold red]FATAL:[/] {failure or findings or exc}")
             log_path = artifact_path / "docker-compose.log"
             run_cmd(f"docker compose logs --no-color > {log_path} 2>&1", timeout=30)
-            raise typer.Exit(code=2)
-        db_final = maybe_db_final
+            raise typer.Exit(code=2) from exc
 
         db_total, db_distinct = check_duplicates()
 
-        findings = check_invariants(history, db_final, db_total, db_distinct)
+        findings.extend(check_invariants(history, db_final, db_total, db_distinct))
 
         # ── Layer 2: log grep checks (L0, L2-L3) ────────────────────────────
         logs_path = artifact_path / "docker-compose.log"
@@ -2354,11 +1797,6 @@ def run(
         f"{sum(1 for tr in history.transfers if tr.outcome == 'acked')} / "
         f"{sum(1 for tr in history.transfers if tr.outcome == 'indeterminate')}",
     )
-    t.add_row("Leader poll rounds", str(len(history.leader_polls)))
-    t.add_row(
-        "Leader-disagreement rounds",
-        str(sum(1 for r in history.leader_polls if r.leaders_disagree)),
-    )
     t.add_row("Fault windows", str(len(history.faults)))
     t.add_row("Intermediate snapshots", str(len(history.snapshots)))
     t.add_row("Wall clock", f"{elapsed:.0f}s")
@@ -2366,9 +1804,9 @@ def run(
     inv_ids: tuple[str, ...]
     warn_ids: tuple[str, ...]
     if bank_only:
-        # Only the bank invariants were actually evaluated; anything else
+        # Only these were actually evaluated; anything else
         # would be a misleading green check.
-        inv_ids = ("B1", "B2", "B3", "B4")
+        inv_ids = ("I4", "B1", "B2", "B3", "B4")
         warn_ids = ()
     else:
         inv_ids = (
@@ -2458,9 +1896,6 @@ def run(
             }
             for tr in history.transfers
         ],
-        "leader_poll_rounds": len(history.leader_polls),
-        "leader_disagreement_rounds": sum(1 for r in history.leader_polls if r.leaders_disagree),
-        "unconverged_leader_rounds": len(unconverged_leader_rounds(history.leader_polls)),
         "fault_windows": [
             {
                 "kind": fw.kind,
@@ -2491,12 +1926,10 @@ def run(
     # would be checked against a window where nothing happened. Exit 2 (infra),
     # distinct from 1 (a real violation), and only after the artifacts are on
     # disk so the failure is debuggable.
-    fault_errors = fault_thread_errors()
-    if fault_errors:
+    if failure is not None:
         console.print(
-            "\n[bold red]FATAL:[/] faults failed to inject, so the invariants "
-            "above were checked against windows that may contain no fault:\n  "
-            + "\n  ".join(fault_errors)
+            "\n[bold red]FATAL:[/] the schedule was not carried out, so the invariants "
+            f"above were checked against part of it: {type(failure).__name__}: {failure}"
         )
         console.print(f"Replay: {replay}", soft_wrap=True)
         raise typer.Exit(code=2)

@@ -37,17 +37,7 @@ jobs:
       - name: Build and start cluster
         run: docker compose up -d --build
 
-      - name: Wait for cluster to bootstrap
-        run: |
-          echo "Waiting for cluster to be ready..."
-          for i in $(seq 1 60); do
-            if curl -sf http://localhost:9081/api/v1/cluster/leader > /dev/null 2>&1; then
-              echo "Cluster ready after ${i}s"
-              break
-            fi
-            sleep 1
-          done
-
+      # It waits for the cluster to settle itself.
       - name: Run Correctness Lite
         run: ./testing/correctness_lite.py
 
