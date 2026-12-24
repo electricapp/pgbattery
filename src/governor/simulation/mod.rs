@@ -59,6 +59,8 @@ enum Sabotage {
     CommitWaitsForNobody,
     /// The sync list is reported set and never is.
     SyncListNeverLands,
+    /// The sync list is set, and commits are taken to wait for it.
+    ListTakenForItsEffect,
     /// Every sync standby is taken to hold what its primary shows.
     StandbysTakenAsLevel,
     /// A standby follows under its sync name without showing that its WAL is
@@ -501,11 +503,20 @@ fn every_sabotage_is_caught() {
     }
 }
 
+/// The log says sync again only once commits wait for the list, which is later
+/// than the list is in place.
 #[test]
 fn a_write_acknowledged_as_sync_returns_survives_the_leader() {
-    for seed in 0..20 {
+    let run = |seed, sabotage| {
         let plan = Plan::Scripted(&SYNC_RESTORED_UNKNOWN_TO_ITS_STANDBY);
-        let verdict = verdict(seed, World::new(seed, plan, None));
+        verdict(seed, World::new(seed, plan, sabotage))
+    };
+    let taken = (0..20).map(|seed| run(seed, Some(Sabotage::ListTakenForItsEffect)));
+    let alone = taken.filter(|verdict| verdict.breaks("R2")).count();
+    println!("ListTakenForItsEffect: {alone} of 20 seeds");
+    assert!(alone > 0, "no checkpointer was busy as sync returned");
+    for seed in 0..20 {
+        let verdict = run(seed, None);
         assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
     }
 }

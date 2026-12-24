@@ -439,9 +439,9 @@ impl Supervisor {
     ///   required. `PostgreSQL` does not begin honouring the sync list the
     ///   instant it is written, so a primary can carry a correct list and still
     ///   acknowledge a commit nothing else holds. The reconciler lifts the
-    ///   flag once a standby is designated `sync`, or once an async fallback
-    ///   is committed; until then a client gets a clean read-only error rather
-    ///   than a promise that can vanish.
+    ///   flag once commits were shown to wait for the list and a standby is
+    ///   `sync`, or once an async fallback is committed; until then a client
+    ///   gets a clean read-only error rather than a promise that can vanish.
     ///
     /// Neither failure aborts the promotion — the cluster still needs a
     /// primary, and the reconciler levels both settings on every pass.

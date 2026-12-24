@@ -594,11 +594,8 @@ pub struct PgWriteState {
     pub sync_list_empty: bool,
     /// Standbys `PostgreSQL` currently reports as `sync_state = 'sync'`.
     ///
-    /// The count matters rather than the GUC text: a freshly promoted primary
-    /// can carry a correct, non-empty `synchronous_standby_names` and still
-    /// acknowledge commits no standby holds, because the wait is gated on
-    /// state that lags promotion. A standby designated `sync` is the point at
-    /// which the configured durability is actually being delivered.
+    /// Enough of them can release a commit that waits. That commits do wait is
+    /// shown apart (`Supervisor::commits_wait_for`).
     pub sync_standbys: usize,
 }
 

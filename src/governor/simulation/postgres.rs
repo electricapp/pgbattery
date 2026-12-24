@@ -31,8 +31,8 @@ use super::wal::{Place, RECORD, Record, Wal};
 use crate::governor::pg_control::{DrainSession, MODEL_LINEAGE, PgControl, PgFence};
 use crate::governor::state_machine::{ClusterState, NodeId};
 use crate::supervisor::{
-    FollowTerms, Followed, NO_STANDBY, PgWriteState, PostmasterState, ReadOnlyGuc, ReplicationStat,
-    ReplicationState, SettledWal, SyncState, TimelineInfo, WalHistory,
+    CommitsWait, FollowTerms, Followed, NO_STANDBY, PgWriteState, PostmasterState, ReadOnlyGuc,
+    ReplicationStat, ReplicationState, SettledWal, SyncState, TimelineInfo, WalHistory,
 };
 
 /// `wal_sender_timeout`, and how long a libpq client waits on a silent peer.
@@ -115,6 +115,9 @@ struct Server {
     standbys: BTreeMap<u64, Walsender>,
     /// Commits waiting for a standby.
     waiting: Vec<Commit>,
+    /// Whether they do: the checkpointer has read that there is a sync list.
+    commits_wait: bool,
+    started: Duration,
     wal_moved: Arc<Notify>,
     /// Whether this standby's receiver is streaming.
     streaming: bool,
@@ -197,13 +200,13 @@ impl Postgres {
     }
 
     /// Up to where every commit is acknowledged, and whether a standby holds
-    /// them.
+    /// them. None while the list is empty and commits wait all the same.
     fn acknowledged_to(&self, sabotage: Option<Sabotage>) -> Option<(u64, bool)> {
-        let waits = sabotage != Some(Sabotage::CommitWaitsForNobody);
-        let Some((required, _)) = self.sync_list().filter(|_| waits) else {
-            return Some((u64::MAX, false));
-        };
         let server = self.server.as_ref()?;
+        if !server.commits_wait || sabotage == Some(Sabotage::CommitWaitsForNobody) {
+            return Some((u64::MAX, false));
+        }
+        let (required, _) = self.sync_list()?;
         let sync = self.sync_standbys();
         if sync.len() < required {
             return None;
@@ -416,12 +419,31 @@ impl Pg {
         }
     }
 
+    /// Write the sync list. Commits go by it once the checkpointer has read it:
+    /// at once, or after what is left of a checkpoint.
+    fn write_sync_list(&self, pg: &mut Postgres, names: &str) {
+        pg.sync_names = names.to_string();
+        let checkpointer = self.clone();
+        tokio::spawn(async move {
+            let busy = checkpointer.rng.lock().random_bool(0.2);
+            checkpointer.takes(1..if busy { 2_000 } else { 20 }).await;
+            let mut pg = checkpointer.data.0.lock();
+            let waits = !pg.sync_names.is_empty();
+            if let Some(server) = pg.server.as_mut() {
+                server.commits_wait = waits;
+            }
+            checkpointer.acknowledge(&mut pg);
+        });
+    }
+
     /// Bring a server up on the directory as it stands.
     fn launch(&self, pg: &mut Postgres) {
         let upstream = pg.upstream.filter(|_| pg.standby);
         pg.server = Some(Server {
             standbys: BTreeMap::new(),
             waiting: Vec::new(),
+            commits_wait: !pg.sync_names.is_empty(),
+            started: self.clock.elapsed(),
             wal_moved: Arc::new(Notify::new()),
             streaming: false,
             receiver: upstream.map(|upstream| tokio::spawn(self.clone().receive(upstream))),
@@ -831,7 +853,7 @@ impl PgControl for Pg {
             .query(|pg| {
                 if pg.standby {
                     // Armed before the promotion, which ends the receiver.
-                    pg.sync_names = sync_standby_names.to_string();
+                    self.write_sync_list(pg, sync_standby_names);
                     pg.readonly |= !sync_standby_names.is_empty();
                     self.follow(pg, None);
                     pg.said = None;
@@ -1134,10 +1156,37 @@ impl PgControl for Pg {
         self.query(|pg| {
             if lands && pg.sync_names != names {
                 self.log(format_args!("sync list becomes \"{names}\""));
-                pg.sync_names = names.to_string();
+                self.write_sync_list(pg, names);
                 pg.said = pg.said.filter(|_| names == NO_STANDBY);
                 self.acknowledge(pg);
             }
+        })
+        .await
+    }
+
+    async fn commits_wait_for(
+        &self,
+        names: &str,
+        shown: Option<CommitsWait>,
+    ) -> Result<Option<CommitsWait>> {
+        let ask = || self.query(|pg| pg.server.as_ref().is_some_and(|s| s.commits_wait));
+        let emptied = self.query(|pg| pg.sync_names.is_empty()).await?;
+        if emptied && ask().await? {
+            return Ok(None);
+        }
+        self.set_sync_standby_names(names).await?;
+        let waits = ask().await? || self.sabotage == Some(Sabotage::ListTakenForItsEffect);
+        self.query(|pg| {
+            let started = pg.server.as_ref().map(|server| server.started);
+            let server = format!("{started:?}");
+            let shown = shown.filter(|shown| !emptied && shown.server == server);
+            let alone_until = pg.wal.end().lsn;
+            shown.or_else(|| {
+                waits.then_some(CommitsWait {
+                    server,
+                    alone_until,
+                })
+            })
         })
         .await
     }

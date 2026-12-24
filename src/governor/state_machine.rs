@@ -46,7 +46,9 @@ pub struct ClusterState {
     /// non-empty value, i.e. recent writes are protected by sync replication.
     ///
     /// Tri-state so that "we don't yet know" is distinct from "known async":
-    /// - `Some(true)`  — sync replication is active (tight catch-up threshold).
+    /// - `Some(true)`  — sync replication is active (tight catch-up threshold):
+    ///   every acknowledged commit is on the standbys, those from before the
+    ///   return to sync included.
     /// - `Some(false)` — known async (loose 16 MB threshold, the published RPO).
     /// - `None`        — unknown. This is the post-restart state before any
     ///   `SetSyncMode` has been observed (the applied state machine is not

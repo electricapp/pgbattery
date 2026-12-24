@@ -22,6 +22,9 @@ pub(super) enum StaysClosed {
     HoldDown,
     /// The sync list is empty, and no fallback to async is committed.
     NoSyncList,
+    /// Commits were not shown to wait for the list. The checkpointer reads it
+    /// between two checkpoints, or while one is on schedule.
+    CommitsDoNotWait,
     /// Fewer standbys are `sync` than a commit waits for.
     TooFewSync,
     /// Fewer of them hold every commit readable here than a commit waits for.
@@ -29,13 +32,15 @@ pub(super) enum StaysClosed {
 }
 
 /// What a closed primary still owes the sync durability it promises, when
-/// `holders` of its sync standbys have every commit readable here.
+/// `holders` of its sync standbys have every commit readable here. `waits` says
+/// that commits were shown to wait for them.
 ///
 /// Reads open with writes, so under sync the standbys must hold what they
 /// would show and not only the commits to come. Under committed async nothing
 /// is promised of a standby, and none is waited for.
 pub(super) const fn undelivered(
     state: PgWriteState,
+    waits: bool,
     holders: usize,
     required: usize,
     committed_async: bool,
@@ -48,10 +53,14 @@ pub(super) const fn undelivered(
             StaysClosed::TooFewSync
         });
     }
-    if list_empty || committed_async || holders >= required {
+    if list_empty || committed_async {
         None
-    } else {
+    } else if !waits {
+        Some(StaysClosed::CommitsDoNotWait)
+    } else if holders < required {
         Some(StaysClosed::CommitsUnheld)
+    } else {
+        None
     }
 }
 
@@ -84,32 +93,36 @@ impl Released {
     pub(super) async fn holders<P: PgControl>(&mut self, pg: &P, exposures: u64) -> usize {
         let end = match self.0 {
             Some((seen, end)) if seen == exposures => Some(end),
-            _ => within_budget(pg.released_wal_end()).await.flatten(),
+            _ => {
+                let end = pg.released_wal_end();
+                let end = within_budget("Reading which commits are readable", end).await;
+                end.flatten()
+            }
         };
         self.0 = end.map(|end| (exposures, end));
         let Some(end) = end else {
             return 0;
         };
-        within_budget(pg.sync_standbys_holding(end))
-            .await
-            .unwrap_or_default()
+        let holding = pg.sync_standbys_holding(end);
+        let holding = within_budget("Reading what the standbys hold", holding).await;
+        holding.unwrap_or_default()
     }
 }
 
-async fn within_budget<T>(
-    query: impl Future<Output = pgbattery_core::Result<T>> + Send,
+/// What `asked` comes to within a pass's budget for it; `None`, and `what` it
+/// was in the log, when it failed or took longer.
+pub(super) async fn within_budget<T>(
+    what: &str,
+    asked: impl Future<Output = pgbattery_core::Result<T>> + Send,
 ) -> Option<T> {
-    match tokio::time::timeout(TICK_SQL_BUDGET, query).await {
+    match tokio::time::timeout(TICK_SQL_BUDGET, asked).await {
         Ok(Ok(answer)) => Some(answer),
         Ok(Err(e)) => {
-            warn!(error = %e, "Could not read what the standbys hold");
+            warn!(error = %e, "{what} failed");
             None
         }
         Err(_) => {
-            warn!(
-                budget_ms = budget_ms(),
-                "Reading what the standbys hold exceeded its budget"
-            );
+            warn!(budget_ms = budget_ms(), "{what} exceeded its budget");
             None
         }
     }

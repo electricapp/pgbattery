@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static METRICS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Standbys `PostgreSQL` reports `sync_state = 'sync'`, read by the lease
-/// tick's write-gate probe. The evidence `doctor` gates `replication:sync` on.
+/// Standbys `PostgreSQL` reports `sync_state = 'sync'`, read by the write-gate
+/// probe, once commits were shown to wait for them. The evidence `doctor` gates
+/// `replication:sync` on.
 pub(crate) const SYNC_STANDBYS_CONFIRMED_GAUGE: &str = "pgbattery_sync_standbys_confirmed";
 
 /// Sync standbys this voter set requires (`required_sync_standbys`), from the
@@ -153,7 +154,7 @@ pub fn init_metrics(addr: SocketAddr) -> Result<()> {
     );
     describe_gauge!(
         SYNC_STANDBYS_CONFIRMED_GAUGE,
-        "Standbys PostgreSQL reports sync_state=sync, from the reconciler's write-gate probe (0 when the probe did not answer)"
+        "Standbys PostgreSQL reports sync_state=sync, from the reconciler's write-gate probe (0 when the probe did not answer, or while commits do not wait for them)"
     );
     describe_gauge!(
         SYNC_STANDBYS_REQUIRED_GAUGE,

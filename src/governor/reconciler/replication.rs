@@ -133,13 +133,12 @@ pub(super) const fn plan_sync_replication(
 
 /// Whether this primary may take writes.
 ///
-/// The evidence is standbys `PostgreSQL` designates `sync`, not the GUC text:
-/// a freshly promoted primary can carry a correct list and still acknowledge
-/// commits nobody holds. An empty list is in force only when no ack is
-/// required, or when the async fallback is committed; an empty list with
-/// neither (a list lost to a restart, a failed arm) would acknowledge at
-/// RPO>0 while the cluster still believes sync, and rewinds budget on that
-/// belief.
+/// It needs standbys `PostgreSQL` designates `sync`, not only their names in
+/// the list; `opening::undelivered` asks for more. An empty list is in force
+/// only when no ack is required, or when the async fallback is committed; an
+/// empty list with neither (a list lost to a restart, a failed arm) would
+/// acknowledge at RPO>0 while the cluster still believes sync, and rewinds
+/// budget on that belief.
 pub(super) const fn writes_may_open(
     sync_list_empty: bool,
     sync_standbys: usize,

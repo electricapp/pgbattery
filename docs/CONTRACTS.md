@@ -21,7 +21,9 @@ The promise holds while sync is the committed mode. From the commit of
 `SetSyncMode{active: false}` to the commit of the return, async is in force: the
 leader acknowledges what no standby has, and a failover may lose it. Up to
 16 MB of WAL is discarded (the async RPO); a former primary holding more
-refuses to discard it and stays out.
+refuses to discard it and stays out. The return is committed once commits wait
+for the standbys again and those hold everything acknowledged until then, so
+from there on the promise covers those writes too.
 
 A write that as many standbys as sync requires held when it was acknowledged
 survives in either mode (L3), so async risks only the others. An acknowledgement
@@ -261,7 +263,9 @@ of voters that leaves a majority without it.
 flush is only observable when nothing can cover for it, which is
 `testing/durability_crash.py` in `cluster-crash` mode; `testing/torn_write.py`
 and `testing/torn_raft.py` cover what survives when a write reaches the disk
-only in part. A change of voters is held to it by the unit and property tests of
+only in part. `crates/pgbattery-supervisor/tests/sync_list.rs` holds a real
+PostgreSQL's checkpointer, on which it depends whether a commit waits at all. A
+change of voters is held to it by the unit and property tests of
 `governor/reconciler`.
 
 ---

@@ -177,21 +177,22 @@ impl VoterWatch {
         }
     }
 
-    /// Answer who asked, once the list of `plan` has been `installed`. A commit
-    /// under `committed_async` is promised to no standby.
+    /// Answer who asked, once the list of `plan` is installed and has
+    /// `delivered`: commits wait for it, and the standbys have those that did
+    /// not. A commit under `committed_async` is promised to no standby.
     pub(super) fn answer(
         &mut self,
         leader: NodeId,
         plan: Plan,
         stats: &[ReplicationStat],
-        installed: bool,
+        delivered: bool,
         committed_async: bool,
     ) {
         let Some((asked, cost)) = plan.change else {
             self.proving = None;
             return;
         };
-        let costless = cost == Cost::Nothing && (installed || plan.quorum.required == 0);
+        let costless = cost == Cost::Nothing && (delivered || plan.quorum.required == 0);
         if committed_async || costless {
             self.proving = None;
             self.change.allow(&asked);
@@ -212,7 +213,7 @@ impl VoterWatch {
         } else {
             self.change.wait_for(&asked, behind(&new, stats, through));
         }
-        self.proving = (cost == Cost::Flush && installed).then_some((asked, through));
+        self.proving = (cost == Cost::Flush && delivered).then_some((asked, through));
     }
 }
 

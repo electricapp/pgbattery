@@ -1,0 +1,169 @@
+//! When commits wait for the sync list, against a real `PostgreSQL`: once its
+//! checkpointer has read that there is one, and not when it is installed.
+//!
+//! `PGBATTERY_PG_BIN_DIR=/usr/lib/postgresql/18/bin \
+//!  cargo test -p pgbattery-supervisor --test sync_list -- --ignored`
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
+
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pgbattery_core::{PgAuthMode, WalLevel};
+use pgbattery_supervisor::{CommitsWait, InMemory, NO_STANDBY, Supervisor, SupervisorConfig};
+
+/// No standby exists, so a commit that heeds either never returns.
+const LIST: &str = "FIRST 1 (pgbattery_node_2, pgbattery_node_3)";
+const NEXT_LIST: &str = "FIRST 1 (pgbattery_node_2)";
+
+/// A primary as it starts: writes are fenced and it has no list.
+async fn fenced_primary(dir: &tempfile::TempDir) -> Supervisor {
+    let bin = std::env::var("PGBATTERY_PG_BIN_DIR").expect("PGBATTERY_PG_BIN_DIR is not set");
+    let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let config = SupervisorConfig {
+        pg_bin_dir: bin.into(),
+        pg_data_dir: dir.path().join("node1"),
+        pg_port: free.local_addr().unwrap().port(),
+        pg_user: "postgres".to_string(),
+        wal_level: WalLevel::Replica,
+        node_id: 1,
+        pg_auth_mode: PgAuthMode::Trust,
+        wal_archive_dir: None,
+    };
+    drop(free);
+    std::fs::create_dir(&config.pg_data_dir).unwrap();
+    let mut primary = Supervisor::new(config, Arc::new(InMemory::default()));
+    primary.initialize().await.unwrap();
+    primary.start().await.unwrap();
+    primary
+}
+
+/// Stop the checkpointer or let it go on. One that is stopped is one in the
+/// middle of a long checkpoint: neither reads the configuration.
+async fn checkpointer(primary: &Supervisor, signal: &str) {
+    let pid = "SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'";
+    let pid = primary.execute_sql(pid).await.unwrap();
+    let sent = Command::new("sh")
+        .args(["-c", &format!("kill -{signal} {}", pid.trim())])
+        .status();
+    assert!(sent.unwrap().success());
+}
+
+/// Whether a client that creates `table` is told so, though no standby has it.
+/// The name is new each time: a commit still waiting holds a lock on its own.
+async fn acknowledges_alone(primary: &Supervisor, table: &str) -> bool {
+    let create = format!("CREATE TABLE {table} ()");
+    let write = ["SET TRANSACTION READ WRITE", &create];
+    let told = async { drop(primary.execute_transaction(&write).await.unwrap()) };
+    let told = tokio::time::timeout(Duration::from_secs(1), told).await;
+    told.is_ok()
+}
+
+async fn until_shown(primary: &Supervisor, list: &str) -> CommitsWait {
+    for _ in 0..200 {
+        if let Some(shown) = primary.commits_wait_for(list, None).await.unwrap() {
+            return shown;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    unreachable!("the checkpointer has read {list}, and commits do not wait");
+}
+
+async fn sessions_left_waiting(primary: &Supervisor) -> String {
+    let waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'";
+    primary.execute_sql(waiting).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn commits_wait_for_a_list_once_the_checkpointer_has_read_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut primary = fenced_primary(&dir).await;
+
+    checkpointer(&primary, "STOP").await;
+    let shown = primary.commits_wait_for(LIST, None).await.unwrap();
+    assert_eq!(primary.get_sync_standby_names().await.unwrap(), LIST);
+    let alone = acknowledges_alone(&primary, "early").await;
+    assert!(alone, "the fault did not bite");
+    assert_eq!(shown, None, "took the list for its effect");
+
+    checkpointer(&primary, "CONT").await;
+    until_shown(&primary, LIST).await;
+    assert_eq!(sessions_left_waiting(&primary).await, "0");
+    assert!(!acknowledges_alone(&primary, "late").await);
+    primary.stop().await.unwrap();
+}
+
+/// The other way it is as slow, and a list that follows too soon would be
+/// undone by the empty one.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn no_list_follows_an_empty_one_the_checkpointer_has_yet_to_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut primary = fenced_primary(&dir).await;
+    let shown = until_shown(&primary, LIST).await;
+
+    checkpointer(&primary, "STOP").await;
+    primary.set_sync_standby_names("").await.unwrap();
+    for _ in 0..3 {
+        let again = primary.commits_wait_for(LIST, Some(shown.clone())).await;
+        assert_eq!(again.unwrap(), None);
+        assert_eq!(primary.get_sync_standby_names().await.unwrap(), "");
+        assert_eq!(sessions_left_waiting(&primary).await, "0");
+    }
+
+    checkpointer(&primary, "CONT").await;
+    let again = until_shown(&primary, LIST).await;
+    assert!(again.alone_until > shown.alone_until);
+    primary.stop().await.unwrap();
+}
+
+/// With no checkpointer to help, commits go on waiting from one list to the
+/// next, and one that names nobody is a list.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn commits_wait_through_a_change_of_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut primary = fenced_primary(&dir).await;
+    until_shown(&primary, NO_STANDBY).await;
+
+    checkpointer(&primary, "STOP").await;
+    let mut shown = None;
+    let lists = [
+        (LIST, "a"),
+        (NEXT_LIST, "b"),
+        (NO_STANDBY, "c"),
+        (LIST, "d"),
+    ];
+    for (list, table) in lists {
+        shown = primary.commits_wait_for(list, shown).await.unwrap();
+        assert!(shown.is_some(), "{list}");
+        assert!(!acknowledges_alone(&primary, table).await, "{list}");
+    }
+    checkpointer(&primary, "CONT").await;
+    primary.stop().await.unwrap();
+}
+
+/// What was shown of one server is not taken for the next.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn every_server_is_asked_about_its_own_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut primary = fenced_primary(&dir).await;
+    let first = until_shown(&primary, LIST).await;
+    let kept = primary.commits_wait_for(LIST, Some(first.clone())).await;
+    assert_eq!(kept.unwrap(), Some(first.clone()));
+
+    primary.stop().await.unwrap();
+    primary.start().await.unwrap();
+    let next = primary.commits_wait_for(LIST, Some(first.clone())).await;
+    let next = next.unwrap().expect("commits wait from the first one on");
+    assert_ne!(next.server, first.server);
+    assert!(next.alone_until > first.alone_until);
+    primary.stop().await.unwrap();
+}

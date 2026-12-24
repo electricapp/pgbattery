@@ -25,7 +25,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use pgbattery_core::{NodeId, Result, WalEnd};
 
-use crate::supervisor::{Followed, PgWriteState, SettledWal, TimelineInfo};
+use crate::supervisor::{CommitsWait, Followed, PgWriteState, SettledWal, TimelineInfo};
 
 /// The `PostgreSQL` operations the orchestration layer performs.
 ///
@@ -135,8 +135,17 @@ pub trait PgControl: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<Vec<crate::supervisor::ReplicationStat>>> + Send;
 
-    /// Set `synchronous_standby_names` and reload.
+    /// Set `synchronous_standby_names` and reload. Commits heed the change
+    /// some time later.
     fn set_sync_standby_names(&self, names: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// Set a list that is not empty and show that commits wait for it, unless
+    /// `shown` still says so; `None` while that cannot be shown.
+    fn commits_wait_for(
+        &self,
+        names: &str,
+        shown: Option<CommitsWait>,
+    ) -> impl Future<Output = Result<Option<CommitsWait>>> + Send;
 
     fn create_replication_slot(&self, node_id: NodeId) -> impl Future<Output = Result<()>> + Send;
 
@@ -330,6 +339,14 @@ impl PgControl for crate::supervisor::Supervisor {
         Self::set_sync_standby_names(self, names).await
     }
 
+    async fn commits_wait_for(
+        &self,
+        names: &str,
+        shown: Option<CommitsWait>,
+    ) -> Result<Option<CommitsWait>> {
+        Self::commits_wait_for(self, names, shown).await
+    }
+
     async fn create_replication_slot(&self, node_id: NodeId) -> Result<()> {
         Self::create_replication_slot(self, node_id).await
     }
@@ -426,6 +443,8 @@ pub struct ModelPg {
     /// This node's lease, if it lapses and returns while the standbys are
     /// asked what they hold.
     pub lapses: Option<super::SharedLeaseState>,
+    /// Whether the checkpointer reads a sync list as soon as it is installed.
+    pub checkpointer_reads: bool,
     /// Whether the postmaster this node owned has exited.
     pub exited: bool,
     /// The leader has no primary to follow yet.
@@ -468,6 +487,7 @@ impl Default for ModelPg {
             wal_end: 0,
             standbys_flushed: 0,
             lapses: None,
+            checkpointer_reads: true,
             exited: false,
             leader_not_ready: false,
             given_up: None,
@@ -801,6 +821,23 @@ impl PgControl for ModelPg {
             *current = Some(names.to_string());
         }
         Ok(())
+    }
+
+    async fn commits_wait_for(
+        &self,
+        names: &str,
+        shown: Option<CommitsWait>,
+    ) -> Result<Option<CommitsWait>> {
+        let emptied = self
+            .sync_names
+            .lock()
+            .is_ok_and(|names| names.as_deref() == Some(""));
+        self.set_sync_standby_names(names).await?;
+        let now = self.checkpointer_reads.then(|| CommitsWait {
+            server: "model".to_string(),
+            alone_until: self.wal_end,
+        });
+        Ok(shown.filter(|_| !emptied).or(now))
     }
 
     async fn create_replication_slot(&self, node_id: NodeId) -> Result<()> {

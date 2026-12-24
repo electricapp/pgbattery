@@ -33,7 +33,7 @@ use tracing::{debug, error, info, warn};
 
 use self::clearance::Clearance;
 use self::follow::Pending;
-use self::opening::{ClosedFor, Released, StaysClosed};
+use self::opening::{ClosedFor, Released, StaysClosed, within_budget};
 use self::replication::{
     Replicas, SyncPlan, peer_voter_names, plan_sync_replication, required_sync_standbys,
 };
@@ -54,7 +54,9 @@ use super::storage::RedbLogStorage;
 use super::voter_change::SharedVoterChange;
 use super::wal_positions::SharedWalPositions;
 use crate::observability::spec_trace::{self, SpecEvent};
-use crate::supervisor::{FollowTerms, Followed, LineageTerm, PostmasterState, Supervisor};
+use crate::supervisor::{
+    CommitsWait, FollowTerms, Followed, LineageTerm, PostmasterState, Supervisor,
+};
 
 /// Pass cadence with nothing to wake it sooner.
 const PASS_INTERVAL: Duration = Duration::from_secs(1);
@@ -422,6 +424,9 @@ pub(crate) struct NodeReconciler {
     lsn: LsnCadence,
     wal_positions: SharedWalPositions,
     clearance: Clearance,
+    /// What was last shown of this primary's commits; `PostgreSQL` is asked
+    /// each pass whether it still holds.
+    commits_wait: Option<CommitsWait>,
     released: Released,
     closed_for: ClosedFor,
     voter_watch: VoterWatch,
@@ -464,6 +469,7 @@ impl NodeReconciler {
             lsn: LsnCadence::default(),
             wal_positions,
             clearance: Clearance::new(following),
+            commits_wait: None,
             released: Released::default(),
             closed_for: ClosedFor::default(),
             voter_watch: VoterWatch::new(voter_change),
@@ -834,28 +840,17 @@ impl NodeReconciler {
         // the committed mode, so acknowledging at RPO>0 while the log says sync
         // would let a later rewind discard acknowledged commits unchecked.
         // Sync only tightens, so its list goes in first, and sync is committed
-        // only over a list that did.
-        let installs = active || committed_async;
-        let installed = installs
-            && match tokio::time::timeout(TICK_SQL_BUDGET, pg.set_sync_standby_names(&list)).await {
-                Ok(Ok(())) => true,
-                Ok(Err(e)) => {
-                    warn!(error = %e, "Failed to set synchronous_standby_names");
-                    false
-                }
-                Err(_) => {
-                    warn!(
-                        budget_ms = budget_ms(),
-                        "Setting synchronous_standby_names exceeded its budget"
-                    );
-                    false
-                }
-            };
-        if view.committed_sync != Some(active) && (installed || !active) {
+        // once the standbys have all that was acknowledged without them.
+        let delivered = active && self.hold_to_list(pg, view, &list, required).await;
+        if !active && committed_async {
+            let empties = pg.set_sync_standby_names(&list);
+            within_budget("Emptying the sync list", empties).await;
+        }
+        if view.committed_sync != Some(active) && (delivered || !active) {
             out.propose(view, Effect::CommitSyncMode(active));
         }
         // The list in force: an empty one held back keeps the previous list.
-        let listed = active || !installs;
+        let listed = active || !committed_async;
         metrics::gauge!("pgbattery_replication_sync").set(if listed { 1.0 } else { 0.0 });
         #[allow(clippy::cast_precision_loss, reason = "small voter count")]
         metrics::gauge!("pgbattery_sync_standbys").set(if listed { streaming as f64 } else { 0.0 });
@@ -863,10 +858,37 @@ impl NodeReconciler {
             self.node_id,
             durability,
             &stats,
-            active && installed,
+            delivered,
             committed_async && !active,
         );
         self.open_writes(pg, view, required).await
+    }
+
+    /// Have commits wait for `list`, and say whether every one acknowledged so
+    /// far is on `required` standbys.
+    ///
+    /// Unless the log says sync, this primary may have acknowledged some alone.
+    /// They lie before the position read once commits were shown to wait. Under
+    /// load no standby is ever level with the newest one.
+    async fn hold_to_list<P: PgControl>(
+        &mut self,
+        pg: &P,
+        view: &View,
+        list: &str,
+        required: usize,
+    ) -> bool {
+        let waits = pg.commits_wait_for(list, self.commits_wait.take());
+        let waits = within_budget("Having commits wait for the sync list", waits).await;
+        self.commits_wait = waits.flatten();
+        let Some(CommitsWait { alone_until, .. }) = self.commits_wait else {
+            return false;
+        };
+        if view.committed_sync == Some(true) {
+            return true;
+        }
+        let holding = pg.sync_standbys_holding(alone_until);
+        let holding = within_budget("Reading what the standbys hold", holding).await;
+        holding.unwrap_or_default() >= required
     }
 
     /// Open writes on a fenced primary once the lease is valid, the failover
@@ -902,7 +924,8 @@ impl NodeReconciler {
             publish_sync_durability(None, required);
             return WriteGate::Unknown;
         };
-        publish_sync_durability(Some(state.sync_standbys), required);
+        let confirmed = self.commits_wait.as_ref().map(|_| state.sync_standbys);
+        publish_sync_durability(confirmed, required);
         if state.in_recovery {
             return WriteGate::Unknown;
         }
@@ -950,7 +973,8 @@ impl NodeReconciler {
         } else if !open && held {
             Some(StaysClosed::HoldDown)
         } else {
-            opening::undelivered(state, holders, required, committed_async)
+            let waits = self.commits_wait.is_some();
+            opening::undelivered(state, waits, holders, required, committed_async)
         };
         self.closed_for.note(stays_closed);
         if stays_closed.is_some() {
@@ -1032,7 +1056,8 @@ impl NodeReconciler {
 }
 
 /// Publish the write gate's evidence for `doctor` and the harness settle
-/// barrier. An unanswered probe publishes zero confirmed standbys.
+/// barrier. An unanswered probe publishes zero confirmed standbys, and so do
+/// commits that were not shown to wait for any.
 fn publish_sync_durability(confirmed: Option<usize>, required: usize) {
     #[allow(clippy::cast_precision_loss, reason = "standby counts fit in f64")]
     {
@@ -1358,6 +1383,7 @@ mod tests {
     use crate::governor::pg_control::{MODEL_WAL_END, ModelOp, ModelPg};
     use crate::governor::settlement::Unsettled;
     use crate::governor::state_machine::FEATURE_LEVEL;
+    use crate::governor::voter_change::Asked;
     use openraft::impls::leader_id_adv::LeaderId;
     use pgbattery_core::WalEnd;
 
@@ -1456,6 +1482,7 @@ mod tests {
         // writes nothing but this primary holds.
         let mut pg = ModelPg {
             fails: Some(ModelOp::SetSyncNames),
+            sync_standbys: 1,
             ..ModelPg::default()
         };
         let mut node = reconciler(Duration::from_secs(5));
@@ -1468,6 +1495,98 @@ mod tests {
         pg.fails = None;
         let out = node.pass(&mut pg, &view).await;
         assert_eq!(sync_commits(&out), vec![&Effect::CommitSyncMode(true)]);
+    }
+
+    /// A bulk load went on under async, and the standby that is back streams
+    /// far behind it. The log saying sync now would let the next rewind of this
+    /// node discard all of that as never acknowledged.
+    #[tokio::test]
+    async fn sync_is_committed_only_once_a_standby_has_what_async_acknowledged() {
+        let mut pg = ModelPg {
+            sync_standbys: 1,
+            checkpointer_reads: false,
+            wal_end: 10,
+            standbys_flushed: 10,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.committed_sync = Some(false);
+
+        let out = node.pass(&mut pg, &view).await;
+        assert!(sync_commits(&out).is_empty(), "over a list nobody heeds");
+
+        // What was acknowledged until the checkpointer read it counts too.
+        pg.checkpointer_reads = true;
+        pg.wal_end = 40;
+        let out = node.pass(&mut pg, &view).await;
+        assert!(sync_commits(&out).is_empty(), "30 bytes only this node has");
+
+        // The load goes on, and the standby need not draw level with it.
+        pg.wal_end = 90;
+        pg.standbys_flushed = 40;
+        let out = node.pass(&mut pg, &view).await;
+        assert_eq!(sync_commits(&out), vec![&Effect::CommitSyncMode(true)]);
+    }
+
+    /// The list is in place and a standby is `sync` and level, and the
+    /// checkpointer is busy: a client would be told of commits only this node
+    /// has, and `doctor` that no data can be lost.
+    #[tokio::test]
+    async fn a_primary_opens_only_once_commits_wait_for_its_list() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let confirmed = |standbys: usize| {
+            let gauge = crate::observability::metrics::SYNC_STANDBYS_CONFIRMED_GAUGE;
+            let published = recorder.handle().render();
+            published.contains(&format!("{gauge} {standbys}\n"))
+        };
+        let mut pg = ModelPg {
+            sync_standbys: 1,
+            checkpointer_reads: false,
+            ..ModelPg::default().starting_readonly()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let out = node.pass(&mut pg, &leading()).await;
+        assert!(pg.is_readonly(), "took the list for its effect");
+        assert_eq!(out.again_in, Some(OPENING_INTERVAL));
+        assert!(confirmed(0));
+
+        pg.checkpointer_reads = true;
+        node.pass(&mut pg, &leading()).await;
+        assert!(!pg.is_readonly());
+        assert!(confirmed(1));
+    }
+
+    /// A voter may leave five at once, because the list serves the four that
+    /// stay. One that commits do not wait for serves nobody.
+    #[tokio::test]
+    async fn a_voter_leaves_only_once_commits_wait_for_the_list() {
+        let mut pg = ModelPg {
+            sync_standbys: 2,
+            checkpointer_reads: false,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.voters = (1..=5).collect();
+        view.voter_sets = vec![(1..=5).collect()];
+        let change = SharedVoterChange::default();
+        change.ask(Asked {
+            by: LeaderId {
+                term: view.term,
+                node_id: 1,
+            },
+            voters: (1..=4).collect(),
+            accept_write_loss: false,
+        });
+        node.voter_watch = VoterWatch::new(Arc::clone(&change));
+
+        node.pass(&mut pg, &view).await;
+        assert!(!change.is_allowed(), "over commits only this node has");
+        pg.checkpointer_reads = true;
+        node.pass(&mut pg, &view).await;
+        assert!(change.is_allowed());
     }
 
     #[tokio::test]
@@ -1967,7 +2086,7 @@ mod tests {
         };
         node.lease.write().set_failover_anchor(spent);
         node.clearance.hear(3, 2, Answer::Gone(None));
-        change.ask(crate::governor::voter_change::Asked {
+        change.ask(Asked {
             by: LeaderId {
                 term: 3,
                 node_id: 1,

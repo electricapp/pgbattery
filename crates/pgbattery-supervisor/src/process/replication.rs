@@ -518,7 +518,8 @@ impl Supervisor {
     /// waiting for sync-state changes while the old value is still active —
     /// commits could be ack'd under stale quorum. After the reload is
     /// requested, poll `SHOW synchronous_standby_names` until it reflects
-    /// the new value before returning.
+    /// the new value before returning. That sessions see it does not say that
+    /// commits heed it ([`Self::commits_wait_for`]).
     ///
     /// # Errors
     /// Returns an error if the `ALTER SYSTEM` + reload fails, or the live GUC
