@@ -232,7 +232,7 @@ impl DataDirectory {
             upstream: (node != primary).then(|| pg_addr(primary)),
             named: false,
             readonly: true,
-            sync_names: String::new(),
+            sync_names: if node == primary { "" } else { NO_STANDBY }.to_string(),
             slots: HashSet::new(),
             server: None,
             promotions: 0,
@@ -796,7 +796,7 @@ impl Pg {
             pg.standby = true;
             pg.upstream = Some(leader);
             pg.said = None;
-            pg.sync_names.clear();
+            pg.sync_names = NO_STANDBY.to_string();
         }
         if let Some(fork) = fork {
             let discarded = end.saturating_sub(fork.lsn);

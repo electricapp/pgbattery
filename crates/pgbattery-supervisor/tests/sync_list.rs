@@ -9,35 +9,48 @@
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use pgbattery_core::{PgAuthMode, WalLevel};
-use pgbattery_supervisor::{CommitsWait, InMemory, NO_STANDBY, Supervisor, SupervisorConfig};
+use pgbattery_supervisor::{
+    CommitsWait, FollowTerms, InMemory, LineageTerm, NO_STANDBY, Supervisor, SupervisorConfig,
+};
+
+const TERMS: FollowTerms = FollowTerms {
+    async_through: 0,
+    lineage: LineageTerm::Unenforced,
+};
 
 /// No standby exists, so a commit that heeds either never returns.
 const LIST: &str = "FIRST 1 (pgbattery_node_2, pgbattery_node_3)";
 const NEXT_LIST: &str = "FIRST 1 (pgbattery_node_2)";
 
-/// A primary as it starts: writes are fenced and it has no list.
-async fn fenced_primary(dir: &tempfile::TempDir) -> Supervisor {
+/// A node without a database, and where its server will listen.
+fn node(dir: &tempfile::TempDir, node_id: u64) -> (Supervisor, SocketAddr) {
     let bin = std::env::var("PGBATTERY_PG_BIN_DIR").expect("PGBATTERY_PG_BIN_DIR is not set");
     let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = free.local_addr().unwrap();
     let config = SupervisorConfig {
         pg_bin_dir: bin.into(),
-        pg_data_dir: dir.path().join("node1"),
-        pg_port: free.local_addr().unwrap().port(),
+        pg_data_dir: dir.path().join(format!("node{node_id}")),
+        pg_port: address.port(),
         pg_user: "postgres".to_string(),
         wal_level: WalLevel::Replica,
-        node_id: 1,
+        node_id,
         pg_auth_mode: PgAuthMode::Trust,
         wal_archive_dir: None,
     };
-    drop(free);
     std::fs::create_dir(&config.pg_data_dir).unwrap();
-    let mut primary = Supervisor::new(config, Arc::new(InMemory::default()));
+    let node = Supervisor::new(config, Arc::new(InMemory::default()));
+    (node, address)
+}
+
+/// A primary as it starts: writes are fenced and it has no list.
+async fn fenced_primary(dir: &tempfile::TempDir) -> Supervisor {
+    let (mut primary, _) = node(dir, 1);
     primary.initialize().await.unwrap();
     primary.start().await.unwrap();
     primary
@@ -146,6 +159,30 @@ async fn commits_wait_through_a_change_of_lists() {
         assert!(!acknowledges_alone(&primary, table).await, "{list}");
     }
     checkpointer(&primary, "CONT").await;
+    primary.stop().await.unwrap();
+}
+
+/// A failover would otherwise last as long as the checkpoint in which it finds
+/// the new primary.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_promotion_waits_for_no_checkpointer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut primary, address) = node(&dir, 1);
+    primary.initialize().await.unwrap();
+    primary.start().await.unwrap();
+    primary.set_readonly(false).await.unwrap();
+    primary.create_replication_slot(2).await.unwrap();
+    let (mut standby, _) = node(&dir, 2);
+    standby.demote(address, TERMS).await.unwrap();
+
+    checkpointer(&standby, "STOP").await;
+    standby.take_wal_only_from(None).await.unwrap();
+    standby.promote(LIST).await.unwrap();
+    let shown = standby.commits_wait_for(LIST, None).await.unwrap();
+    checkpointer(&standby, "CONT").await;
+    assert!(shown.is_some());
+    standby.stop().await.unwrap();
     primary.stop().await.unwrap();
 }
 

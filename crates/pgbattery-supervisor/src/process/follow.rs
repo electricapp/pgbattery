@@ -13,6 +13,7 @@ use tokio::process::Command;
 use super::config_files::{SYNC_NAME, conninfo_address, with_auto_conf_setting};
 use super::data_dir;
 use super::rewind::{RewindOutcome, RewindRecovery, former_primary_rewound, rewind_recovery};
+use super::settle::NO_STANDBY;
 use super::standing::{Divergence, WalStanding};
 use super::{
     PostmasterState, Supervisor, SupervisorConfig, bounded_peer_conninfo, parse_lsn_local,
@@ -241,12 +242,11 @@ impl Supervisor {
     /// Pure: compute the postgresql.auto.conf contents we want for a standby
     /// of `leader_addr`, setting the replication settings we manage in place.
     ///
-    /// `synchronous_standby_names` is also cleared. A standby doesn't use
-    /// it, but the value persists across role transitions. If this node
-    /// later promotes, a stale non-empty value activates with zero connected
-    /// replicas, blocking ALL writes — including the ALTER SYSTEM needed
-    /// to fix it. Clearing here means every promotion starts with an empty
-    /// (async) sync config until promotion installs the voter set's list.
+    /// The sync list becomes one that names nobody. A standby does not use it,
+    /// and one that is promoted must not go by the names of an earlier term.
+    /// It is not empty either: commits heed a list that follows an empty one
+    /// only once the checkpointer has read it, and a failover would wait for
+    /// the checkpoint that keeps it busy (`Supervisor::commits_wait_for`).
     pub(super) fn compute_standby_auto_conf(
         existing: &str,
         leader_addr: SocketAddr,
@@ -256,7 +256,8 @@ impl Supervisor {
         let slot = format!("'{}'", ReplicationSlot::for_node(cfg.node_id));
         let text = with_auto_conf_setting(existing, "primary_conninfo", Some(&conninfo));
         let text = with_auto_conf_setting(&text, "primary_slot_name", Some(&slot));
-        with_auto_conf_setting(&text, "synchronous_standby_names", None)
+        let nobody = format!("'{NO_STANDBY}'");
+        with_auto_conf_setting(&text, "synchronous_standby_names", Some(&nobody))
     }
 
     /// Build the exact `primary_conninfo` value this node uses to follow
@@ -1523,7 +1524,8 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
         assert_eq!(with_writes_fenced(&started), started);
         assert!(started.contains("default_transaction_read_only = 'on'"));
         assert!(started.contains("primary_slot_name = "));
-        assert!(!started.contains("synchronous_standby_names"));
+        let nobody = format!("synchronous_standby_names = '{NO_STANDBY}'");
+        assert!(started.contains(&nobody), "{started}");
     }
 
     #[test]
