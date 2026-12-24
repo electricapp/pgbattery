@@ -101,7 +101,8 @@ pub trait PgControl: Send + Sync {
     /// can place, or less than it gave up.
     fn wal_end(&self) -> impl Future<Output = Result<Option<WalEnd>>> + Send;
 
-    /// Flip `default_transaction_read_only` and sever client backends.
+    /// Flip `default_transaction_read_only`. Sessions are the lease fence's to
+    /// end.
     fn set_readonly(&self, readonly: bool) -> impl Future<Output = Result<()>> + Send;
 
     /// The LSN this node reports to the cluster — what it holds on disk.
@@ -119,13 +120,6 @@ pub trait PgControl: Send + Sync {
 
     /// How many `sync` standbys have flushed this primary's WAL up to `end`.
     fn sync_standbys_holding(&self, end: u64) -> impl Future<Output = Result<usize>> + Send;
-
-    /// Sever every client backend, returning how many were terminated.
-    ///
-    /// Named for the operation rather than exposing `execute_sql`: a general
-    /// "run this SQL" method would let any caller reach past the seam, and the
-    /// model would then have to interpret SQL to stay honest.
-    fn terminate_client_backends(&self) -> impl Future<Output = Result<String>> + Send;
 
     /// `pg_stat_replication`, one row per connected standby.
     ///
@@ -228,7 +222,7 @@ impl DrainSession for crate::supervisor::FenceSession {
 /// In tests the fence talks to the same modelled server as the supervisor,
 /// one call at a time, as an independent session would.
 #[cfg(test)]
-impl<P: PgControl> PgFence for std::sync::Arc<tokio::sync::Mutex<P>> {
+impl PgFence for std::sync::Arc<tokio::sync::Mutex<ModelPg>> {
     async fn probe(&self) -> Result<PgWriteState> {
         self.lock().await.probe_role_and_readonly().await
     }
@@ -238,7 +232,8 @@ impl<P: PgControl> PgFence for std::sync::Arc<tokio::sync::Mutex<P>> {
     }
 
     async fn terminate_client_backends(&self) -> Result<String> {
-        self.lock().await.terminate_client_backends().await
+        self.lock().await.note("terminate_client_backends");
+        Ok("0".to_string())
     }
 }
 
@@ -325,10 +320,6 @@ impl PgControl for crate::supervisor::Supervisor {
 
     async fn sync_standbys_holding(&self, end: u64) -> Result<usize> {
         Self::sync_standbys_holding(self, end).await
-    }
-
-    async fn terminate_client_backends(&self) -> Result<String> {
-        Self::terminate_client_backends(self).await
     }
 
     async fn get_replication_stats(&self) -> Result<Vec<crate::supervisor::ReplicationStat>> {
@@ -798,11 +789,6 @@ impl PgControl for ModelPg {
         } else {
             self.sync_standbys
         })
-    }
-
-    async fn terminate_client_backends(&self) -> Result<String> {
-        self.note("terminate_client_backends");
-        Ok("0".to_string())
     }
 
     async fn get_replication_stats(&self) -> Result<Vec<crate::supervisor::ReplicationStat>> {

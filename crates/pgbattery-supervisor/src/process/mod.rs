@@ -338,14 +338,6 @@ impl Supervisor {
         self.session.invalidate().await;
     }
 
-    /// Sever every client session; pgbattery's own are spared.
-    ///
-    /// # Errors
-    /// The termination query failed.
-    pub async fn terminate_client_backends(&self) -> Result<String> {
-        self.session.terminate_client_backends().await
-    }
-
     /// Check if `PostgreSQL` is in recovery mode.
     ///
     /// # Errors

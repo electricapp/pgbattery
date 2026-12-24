@@ -263,9 +263,7 @@ fn severed_sessions(count: &str) -> bool {
 /// bypassable (`BEGIN READ WRITE`, sessions already open), so a fence is only
 /// a fence once those sessions are gone; walsenders and pgbattery's own
 /// sessions are spared.
-pub(crate) fn log_termination(
-    outcome: Result<pgbattery_core::Result<String>, tokio::time::error::Elapsed>,
-) {
+fn log_termination(outcome: Result<pgbattery_core::Result<String>, tokio::time::error::Elapsed>) {
     match outcome {
         Ok(Ok(count)) if severed_sessions(&count) => {
             tracing::warn!(

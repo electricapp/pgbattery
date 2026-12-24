@@ -12,7 +12,6 @@ use tracing::{error, info, warn};
 
 use super::replication::{peer_voter_names, sync_standby_list};
 use crate::governor::SharedLeaseState;
-use crate::governor::fence::{TICK_SQL_BUDGET, log_termination};
 use crate::governor::pg_control::PgControl;
 use crate::governor::state_machine::{ClusterState, NodeId, TimelineClaim, TimelineTerms};
 use crate::observability::spec_trace::{self, SpecEvent};
@@ -266,8 +265,7 @@ pub(super) async fn hold_to_claimed_timeline<P: PgControl>(
 }
 
 /// Fence only a node that may be a writable primary. A confirmed standby
-/// takes no writes, and terminating its backends would evict hot-standby
-/// readers every pass. A node with no postmaster has nothing to fence, and a
+/// takes no writes. A node with no postmaster has nothing to fence, and a
 /// fence that can only fail would keep a standby that will not open from ever
 /// reaching the repair that fixes it.
 const fn should_fence_before_demote(has_postmaster: bool, in_recovery: Option<bool>) -> bool {
@@ -285,11 +283,9 @@ pub(super) const fn leaves_stopped_standby(awaits_rejoin: bool, has_postmaster: 
 /// and a primary is fenced and counts no standby. Returns whether it came to
 /// that; the next pass retries.
 ///
-/// The fence also comes before a demote's stop, rewind and start: the
-/// read-only default plus terminating client backends stops an open
-/// transaction from committing WAL the rewind then discards. A session may
-/// still begin one read-write, and a standby yet to hear of the new leader may
-/// still stream, so no standby counts either.
+/// It ends no session, which is the lease fence's to do. One may still commit,
+/// and a standby yet to hear of the new leader may still stream; with no
+/// standby that counts, such a commit is never confirmed.
 pub(super) async fn leave_older_leaders<P: PgControl>(pg: &mut P, leader: SocketAddr) -> bool {
     if should_fence_before_demote(pg.has_postmaster(), pg.is_in_recovery().await.ok()) {
         if let Err(e) = pg.set_readonly(true).await {
@@ -297,9 +293,6 @@ pub(super) async fn leave_older_leaders<P: PgControl>(pg: &mut P, leader: Socket
             error!(error = %e, "Failed to fence before following the leader");
             return false;
         }
-        log_termination(
-            tokio::time::timeout(TICK_SQL_BUDGET, pg.terminate_client_backends()).await,
-        );
         if let Err(e) = pg.set_sync_standby_names(NO_STANDBY).await {
             warn!(error = %e, "Could not stop this deposed primary confirming commits");
             return false;

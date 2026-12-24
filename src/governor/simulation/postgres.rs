@@ -1108,14 +1108,6 @@ impl PgControl for Pg {
             .await
     }
 
-    async fn terminate_client_backends(&self) -> Result<String> {
-        self.query(|pg| {
-            let severed = pg.server.as_mut().map(|s| std::mem::take(&mut s.waiting));
-            severed.map_or(0, |severed| severed.len()).to_string()
-        })
-        .await
-    }
-
     async fn get_replication_stats(&self) -> Result<Vec<ReplicationStat>> {
         self.query(|pg| {
             let sync = pg.sync_standbys();
@@ -1246,7 +1238,11 @@ impl PgFence for FenceSession {
     }
 
     async fn terminate_client_backends(&self) -> Result<String> {
-        self.0.terminate_client_backends().await
+        let severing = self.0.query(|pg| {
+            let severed = pg.server.as_mut().map(|s| std::mem::take(&mut s.waiting));
+            severed.map_or(0, |severed| severed.len()).to_string()
+        });
+        severing.await
     }
 }
 
