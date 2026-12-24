@@ -346,7 +346,7 @@ jobs:
     permissions:
       contents: read
     services:
-      postgres:
+      postgres-18:
         image: postgres:18
         env:
           POSTGRES_PASSWORD: oracle
@@ -357,6 +357,18 @@ jobs:
           --health-retries 12
         ports:
           - 5432:5432
+      # Ahead of the gateway's parser, which has to sever what it cannot read.
+      postgres-19:
+        image: postgres:19
+        env:
+          POSTGRES_PASSWORD: oracle
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+        ports:
+          - 5433:5432
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -380,10 +392,17 @@ jobs:
       # fail this job rather than skip the test, which would report as a pass.
       - name: Run the differential classifier oracle
         env:
-          PGBATTERY_ORACLE_PSQL: psql -h 127.0.0.1 -p 5432 -U postgres -d postgres
           PGBATTERY_ORACLE_REQUIRED: "1"
           PGPASSWORD: oracle
-        run: cargo test --locked --lib session_state_oracle -- --nocapture
+        run: |
+          set -euo pipefail
+          for port in 5432 5433; do
+            PGBATTERY_ORACLE_PSQL="psql -h 127.0.0.1 -p $port -U postgres -d postgres" \
+              cargo test --locked --lib session_state_oracle -- --nocapture
+          done
+
+      - name: Run the supervisor's tests against real servers
+        run: scripts/real-postgres-tests.sh 17 18 19
 
       - name: Run the supervisor's tests against real servers
         run: scripts/real-postgres-tests.sh 17 18

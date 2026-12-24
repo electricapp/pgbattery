@@ -48,3 +48,27 @@ jobs:
       # accepts `check --config`.
       - name: License / bans / sources policy
         run: cargo deny check
+
+  # On a PostgreSQL newer than its SQL parser, the gateway severs sessions that
+  # it could otherwise move. Red from the day a newer parser is out until we
+  # take it.
+  parser:
+    name: SQL parser
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare our parser with the newest pg_query
+        run: |
+          set -euo pipefail
+          ours=$(sed -n 's/^pub const EMBEDDED_PARSER_PG_MAJOR: u32 = \([0-9]*\);$/\1/p' src/config/constants.rs)
+          newest=$(curl -sSf --retry 3 -A version-check https://crates.io/api/v1/crates/pg_query |
+            jq -r .crate.max_stable_version)
+          echo "The gateway reads PostgreSQL $ours; the newest pg_query is $newest."
+          if [ "${newest%%.*}" -gt "$ours" ]; then
+            echo "::error::pg_query $newest is out: raise it in Cargo.toml, and EMBEDDED_PARSER_PG_MAJOR with it"
+            exit 1
+          fi

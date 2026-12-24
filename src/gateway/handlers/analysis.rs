@@ -1514,8 +1514,13 @@ mod tests {
 ///     cargo test --lib session_state_oracle -- --nocapture
 /// ```
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
 mod session_state_oracle {
     use super::{ConnectionHandler, SessionChange};
+    use crate::config::constants::EMBEDDED_PARSER_PG_MAJOR;
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
@@ -1550,6 +1555,8 @@ mod session_state_oracle {
         sql: &'static str,
         setup: Option<&'static str>,
         cleanup: Option<&'static str>,
+        /// The first major that takes it.
+        since: u32,
     }
 
     const fn s(sql: &'static str) -> Sample {
@@ -1557,6 +1564,7 @@ mod session_state_oracle {
             sql,
             setup: None,
             cleanup: None,
+            since: 0,
         }
     }
 
@@ -1565,6 +1573,17 @@ mod session_state_oracle {
             sql,
             setup: Some(setup),
             cleanup: Some(cleanup),
+            since: 0,
+        }
+    }
+
+    /// Grammar that came with 19, on a table `oracle_19`.
+    const fn s_19(sql: &'static str) -> Sample {
+        Sample {
+            sql,
+            setup: Some("CREATE TABLE oracle_19 (id int PRIMARY KEY)"),
+            cleanup: Some("DROP TABLE oracle_19"),
+            since: 19,
         }
     }
 
@@ -1596,6 +1615,25 @@ mod session_state_oracle {
                 "DROP TABLE IF EXISTS oracle_perm2",
             ),
             s("BEGIN; SET LOCAL search_path = public; COMMIT"),
+            s_19("REPACK oracle_19"),
+            s_19("REPACK (CONCURRENTLY) oracle_19"),
+            s_19("REPACK oracle_19; SET search_path = pg_catalog, public"),
+            s_19(
+                "PREPARE oracle_19_ps AS INSERT INTO oracle_19 VALUES (1) \
+                 ON CONFLICT (id) DO SELECT RETURNING id",
+            ),
+            s_19(
+                "CREATE TEMP TABLE oracle_19_tmp AS \
+                 SELECT lag(id) IGNORE NULLS OVER (ORDER BY id) FROM oracle_19",
+            ),
+            s_19(
+                "WITH w AS (SELECT lag(id) IGNORE NULLS OVER (ORDER BY id) AS id FROM oracle_19) \
+                 SELECT * INTO TEMP oracle_19_into FROM w",
+            ),
+            s_19(
+                "BEGIN; DECLARE oracle_19_cur CURSOR WITH HOLD FOR \
+                 SELECT lag(id) IGNORE NULLS OVER (ORDER BY id) FROM oracle_19; COMMIT",
+            ),
         ]
     }
 
@@ -1708,6 +1746,15 @@ mod session_state_oracle {
         }
     }
 
+    /// `doctor` and the startup log say from the constant what the gateway
+    /// can read.
+    #[test]
+    fn the_parser_is_of_the_major_we_say() {
+        let parsed = pg_query::parse("SELECT 1", 0).unwrap();
+        let version = u32::try_from(parsed.protobuf.version).unwrap();
+        assert_eq!(version / 10_000, EMBEDDED_PARSER_PG_MAJOR);
+    }
+
     #[test]
     fn session_state_implies_the_gateway_severs() {
         let Ok(prefix) = std::env::var(ORACLE_ENV) else {
@@ -1720,9 +1767,31 @@ mod session_state_oracle {
             return;
         };
 
+        let version = psql(&prefix, "SHOW server_version_num").unwrap();
+        let major = version.trim().parse::<u32>().unwrap() / 10_000;
+        let (samples, not_yet): (Vec<_>, Vec<_>) =
+            samples().into_iter().partition(|s| s.since <= major);
+        eprintln!("PostgreSQL {major}, {} samples too new", not_yet.len());
+        let beyond_the_parser = samples
+            .iter()
+            .filter(|s| s.since > EMBEDDED_PARSER_PG_MAJOR);
+        let mut unread = 0;
+        for sample in beyond_the_parser {
+            assert!(
+                pg_query::parse(sample.sql, 0).is_err(),
+                "{:?} is no new grammar to the parser",
+                sample.sql
+            );
+            unread += 1;
+        }
+        assert!(
+            major <= EMBEDDED_PARSER_PG_MAJOR || unread > 0,
+            "no sample has grammar PostgreSQL {major} added"
+        );
+
         let mut changed = 0usize;
         let mut violations: Vec<String> = Vec::new();
-        for sample in samples() {
+        for sample in samples {
             // A sample that cannot run is a broken sample, not a pass: the
             // corpus is ours, so every entry has to be valid SQL here.
             let (before, after) = match fingerprints(&prefix, &sample) {
