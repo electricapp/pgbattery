@@ -63,11 +63,15 @@ so a dead node can always be taken out of those, whatever state the others are
 in. Out of four it may not, unless one of the other two standbys holds
 everything: if none does within 10 s, the answer is a 409 that names each node
 that is behind and by how many bytes, and nothing has changed. Bring one of the
-named nodes back, or wait for it to catch up, and remove again. If none of them
-can come back, wait instead: once no standby has streamed for
-`replica_disconnect_timeout_ms` the leader falls back to async, which promises
-no standby anything, and allows the removal. Promoting a fifth voter waits in
-the same way until three servers hold everything.
+named nodes back, or wait for it to catch up, and remove again. Promoting a fifth
+voter waits in the same way until three servers hold everything.
+
+**Async fallback lets the change through, and can lose acknowledged writes.**
+Once no standby has streamed for `replica_disconnect_timeout_ms` the leader falls
+back to async, which promises no standby anything, and the removal goes ahead.
+Writes that only the leader and the removed node hold are then on one voter: if
+the leader fails before another voter has them, they are gone. Remove a voter in
+that state only if none of the others can come back.
 
 **From three voters to two, synchronous replication ends.** Two voters need each
 other to elect a leader, so the leader acknowledges without waiting for the

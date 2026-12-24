@@ -289,6 +289,25 @@ mod tests {
             let costless = SyncQuorum::of(1, &before).serves(1, &after);
             prop_assert_eq!(costless, voters % 2 == 1);
         }
+
+        /// While one change has yet to commit, some list serves the voters
+        /// before it and after it: one more or less, or any number from one or
+        /// two, which need no copies.
+        #[test]
+        fn prop_one_change_at_a_time_always_has_a_list(voters in 1u64..=9, more in 1u64..=6) {
+            let before: BTreeSet<NodeId> = (1..=voters).collect();
+            let more = if voters <= 2 { more } else { 1 };
+            let after: BTreeSet<NodeId> = (1..=voters + more).collect();
+            prop_assert!(!SyncQuorum::serving(1, &[before.clone(), after.clone()]).is_empty());
+            prop_assert!(!SyncQuorum::serving(1, &[after, before]).is_empty());
+        }
+    }
+
+    /// Why no two changes may overlap, nor one replace several voters.
+    #[test]
+    fn voters_replaced_at_once_can_have_no_list() {
+        let sets = [[1, 2, 3].into(), [1, 4, 5].into()];
+        assert_eq!(SyncQuorum::serving(1, &sets), []);
     }
 
     /// A standby that streams and has flushed so far, of a primary at `at`.

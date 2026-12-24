@@ -76,7 +76,8 @@ impl std::fmt::Display for Refused {
         write!(
             f,
             "Of them, {}. Try again once enough have caught up. If none of the voters streams, the \
-             leader falls back to async and then allows this.",
+             leader falls back to async and then allows this, at a price: writes it acknowledged \
+             that none of them holds are lost if it fails.",
             behind.join(", ")
         )
     }
@@ -219,6 +220,7 @@ mod tests {
         let refused = held.unwrap_err().to_string();
         assert!(refused.contains("node 4 is 1234 bytes behind"), "{refused}");
         assert!(refused.contains("node 5 does not stream"), "{refused}");
+        assert!(refused.contains("are lost if it fails"), "{refused}");
         assert_eq!(change.asked(), None, "still planned for");
     }
 
