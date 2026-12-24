@@ -150,7 +150,10 @@ lost with the leader, as an acknowledged write can (W1).
 Two commits escape it, readable before a standby holds them with writes open
 throughout: one whose client cancels its wait, which PostgreSQL answers with a
 warning, and one whose wait ends in a backend crash, after which the server
-recovers under the same postmaster.
+recovers under the same postmaster. The gateway holds back no cancel: it cannot
+see the wait, and a backend can enter it between a look and the signal. Holding
+every cancel would leave a client stuck on its commit for as long as no standby
+answers.
 
 **Violation**: a transaction that misses a write acknowledged before it began,
 or returns one that a later transaction does not see.
