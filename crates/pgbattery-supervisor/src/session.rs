@@ -875,7 +875,8 @@ mod tests {
             pg_auth_mode: PgAuthMode::Trust,
             wal_archive_dir: None,
         };
-        let supervisor = crate::Supervisor::new(config.clone());
+        let supervisor =
+            crate::Supervisor::new(config.clone(), Arc::new(crate::InMemory::default()));
         let fence = supervisor.fence_session();
         assert!(
             Arc::ptr_eq(supervisor.session().target(), fence.session.target()),

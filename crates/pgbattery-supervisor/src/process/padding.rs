@@ -93,6 +93,7 @@ impl Supervisor {
 mod tests {
     use std::net::SocketAddr;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use pgbattery_core::constants::PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
@@ -100,7 +101,7 @@ mod tests {
 
     use super::super::fakes::supervisor_running;
     use super::super::standing::{Divergence, WalStanding};
-    use super::super::{FollowTerms, LineageTerm, SupervisorConfig};
+    use super::super::{FollowTerms, InMemory, LineageTerm, SupervisorConfig};
     use super::*;
 
     const SEGMENT: u64 = 16 * 1024 * 1024;
@@ -205,7 +206,7 @@ mod tests {
 
     fn real_node(dir: &Path, node_id: u64) -> Supervisor {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        Supervisor::new(SupervisorConfig {
+        let config = SupervisorConfig {
             pg_bin_dir: std::env::var_os("PGBATTERY_PG_BIN_DIR").unwrap().into(),
             pg_data_dir: dir.join(format!("node{node_id}")),
             pg_port: free.local_addr().unwrap().port(),
@@ -214,7 +215,8 @@ mod tests {
             node_id,
             pg_auth_mode: PgAuthMode::Trust,
             wal_archive_dir: Some(dir.join(format!("archive{node_id}"))),
-        })
+        };
+        Supervisor::new(config, Arc::new(InMemory::default()))
     }
 
     /// A primary whose successor forked, and that left two segments early since:

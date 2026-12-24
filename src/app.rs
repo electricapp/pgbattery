@@ -185,7 +185,8 @@ impl App {
             .has_membership()
             .map_err(|e| anyhow::anyhow!("Failed to read Raft membership from storage: {e}"))?;
 
-        let mut supervisor = Supervisor::new(self.config.supervisor_config());
+        let mut supervisor =
+            Supervisor::new(self.config.supervisor_config(), Arc::new(storage.clone()));
         self.start_supervisor(&mut supervisor, start, is_member)
             .await?;
 
@@ -414,6 +415,9 @@ impl App {
         // it. Roll that back before probing the directory, so the role
         // detection below reads real data rather than a partial extract.
         crate::supervisor::recover_interrupted_restore(&self.config.pg_data_dir)?;
+        // Nor may a rewind that died with the process pass for a primary's: it
+        // removes `standby.signal` before it copies.
+        supervisor.end_rewind(false).await?;
 
         if data_dir::holds_database(&self.config.pg_data_dir)? {
             // standby.signal takes precedence: a node demoted to standby stays
@@ -1491,9 +1495,11 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
 )]
 mod tests {
     use super::{
-        App, Start, Supervisor, clone_supersedes_local_data, data_dir, peer_speaks_for_lineage,
-        retry_join_step,
+        App, Arc, RedbLogStorage, Start, Supervisor, clone_supersedes_local_data, data_dir,
+        peer_speaks_for_lineage, retry_join_step,
     };
+    use crate::supervisor::GivenUpStore as _;
+    use pgbattery_core::{GivenUp, WalEnd};
     use std::path::Path;
     use std::time::Duration;
 
@@ -1521,8 +1527,9 @@ mod tests {
     async fn a_member_without_a_database_waits_for_the_leaders() {
         let dir = tempfile::tempdir().unwrap();
         let app = app_in(dir.path());
+        let store = Arc::new(RedbLogStorage::new(dir.path().join("raft.db")).unwrap());
         for start in [Start::Resume, Start::Bootstrap] {
-            let mut supervisor = Supervisor::new(app.config.supervisor_config());
+            let mut supervisor = Supervisor::new(app.config.supervisor_config(), store.clone());
             app.start_supervisor(&mut supervisor, start, true)
                 .await
                 .unwrap();
@@ -1530,6 +1537,33 @@ mod tests {
                 .await
                 .unwrap_err();
         }
+    }
+
+    /// `pg_rewind` removes `standby.signal` before it copies, and overwrites the
+    /// control file last. Started as a primary's, what a kill left of it ended
+    /// the process at every boot.
+    #[tokio::test]
+    async fn a_rewind_that_died_with_the_process_leaves_no_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_in(dir.path());
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("PG_VERSION"), "18").unwrap();
+        let store = Arc::new(RedbLogStorage::new(dir.path().join("raft.db")).unwrap());
+        let (timeline, lsn) = (1, 0x0300_0060);
+        let mut given_up = GivenUp {
+            end: WalEnd { timeline, lsn },
+            rewinding: true,
+        };
+        store.save(Some(given_up)).unwrap();
+
+        let mut supervisor = Supervisor::new(app.config.supervisor_config(), store.clone());
+        app.start_supervisor(&mut supervisor, Start::Resume, true)
+            .await
+            .unwrap();
+        assert!(!data_dir::holds_database(&data).unwrap());
+        given_up.rewinding = false;
+        assert_eq!(store.load().unwrap(), Some(given_up));
     }
 
     /// What this binary finds of a clone an older one left: it looks like a

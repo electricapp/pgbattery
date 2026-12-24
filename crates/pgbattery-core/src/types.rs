@@ -24,6 +24,16 @@ pub struct WalEnd {
     pub lsn: u64,
 }
 
+/// What a node gave up with its data directory and has yet to get back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenUp {
+    /// The node held all WAL up to here, and past here no write that was
+    /// acknowledged.
+    pub end: WalEnd,
+    /// `pg_rewind` is overwriting the directory, or was when the node died.
+    pub rewinding: bool,
+}
+
 /// A physical replication slot this cluster owns, identified by the node it
 /// serves.
 ///

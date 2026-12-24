@@ -624,13 +624,17 @@ impl Supervisor {
             let plan = parse_rewind_plan(&output);
             self.check_rewind_discard(pre_stop_local_lsn, plan, async_through)
                 .await?;
+            let Some(RewindPlan::Diverged { fork }) = plan else {
+                self.ensure_standby_signal().await?;
+                return Ok(RewindOutcome::OnLeaderHistory);
+            };
+            // Nothing past the fork was acknowledged: see `give_up_for`.
+            self.give_up(fork, !unrewindable)
+                .await
+                .map_err(|e| rewind_untouched(format!("could not record what is given up: {e}")))?;
             if unrewindable {
                 metrics::counter!("pgbattery_pg_rewind_local_wal_gone").increment(1);
                 return Err(rewind_compromised(output.trim()));
-            }
-            if plan == Some(RewindPlan::NothingToDiscard) {
-                self.ensure_standby_signal().await?;
-                return Ok(RewindOutcome::OnLeaderHistory);
             }
 
             // Retry up to PG_REWIND_MAX_RETRIES times with delay (new leader needs time to start)
@@ -691,14 +695,17 @@ impl Supervisor {
             Err(rewind_compromised("pg_rewind failed after all retries"))
         };
 
-        tokio::time::timeout(PG_REWIND_BUDGET, inner)
+        let outcome = tokio::time::timeout(PG_REWIND_BUDGET, inner)
             .await
             .unwrap_or_else(|_| {
                 Err(rewind_compromised(format!(
                     "pg_rewind exceeded {}s budget",
                     PG_REWIND_BUDGET.as_secs()
                 )))
-            })
+            });
+        let mixed = matches!(&outcome, Err(e) if rewind_recovery(e) == RewindRecovery::Reprovision);
+        self.end_rewind(!mixed).await?;
+        outcome
     }
 
     /// Poll the intended rewind source until it is accepting connections and
@@ -786,6 +793,8 @@ impl Supervisor {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
+    use pgbattery_core::GivenUp;
+
     use super::*;
 
     // ── rewind discard gate ───────────────────────────────────────────
@@ -919,6 +928,50 @@ mod tests {
                 .unwrap(),
             RewindOutcome::Rewound
         );
+    }
+
+    /// What this node held is on record from before the first byte changes. A
+    /// directory that `pg_rewind` left half written holds no database, and one
+    /// it never came to change stays the node's own.
+    #[tokio::test]
+    async fn a_rewind_is_on_record_before_it_changes_anything() {
+        let (timeline, lsn) = (1, 0x0300_0060);
+        let fork = WalEnd { timeline, lsn };
+        for (fails, whole) in [
+            ("could not write file \"base/1/2658\"", false),
+            ("source and target cluster are on the same timeline", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let rewinds = format!(
+                "case \"$*\" in\n\
+                 *--dry-run*) echo 'servers diverged at WAL location 0/3000060 on timeline 1' >&2 ;;\n\
+                 *) touch \"$(dirname \"$0\")/began\"; sleep 1; echo '{fails}' >&2; exit 1 ;;\n\
+                 esac"
+            );
+            let supervisor = super::super::fakes::supervisor_running(
+                dir.path(),
+                &[("psql", "echo f"), ("pg_rewind", &rewinds)],
+            );
+            let data = &supervisor.config.pg_data_dir;
+            std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
+            let began = async {
+                while !dir.path().join("began").exists() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                supervisor.given_up.load().unwrap()
+            };
+            let leader = "127.0.0.1:5434".parse().unwrap();
+            let run = supervisor.run_pg_rewind(leader, Some(fork.lsn + 100), 0);
+            let (ran, during) = tokio::join!(run, began);
+            ran.unwrap_err();
+            let entry = |rewinding| {
+                let end = fork;
+                Some(GivenUp { end, rewinding })
+            };
+            assert_eq!(during, entry(true), "{fails}");
+            assert_eq!(supervisor.given_up.load().unwrap(), entry(false), "{fails}");
+            assert_eq!(super::super::data_dir::holds_database(data).unwrap(), whole);
+        }
     }
 
     #[test]

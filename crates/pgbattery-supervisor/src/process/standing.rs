@@ -5,7 +5,7 @@
 //! every commit up to there before it tells a standby that is past the fork
 //! that its timeline ended earlier. So a standby gets the name a sync list
 //! counts it by only where [`Supervisor::standing_against`] has found it on
-//! the leader's history, or its directory was just made from the leader's.
+//! the leader's history.
 
 use std::net::SocketAddr;
 

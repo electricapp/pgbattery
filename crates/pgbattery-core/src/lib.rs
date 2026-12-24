@@ -21,6 +21,6 @@ static ALLOC: alloc_meter::CountingAllocator = alloc_meter::CountingAllocator;
 pub use clock::{Clock, SystemClock};
 pub use error::{Error, Result};
 pub use types::{
-    BackupConfig, BackupType, ForeignSlot, NodeId, PgAuthMode, PgVersionSupport, RedactedSecret,
-    ReplicationSlot, WalEnd, WalLevel, classify_pg_version, parse_node_id,
+    BackupConfig, BackupType, ForeignSlot, GivenUp, NodeId, PgAuthMode, PgVersionSupport,
+    RedactedSecret, ReplicationSlot, WalEnd, WalLevel, classify_pg_version, parse_node_id,
 };

@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Child;
 
@@ -23,6 +24,7 @@ pub mod data_dir;
 mod fakes;
 mod follow;
 mod former_primary;
+mod given_up;
 mod locks;
 mod padding;
 mod postmaster;
@@ -35,6 +37,7 @@ mod upstream;
 
 pub use controldata::read_system_identifier;
 pub use follow::{FollowTerms, Followed, LineageTerm, Timelines};
+pub use given_up::{GivenUpStore, InMemory};
 pub(crate) use locks::{LockOwner, lock_owner, lock_pid};
 pub use postmaster::PostmasterState;
 pub use replication::{ReplicationStat, ReplicationState, SyncState};
@@ -168,6 +171,7 @@ pub struct Supervisor {
     /// so every poll reads the exit rather than whichever came first.
     exited: Option<PostmasterState>,
     session: SqlSession,
+    given_up: Arc<dyn GivenUpStore>,
 }
 
 impl std::fmt::Debug for Supervisor {
@@ -194,14 +198,15 @@ pub(crate) fn parse_lsn_local(lsn_str: &str) -> Option<u64> {
 impl Supervisor {
     /// Create a new Supervisor.
     #[must_use]
-    pub fn new(config: SupervisorConfig) -> Self {
-        let session = SqlSession::new(std::sync::Arc::new(SessionTarget::new(&config)));
+    pub fn new(config: SupervisorConfig, given_up: Arc<dyn GivenUpStore>) -> Self {
+        let session = SqlSession::new(Arc::new(SessionTarget::new(&config)));
         Self {
             config,
             child: None,
             log_relay: None,
             exited: None,
             session,
+            given_up,
         }
     }
 
@@ -312,14 +317,14 @@ impl Supervisor {
     /// An independent session to the local server for the lease loop's fence.
     #[must_use]
     pub fn fence_session(&self) -> FenceSession {
-        FenceSession::new(std::sync::Arc::clone(self.session.target()))
+        FenceSession::new(Arc::clone(self.session.target()))
     }
 
     /// A probe that opens a fresh connection each time, for the liveness
     /// check that runs outside the supervisor lock.
     #[must_use]
     pub fn liveness_probe(&self) -> LivenessProbe {
-        LivenessProbe::new(std::sync::Arc::clone(self.session.target()))
+        LivenessProbe::new(Arc::clone(self.session.target()))
     }
 
     #[cfg(test)]

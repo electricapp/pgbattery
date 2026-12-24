@@ -21,7 +21,8 @@ use crate::observability::spec_trace::{self, SpecEvent};
 use crate::supervisor::SettledWal;
 
 /// The answers in one term. One that has settled stays so: only the leader
-/// of that term can add to its WAL.
+/// of that term can add to its WAL. One that gave its WAL up may turn out to
+/// have it after all, once its server has started.
 #[derive(Debug, Default)]
 struct Heard {
     term: u64,
@@ -96,12 +97,17 @@ impl Clearance {
     /// and reads the term it acts on under the supervisor lock, so no later
     /// pass follows an older leader.
     pub(super) async fn settle<P: PgControl>(&self, pg: &P, leader: SocketAddr, term: u64) {
+        let settled = |wal, given_up| {
+            self.has_settled(Settled {
+                term,
+                wal,
+                given_up,
+            });
+        };
         let unsettled = match pg.settled_wal(leader).await {
-            Ok(SettledWal::Nothing) => return self.has_settled(Settled { term, wal: None }),
-            Ok(SettledWal::Ends(end)) => {
-                let wal = Some(end);
-                return self.has_settled(Settled { term, wal });
-            }
+            Ok(SettledWal::Nothing) => return settled(None, false),
+            Ok(SettledWal::Ends(end)) => return settled(Some(end), false),
+            Ok(SettledWal::GaveUp(end)) => return settled(Some(end), true),
             Ok(SettledWal::Attached) => Unsettled::Attached,
             Ok(SettledWal::Replaying) => Unsettled::Replaying,
             Err(e) => {
@@ -135,9 +141,11 @@ impl Clearance {
     ) -> Option<Judgement> {
         let term = view.term;
         let wal = pg.wal_end().await.ok().flatten();
+        let gave_up = wal.is_none() && pg.given_up().await.is_ok_and(|end| end.is_some());
         let mut heard = self.heard.lock();
         heard.enter(term);
-        let judgement = wal.map(|wal| judge(node_id, wal, &view.voter_sets, &heard.answers));
+        let judgement = (wal.is_some() || gave_up)
+            .then(|| judge(node_id, wal, &view.voter_sets, &heard.answers));
         let cleared = judgement == Some(Judgement::Cleared);
         let before = std::mem::replace(&mut heard.cleared, cleared);
         let told = std::mem::replace(&mut heard.told, true);

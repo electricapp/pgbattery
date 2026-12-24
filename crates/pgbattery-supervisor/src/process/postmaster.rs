@@ -221,8 +221,8 @@ impl Supervisor {
     ///
     /// Without the sync name, if it has an upstream: the leader at that
     /// address may have forked before the WAL here ends, and would take it for
-    /// a standby that has every commit up to there. The next pass gives the
-    /// name back once the running server has shown where it stands.
+    /// a standby that has every commit up to there. It gets the name back once
+    /// the running server has shown where it stands (`start_on`, or a pass).
     ///
     /// # Errors
     /// `PostgresRefusedToOpen` when there is no data directory or the
@@ -230,14 +230,6 @@ impl Supervisor {
     /// failures.
     pub async fn start(&mut self) -> Result<()> {
         self.rewrite_auto_conf(without_sync_name).await?;
-        self.start_with_sync_name().await
-    }
-
-    /// Start as configured, on a directory just made from its leader's own.
-    ///
-    /// # Errors
-    /// As [`Self::start`].
-    pub(super) async fn start_with_sync_name(&mut self) -> Result<()> {
         let started = self.launch().await;
         let Err(Error::PostgresRefusedToOpen(refusal)) = &started else {
             return started;
@@ -663,13 +655,15 @@ impl Drop for Supervisor {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
+    use std::sync::Arc;
+
     use pgbattery_core::{PgAuthMode, WalLevel};
 
-    use super::super::SupervisorConfig;
+    use super::super::{InMemory, SupervisorConfig};
     use super::*;
 
     fn supervisor_on(pg_data_dir: PathBuf) -> Supervisor {
-        Supervisor::new(SupervisorConfig {
+        let config = SupervisorConfig {
             pg_bin_dir: PathBuf::from("/nonexistent"),
             pg_data_dir,
             pg_port: 5_432,
@@ -678,7 +672,8 @@ mod tests {
             node_id: 1,
             pg_auth_mode: PgAuthMode::Trust,
             wal_archive_dir: None,
-        })
+        };
+        Supervisor::new(config, Arc::new(InMemory::default()))
     }
 
     /// Without page checksums, a bit that changed on the disk is a value the

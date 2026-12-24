@@ -482,7 +482,7 @@ async fn execute_full_restore(
             }),
         );
     }
-    if let Err(e) = pg.stop().await {
+    if let Err(e) = pg.stop_for_restore().await {
         error!(error = %e, "Failed to stop PostgreSQL before restore");
         return fail(format!("Failed to stop PostgreSQL before restore: {e}"));
     }

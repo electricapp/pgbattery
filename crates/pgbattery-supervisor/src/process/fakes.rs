@@ -2,10 +2,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 use pgbattery_core::{PgAuthMode, WalLevel};
 
-use super::{Supervisor, SupervisorConfig};
+use super::{InMemory, Supervisor, SupervisorConfig};
 
 /// A supervisor on `dir/data` that finds each `(name, script)` as a program.
 pub(super) fn supervisor_running(dir: &Path, programs: &[(&str, &str)]) -> Supervisor {
@@ -25,7 +26,7 @@ pub(super) fn supervisor_running(dir: &Path, programs: &[(&str, &str)]) -> Super
             .unwrap();
         assert!(written.success());
     }
-    Supervisor::new(SupervisorConfig {
+    let config = SupervisorConfig {
         pg_bin_dir: dir.to_path_buf(),
         pg_data_dir,
         pg_port: 5_432,
@@ -34,5 +35,6 @@ pub(super) fn supervisor_running(dir: &Path, programs: &[(&str, &str)]) -> Super
         node_id: 1,
         pg_auth_mode: PgAuthMode::Trust,
         wal_archive_dir: None,
-    })
+    };
+    Supervisor::new(config, Arc::new(InMemory::default()))
 }

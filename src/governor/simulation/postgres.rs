@@ -105,6 +105,8 @@ struct Postgres {
     /// Whom it told where its WAL ends, and what, until it attaches or opens:
     /// it may take nothing from anyone else meanwhile, nor confirm a commit.
     said: Option<(SocketAddr, WalEnd)>,
+    /// What it has on record as given up.
+    given_up: Option<WalEnd>,
 }
 
 struct Server {
@@ -232,7 +234,12 @@ impl DataDirectory {
             server: None,
             promotions: 0,
             said: None,
+            given_up: None,
         })))
+    }
+
+    pub(super) fn gave_up(&self) -> bool {
+        self.0.lock().given_up.is_some()
     }
 
     pub(super) fn take_promotion(&self) -> bool {
@@ -739,13 +746,26 @@ impl Pg {
             self.start_up(!self.shows_history()).await;
             return Err(Error::Postgres("model: rewind source gone".to_string()));
         };
-        self.takes(300..1_500).await;
         let fork = self.data.0.lock().wal.fork_from(&wal);
+        // Until the copy is whole, the directory holds less than the node did.
+        let rewound = fork.map(|fork| {
+            let mut pg = self.data.0.lock();
+            let mut wal = std::mem::replace(&mut pg.wal, Wal::founding());
+            wal.truncate(fork.lsn);
+            pg.standby = true;
+            pg.upstream = None;
+            pg.said = None;
+            let recalls = self.sabotage != Some(Sabotage::ForgetsWhatItGaveUp);
+            pg.given_up = recalls.then_some(fork);
+            wal
+        });
+        self.takes(300..1_500).await;
         {
             let mut pg = self.data.0.lock();
-            if let Some(fork) = fork {
-                pg.wal.truncate(fork.lsn);
+            if let Some(rewound) = rewound {
+                pg.wal = rewound;
                 pg.newest_history = newest_history;
+                pg.given_up = None;
             }
             pg.standby = true;
             pg.upstream = Some(leader);
@@ -864,6 +884,7 @@ impl PgControl for Pg {
             self.start_up(!self.shows_history()).await;
             return Ok(Followed::Settled);
         }
+        let short = self.given_up().await?.is_some();
         let (standby, following, streaming, ours) = self
             .query(|pg| {
                 if self.shows_history() && pg.standby && pg.upstream != Some(leader) {
@@ -872,7 +893,7 @@ impl PgControl for Pg {
                     self.follow(pg, None);
                 }
                 let streaming = pg.server.as_ref().is_some_and(|server| server.streaming);
-                let following = pg.upstream == Some(leader) && pg.named;
+                let following = pg.upstream == Some(leader) && (pg.named || short);
                 (pg.standby, following, streaming, pg.wal.history())
             })
             .await?;
@@ -904,7 +925,7 @@ impl PgControl for Pg {
             }
             self.log(format_args!("re-points to node{}", node_at(leader)));
             self.query(|pg| {
-                pg.named = true;
+                pg.named = !short;
                 self.follow(pg, Some(leader));
             })
             .await?;
@@ -944,7 +965,18 @@ impl PgControl for Pg {
         Ok(())
     }
 
+    async fn given_up(&self) -> Result<Option<WalEnd>> {
+        let mut pg = self.data.0.lock();
+        let end = pg.wal.end();
+        let runs = pg.server.is_some();
+        pg.given_up = pg.given_up.filter(|given_up| !runs || end < *given_up);
+        Ok(pg.given_up)
+    }
+
     async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
+        if let Some(end) = self.given_up().await? {
+            return Ok(SettledWal::GaveUp(end));
+        }
         if self.sabotage == Some(Sabotage::SettlesWhileStreaming) {
             return self
                 .query(|pg| {
@@ -975,6 +1007,9 @@ impl PgControl for Pg {
     }
 
     async fn wal_end(&self) -> Result<Option<WalEnd>> {
+        if self.given_up().await?.is_some() {
+            return Ok(None);
+        }
         // A leader that believes it holds everything asks nobody for more.
         let everything = self.sabotage == Some(Sabotage::OpensWithoutAsking);
         self.query(|pg| {

@@ -200,8 +200,12 @@ impl World {
         self.net.heal_all(self.now);
         self.history.fault(self.now, "over");
 
+        // Whoever a node replaces its directory from may have the last copy of
+        // a write, and then two do not serve without it.
+        let replacing = self.hosts.iter().any(|host| host.data().gave_up());
         if self.history.violation().is_none()
             && let Some(lost) = self.last_loss()
+            && !replacing
         {
             self.lose_for_good(lost);
         }

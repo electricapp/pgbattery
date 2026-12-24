@@ -52,6 +52,9 @@ Restore (stops the target node):
 pgbattery backup restore --filename <name> --node <target>
 ```
 
+The target's PostgreSQL has to run: the node records how far its WAL went before
+the backup replaces it, and counts for no commit until it has caught up to there.
+
 After restore, restart the node and allow it to catch up.
 
 ## 5. Replica Lag

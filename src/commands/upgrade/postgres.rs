@@ -2997,6 +2997,7 @@ pub async fn run_standby_rebasebackup(
         .stop()
         .await
         .map_err(|e| anyhow::anyhow!("stop before rebasebackup: {e}"))?;
+    supervisor.forget_given_up().await?;
 
     let data = supervisor.data_dir().to_path_buf();
     let incoming = data_dir::begin(&data).await?;

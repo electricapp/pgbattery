@@ -14,16 +14,27 @@
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
 use pgbattery_supervisor::{
-    FollowTerms, LineageTerm, NO_STANDBY, SettledWal, Supervisor, SupervisorConfig,
+    FollowTerms, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor, SupervisorConfig,
 };
 use tokio::task::JoinHandle;
 
 /// Nobody listens there: the new leader has yet to open.
 const NEW_LEADER: ([u8; 4], u16) = ([127, 0, 0, 1], 1);
+
+const TERMS: FollowTerms = FollowTerms {
+    async_through: 0,
+    lineage: LineageTerm::Unenforced,
+};
+
+fn supervisor(config: SupervisorConfig) -> Supervisor {
+    Supervisor::new(config, Arc::new(InMemory::default()))
+}
 
 /// A primary, and the standby it waits for on every commit.
 struct Pair {
@@ -75,17 +86,13 @@ impl Pair {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let configs = [config(dir.path(), 1), config(dir.path(), 2)];
-        let [mut primary, mut standby] = configs.clone().map(Supervisor::new);
+        let [mut primary, mut standby] = configs.clone().map(supervisor);
         let primary_addr = SocketAddr::from(([127, 0, 0, 1], configs[0].pg_port));
         primary.initialize().await.unwrap();
         primary.start().await.unwrap();
         primary.set_readonly(false).await.unwrap();
         primary.create_replication_slot(2).await.unwrap();
-        let terms = FollowTerms {
-            async_through: 0,
-            lineage: LineageTerm::Unenforced,
-        };
-        standby.demote(primary_addr, terms).await.unwrap();
+        standby.demote(primary_addr, TERMS).await.unwrap();
         for sql in ["CREATE TABLE acked (id int)", "CREATE TABLE held (id int)"] {
             primary.execute_sql(sql).await.unwrap();
         }
@@ -104,7 +111,7 @@ impl Pair {
 
     /// Runs `sql` on a session of its own.
     fn run(&self, node: usize, sql: &'static str) -> JoinHandle<()> {
-        let session = Supervisor::new(self.configs[node].clone());
+        let session = supervisor(self.configs[node].clone());
         tokio::spawn(async move { drop(session.execute_sql(sql).await) })
     }
 
@@ -246,6 +253,67 @@ async fn a_restarted_standby_answers_only_once_it_has_replayed_its_wal() {
     pair.stop().await;
 }
 
+fn copy(from: &Path, to: &Path) {
+    let copied = Command::new("cp").arg("-a").args([from, to]).status();
+    assert!(copied.unwrap().success());
+}
+
+/// It had flushed the last write and replayed none of it. Restored from an
+/// older backup, it answers with all it confirmed, leads with none of it, and
+/// confirms nothing before it has all of that again.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_standby_put_back_to_a_backup_answers_with_what_it_confirmed() {
+    let mut pair = Pair::start().await;
+    let data = pair.configs[1].pg_data_dir.clone();
+    let backup = data.with_extension("backup");
+    pair.standby.stop().await.unwrap();
+    copy(&data, &backup);
+    pair.standby.demote(pair.primary_addr, TERMS).await.unwrap();
+    let delay = "ALTER SYSTEM SET recovery_min_apply_delay = '1h'";
+    pair.standby.execute_sql(delay).await.unwrap();
+    pair.standby.reload_config().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let acked = pair.acknowledged_write().await;
+    let behind = "SELECT pg_last_wal_replay_lsn() < pg_last_wal_receive_lsn()";
+    eventually(&pair.standby, behind).await;
+
+    pair.standby.stop_for_restore().await.unwrap();
+    std::fs::remove_dir_all(&data).unwrap();
+    copy(&backup, &data);
+    // Nobody to stream from: what it has is what the backup had.
+    pair.primary.stop().await.unwrap();
+    pair.standby.start().await.unwrap();
+    let leader = NEW_LEADER.into();
+    let leaves = pair.standby.take_wal_only_from(Some(leader));
+    leaves.await.unwrap();
+    let settled = pair.standby.settled_wal(leader).await.unwrap();
+    let SettledWal::GaveUp(end) = settled else {
+        panic!("{settled:?} of a backup");
+    };
+    assert!(end.lsn >= acked, "{end:?} lacks {acked}");
+    let held = format!("SELECT pg_last_wal_replay_lsn() < '0/{acked:X}'::pg_lsn");
+    eventually(&pair.standby, &held).await;
+    assert_eq!(pair.standby.wal_end().await.unwrap(), None);
+
+    pair.primary.start().await.unwrap();
+    pair.primary.set_readonly(false).await.unwrap();
+    let sync = "SELECT count(*) > 0 FROM pg_stat_replication WHERE sync_state = 'sync'";
+    loop {
+        // In this order: whether it counts, and then what it has.
+        let counts = pair.primary.execute_sql(sync).await.unwrap();
+        if counts.trim() == "t" {
+            break;
+        }
+        pair.standby.demote(pair.primary_addr, TERMS).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(pair.standby.given_up().await.unwrap(), None);
+    assert!(pair.standby.wal_end().await.unwrap().unwrap() >= end);
+    pair.acknowledged_write().await;
+    pair.stop().await;
+}
+
 /// The commit was waiting before the list named nobody, and a standby then
 /// receives all of it.
 #[tokio::test]
@@ -264,11 +332,7 @@ async fn a_deposed_primary_confirms_nothing_once_it_counts_no_standby() {
     let SettledWal::Ends(end) = pair.primary.settled_wal(NEW_LEADER.into()).await.unwrap() else {
         panic!("the primary has not settled");
     };
-    let terms = FollowTerms {
-        async_through: 0,
-        lineage: LineageTerm::Unenforced,
-    };
-    pair.standby.demote(pair.primary_addr, terms).await.unwrap();
+    pair.standby.demote(pair.primary_addr, TERMS).await.unwrap();
     let flushed = "SELECT count(*) = 1 FROM pg_stat_replication \
                    WHERE flush_lsn = pg_current_wal_flush_lsn()";
     eventually(&pair.primary, flushed).await;

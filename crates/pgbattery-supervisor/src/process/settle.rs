@@ -26,6 +26,8 @@ pub enum SettledWal {
     /// The data directory is empty, which no clone cut short leaves it.
     Nothing,
     Ends(WalEnd),
+    /// It gave up a directory that held this much, and does not hold it again.
+    GaveUp(WalEnd),
     /// An older leader may still add to it.
     Attached,
     /// It holds more than it can place before it has replayed it.
@@ -35,6 +37,9 @@ pub enum SettledWal {
 impl Supervisor {
     /// Where this node's WAL ends, once it takes none but from `leader`.
     ///
+    /// What it gave up goes first. It has confirmed nothing since, and what its
+    /// directory holds by now does not say what it confirmed before.
+    ///
     /// The position is read last, so whatever came in before is in it. It is
     /// what was received: a standby confirms a commit when it flushed it,
     /// replayed or not. A walsender counts a standby by the priority it last
@@ -42,9 +47,12 @@ impl Supervisor {
     /// seen [`NO_STANDBY`].
     ///
     /// # Errors
-    /// The server or its configuration could not be read, or a clone into the
-    /// data directory has not finished.
+    /// The server, its configuration or the record could not be read, or a
+    /// clone into the data directory has not finished and nothing is on record.
     pub async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
+        if let Some(end) = self.given_up().await? {
+            return Ok(SettledWal::GaveUp(end));
+        }
         if data_dir::is_empty(&self.config.pg_data_dir) {
             return Ok(SettledWal::Nothing);
         }
@@ -92,7 +100,7 @@ impl Supervisor {
         if !settled {
             return Ok(SettledWal::Attached);
         }
-        let end = self.wal_end().await?;
+        let end = self.session.wal_end().await?;
         Ok(end.map_or(SettledWal::Replaying, SettledWal::Ends))
     }
 
@@ -131,11 +139,14 @@ impl Supervisor {
     }
 
     /// Where the running server's WAL ends, received or written; `None` while
-    /// it holds more than it can place.
+    /// it holds more than it can place, or less than this node gave up.
     ///
     /// # Errors
-    /// The server did not answer.
+    /// The server did not answer, or the record could not be read.
     pub async fn wal_end(&self) -> Result<Option<WalEnd>> {
+        if self.given_up().await?.is_some() {
+            return Ok(None);
+        }
         self.session.wal_end().await
     }
 }
@@ -164,5 +175,12 @@ mod tests {
         supervisor.settled_wal(leader).await.unwrap_err();
         data_dir::begin(data).await.unwrap();
         supervisor.settled_wal(leader).await.unwrap_err();
+
+        // Nor does it keep the others waiting if it knows what it held.
+        let (timeline, lsn) = (3, 700);
+        let end = WalEnd { timeline, lsn };
+        supervisor.give_up(end, false).await.unwrap();
+        let settled = supervisor.settled_wal(leader).await.unwrap();
+        assert_eq!(settled, SettledWal::GaveUp(end));
     }
 }

@@ -44,9 +44,9 @@ enums.LockOwner = ["Gone", "MaybeAlive"]
 enums.Standing = ["Newcomer", "Learner", "Voter", "OneOfTwo", "Elsewhere"]
 # Clearing a leader (§1a): what asking a voter came to, what the leader makes of
 # it, and what a node's own PostgreSQL says of its WAL.
-enums.Answer = ["Settled", "NotYet", "Silent"]
+enums.Answer = ["Settled", "GaveUp", "NotYet", "Silent"]
 enums.Judgement = ["Cleared", "Waiting"]
-enums.SettledWal = ["Nothing", "Ends", "Attached", "Replaying"]
+enums.SettledWal = ["Nothing", "Ends", "GaveUp", "Attached", "Replaying"]
 enums.Unsettled = ["Unseen", "Attached", "Replaying", "NoServer"]
 # Modeled transitions recorded for trace validation (§8).
 enums.SpecEvent = [
@@ -119,6 +119,7 @@ types = [
   "Judgement",
   "Settled",
   "SettledWal",
+  "GivenUp",
   "WalEnd",
   "TimelineClaim",
   "TimelineTerms",

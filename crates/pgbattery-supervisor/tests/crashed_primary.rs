@@ -14,10 +14,11 @@ use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
-use pgbattery_supervisor::{FollowTerms, LineageTerm, Supervisor, SupervisorConfig};
+use pgbattery_supervisor::{FollowTerms, InMemory, LineageTerm, Supervisor, SupervisorConfig};
 
 const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
@@ -75,9 +76,13 @@ async fn wal_end(server: &Supervisor) -> WalEnd {
     server.wal_end().await.unwrap().unwrap()
 }
 
+fn supervisor(config: SupervisorConfig) -> Supervisor {
+    Supervisor::new(config, Arc::new(InMemory::default()))
+}
+
 /// A writable primary on a new cluster, with an empty table `t`.
 async fn primary(config: &SupervisorConfig) -> Supervisor {
-    let mut server = Supervisor::new(config.clone());
+    let mut server = supervisor(config.clone());
     server.initialize().await.unwrap();
     server.start().await.unwrap();
     assert!(
@@ -145,7 +150,7 @@ async fn a_primary_that_lost_its_last_commit_does_not_claim_it() {
     crash(server, &config);
     damage_commit(&config, &segment, 0);
 
-    let mut server = Supervisor::new(config);
+    let mut server = supervisor(config);
     server.start().await.unwrap();
     assert_eq!(count(&server, "SELECT count(*) FROM t").await, 2);
     let held = wal_end(&server).await;
@@ -190,7 +195,7 @@ async fn a_crash_under_many_subtransactions_leaves_a_server_that_answers() {
         )
         .await
         .unwrap();
-    let writer = Supervisor::new(config.clone());
+    let writer = supervisor(config.clone());
     let open = tokio::spawn(async move { drop(writer.execute_sql("SELECT nest(100)").await) });
     let asleep = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
     until_one(&server, asleep).await;
@@ -198,7 +203,7 @@ async fn a_crash_under_many_subtransactions_leaves_a_server_that_answers() {
     crash(server, &config);
     open.abort();
 
-    let mut server = Supervisor::new(config);
+    let mut server = supervisor(config);
     let started = tokio::time::timeout(Duration::from_secs(60), server.start()).await;
     started.expect("never took a session").unwrap();
     assert!(!server.is_in_recovery().await.unwrap());
@@ -233,7 +238,7 @@ async fn rejoins(crash_as: Crash) -> Rejoined {
     let [first, second] = [config(dir.path(), 1), config(dir.path(), 2)];
     let server = primary(&first).await;
     server.create_replication_slot(2).await.unwrap();
-    let mut successor = Supervisor::new(second.clone());
+    let mut successor = supervisor(second.clone());
     successor.demote(address(&first), TERMS).await.unwrap();
     let streams = "SELECT count(*) FROM pg_stat_replication \
                    WHERE state = 'streaming' AND flush_lsn >= pg_current_wal_lsn()";
@@ -267,7 +272,7 @@ async fn rejoins(crash_as: Crash) -> Rejoined {
     // A clone starts from an empty directory, and a rewind removes it.
     let kept = first.pg_data_dir.join("kept");
     std::fs::write(&kept, "").unwrap();
-    let mut server = Supervisor::new(first);
+    let mut server = supervisor(first);
     server.start().await.unwrap();
     server.demote(address(&second), TERMS).await.unwrap();
     until_one(&successor, streams).await;

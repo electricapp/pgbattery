@@ -568,7 +568,11 @@ impl NodeReconciler {
             pg.has_postmaster(),
         ) {
             // The upgraded primary's data supersedes this node's in the log.
-            self.clearance.has_settled(Settled { term, wal: None });
+            self.clearance.has_settled(Settled {
+                term,
+                wal: None,
+                given_up: false,
+            });
             return Followed::Settled;
         }
         if !follow::leave_older_leaders(pg, leader).await {
@@ -1834,6 +1838,7 @@ mod tests {
         let settled = Settled {
             term: 3,
             wal: Some(MODEL_WAL_END),
+            given_up: false,
         };
         assert_eq!(answer(&node, false), Ok(settled));
         node.pass(&mut pg, &view).await;
@@ -1842,6 +1847,77 @@ mod tests {
         assert_eq!(answer(&node, true), Ok(settled));
         node.pass(&mut pg, &view).await;
         assert!(demoted(&pg), "{:?}", pg.calls());
+    }
+
+    /// Its directory went for a clone of a leader that is lost. The other
+    /// survivor needs its answer, and must not take it for WAL it can lead with.
+    #[tokio::test]
+    async fn a_node_answers_with_what_it_gave_up_and_leaves_the_lead_to_another() {
+        let mut pg = ModelPg {
+            in_recovery: true,
+            has_postmaster: false,
+            given_up: Some(MODEL_WAL_END),
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        view.role = Role::Follower {
+            leader: 2,
+            pg_addr: Some(SocketAddr::from(([10, 0, 0, 2], 5_434))),
+            mgmt_addr: None,
+        };
+        node.pass(&mut pg, &view).await;
+        let ask = AskSettled {
+            term: 3,
+            cleared: false,
+        };
+        let settled = Settled {
+            term: 3,
+            wal: Some(MODEL_WAL_END),
+            given_up: true,
+        };
+        let answer = node.clearance.following.write().answer(ask);
+        assert_eq!(answer, Ok(settled), "{:?}", pg.calls());
+
+        // It is elected all the same.
+        view.role = Role::Leader;
+        let less = WalEnd {
+            lsn: 1,
+            ..MODEL_WAL_END
+        };
+        node.clearance.hear(3, 2, Answer::Settled(Some(less)));
+        node.clearance.hear(3, 3, Answer::Silent);
+        let out = node.pass(&mut pg, &view).await;
+        let asks = Effect::AskSettled(ask);
+        assert_eq!(out.effects, vec![Effect::HandOver(2), asks]);
+    }
+
+    /// The clone never began, so once its server runs it has what it gave up,
+    /// and more than this leader.
+    #[tokio::test]
+    async fn a_voter_that_gave_up_nothing_after_all_is_handed_the_lead() {
+        let mut pg = ModelPg {
+            in_recovery: true,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        let more = WalEnd {
+            lsn: MODEL_WAL_END.lsn + 1,
+            ..MODEL_WAL_END
+        };
+        node.clearance.hear(3, 3, Answer::Silent);
+        for (answer, hands_over) in [
+            (Answer::GaveUp(more), false),
+            (Answer::Settled(Some(more)), true),
+        ] {
+            node.clearance.hear(3, 2, answer);
+            let out = node.pass(&mut pg, &view).await;
+            let handed = out.effects.contains(&Effect::HandOver(2));
+            assert_eq!(handed, hands_over, "{answer:?}: {:?}", out.effects);
+        }
     }
 
     /// M15: the cluster's name and a recipient's boot fence come from the

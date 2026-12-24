@@ -18,6 +18,8 @@ use crate::error::{Error, Result};
 use super::loaded_file::LoadedFile;
 use super::state_machine::{ClusterCommand, NodeId};
 
+mod given_up;
+
 // Table definitions
 const LOGS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("raft_logs");
 const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("raft_meta");

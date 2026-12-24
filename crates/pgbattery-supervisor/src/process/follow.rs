@@ -655,6 +655,12 @@ impl Supervisor {
         let (action, followed) = self
             .decide_standby_action(new_leader_addr, terms.lineage)
             .await?;
+        let action = match action {
+            StandbyAction::Repoint if self.given_up().await?.is_some() => {
+                self.catch_up(new_leader_addr).await?
+            }
+            action => action,
+        };
         match action {
             StandbyAction::NoOp => return Ok(followed),
             StandbyAction::Defer => return Ok(Followed::Deferred),
@@ -682,10 +688,7 @@ impl Supervisor {
                 // PostgreSQL 13: the walreceiver reconnects to the new leader
                 // with no restart.
                 tracing::info!(new_leader = %new_leader_addr, "Re-pointing standby to new primary");
-                // First: a primary that crashed is one no longer once it follows.
-                self.ensure_standby_signal().await?;
-                self.configure_standby(new_leader_addr).await?;
-                self.reload_config().await?;
+                self.follow_by_name(new_leader_addr).await?;
             }
             StandbyAction::Rewind(Divergence { held, fork }) => {
                 // Judged before anything stops: a refused node stays up and
@@ -720,12 +723,14 @@ impl Supervisor {
                         if streaming_gap_action(can_continue) == StandbyAction::Reprovision =>
                     {
                         report_wal_hole(new_leader_addr);
+                        // Its control file does not say it received this much.
+                        self.give_up(fork, false).await?;
                         self.reprovision_from(new_leader_addr, terms.lineage)
                             .await?;
                         return Ok(followed);
                     }
-                    outcome @ (RewindOutcome::Rewound | RewindOutcome::OnLeaderHistory) => {
-                        self.start_after_rewind(new_leader_addr, outcome).await?;
+                    RewindOutcome::Rewound | RewindOutcome::OnLeaderHistory => {
+                        self.start_on(new_leader_addr, terms.lineage).await?;
                     }
                 }
             }
@@ -737,21 +742,46 @@ impl Supervisor {
         Ok(followed)
     }
 
-    /// Start on a directory `pg_rewind` is done with, as a standby of
-    /// `new_leader_addr`. One it rewound holds the leader's own WAL and starts
-    /// under the sync name. One it left alone starts without: `pg_rewind`
-    /// goes by what was replayed, and does not see received WAL past the fork.
-    async fn start_after_rewind(
-        &mut self,
-        new_leader_addr: SocketAddr,
-        outcome: RewindOutcome,
-    ) -> Result<()> {
-        self.configure_standby(new_leader_addr).await?;
-        if outcome == RewindOutcome::Rewound {
-            self.start_with_sync_name().await
-        } else {
-            self.start().await
+    /// Follow `leader` by the name a sync list counts this standby by, once it
+    /// is shown to be on that leader's history and to hold what it gave up.
+    async fn follow_by_name(&self, leader: SocketAddr) -> Result<()> {
+        // First: a primary that crashed is one no longer once it follows.
+        self.ensure_standby_signal().await?;
+        self.configure_standby(leader).await?;
+        self.reload_config().await
+    }
+
+    /// Stream from `leader` under no sync name, to get back what this node gave
+    /// up; what is to be done about it if it does not.
+    async fn catch_up(&self, leader: SocketAddr) -> Result<StandbyAction> {
+        self.attach_without_sync_name(leader).await?;
+        if self.streaming_active().await {
+            return Ok(StandbyAction::Defer);
         }
+        Ok(self.classify_streaming_gap(leader).await)
+    }
+
+    /// Start as a standby of `leader`, and give it its sync name at once if it
+    /// can show in time that it may have it: until then commits may wait for
+    /// this standby alone. Anything else is left to the next pass.
+    async fn start_on(&mut self, leader: SocketAddr, lineage: LineageTerm) -> Result<()> {
+        // A crashed primary follows nobody before it has shown that it lost
+        // nothing.
+        if !self.crashed_as_primary().await {
+            self.configure_standby(leader).await?;
+        }
+        self.start().await?;
+        let placed = async {
+            while !matches!(self.wal_end().await, Ok(Some(_))) {
+                tokio::time::sleep(PLACE_POLL).await;
+            }
+        };
+        if tokio::time::timeout(PLACE_BUDGET, placed).await.is_ok()
+            && let (StandbyAction::Repoint, _) = self.decide_standby_action(leader, lineage).await?
+        {
+            self.follow_by_name(leader).await?;
+        }
+        Ok(())
     }
 
     /// Rewind a stopped node whose clean stop left it past the leader's
@@ -773,22 +803,7 @@ impl Supervisor {
             .rewind_onto_leader(new_leader_addr, Some(held.lsn), terms)
             .await?;
         if outcome != RewindOutcome::Reprovisioned {
-            self.start_after_rewind(new_leader_addr, outcome).await?;
-        }
-        Ok(())
-    }
-
-    /// Follow `new_leader_addr` as [`Self::repoint_standby`] decides, once the
-    /// standby just started can say where its WAL ends. One with more to
-    /// replay than fits in here is left to the next pass.
-    async fn place(&mut self, new_leader_addr: SocketAddr, terms: FollowTerms) -> Result<()> {
-        let placed = async {
-            while !matches!(self.session.wal_end().await, Ok(Some(_))) {
-                tokio::time::sleep(PLACE_POLL).await;
-            }
-        };
-        if tokio::time::timeout(PLACE_BUDGET, placed).await.is_ok() {
-            self.repoint_standby(new_leader_addr, terms).await?;
+            self.start_on(new_leader_addr, terms.lineage).await?;
         }
         Ok(())
     }
@@ -822,15 +837,9 @@ impl Supervisor {
         }
         // A clean stop says where a standby's replay ended and not what it had
         // received, and a crash not even that. `start` withholds the sync name
-        // until the running server can say. A crashed primary follows nobody
-        // before it has shown that it lost nothing.
-        if !self.crashed_as_primary().await {
-            self.configure_standby(new_leader_addr).await?;
-        }
-        match self.start().await {
-            // At once and not a pass later: until it has its name, commits may
-            // wait for this standby alone.
-            Ok(()) => return self.place(new_leader_addr, terms).await,
+        // until the running server can say.
+        match self.start_on(new_leader_addr, lineage).await {
+            Ok(()) => return Ok(()),
             // A start that did not finish is not a directory that will not
             // open: a postmaster killed from outside, or a recovery slower
             // than the readiness budget, both come back on a later tick.
@@ -930,16 +939,15 @@ impl Supervisor {
         // 2. Run pg_rewind to sync with new primary's timeline
         //    This is necessary because the former primary may have WAL on a different timeline
         tracing::info!("Running pg_rewind to sync timelines");
-        let outcome = match self
+        if let Err(e) = self
             .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.async_through)
             .await
             .and_then(former_primary_rewound)
         {
-            Ok(outcome) => outcome,
             // Same recovery as the in-recovery path: a directory this leader
             // cannot be followed from in place is rebuilt from it, never left
             // stopped for someone to notice. See `rewind_recovery`.
-            Err(e) => match rewind_recovery(&e) {
+            match rewind_recovery(&e) {
                 RewindRecovery::RestartInPlace => return Err(e),
                 RewindRecovery::Reprovision => {
                     metrics::counter!("pgbattery_pg_rewind_target_compromised").increment(1);
@@ -948,14 +956,14 @@ impl Supervisor {
                         .await?;
                     return Ok(check.followed());
                 }
-            },
-        };
+            }
+        }
 
         // 3. Create standby.signal (pg_rewind does not manage this — see ensure_standby_signal)
         self.ensure_standby_signal().await?;
 
         // 4. Configure primary_conninfo and start as standby
-        self.start_after_rewind(new_leader_addr, outcome).await?;
+        self.start_on(new_leader_addr, terms.lineage).await?;
 
         // 5. Verify we're actually in recovery mode now
         // start() already waits for pg_isready; query recovery state directly.
@@ -1228,13 +1236,12 @@ impl Supervisor {
             data_dir = %self.config.pg_data_dir.display(),
             "Replacing what this data directory holds with a clone of the leader's"
         );
+        self.give_up_for(source_addr).await?;
         self.stop().await?;
         let incoming = data_dir::begin(&self.config.pg_data_dir).await?;
         self.run_pg_basebackup(source_addr, &incoming).await?;
         data_dir::finish(&self.config.pg_data_dir).await?;
-        self.configure_standby(source_addr).await?;
-        // All its WAL is the source's.
-        self.start_with_sync_name().await?;
+        self.start_on(source_addr, lineage).await?;
         tracing::info!(
             source = %source_addr,
             "Re-provisioned from the leader and restarted as a standby"

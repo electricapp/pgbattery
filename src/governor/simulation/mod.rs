@@ -70,6 +70,8 @@ enum Sabotage {
     SettlesWhileStreaming,
     /// A rewind is judged by the distance to the fork, empty segments and all.
     PaddingTakenForWal,
+    /// A voter that gave up its directory answers from what it has by now.
+    ForgetsWhatItGaveUp,
 }
 
 /// The leader returns to sync, and dies before its standby has heard.
@@ -193,6 +195,34 @@ const CUT_OFF_WHILE_IT_ARCHIVES: Script = Script {
     ],
     then_loses_leader: false,
     archiving: true,
+};
+
+/// Node 3 is cut off, so only 1 and 2 have the last writes. Leadership moves to
+/// 2, and node 1 dies while it rewinds onto that, and 2 with it. Node 1 had
+/// those writes, and has them no more when it meets node 3 again.
+const LOSES_ITS_SOURCE_IN_A_REWIND: Script = Script {
+    timings: Timings {
+        election_ms: 1_000,
+        heartbeat_ms: 250,
+        disconnect_ms: 60_000,
+    },
+    faults: &[
+        (2_000, Fault::Reset(1, 3), 1),
+        (
+            2_000,
+            Fault::Cut {
+                node: 3,
+                inbound: true,
+                outbound: true,
+            },
+            8_000,
+        ),
+        (5_000, Fault::Transfer { to: 2 }, 1),
+        (8_000, Fault::Crash(1), 1_000),
+        (8_000, Fault::Crash(2), 25_000),
+    ],
+    then_loses_leader: false,
+    archiving: false,
 };
 
 /// What one seed came to.
@@ -455,6 +485,31 @@ fn a_standby_past_the_fork_confirms_nothing() {
     println!(
         "FollowsUnshown: {} of 20 seeds, the first {}, {:?}",
         told.len(),
+        caught.seed,
+        caught.violation
+    );
+    for seed in 0..20 {
+        let verdict = run(seed, None);
+        assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
+    }
+}
+
+/// Two of three run, and what the third has nobody else does by now. They wait
+/// for it rather than serve without.
+#[test]
+fn what_a_node_gave_up_still_counts() {
+    let run = |seed, sabotage| {
+        let plan = Plan::Scripted(&LOSES_ITS_SOURCE_IN_A_REWIND);
+        verdict(seed, World::new(seed, plan, sabotage))
+    };
+    let forgets = (0..20).map(|seed| run(seed, Some(Sabotage::ForgetsWhatItGaveUp)));
+    let lost: Vec<Verdict> = forgets.filter(|verdict| verdict.breaks("L3")).collect();
+    let Some(caught) = lost.first() else {
+        panic!("node 1 never dies in its rewind\n{}", run(0, None).history);
+    };
+    println!(
+        "ForgetsWhatItGaveUp: {} of 20 seeds, the first {}, {:?}",
+        lost.len(),
         caught.seed,
         caught.violation
     );

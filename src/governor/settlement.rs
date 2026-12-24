@@ -29,6 +29,8 @@ pub struct Settled {
     pub term: u64,
     /// `None` for a node with no data directory, which holds nothing.
     pub wal: Option<WalEnd>,
+    /// It gave that WAL up with its data directory and has yet to get it back.
+    pub given_up: bool,
 }
 
 /// Why a node has yet to settle under the leader that asks.
@@ -76,6 +78,8 @@ impl Following {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Settled(Option<WalEnd>),
+    /// Settled on WAL it no longer has, so it cannot lead with it.
+    GaveUp(WalEnd),
     NotYet(Unsettled),
     Silent,
 }
@@ -108,15 +112,25 @@ pub const fn covers(own: WalEnd, voter: Option<WalEnd>) -> bool {
 
 /// Judge a leader by its voters' answers. `configs` are the voter sets that
 /// may elect, more than one while a membership change is under way.
+///
+/// `own` is `None` for a leader that gave up what it held: it covers nobody,
+/// and any voter with WAL is ahead of it.
 #[must_use]
 pub fn judge(
     leader: NodeId,
-    own: WalEnd,
+    own: Option<WalEnd>,
     configs: &[BTreeSet<NodeId>],
     answers: &BTreeMap<NodeId, Answer>,
 ) -> Judgement {
     let covered = |id: &NodeId| {
-        *id == leader || matches!(answers.get(id), Some(Answer::Settled(wal)) if covers(own, *wal))
+        own.is_some_and(|own| {
+            *id == leader
+                || match answers.get(id) {
+                    Some(Answer::Settled(wal)) => covers(own, *wal),
+                    Some(Answer::GaveUp(wal)) => covers(own, Some(*wal)),
+                    Some(Answer::NotYet(_) | Answer::Silent) | None => false,
+                }
+        })
     };
     let majority = |voters: &BTreeSet<NodeId>| {
         2 * voters.iter().filter(|id| covered(id)).count() > voters.len()
@@ -160,13 +174,48 @@ mod tests {
     /// Node 1 leads three voters with WAL to 100 on timeline 2.
     fn judged(node2: Answer, node3: Answer) -> Judgement {
         let answers = BTreeMap::from([(2, node2), (3, node3)]);
-        judge(1, at(2, 100), &[[1, 2, 3].into()], &answers)
+        judge(1, Some(at(2, 100)), &[[1, 2, 3].into()], &answers)
     }
 
     #[test]
     fn one_covered_voter_of_three_clears_the_leader() {
-        for covered in [settled(2, 100), Answer::Settled(None)] {
+        let gave_up = Answer::GaveUp(at(2, 100));
+        for covered in [settled(2, 100), Answer::Settled(None), gave_up] {
             assert_eq!(judged(covered, Answer::Silent), Judgement::Cleared);
+        }
+    }
+
+    /// Node 2 was cloning a leader that is lost. It may have confirmed a write
+    /// this one lacks, and has nothing to lead with itself.
+    #[test]
+    fn wal_that_was_given_up_is_waited_for_and_not_handed_over_to() {
+        let gave_up = Answer::GaveUp(at(2, 101));
+        for (node3, ahead) in [(Answer::Silent, None), (settled(3, 0), Some(3))] {
+            let to_hear = false;
+            assert_eq!(
+                judged(gave_up, node3),
+                Judgement::Waiting { ahead, to_hear }
+            );
+        }
+    }
+
+    /// Elected with its own directory given up, it leaves to whoever has most,
+    /// and is not handed the leadership back.
+    #[test]
+    fn a_leader_with_nothing_to_lead_with_hands_over() {
+        let configs = [[1, 2, 3].into()];
+        let judged = |answers: [Answer; 2]| {
+            let answers = (2..).zip(answers).collect();
+            judge(1, None, &configs, &answers)
+        };
+        let to_hear = false;
+        for (answers, ahead) in [
+            ([settled(2, 7), Answer::Silent], Some(2)),
+            ([settled(2, 7), settled(2, 8)], Some(3)),
+            ([Answer::GaveUp(at(2, 9)), settled(2, 8)], Some(3)),
+            ([Answer::GaveUp(at(2, 9)), Answer::Settled(None)], None),
+        ] {
+            assert_eq!(judged(answers), Judgement::Waiting { ahead, to_hear });
         }
     }
 
@@ -212,7 +261,7 @@ mod tests {
             Judgement::Waiting { ahead, to_hear }
         );
         assert_eq!(
-            judge(1, at(1, 0), &[[1].into()], &BTreeMap::new()),
+            judge(1, Some(at(1, 0)), &[[1].into()], &BTreeMap::new()),
             Judgement::Cleared
         );
     }
@@ -222,7 +271,7 @@ mod tests {
         let configs = [[1, 2, 3].into(), [1, 4, 5].into()];
         let judged = |heard: &[NodeId]| {
             let answers = heard.iter().map(|id| (*id, settled(2, 1))).collect();
-            judge(1, at(2, 100), &configs, &answers)
+            judge(1, Some(at(2, 100)), &configs, &answers)
         };
         assert_ne!(judged(&[2, 3]), Judgement::Cleared);
         assert_eq!(judged(&[2, 5]), Judgement::Cleared);
@@ -230,7 +279,11 @@ mod tests {
 
     #[test]
     fn an_answer_is_for_one_term() {
-        let settled = Settled { term: 4, wal: None };
+        let settled = Settled {
+            term: 4,
+            wal: None,
+            given_up: false,
+        };
         let mut following = Following {
             settled: Some(settled),
             unsettled: Unsettled::Replaying,
@@ -265,7 +318,8 @@ mod tests {
                     let wal = Answer::Settled(ends.get(&id).copied());
                     (id, if *heard { wal } else { Answer::Silent })
                 });
-                let judged = judge(leader, ends[&leader], &configs, &answers.collect());
+                let own = Some(ends[&leader]);
+                let judged = judge(leader, own, &configs, &answers.collect());
                 let Judgement::Waiting { ahead: Some(next), .. } = judged else {
                     return Ok(());
                 };

@@ -93,8 +93,12 @@ pub trait PgControl: Send + Sync {
     /// Where this node's WAL ends once it takes none but from `leader`.
     fn settled_wal(&self, leader: SocketAddr) -> impl Future<Output = Result<SettledWal>> + Send;
 
+    /// How far the WAL went that this node gave up with its data directory and
+    /// does not hold again. It confirms no commit meanwhile.
+    fn given_up(&self) -> impl Future<Output = Result<Option<WalEnd>>> + Send;
+
     /// Where the running server's WAL ends; `None` while it holds more than it
-    /// can place.
+    /// can place, or less than it gave up.
     fn wal_end(&self) -> impl Future<Output = Result<Option<WalEnd>>> + Send;
 
     /// Flip `default_transaction_read_only` and sever client backends.
@@ -282,6 +286,10 @@ impl PgControl for crate::supervisor::Supervisor {
         Self::settled_wal(self, leader).await
     }
 
+    async fn given_up(&self) -> Result<Option<WalEnd>> {
+        Self::given_up(self).await
+    }
+
     async fn wal_end(&self) -> Result<Option<WalEnd>> {
         Self::wal_end(self).await
     }
@@ -422,6 +430,8 @@ pub struct ModelPg {
     pub exited: bool,
     /// The leader has no primary to follow yet.
     pub leader_not_ready: bool,
+    /// What it has on record as given up.
+    pub given_up: Option<WalEnd>,
     // Behind a `Mutex` because the commands that change them take `&self`,
     // like their real counterparts. `pub(crate)` only so `..Default::default()`
     // works at the call sites; construct them through the builders below.
@@ -458,6 +468,7 @@ impl Default for ModelPg {
             lapses: None,
             exited: false,
             leader_not_ready: false,
+            given_up: None,
             readonly: std::sync::Mutex::new(false),
             sync_names: std::sync::Mutex::new(None),
             slots: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -682,15 +693,21 @@ impl PgControl for ModelPg {
 
     async fn settled_wal(&self, _leader: SocketAddr) -> Result<SettledWal> {
         self.note("settled_wal");
-        Ok(SettledWal::Ends(MODEL_WAL_END))
+        let settled = SettledWal::Ends(MODEL_WAL_END);
+        Ok(self.given_up.map_or(settled, SettledWal::GaveUp))
+    }
+
+    async fn given_up(&self) -> Result<Option<WalEnd>> {
+        Ok(self.given_up)
     }
 
     async fn wal_end(&self) -> Result<Option<WalEnd>> {
         self.note("wal_end");
-        Ok(Some(WalEnd {
+        let end = WalEnd {
             timeline: self.current_timeline(),
             ..MODEL_WAL_END
-        }))
+        };
+        Ok(self.given_up.is_none().then_some(end))
     }
 
     async fn set_readonly(&self, readonly: bool) -> Result<()> {

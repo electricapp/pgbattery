@@ -29,7 +29,7 @@ use tokio_rustls::TlsConnector;
 use super::SharedLeaseState;
 use super::leader_lease::LeaseLeft;
 use super::raft::{Raft, TypeConfig};
-use super::settlement::{Answer, AskSettled, Reply, SharedFollowing};
+use super::settlement::{Answer, AskSettled, Reply, Settled, SharedFollowing};
 use super::tls::RaftTlsConfig;
 use crate::error::{Error, Result};
 use crate::observability::spec_trace::{self, SpecEvent};
@@ -942,6 +942,11 @@ impl RaftRpcClient {
         let mut conn = None;
         let answer = self.call::<_, Reply>(&mut conn, addr, RpcType::AskSettled, &ask);
         match tokio::time::timeout(BUDGET, answer).await {
+            Ok(Ok(Ok(Settled {
+                wal: Some(wal),
+                given_up: true,
+                ..
+            }))) => Answer::GaveUp(wal),
             Ok(Ok(Ok(settled))) => Answer::Settled(settled.wal),
             Ok(Ok(Err(why))) => Answer::NotYet(why),
             Ok(Err(_)) | Err(_) => Answer::Silent,
