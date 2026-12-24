@@ -448,7 +448,7 @@ impl Supervisor {
                         // The failure preceded any modification, so the standby
                         // state on disk is intact — bring PG back up and let the
                         // reconcile loop retry.
-                        self.ensure_standby_signal().await?;
+                        self.keep_standby_signal().await?;
                         self.configure_standby(new_leader_addr).await?;
                         match self.start().await {
                             Ok(()) => {}
@@ -583,8 +583,7 @@ impl Supervisor {
         async_through: u32,
     ) -> Result<RewindOutcome> {
         let budget_deadline = Instant::now() + PG_REWIND_BUDGET;
-        let on_record = self.on_record().await?;
-        let before = on_record.map_or(Rewind::None, |given_up| given_up.rewind);
+        let before = self.record().await?;
 
         let inner = async {
             let pg_rewind = self.config.pg_bin_dir.join("pg_rewind");
@@ -631,7 +630,12 @@ impl Supervisor {
                 return Ok(RewindOutcome::OnLeaderHistory);
             };
             // Nothing past the fork was acknowledged: see `give_up_for`.
-            let rewind = if unrewindable { before } else { Rewind::Begun };
+            let rewind = if unrewindable {
+                let on_record = self.on_record().await?;
+                on_record.map_or(Rewind::None, |given_up| given_up.rewind)
+            } else {
+                Rewind::Begun
+            };
             self.give_up(fork, rewind)
                 .await
                 .map_err(|e| rewind_untouched(format!("could not record what is given up: {e}")))?;
@@ -711,7 +715,9 @@ impl Supervisor {
             Err(e) if rewind_recovery(e) == RewindRecovery::Reprovision => {
                 self.give_up_half_rewound().await?;
             }
-            Err(_) => self.set_rewind(before).await?,
+            // The directory is as it was.
+            Err(_) if before.is_some() => self.set_record(before).await?,
+            Err(_) => self.set_rewind(Rewind::None).await?,
         }
         outcome
     }

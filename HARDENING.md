@@ -363,14 +363,25 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** each fault is shown to have happened, no contract breaks while
       a quorum's disks are sound, and removing a protection is caught.
 
-- [ ] **Have a primary that recovers in place say where its WAL ended.** A crashed
-      primary starts as a standby, except under a transaction with more than 64
-      subtransactions (`process/former_primary.rs`). That one still writes its own
-      records past the WAL it held, and a leader can be cleared by them if a disk
-      fault took the end of it.
-      **Done when** it writes that end down in the Raft store before it starts,
-      settles and leads by it until it is promoted or follows a leader, and a
-      test on a real server shows both.
+- [ ] **Have a deposed primary settle only once its commits wait.** One whose sync
+      list was empty gets one that names nobody (`leave_older_leaders` in
+      `reconciler/follow.rs`), and says where its WAL ends (`process/settle.rs`)
+      before its checkpointer has read that list. Until then a session that opened
+      a read-write transaction of its own still has its commit acknowledged, past
+      the end the new leader was told. It takes a committed async fallback. The
+      list was seen unread on 18.7 with the checkpointer stopped; a lost write is
+      not demonstrated.
+      **Done when** a test on a real server stops the checkpointer, sees such a
+      commit acknowledged after the node has settled, and then sees it wait.
+
+- [ ] **Open with a survivor whose restored backup is older than its record.** It
+      had confirmed more than its server holds, and says so (`GaveUp`). Once the
+      node that has the rest is lost for good, the two survivors stay closed, also
+      with `--accept-write-loss`: what was given up may still be in a directory
+      that holds a database. Emptying that one should help. Found by reading, not
+      demonstrated.
+      **Done when** a simulated schedule shows the survivors closed, and an
+      operator opens them by a step that `docs/RUNBOOK.md` names.
 
 - [ ] **Clone a node whose rewind needs WAL the leader has recycled.** A rewound
       node takes no session before it has the leader's WAL from the fork on. If

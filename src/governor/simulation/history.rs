@@ -40,6 +40,8 @@ pub(super) struct Tally {
     pub losses: usize,
     /// Writes an operator accepted to lose with a node.
     pub let_go: usize,
+    /// Crashed primaries whose recovery wrote past the end of their WAL.
+    pub recovered_in_place: usize,
 }
 
 /// One host as a step left it. A paused or crashed host runs nothing, so it is

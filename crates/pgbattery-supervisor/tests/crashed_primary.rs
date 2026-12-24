@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
-use pgbattery_supervisor::{FollowTerms, InMemory, LineageTerm, Supervisor, SupervisorConfig};
+use pgbattery_supervisor::{
+    FollowTerms, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor, SupervisorConfig,
+};
 
 const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
@@ -179,35 +181,76 @@ async fn a_primary_that_shut_down_is_a_primary_again() {
     server.stop().await.unwrap();
 }
 
-/// Started as a standby it would wait for a primary before it took a session.
+/// Leaves a transaction open with more than 64 subtransactions. A standby
+/// started on what a crash leaves of it would take no session before a primary
+/// had streamed to it.
+async fn opens_many_subtransactions(server: &Supervisor, config: &SupervisorConfig) {
+    let nest = "CREATE FUNCTION nest(n int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN \
+                FOR i IN 1..n LOOP BEGIN INSERT INTO t VALUES (i); \
+                EXCEPTION WHEN division_by_zero THEN NULL; END; END LOOP; \
+                PERFORM pg_sleep(3600); END $$";
+    server.execute_sql(nest).await.unwrap();
+    let writer = supervisor(config.clone());
+    tokio::spawn(async move { drop(writer.execute_sql("SELECT nest(100)").await) });
+    let asleep = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
+    until_one(server, asleep).await;
+    server.execute_sql("CHECKPOINT").await.unwrap();
+}
+
+/// What a voter answers a leader that nobody follows yet.
+async fn settles(server: &Supervisor) -> WalEnd {
+    let started = Instant::now();
+    loop {
+        let settled = server.settled_wal(([127, 0, 0, 1], 1).into()).await;
+        if let SettledWal::Ends(end) = settled.unwrap() {
+            return end;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "never settled");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// It recovers in place, and writes records of its own past everything it had,
+/// or past what a disk fault left of that. Others may hold what was there.
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server; see the top of this file"]
-async fn a_crash_under_many_subtransactions_leaves_a_server_that_answers() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = config(dir.path(), 1);
-    let server = primary(&config).await;
-    server
-        .execute_sql(
-            "CREATE FUNCTION nest(n int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN \
-             FOR i IN 1..n LOOP BEGIN INSERT INTO t VALUES (i); \
-             EXCEPTION WHEN division_by_zero THEN NULL; END; END LOOP; \
-             PERFORM pg_sleep(3600); END $$",
-        )
-        .await
-        .unwrap();
-    let writer = supervisor(config.clone());
-    let open = tokio::spawn(async move { drop(writer.execute_sql("SELECT nest(100)").await) });
-    let asleep = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
-    until_one(&server, asleep).await;
-    server.execute_sql("CHECKPOINT").await.unwrap();
-    crash(server, &config);
-    open.abort();
+async fn a_primary_that_recovers_in_place_claims_what_it_held() {
+    for damaged in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), 1);
+        let server = primary(&config).await;
+        opens_many_subtransactions(&server, &config).await;
+        insert(&server, 1_000..1_100).await;
+        let confirmed = wal_end(&server).await;
+        let segment = segment(&server).await;
+        crash(server, &config);
+        if damaged {
+            damage_commit(&config, &segment, 0);
+        }
 
-    let mut server = supervisor(config);
-    let started = tokio::time::timeout(Duration::from_secs(60), server.start()).await;
-    started.expect("never took a session").unwrap();
-    assert!(!server.is_in_recovery().await.unwrap());
-    server.stop().await.unwrap();
+        let mut server = supervisor(config);
+        let started = tokio::time::timeout(Duration::from_secs(60), server.start()).await;
+        started.expect("never took a session").unwrap();
+        let count = count(&server, "SELECT count(*) FROM t").await;
+        assert_eq!(count, 100 - u32::from(damaged));
+        server.set_sync_standby_names(NO_STANDBY).await.unwrap();
+        let claimed = [settles(&server).await, wal_end(&server).await];
+        if damaged {
+            assert!(
+                claimed.iter().all(|claimed| *claimed < confirmed),
+                "lost a commit, and says it ends at {claimed:?} where {confirmed:?} was confirmed"
+            );
+        } else {
+            assert_eq!(claimed, [confirmed; 2]);
+        }
+
+        // It leads by that too, until a promotion makes the rest its own.
+        assert!(server.is_in_recovery().await.unwrap());
+        server.promote("").await.unwrap();
+        let promoted = wal_end(&server).await;
+        assert!(promoted.timeline == 2 && promoted.lsn > confirmed.lsn);
+        server.stop().await.unwrap();
+    }
 }
 
 /// How a primary goes.
@@ -232,8 +275,9 @@ struct Rejoined {
     ghosts: u32,
 }
 
-/// Node 1 leads, node 2 takes over, node 1 goes as `crash` says and follows.
-async fn rejoins(crash_as: Crash) -> Rejoined {
+/// Node 1 leads, node 2 takes over, node 1 goes as `crash` says and follows,
+/// once it has recovered `in_place`, or from where its WAL ends.
+async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
     let dir = tempfile::tempdir().unwrap();
     let [first, second] = [config(dir.path(), 1), config(dir.path(), 2)];
     let server = primary(&first).await;
@@ -244,6 +288,9 @@ async fn rejoins(crash_as: Crash) -> Rejoined {
                    WHERE state = 'streaming' AND flush_lsn >= pg_current_wal_lsn()";
     for sql in ["CREATE EXTENSION pg_buffercache", "CREATE TABLE u (id int)"] {
         server.execute_sql(sql).await.unwrap();
+    }
+    if in_place {
+        opens_many_subtransactions(&server, &first).await;
     }
     insert(&server, 0..3).await;
     until_one(&server, streams).await;
@@ -296,14 +343,19 @@ async fn rejoins(crash_as: Crash) -> Rejoined {
 #[ignore = "needs a PostgreSQL server; see the top of this file"]
 async fn a_crashed_primary_that_is_level_follows_where_it_stands() {
     let (kept, rows, ghosts) = (true, 6, 0);
-    assert_eq!(rejoins(Crash::Level).await, Rejoined { kept, rows, ghosts });
+    let level = rejoins(Crash::Level, false).await;
+    assert_eq!(level, Rejoined { kept, rows, ghosts });
 }
 
+/// So is one that was level, and recovered in place: that wrote past the fork.
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server; see the top of this file"]
 async fn a_crashed_primary_that_is_ahead_is_rewound() {
     let (kept, rows, ghosts) = (false, 6, 0);
-    assert_eq!(rejoins(Crash::Ahead).await, Rejoined { kept, rows, ghosts });
+    for (crash_as, in_place) in [(Crash::Ahead, false), (Crash::Level, true)] {
+        let ahead = rejoins(crash_as, in_place).await;
+        assert_eq!(ahead, Rejoined { kept, rows, ghosts });
+    }
 }
 
 /// Its WAL ends before the fork, with the rest of it still in its files. Were it
@@ -313,8 +365,8 @@ async fn a_crashed_primary_that_is_ahead_is_rewound() {
 #[ignore = "needs a PostgreSQL server; see the top of this file"]
 async fn a_crashed_primary_that_lost_wal_is_rebuilt() {
     let (kept, rows, ghosts) = (false, 6, 0);
-    assert_eq!(
-        rejoins(Crash::AheadAndDamaged).await,
-        Rejoined { kept, rows, ghosts }
-    );
+    for in_place in [false, true] {
+        let short = rejoins(Crash::AheadAndDamaged, in_place).await;
+        assert_eq!(short, Rejoined { kept, rows, ghosts });
+    }
 }

@@ -47,7 +47,7 @@ enums.Standing = ["Newcomer", "Learner", "Voter", "OneOfTwo", "Elsewhere"]
 enums.Answer = ["Settled", "GaveUp", "Gone", "NotYet", "Silent"]
 enums.Judgement = ["Cleared", "Waiting"]
 enums.SettledWal = ["Nothing", "Ends", "GaveUp", "Gone", "Attached", "Replaying"]
-enums.Rewind = ["None", "Begun", "Onto"]
+enums.Rewind = ["None", "Begun", "Onto", "InPlace"]
 enums.Unsettled = ["Unseen", "Attached", "Replaying", "NoServer"]
 # Modeled transitions recorded for trace validation (§8).
 enums.SpecEvent = [

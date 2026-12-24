@@ -6,7 +6,7 @@
 //! from a history it is on, and a rewind discards back to the fork. Every
 //! statement takes time from the seed, so a crash can land inside any of them.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
@@ -117,6 +117,9 @@ struct Postgres {
     said: Option<(SocketAddr, WalEnd)>,
     /// What it has on record as given up.
     given_up: Option<WalEnd>,
+    /// Where its WAL ended as it crashed as a primary, on record because its
+    /// recovery wrote past that.
+    recovered_from: Option<WalEnd>,
 }
 
 struct Server {
@@ -156,6 +159,11 @@ struct Commit {
 impl Postgres {
     fn is_primary(&self) -> bool {
         self.server.is_some() && !self.standby
+    }
+
+    /// Where the WAL ends that counts.
+    fn wal_end(&self) -> WalEnd {
+        self.recovered_from.unwrap_or_else(|| self.wal.end())
     }
 
     fn client_writable(&self) -> bool {
@@ -259,7 +267,14 @@ impl DataDirectory {
             promotions: 0,
             said: None,
             given_up: None,
+            recovered_from: None,
         })))
+    }
+
+    /// The disk loses the last write that is in `elsewhere`, and all WAL after
+    /// it.
+    pub(super) fn lose_wal_from_the_last(&self, elsewhere: &BTreeSet<u64>) {
+        self.0.lock().wal.lose_from_the_last(elsewhere);
     }
 
     pub(super) fn gave_up(&self) -> bool {
@@ -466,6 +481,21 @@ impl Pg {
         if !pg.standby && !pg.shut_down {
             pg.standby = true;
             pg.upstream = None;
+            // Under a transaction with many subtransactions no standby would
+            // serve, so it recovers in place first, and that writes.
+            if self.rng.lock().random_bool(0.3) {
+                let end = pg.wal.end();
+                pg.wal
+                    .housekeeping(RECORD << self.rng.lock().random_range(0..6));
+                pg.wal.shutdown_checkpoint(self.archiving);
+                let unsaid = self.sabotage == Some(Sabotage::RecoversUnsaid);
+                pg.recovered_from = (!unsaid).then_some(end);
+                self.history.tally(|t| t.recovered_in_place += 1);
+                self.log(format_args!(
+                    "recovered in place from {}/{:X}",
+                    end.timeline, end.lsn
+                ));
+            }
         }
         pg.shut_down = false;
         pg.releases += 1;
@@ -808,7 +838,13 @@ impl Pg {
             self.start_up(!self.shows_history()).await;
             return Err(Error::Postgres("model: rewind source gone".to_string()));
         };
-        let fork = self.data.0.lock().wal.fork_from(&wal);
+        let fork = {
+            let pg = self.data.0.lock();
+            // What it wrote as it recovered goes. If the leader has more than it
+            // recovered, that comes with the copy or the stream after it.
+            let fork = pg.wal.fork_from(&wal);
+            fork.map(|fork| fork.min(pg.wal_end()))
+        };
         // Until the copy is whole, the directory holds less than the node did.
         let rewound = fork.map(|fork| {
             let mut pg = self.data.0.lock();
@@ -819,6 +855,7 @@ impl Pg {
             pg.said = None;
             let recalls = self.sabotage != Some(Sabotage::ForgetsWhatItGaveUp);
             pg.given_up = recalls.then_some(fork);
+            pg.recovered_from = None;
             wal
         });
         self.takes(300..1_500).await;
@@ -905,6 +942,7 @@ impl PgControl for Pg {
         pg.newest_history += 1;
         let timeline = pg.newest_history;
         pg.wal.begin_timeline(timeline);
+        pg.recovered_from = None;
         pg.standby = false;
         pg.promotions += 1;
         drop(pg);
@@ -971,7 +1009,7 @@ impl PgControl for Pg {
         // Every history begins on timeline 1.
         let fork = ours.fork_with(&theirs).unwrap();
         let on_their_history = if self.shows_history() {
-            fork == ours.end
+            fork == ours.end && self.data.0.lock().recovered_from.is_none()
         } else {
             let same_timeline = ours.end.timeline == theirs.end.timeline;
             let behind = ours.end.lsn <= theirs.end.lsn;
@@ -1061,7 +1099,7 @@ impl PgControl for Pg {
                 pg.sync_names == NO_STANDBY
             };
             if settled {
-                let end = pg.wal.end();
+                let end = pg.wal_end();
                 pg.said = Some((leader, end));
                 SettledWal::Ends(end)
             } else {
@@ -1078,7 +1116,7 @@ impl PgControl for Pg {
         // A leader that believes it holds everything asks nobody for more.
         let everything = self.sabotage == Some(Sabotage::OpensWithoutAsking);
         self.query(|pg| {
-            let end = pg.wal.end();
+            let end = pg.wal_end();
             Some(if everything && pg.standby {
                 WalEnd {
                     timeline: u32::MAX,

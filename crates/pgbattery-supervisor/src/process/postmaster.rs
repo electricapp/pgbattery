@@ -50,7 +50,7 @@ const fn exit_was_a_refusal(code: Option<i32>, fault: Option<&str>) -> bool {
 /// directory itself: a fault no restart changes, which only a rewind or a
 /// clone repairs. Anything else — a port clash, shared memory, a bad setting
 /// — is retried, never cloned over. Matches `PostgreSQL`'s English messages.
-fn data_directory_fault(line: &str) -> bool {
+pub(super) fn data_directory_fault(line: &str) -> bool {
     const FAULTS: &[&str] = &[
         "is not a child of this server's history",
         "does not contain minimum recovery point",
@@ -247,8 +247,6 @@ impl Supervisor {
             )));
         }
 
-        self.hold_crashed_primary_in_recovery().await?;
-
         // Configure for replication
         self.configure_postgresql().await?;
         self.fence_writes_at_start().await?;
@@ -268,6 +266,7 @@ impl Supervisor {
         for lock in self.lock_files().await {
             release_if_stale(Path::new("/proc"), &lock).await;
         }
+        self.hold_crashed_primary_in_recovery().await?;
 
         // Start PostgreSQL
         let postgres_path = self.config.pg_bin_dir.join("postgres");

@@ -44,6 +44,10 @@ pub enum Rewind {
     /// It ended, and the directory is consistent only with more WAL of the
     /// leader at this address.
     Onto(SocketAddr),
+    /// None was needed: the directory is still this node's, which crashed as a
+    /// primary and recovered in place. What its WAL has past the end, it wrote
+    /// since.
+    InPlace,
 }
 
 /// A physical replication slot this cluster owns, identified by the node it

@@ -60,8 +60,26 @@ impl Supervisor {
             .map_err(|e| Error::Postgres(format!("record of what was given up: {e}")))?
     }
 
-    pub(super) async fn on_record(&self) -> Result<Option<GivenUp>> {
+    pub(super) async fn record(&self) -> Result<Option<GivenUp>> {
         self.in_store(|store| store.load()).await
+    }
+
+    pub(super) async fn set_record(&self, record: Option<GivenUp>) -> Result<()> {
+        self.in_store(move |store| store.save(record)).await
+    }
+
+    /// What this node gave up. One that recovered in place gave nothing up.
+    pub(super) async fn on_record(&self) -> Result<Option<GivenUp>> {
+        let record = self.record().await?;
+        Ok(record.filter(|given_up| given_up.rewind != Rewind::InPlace))
+    }
+
+    /// Where the WAL of this node ended as it crashed as a primary, if it had to
+    /// recover in place, which wrote past that.
+    pub(super) async fn recovered_from(&self) -> Result<Option<WalEnd>> {
+        let record = self.record().await?;
+        let in_place = record.filter(|given_up| given_up.rewind == Rewind::InPlace);
+        Ok(in_place.map(|given_up| given_up.end))
     }
 
     /// How far the WAL went that this node gave up and does not hold again.
@@ -73,9 +91,16 @@ impl Supervisor {
     /// # Errors
     /// The record could not be read, or not removed.
     pub async fn given_up(&self) -> Result<Option<WalEnd>> {
-        let Some(GivenUp { end, .. }) = self.on_record().await? else {
+        let Some(GivenUp { end, rewind }) = self.record().await? else {
             return Ok(None);
         };
+        if rewind == Rewind::InPlace {
+            // Promoted, or on a leader's history, it has only WAL that counts.
+            if self.has_postmaster() && !self.crashed_as_primary().await {
+                self.forget_given_up().await?;
+            }
+            return Ok(None);
+        }
         let now = self.session.wal_end().await.ok().flatten();
         if now.is_none_or(|now| now < end) {
             return Ok(Some(end));
@@ -91,7 +116,7 @@ impl Supervisor {
     /// # Errors
     /// The record could not be removed.
     pub async fn forget_given_up(&self) -> Result<()> {
-        self.in_store(|store| store.save(None)).await
+        self.set_record(None).await
     }
 
     /// Have it on record that no acknowledged write past `end` is only here.
@@ -99,11 +124,9 @@ impl Supervisor {
     /// A record that is there keeps its end: this node has confirmed nothing
     /// since, and its directory may hold less by now.
     pub(super) async fn give_up(&self, end: WalEnd, rewind: Rewind) -> Result<()> {
-        self.in_store(move |store| {
-            let end = store.load()?.map_or(end, |first| first.end);
-            store.save(Some(GivenUp { end, rewind }))
-        })
-        .await
+        let first = self.on_record().await?;
+        let end = first.map_or(end, |first| first.end);
+        self.set_record(Some(GivenUp { end, rewind })).await
     }
 
     /// Note in the record, if there is one, what the directory is by now.
@@ -149,7 +172,7 @@ impl Supervisor {
     pub async fn stop_for_restore(&mut self) -> Result<()> {
         if !data_dir::is_empty(&self.config.pg_data_dir) && self.on_record().await?.is_none() {
             self.take_wal_only_from(None).await?;
-            let end = self.session.wal_end().await?.ok_or_else(|| {
+            let end = self.wal_end().await?.ok_or_else(|| {
                 Error::Postgres("this node has yet to replay its WAL to the end".to_string())
             })?;
             self.give_up(end, Rewind::None).await?;

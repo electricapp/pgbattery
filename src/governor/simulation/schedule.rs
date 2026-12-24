@@ -60,6 +60,9 @@ pub(super) enum Fault {
     Lose(NodeId),
     /// An operator removes a lost node, and accepts to lose what only it holds.
     Remove(NodeId),
+    /// The disk of a node that is down loses the end of its WAL, from the last
+    /// write that both others have.
+    LoseWal(NodeId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -503,6 +506,13 @@ impl World {
                 let kept = others.flat_map(|(_, host)| host.data().writes());
                 self.history.let_go_of_all_but(&kept.collect());
             }
+            Fault::LoseWal(node) => {
+                let others = MEMBERS.iter().zip(&self.hosts);
+                let others = others.filter(|(other, _)| **other != node);
+                let held = others.map(|(_, host)| BTreeSet::from_iter(host.data().writes()));
+                let both = held.reduce(|one, other| &one & &other).unwrap_or_default();
+                self.host(node).data().lose_wal_from_the_last(&both);
+            }
         }
         self.history
             .fault(now, format_args!("{fault:?} for {lasts:?}"));
@@ -532,7 +542,8 @@ impl World {
             | Fault::Transfer { .. }
             | Fault::HintBits(_)
             | Fault::Lose(_)
-            | Fault::Remove(_) => return,
+            | Fault::Remove(_)
+            | Fault::LoseWal(_) => return,
         }
         self.history.fault(now, format_args!("{fault:?} ends"));
     }

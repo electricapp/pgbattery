@@ -79,6 +79,9 @@ enum Sabotage {
     ForgetsWhatItGaveUp,
     /// What a live voter has goes with the lost node an operator lets go of.
     LiveNodeTakenForLost,
+    /// A crashed primary that recovers in place does not put on record where its
+    /// WAL ended, and claims what it wrote since.
+    RecoversUnsaid,
 }
 
 /// The leader returns to sync, and dies before its standby has heard.
@@ -305,6 +308,18 @@ const BACK_WITHIN_ITS_PROMISE: Script = Script {
     archiving: false,
 };
 
+/// Every node loses power, and node 1 its last commits with it, which both
+/// others have. Node 2 is the only one of those that is back soon.
+const LOSES_THE_END_OF_ITS_WAL: Script = Script {
+    faults: &[
+        (8_000, Fault::Crash(1), 1_000),
+        (8_000, Fault::Crash(2), 1_000),
+        (8_000, Fault::Crash(3), 20_000),
+        (8_001, Fault::LoseWal(1), 1),
+    ],
+    ..LOSES_ITS_SOURCE_IN_A_REWIND
+};
+
 /// What one seed came to.
 struct Verdict {
     seed: u64,
@@ -485,6 +500,7 @@ fn assert_faults_bit(verdicts: &[Verdict]) {
         ("writes acknowledged under sync", total(|t| t.acked)),
         ("writes acknowledged under async", total(|t| t.acked_async)),
         ("nodes lost for good", total(|t| t.losses)),
+        ("recoveries in place", total(|t| t.recovered_in_place)),
     ];
     println!("{effects:?}");
     let lost = total(|t| t.lost_async);
@@ -604,6 +620,30 @@ fn what_a_node_gave_up_still_counts() {
         caught.violation
     );
     for seed in 0..20 {
+        let verdict = run(seed, None);
+        assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
+    }
+}
+
+/// Its own records are where the lost ones were, and may reach further.
+#[test]
+fn a_primary_that_recovers_in_place_claims_no_more_than_it_recovered() {
+    let run = |seed, sabotage| {
+        let plan = Plan::Scripted(&LOSES_THE_END_OF_ITS_WAL);
+        verdict(seed, World::new(seed, plan, sabotage))
+    };
+    let unsaid = (0..40).map(|seed| run(seed, Some(Sabotage::RecoversUnsaid)));
+    let lost: Vec<Verdict> = unsaid.filter(|verdict| verdict.breaks("L3")).collect();
+    let Some(caught) = lost.first() else {
+        panic!("node 1 never claims more\n{}", run(0, None).history);
+    };
+    println!(
+        "RecoversUnsaid: {} of 40 seeds, the first {}, {:?}",
+        lost.len(),
+        caught.seed,
+        caught.violation
+    );
+    for seed in 0..40 {
         let verdict = run(seed, None);
         assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
     }

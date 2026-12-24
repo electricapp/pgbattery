@@ -1,6 +1,8 @@
 //! The model's WAL: what one data directory holds, and what `pg_rewind` and
 //! streaming replication make of two that differ.
 
+use std::collections::BTreeSet;
+
 use pgbattery_core::WalEnd;
 use serde::{Deserialize, Serialize};
 
@@ -201,6 +203,14 @@ impl Wal {
     /// Discard what lies past `lsn`.
     pub(super) fn truncate(&mut self, lsn: u64) {
         self.0.retain(|record| record.end <= lsn);
+    }
+
+    /// Lose the last write that is in `elsewhere`, and all that came after it.
+    pub(super) fn lose_from_the_last(&mut self, elsewhere: &BTreeSet<u64>) {
+        let is_there = |record: &Record| record.write.is_some_and(|id| elsewhere.contains(&id));
+        if let Some(last) = self.0.iter().rposition(is_there) {
+            self.0.truncate(last);
+        }
     }
 
     fn spans(&self) -> Vec<Span> {

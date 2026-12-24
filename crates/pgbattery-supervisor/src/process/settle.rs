@@ -105,7 +105,7 @@ impl Supervisor {
         if !settled {
             return Ok(SettledWal::Attached);
         }
-        let end = self.session.wal_end().await?;
+        let end = self.wal_end().await?;
         Ok(end.map_or(SettledWal::Replaying, SettledWal::Ends))
     }
 
@@ -144,7 +144,8 @@ impl Supervisor {
     }
 
     /// Where the running server's WAL ends, received or written; `None` while
-    /// it holds more than it can place, or less than this node gave up.
+    /// it holds more than it can place, or less than this node gave up. What a
+    /// recovery in place wrote is not counted: it may be where lost WAL was.
     ///
     /// # Errors
     /// The server did not answer, or the record could not be read.
@@ -152,7 +153,8 @@ impl Supervisor {
         if self.given_up().await?.is_some() {
             return Ok(None);
         }
-        self.session.wal_end().await
+        let end = self.session.wal_end().await?;
+        Ok(self.recovered_from().await?.or(end))
     }
 }
 

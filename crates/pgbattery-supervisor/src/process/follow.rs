@@ -402,6 +402,9 @@ impl Supervisor {
                      (refusing to claim success to avoid split-brain on restart)"
             )));
         }
+        // Whatever a recovery in place wrote is the leader's WAL now. On record
+        // for longer, the next crash would have it end there again.
+        self.given_up().await?;
 
         tracing::info!("Promotion complete, now primary");
         metrics::counter!("pgbattery_promotions").increment(1);

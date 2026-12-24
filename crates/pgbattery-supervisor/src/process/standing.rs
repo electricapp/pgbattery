@@ -137,9 +137,16 @@ impl WalStanding {
         }
     }
 
-    /// The same of a node that crashed as a primary.
-    fn of_crashed_primary(ours: &WalHistory, leaders: &WalHistory) -> Self {
-        if ours.is_short_of(leaders) {
+    /// The same of a node that crashed as a primary. If it recovered in place,
+    /// what it had ended where it `recovered_from`, and all past that is its own.
+    fn of_crashed_primary(
+        ours: &WalHistory,
+        recovered_from: Option<WalEnd>,
+        leaders: &WalHistory,
+    ) -> Self {
+        let left = ours.left.clone();
+        let end = recovered_from.unwrap_or(ours.end);
+        if (WalHistory { left, end }).is_short_of(leaders) {
             Self::Short
         } else {
             Self::of(ours, leaders)
@@ -171,7 +178,10 @@ impl Supervisor {
             };
         };
         let standing = if crashed_as_primary {
-            WalStanding::of_crashed_primary(&ours, &leaders)
+            let Ok(recovered_from) = self.recovered_from().await else {
+                return WalStanding::Unknown;
+            };
+            WalStanding::of_crashed_primary(&ours, recovered_from, &leaders)
         } else {
             WalStanding::of(&ours, &leaders)
         };
@@ -367,11 +377,16 @@ mod tests {
     #[test]
     fn a_crashed_primary_short_of_the_fork_lost_wal() {
         let leaders = history(&[at(1, 100)], at(2, 900));
-        let standing = |lsn| WalStanding::of_crashed_primary(&history(&[], at(1, lsn)), &leaders);
-        assert_eq!(standing(99), WalStanding::Short);
-        assert_eq!(standing(100), WalStanding::On);
+        let standing =
+            |lsn, from| WalStanding::of_crashed_primary(&history(&[], at(1, lsn)), from, &leaders);
+        assert_eq!(standing(99, None), WalStanding::Short);
+        assert_eq!(standing(100, None), WalStanding::On);
         let (held, fork) = (at(1, 101), at(1, 100));
-        assert_eq!(standing(101), WalStanding::Past(Divergence { held, fork }));
+        let past = WalStanding::Past(Divergence { held, fork });
+        assert_eq!(standing(101, None), past);
+        // It recovered in place, and wrote on from there.
+        assert_eq!(standing(101, Some(at(1, 100))), past);
+        assert_eq!(standing(101, Some(at(1, 99))), WalStanding::Short);
         let standby = history(&[], at(1, 99));
         assert_eq!(WalStanding::of(&standby, &leaders), WalStanding::On);
     }

@@ -125,7 +125,7 @@ impl Supervisor {
     /// `pgbattery_pg_rewind_refused_data_loss_risk`, until an operator acts.
     pub(super) async fn follow_nobody(&mut self) -> Result<()> {
         self.stop().await?;
-        self.ensure_standby_signal().await?;
+        self.keep_standby_signal().await?;
         self.rewrite_auto_conf(without_upstream).await?;
         self.start().await
     }
