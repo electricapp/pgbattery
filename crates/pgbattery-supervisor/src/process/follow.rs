@@ -538,8 +538,11 @@ impl Supervisor {
     }
 
     /// Whether replay has anywhere left to go: this standby holds WAL past
-    /// where replay stopped, or the leader still holds the segment it stopped
-    /// in. `None` when either side could not answer.
+    /// where replay stopped, or the leader still holds the segment of the next
+    /// byte, or has yet to write it. `None` when either side could not answer.
+    ///
+    /// A WAL switch leaves replay on a segment boundary, and the leader has no
+    /// file for the next segment until it writes there.
     ///
     /// The leader names the segment, because `pg_walfile_name` cannot run in
     /// recovery. It names it on its own timeline, while a standby behind the
@@ -548,10 +551,6 @@ impl Supervisor {
     /// recycling goes by. Meaningful only for a standby on the leader's
     /// history: a matching timeline, or a directory `pg_rewind` found nothing
     /// to discard in. A diverged standby is a rewind.
-    /// `pg_walfile_name` names the segment an LSN falls in, and a replay
-    /// position sits inside a record rather than on a segment boundary (every
-    /// segment opens with a page header), so that is the segment whose
-    /// remainder the standby is waiting for.
     ///
     /// The local half matters for a standby restarting with a backlog: it can
     /// hold whole segments the leader has since recycled and still replay
@@ -562,17 +561,17 @@ impl Supervisor {
             .execute_sql("SELECT pg_last_wal_replay_lsn()::text;")
             .await
             .ok()?;
-        let replay = replay.trim();
-        // Reject anything that is not an LSN rather than interpolate it: this
-        // string is about to be part of a query on another node.
-        parse_lsn_local(replay)?;
+        // One past replay: on a boundary itself, PostgreSQL before 17 names the
+        // segment that ends there.
+        let next = parse_lsn_local(&replay)? + 1;
+        let next = format!("'{:X}/{:X}'::pg_lsn", next >> 32, next & 0xFFFF_FFFF);
         let answer = self
             .query_peer(
                 leader_addr,
                 &format!(
-                    "SELECT pg_walfile_name('{replay}'::pg_lsn), \
-                     EXISTS (SELECT 1 FROM pg_ls_waldir() WHERE length(name) = 24 \
-                     AND right(name, 16) = right(pg_walfile_name('{replay}'::pg_lsn), 16));"
+                    "SELECT pg_walfile_name({next}), {next} > pg_current_wal_lsn() \
+                     OR EXISTS (SELECT 1 FROM pg_ls_waldir() WHERE length(name) = 24 \
+                     AND right(name, 16) = right(pg_walfile_name({next}), 16));"
                 ),
             )
             .await?;
