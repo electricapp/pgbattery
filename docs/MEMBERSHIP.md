@@ -57,7 +57,10 @@ Removal steps:
 - Management API drops the node’s replication slot (to avoid WAL bloat).
 - Operator stops the process at their convenience.
 
-Never remove so many voters that the cluster loses majority (N/2+1).
+**The voters left need a majority that answers.** With one of three down, taking
+out the other standby would stop the cluster until the first is back. The leader
+refuses that with a 409 which names who does not answer. The node that is down
+can always be removed.
 
 **A removal can be refused.** An acknowledged write is on two servers of three or
 four voters and on three of five or six. Out of three or five one copy may leave,

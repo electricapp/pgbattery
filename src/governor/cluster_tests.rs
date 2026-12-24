@@ -14,7 +14,7 @@ use super::SharedLeaseState;
 use super::lease::LeaseState;
 use super::membership::{admit, promote, remove};
 use super::network::{RaftRpcClient, RaftRpcServer};
-use super::raft::{FenceState, Governor, Raft, age, known_leader};
+use super::raft::{FenceState, Governor, Raft, age, answering, known_leader};
 use super::state_machine::NodeId;
 use super::storage::RedbLogStorage;
 use super::voter_change::{Held, VoterChange};
@@ -281,6 +281,28 @@ async fn a_change_weighed_under_an_earlier_leadership_is_not_made() {
         .await
         .unwrap();
     assert!(!leader.voters().contains(&gone));
+}
+
+/// Why `VoterWatch::answer` asks who answers: with one of three voters dead, the
+/// removal of the live one does not commit and ends the leader's quorum.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_to_voters_that_do_not_answer_takes_the_quorum_along() {
+    let (leader, mut followers) = led(cluster(3).await).await;
+    let (dead, live) = (followers.pop().unwrap(), followers.pop().unwrap());
+    let answering = || answering(&leader.raft.metrics().borrow_watched());
+    eventually(|| answering() == [1, 2, 3].into()).await;
+    dead.kill().await;
+    eventually(|| answering() == [leader.id, live.id].into()).await;
+    eventually(|| leader.lease.read().is_valid()).await;
+
+    let seen = Arc::clone(&leader.raft.metrics().borrow_watched().membership_config);
+    let change = VoterChange::default();
+    let held = weighed(&change, leader.leadership()).await;
+    tokio::select! {
+        removed = remove(&leader.raft, live.id, &seen, Some(&held)) => panic!("{removed:?}"),
+        () = eventually(|| !leader.lease.read().is_valid()) => {}
+    }
+    assert!(!answering().contains(&dead.id));
 }
 
 /// Of two voters the leader alone holds every committed entry, and without the

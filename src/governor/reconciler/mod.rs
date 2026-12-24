@@ -46,7 +46,7 @@ use super::pg_control::PgControl;
 use super::promotion_watchdog::{
     LeadershipObservation, PromotionWatchdog, WedgeVerdict, YieldCandidate, choose_yield_target,
 };
-use super::raft::{FenceState, Governor, MetricsView, Raft};
+use super::raft::{FenceState, Governor, MetricsView, Raft, answering};
 use super::settlement::{Answer, AskSettled, Judgement, SharedFollowing};
 use super::state_machine::{
     ClusterCommand, ClusterState, CutoverPhase, NodeId, PgUpgradeState, TimelineTerms,
@@ -243,6 +243,8 @@ struct View {
     /// itself. The sync list has to serve them all, and a majority of each
     /// clears a leader.
     voter_sets: Vec<BTreeSet<NodeId>>,
+    /// On a leader, the members that answer its Raft, itself included.
+    answering: BTreeSet<NodeId>,
     /// Every committed member, the slot targets.
     members: HashSet<NodeId>,
     follow_terms: FollowTerms,
@@ -268,7 +270,11 @@ impl View {
         cluster_state: &RwLock<ClusterState>,
         client_fence: &ClientFenceConfig,
     ) -> Self {
-        let metrics = MetricsView::from_metrics(&raft.metrics().borrow_watched());
+        let (metrics, answering) = {
+            let metrics = raft.metrics();
+            let metrics = metrics.borrow_watched();
+            (MetricsView::from_metrics(&metrics), answering(&metrics))
+        };
         let leader = metrics.current_leader;
         let has_quorum = Governor::has_quorum(&metrics, leader == Some(node_id));
         let raft_voters = metrics.membership_config.voter_ids().collect();
@@ -300,6 +306,7 @@ impl View {
             raft_voters,
             voters: state.voter_ids.clone(),
             voter_sets,
+            answering,
             members: state.nodes.keys().copied().collect(),
             lineage_unrecorded: follow_terms.lineage == LineageTerm::Committed(None),
             follow_terms,
@@ -862,6 +869,7 @@ impl NodeReconciler {
         self.voter_watch.answer(
             self.node_id,
             durability,
+            &view.answering,
             &stats,
             delivered,
             committed_async && !active,
@@ -1439,6 +1447,7 @@ mod tests {
             has_quorum: true,
             raft_voters: vec![1, 2, 3],
             voter_sets: vec![[1, 2, 3].into()],
+            answering: [1, 2, 3].into(),
             voters: three.clone(),
             members: three,
             follow_terms: ClusterState::default().follow_terms(),

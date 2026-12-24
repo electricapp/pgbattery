@@ -184,6 +184,7 @@ impl VoterWatch {
         &mut self,
         leader: NodeId,
         plan: Plan,
+        answering: &BTreeSet<NodeId>,
         stats: &[ReplicationStat],
         delivered: bool,
         committed_async: bool,
@@ -192,6 +193,13 @@ impl VoterWatch {
             self.proving = None;
             return;
         };
+        // Raft goes by the new voters as soon as it takes the change. Without a
+        // majority of them it commits neither that nor anything after it.
+        let silent = &asked.voters - answering;
+        if silent.len() * 2 >= asked.voters.len() {
+            self.change.stay_with_a_quorum(&asked, silent);
+            return;
+        }
         let costless = cost == Cost::Nothing && (delivered || plan.quorum.required == 0);
         if committed_async || costless {
             self.proving = None;
@@ -337,6 +345,8 @@ mod tests {
         term: u64,
         committed_async: bool,
         list: String,
+        /// Voters whose Raft does not answer.
+        dead: BTreeSet<NodeId>,
     }
 
     impl Leader {
@@ -357,6 +367,7 @@ mod tests {
                 term: TERM,
                 committed_async: false,
                 list: String::new(),
+                dead: BTreeSet::new(),
             }
         }
 
@@ -366,10 +377,33 @@ mod tests {
                 .watch
                 .plan(1, &self.sets, self.term, stats, self.committed_async);
             self.list = plan.quorum.list();
+            let answering = (1..=9).filter(|id| !self.dead.contains(id)).collect();
             self.watch
-                .answer(1, plan, stats, true, self.committed_async);
+                .answer(1, plan, &answering, stats, true, self.committed_async);
             self.watch.change.is_allowed()
         }
+    }
+
+    /// Of `voters`, those in `dead` are. Whether `gone` may be removed.
+    fn may_leave(voters: &[NodeId], gone: NodeId, dead: &[NodeId]) -> bool {
+        let stay: Vec<NodeId> = voters.iter().copied().filter(|id| *id != gone).collect();
+        let mut leader = Leader::asked(voters, &stay);
+        leader.dead = dead.iter().copied().collect();
+        // Who answers matters whatever the mode, and async asks for no proof.
+        leader.committed_async = true;
+        leader.pass(&[])
+    }
+
+    /// Raft would take it and never commit it, nor anything after it: the voters
+    /// left have no majority that answers. A dead one may always go.
+    #[test]
+    fn no_voter_leaves_the_rest_without_a_quorum() {
+        assert!(!may_leave(&[1, 2, 3], 2, &[3]));
+        assert!(may_leave(&[1, 2, 3], 3, &[3]));
+        assert!(!may_leave(&[1, 2, 3, 4, 5], 3, &[4, 5]));
+        assert!(may_leave(&[1, 2, 3, 4, 5], 4, &[4, 5]));
+        assert!(may_leave(&[1, 2, 3, 4, 5], 3, &[5]));
+        assert!(!may_leave(&[1, 2, 3, 4], 2, &[3, 4]));
     }
 
     /// One voter of four leaves with a copy of what nodes 4 and 5 lack. Without

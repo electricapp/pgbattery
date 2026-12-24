@@ -1641,6 +1641,15 @@ pub fn known_leader(m: &openraft::RaftMetrics<TypeConfig>) -> Option<NodeId> {
     })
 }
 
+/// A leader, and the members that answered it within the time that a quorum has
+/// to. Itself alone on any other node.
+pub(super) fn answering(m: &openraft::RaftMetrics<TypeConfig>) -> BTreeSet<NodeId> {
+    let quorum_timeout = Duration::from_millis(crate::config::constants::QUORUM_TIMEOUT_MS);
+    let others = m.heartbeat.iter().flatten();
+    let others = others.filter(|(_, acked)| age(**acked).is_some_and(|age| age < quorum_timeout));
+    others.map(|(id, _)| *id).chain([m.id]).collect()
+}
+
 /// How long ago openraft made `stamp`, as of now rather than of the metric's
 /// publication: a process suspended in between must not see it fresh.
 pub(super) fn age(stamp: Option<SerdeInstantOf<TypeConfig>>) -> Option<Duration> {

@@ -87,6 +87,14 @@ impl std::fmt::Display for Refused {
                      every other voter has said what it holds: ask again then. {known}"
                 );
             }
+            Answer::NoQuorum(silent) => {
+                return write!(
+                    f,
+                    "Nothing was changed: of voters {voters:?}, {silent:?} do not answer the \
+                     leader, and without a majority the cluster would stop. Bring them back \
+                     first. One that is gone for good can be removed itself."
+                );
+            }
             Answer::Waits(behind) => behind.as_slice(),
             Answer::None | Answer::Allowed => &[],
         };
@@ -118,6 +126,9 @@ enum Answer {
     #[default]
     None,
     Waits(Vec<Behind>),
+    /// These of the new voters do not answer the leader, and the rest are no
+    /// majority.
+    NoQuorum(BTreeSet<NodeId>),
     /// The leader is not cleared, and `known` is what it can say of the writes
     /// it may lack. An operator may have `let_go` of those already.
     Closed {
@@ -204,6 +215,14 @@ impl VoterChange {
         }
     }
 
+    /// Say which of the voters of `asked` do not answer, too many for Raft ever
+    /// to commit it.
+    pub(super) fn stay_with_a_quorum(&self, asked: &Asked, silent: BTreeSet<NodeId>) {
+        if !self.is_allowed() {
+            self.answer(asked, Answer::NoQuorum(silent));
+        }
+    }
+
     /// Say what a leader that is not cleared knows of the writes it may lack.
     pub(super) fn stay_closed(&self, asked: &Asked, known: String, let_go: bool) {
         self.answer(asked, Answer::Closed { known, let_go });
@@ -261,6 +280,19 @@ mod tests {
         assert!(refused.contains("node 5 does not stream"), "{refused}");
         assert!(refused.contains("are lost if it fails"), "{refused}");
         assert_eq!(change.asked(), None, "still planned for");
+    }
+
+    /// Whoever asked for the wrong node learns which one is down.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_names_who_does_not_answer() {
+        let change = VoterChange::default();
+        let answer = async {
+            let asked = change.asked().unwrap();
+            change.stay_with_a_quorum(&asked, [3].into());
+        };
+        let (held, ()) = tokio::join!(change.hold(LEADER, [1, 3].into(), false), answer);
+        let refused = held.unwrap_err().to_string();
+        assert!(refused.contains("{3} do not answer"), "{refused}");
     }
 
     #[tokio::test(start_paused = true)]
