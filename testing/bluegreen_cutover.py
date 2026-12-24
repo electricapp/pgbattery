@@ -4,7 +4,8 @@
 ``COMPOSE_FILE=docker-compose.bluegreen.yml`` — ports from topology.py only.
 
 Phases:
-  1. Wait blue + green Raft healthy; refuse unless blue@17 / green@18
+  1. Wait blue + green Raft healthy; refuse unless blue runs ``--from-major``
+     (18) and green ``--to-major`` (19), which the image is built from too
   2. Seed schema + logical publication (blue) / subscription (green)
   3. Writes on blue's gateway, each acked key recorded for the U2 ledger
   4. Cutover: arm -> seal (server fences, then reads its own final LSN)
@@ -70,8 +71,6 @@ SUB_OWNER: Final[str] = "postgres"
 TOKEN_ENV: Final[str] = "PGBATTERY_MANAGEMENT_API_TOKEN"
 BLUE_CLUSTER: Final[str] = "blue"
 GREEN_CLUSTER: Final[str] = "green"
-BLUE_MAJOR: Final[int] = 17
-GREEN_MAJOR: Final[int] = 18
 ARTIFACT_DIR: Final[Path] = PROJECT_ROOT / "testing/artifacts/bluegreen-u1"
 TRACE_DIR: Final[Path] = PROJECT_ROOT / "testing/artifacts/bluegreen-trace"
 
@@ -559,6 +558,10 @@ def _await_initial_copy(green_leader: Node, timeout: float = 180.0) -> None:
     console.print(f"initial copy OK: {progress['tables_ready']} tables ready on green")
 
 
+def _major(node: Node) -> int:
+    return int(_psql(node, "SHOW server_version_num;").strip()) // 10_000
+
+
 def _run_cli_cutover(blue_leader: Node, green_leader: Node) -> None:
     """Hand off with the product's own command, run from a donor node: its
     drain wait, its majority read of the donor, and its single-authority
@@ -571,7 +574,7 @@ def _run_cli_cutover(blue_leader: Node, green_leader: Node) -> None:
         "upgrade",
         "postgres",
         "--to",
-        str(GREEN_MAJOR),
+        str(_major(green_leader)),
         "--blue-green",
         "--experimental",
         "--node",
@@ -1390,6 +1393,8 @@ def main(
         "`pgbattery upgrade postgres --blue-green`, instead of driving each step from here",
     ),
     no_up: bool = typer.Option(False, "--no-up", help="Skip docker compose up"),
+    from_major: int = typer.Option(18, help="PostgreSQL major of the blue cluster"),
+    to_major: int = typer.Option(19, help="PostgreSQL major of the green cluster"),
 ) -> None:
     if chaos is not None and chaos not in CHAOS:
         raise SystemExit(f"unknown --chaos {chaos!r}; expected one of {sorted(CHAOS)}")
@@ -1397,6 +1402,9 @@ def main(
         raise SystemExit("--via-cli runs the forward handoff alone")
 
     os.environ["COMPOSE_FILE"] = "docker-compose.bluegreen.yml"
+    # Compose builds the image from these two.
+    os.environ["PG_OLD_MAJOR"] = str(from_major)
+    os.environ["PG_MAJOR"] = str(to_major)
     if not no_up:
         _compose("down", "-v", "--remove-orphans")
         _compose("up", "-d", "--remove-orphans", check=True)
@@ -1410,14 +1418,10 @@ def main(
     blue_leader = settle.await_settled(blue)
     green_leader = settle.await_settled(green)
 
-    def _maj(node: Node) -> int:
-        return int(_psql(node, "SHOW server_version_num;").strip()) // 10_000
-
-    bm, gm = _maj(blue_leader), _maj(green_leader)
-    if bm != BLUE_MAJOR or gm != GREEN_MAJOR:
+    bm, gm = _major(blue_leader), _major(green_leader)
+    if (bm, gm) != (from_major, to_major):
         raise SystemExit(
-            f"anti-vacuity: expected blue@{BLUE_MAJOR} green@{GREEN_MAJOR}, "
-            f"got blue@{bm} green@{gm}"
+            f"anti-vacuity: expected blue@{from_major} green@{to_major}, got blue@{bm} green@{gm}"
         )
     console.print(f"leaders: blue={blue_leader.service}@{bm} green={green_leader.service}@{gm}")
 

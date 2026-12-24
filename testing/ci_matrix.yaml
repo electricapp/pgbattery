@@ -151,7 +151,7 @@
       ]
     },
     "upgrade-proof": {
-      "description": "Track A/B/C upgrade proofs that own their compose topology (dual-binary image, PG 17→18, blue@17/green@18). Runner does not compose up/down.",
+      "description": "Track A/B/C upgrade proofs that own their compose topology (dual-binary image, PG 18→19 and blue@18/green@19, with one proof each of 17→18 and 17→19). Runner does not compose up/down.",
       "reuse_cluster": false,
       "manage_cluster": false,
       "cases": [
@@ -165,7 +165,9 @@
         "bluegreen-chaos-mid-drain",
         "bluegreen-chaos-blue-quorum",
         "pg-major-upgrade-rollback-drill",
-        "pg-major-upgrade-chaos-mid-upgrade"
+        "pg-major-upgrade-chaos-mid-upgrade",
+        "pg-major-upgrade-proof-17-18",
+        "pg-major-upgrade-proof-17-19"
       ]
     }
   },
@@ -2882,11 +2884,35 @@
     {
       "id": "pg-major-upgrade-proof",
       "contracts": ["W1", "V1"],
-      "description": "Track B proof: live pg_upgrade 17→18 on docker-compose.pgupgrade.yml with dual majors in the image. A continuous writer records every acked key and every one is asserted present after the upgrade (W1); every node is asserted on the new major (V1). No L1 claim: this case runs no dual-writability prober, and the freeze stops writes rather than testing concurrent acceptance.",
+      "description": "Track B proof: live pg_upgrade 18→19 on docker-compose.pgupgrade.yml with dual majors in the image. A continuous writer records every acked key and every one is asserted present after the upgrade (W1); every node is asserted on the new major (V1). No L1 claim: this case runs no dual-writability prober, and the freeze stops writes rather than testing concurrent acceptance.",
       "actions": [
         {
           "type": "cmd",
-          "cmd": "testing/pg_major_upgrade_proof.py",
+          "cmd": "testing/pg_major_upgrade_proof.py --from-major 18 --to-major 19",
+          "timeout_sec": 900
+        }
+      ]
+    },
+    {
+      "id": "pg-major-upgrade-proof-17-18",
+      "contracts": ["W1", "V1"],
+      "description": "pg-major-upgrade-proof from 17 to 18.",
+      "actions": [
+        {
+          "type": "cmd",
+          "cmd": "testing/pg_major_upgrade_proof.py --from-major 17 --to-major 18",
+          "timeout_sec": 900
+        }
+      ]
+    },
+    {
+      "id": "pg-major-upgrade-proof-17-19",
+      "contracts": ["W1", "V1"],
+      "description": "pg-major-upgrade-proof from 17 straight to 19: pg_upgrade skips majors, and so does an operator who waited.",
+      "actions": [
+        {
+          "type": "cmd",
+          "cmd": "testing/pg_major_upgrade_proof.py --from-major 17 --to-major 19",
           "timeout_sec": 900
         }
       ]
@@ -2894,7 +2920,7 @@
     {
       "id": "pg-major-upgrade-rollback-drill",
       "contracts": ["W1", "V1"],
-      "description": "Track B rollback before --confirm: upgrade 17 to 18 under continuous writes, then roll back. Asserts the write-loss refusal fires without --accept-write-loss, that the old cluster starts on 17, and that it accepts a write.",
+      "description": "Track B rollback before --confirm: upgrade 18 to 19 under continuous writes, then roll back. Asserts the write-loss refusal fires without --accept-write-loss, that the old cluster starts on 18, and that it accepts a write.",
       "actions": [
         {
           "type": "cmd",
@@ -2906,7 +2932,7 @@
     {
       "id": "pg-major-upgrade-chaos-mid-upgrade",
       "contracts": ["W1", "V1"],
-      "description": "Track B chaos during pg_upgrade itself, on docker-compose.pgupgrade.yml layered with docker-compose.pgupgrade-shim.yml: the PostgreSQL 18 bindir is a shim whose pg_upgrade holds an apply (never a --check) until released, so the SIGKILL lands on the apply's own pg_upgrade on the derived leader, after it has written into the target and before it started any server; a pattern match would also hit the preflight. Asserts the effect: the apply reports failure, the committed freeze still holds (the product must not lift it on failure), the old control file reads in production and the leader serves 17 as primary. Then re-runs the apply and asserts the leftover target is discarded rather than reused (discard-on-resume), and finishes with the plain proof's verification, W1 over a writer that ran across both applies included.",
+      "description": "Track B chaos during pg_upgrade itself, on docker-compose.pgupgrade.yml layered with docker-compose.pgupgrade-shim.yml: the PostgreSQL 19 bindir is a shim whose pg_upgrade holds an apply (never a --check) until released, so the SIGKILL lands on the apply's own pg_upgrade on the derived leader, after it has written into the target and before it started any server; a pattern match would also hit the preflight. Asserts the effect: the apply reports failure, the committed freeze still holds (the product must not lift it on failure), the old control file reads in production and the leader serves 18 as primary. Then re-runs the apply and asserts the leftover target is discarded rather than reused (discard-on-resume), and finishes with the plain proof's verification, W1 over a writer that ran across both applies included.",
       "actions": [
         {
           "type": "cmd",
@@ -2918,7 +2944,7 @@
     {
       "id": "bluegreen-cutover",
       "contracts": ["U1", "U2", "U3", "W1"],
-      "description": "Track C full cutover blue@17 to green@18. Asserts green is fenced from boot (explicit permission denial, not any psql failure) and after SEAL on its internal port, that arming the boot-fenced green is refused by the server's authority guard (U1 inversion), that every acked pre-seal key is on green (U2), that green issues no sequence value blue used (U3), that exactly one cluster claims authority and the six-port prober agrees as the app role (U1), and that writes through blue's gateway land on green while blue grows by zero rows before the reverse subscription is wired. U5 is claimed by bluegreen-rollback-drill, which runs the reverse protocol; this case only proves the reverse slot exists before the fence lifts and that green's rows reach blue through it. The three cases that complete a handoff end by holding what both clusters recorded of it (each entry that moved the cutover record, each client-write fence on and off) to tla/cutover_authority.tla with testing/trace_cutover.py: every entry an action of the spec, a seal only behind the fence, an epoch accepted only after its transfer and a fence lifted only with authority, and never two clusters open to client writes. A rule that decides nothing fails the case, as does a drift written into the trace that its rule misses.",
+      "description": "Track C full cutover blue@18 to green@19. Asserts green is fenced from boot (explicit permission denial, not any psql failure) and after SEAL on its internal port, that arming the boot-fenced green is refused by the server's authority guard (U1 inversion), that every acked pre-seal key is on green (U2), that green issues no sequence value blue used (U3), that exactly one cluster claims authority and the six-port prober agrees as the app role (U1), and that writes through blue's gateway land on green while blue grows by zero rows before the reverse subscription is wired. U5 is claimed by bluegreen-rollback-drill, which runs the reverse protocol; this case only proves the reverse slot exists before the fence lifts and that green's rows reach blue through it. The three cases that complete a handoff end by holding what both clusters recorded of it (each entry that moved the cutover record, each client-write fence on and off) to tla/cutover_authority.tla with testing/trace_cutover.py: every entry an action of the spec, a seal only behind the fence, an epoch accepted only after its transfer and a fence lifted only with authority, and never two clusters open to client writes. A rule that decides nothing fails the case, as does a drift written into the trace that its rule misses.",
       "actions": [
         {
           "type": "cmd",
@@ -3806,7 +3832,7 @@
         {
           "type": "cmd",
           "comment": "Promote node2's PostgreSQL directly, bypassing pgbattery. This is the setup, not the assertion: whether the rogue promotion completes is a race with the fence that exists to stop it, and pg_ctl reports 'server did not promote in time' when pgbattery wins that race \u2014 the better outcome of the two. What the case asserts is below, that the cluster converges to a single leader with the rows intact, and that holds either way.",
-          "cmd": "docker compose exec -T node2 /usr/lib/postgresql/18/bin/pg_ctl promote -D /var/lib/postgresql/data",
+          "cmd": "docker compose exec -T node2 /usr/lib/postgresql/current/bin/pg_ctl promote -D /var/lib/postgresql/data",
           "expect_exit": null
         },
         {

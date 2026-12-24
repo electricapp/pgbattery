@@ -1,24 +1,27 @@
 #!/usr/bin/env -S uv run --project testing python
-"""Track B: prove a live PostgreSQL major upgrade 17 -> 18 via pg_upgrade.
+"""Track B: prove a live PostgreSQL major upgrade via pg_upgrade.
 
-Uses ``docker-compose.pgupgrade.yml`` (cluster boots on major 17 with 18
-binaries present). Runs the real CLI: ``pgbattery upgrade postgres --to 18
---experimental``, then ``--confirm``.
+``--from-major`` and ``--to-major`` choose the pair, 18 -> 19 by default. They
+choose the image too: compose builds it from ``PG_OLD_MAJOR`` and ``PG_MAJOR``.
 
-Anti-vacuity: refuses if any node still reports major 17 after the apply, and
-refuses if the writer produced no acked writes to check.
+Uses ``docker-compose.pgupgrade.yml`` (cluster boots on the old major with the
+new one's binaries present). Runs the real CLI: ``pgbattery upgrade postgres
+--to <new> --experimental``, then ``--confirm``.
+
+Anti-vacuity: refuses if any node still reports the old major after the apply,
+and refuses if the writer produced no acked writes to check.
 
 ``--rollback-drill`` stops before ``--confirm`` and exercises the rollback
-path instead: back to 17, old cluster starts and accepts a write, and the
-write-loss watermark refusal fires without ``--accept-write-loss``.
+path instead: back to the old major, old cluster starts and accepts a write,
+and the write-loss watermark refusal fires without ``--accept-write-loss``.
 
 ``--chaos mid-upgrade`` layers ``docker-compose.pgupgrade-shim.yml``, whose
-PostgreSQL 18 bindir holds the apply's own ``pg_upgrade`` until released
+PostgreSQL 19 bindir holds the apply's own ``pg_upgrade`` until released
 (``testing/pg_upgrade_shim/``). That process, on the derived leader, is
 SIGKILLed once it has written into the target; the case asserts the failure's
 effect, re-runs the apply to prove the leftover target is discarded, and ends
 with the same verification as the plain proof. The writer runs throughout, so
-W1 covers writes acked on 17 between the failed apply and the resume.
+W1 covers writes acked on the old major between the failed apply and the resume.
 """
 
 from __future__ import annotations
@@ -57,8 +60,6 @@ MID_UPGRADE: Final[str] = "mid-upgrade"
 # Bounds any single docker call; the image is built by the job beforehand.
 COMPOSE_TIMEOUT_SEC: Final[float] = 300.0
 TOKEN_ENV: Final[str] = "PGBATTERY_MANAGEMENT_API_TOKEN"
-FROM_MAJOR: Final[int] = 17
-TO_MAJOR: Final[int] = 18
 # backup.backup_dir from config/pgupgrade/*.toml, container-side: where the
 # apply's fresh-backup preflight leaves its artifact.
 BACKUP_DIR: Final[str] = "/var/lib/postgresql/backups"
@@ -149,6 +150,17 @@ class LivePaths(BaseModel):
 
     pg_bin_dir: str
     pg_bin_dirs: dict[str, str]
+
+
+@dataclass(frozen=True)
+class Majors:
+    """The pair this run upgrades between."""
+
+    old: int
+    new: int
+
+    def __str__(self) -> str:
+        return f"{self.old} -> {self.new}"
 
 
 @dataclass(frozen=True)
@@ -382,7 +394,7 @@ class Writer(threading.Thread):
         self.join(timeout=15)
 
 
-def _assert_retarget_durable() -> None:
+def _assert_retarget_durable(new: int) -> None:
     """The upgrade is durable only if the file each node boots from names the
     new major's binaries, and a restart comes back on that major.
 
@@ -392,19 +404,19 @@ def _assert_retarget_durable() -> None:
     """
     for n in load().nodes:
         live = LivePaths.model_validate(tomllib.loads(_exec(n.service, "cat", LIVE_CONFIG)))
-        want = live.pg_bin_dirs.get(str(TO_MAJOR))
+        want = live.pg_bin_dirs.get(str(new))
         if want is None or PurePosixPath(live.pg_bin_dir) != PurePosixPath(want):
             raise ContractFailure(
                 f"{n.service} boots from pg_bin_dir {live.pg_bin_dir}, not the "
-                f"{TO_MAJOR} binaries {want}: the retarget was not persisted"
+                f"{new} binaries {want}: the retarget was not persisted"
             )
     for n in load().nodes:
         _compose("restart", n.service)
         major = _pg_major(n)
-        if major != TO_MAJOR:
-            raise ContractFailure(f"{n.service} restarted onto major {major}, not {TO_MAJOR}")
+        if major != new:
+            raise ContractFailure(f"{n.service} restarted onto major {major}, not {new}")
         settle.await_settled(load().nodes)
-    console.print(f"retarget durable: every node boots and restarts onto {TO_MAJOR}")
+    console.print(f"retarget durable: every node boots and restarts onto {new}")
 
 
 def _assert_acked_survived(node: Node, acked: list[str]) -> None:
@@ -470,7 +482,7 @@ def _seed(gateway_port: int) -> None:
                 "CREATE TABLE IF NOT EXISTS major_upgrade_probe(k text PRIMARY KEY, v text)"
             )
             cur.execute(
-                "INSERT INTO major_upgrade_probe VALUES ('pre', '17') "
+                "INSERT INTO major_upgrade_probe VALUES ('pre', 'seeded') "
                 "ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v"
             )
 
@@ -486,12 +498,12 @@ def _postgres_bins(node: Node) -> api_models.PostgresBins:
     return api_models.parse(api_models.PostgresBins, r.text)
 
 
-def _require_dual_majors(nodes: Sequence[Node]) -> None:
+def _require_dual_majors(nodes: Sequence[Node], majors: Majors) -> None:
     """Every node publishes both majors, at the bindir its own config names."""
     for node in nodes:
         bins = _postgres_bins(node)
         expected = node_paths(node.service, _active_files()).pg_bin_dirs
-        for major in (FROM_MAJOR, TO_MAJOR):
+        for major in (majors.old, majors.new):
             probed = bins.bin_dirs.get(str(major))
             if probed is None or not probed.postgres_executable or probed.reported_major != major:
                 raise ContractFailure(
@@ -503,18 +515,18 @@ def _require_dual_majors(nodes: Sequence[Node]) -> None:
                     f"{node.service} probes major {major} at {probed.path}, "
                     f"but its config names {expected[str(major)]}"
                 )
-    console.print(f"majors {FROM_MAJOR} and {TO_MAJOR} published on every node")
+    console.print(f"majors {majors.old} and {majors.new} published on every node")
 
 
-def _install_shim(nodes: Sequence[Node]) -> None:
+def _install_shim(nodes: Sequence[Node], new: int) -> None:
     """Build the holding bindir on every node and prove the product will use it.
 
-    Every node, not just the leader: standbys rejoin with the 18 bindir too.
+    Every node, not just the leader: standbys rejoin with the new bindir too.
     """
     for node in nodes:
         paths = node_paths(node.service, _active_files())
-        real = node_paths(node.service, [COMPOSE_FILE]).pg_bin_dirs[str(TO_MAJOR)]
-        shim = paths.pg_bin_dirs[str(TO_MAJOR)]
+        real = node_paths(node.service, [COMPOSE_FILE]).pg_bin_dirs[str(new)]
+        shim = paths.pg_bin_dirs[str(new)]
         if shim == real:
             raise ContractFailure(
                 f"{node.service}'s config still names the real {real}; the shim would hold nothing"
@@ -583,7 +595,7 @@ def _await_held(leader: Node, worker: threading.Thread, result: dict[str, str]) 
         raise ContractFailure(f"{exc} on {leader.service}") from exc
 
 
-def _assert_serves_old_major(leader: Node) -> None:
+def _assert_serves_old_major(leader: Node, old: int) -> None:
     major = _pg_major(leader)
     in_recovery = _exec(
         leader.service,
@@ -598,28 +610,28 @@ def _assert_serves_old_major(leader: Node) -> None:
         "-c",
         "SELECT pg_is_in_recovery();",
     ).strip()
-    if major != FROM_MAJOR or in_recovery != "f":
+    if major != old or in_recovery != "f":
         raise ContractFailure(
             f"after the killed pg_upgrade {leader.service} serves major {major} "
-            f"(in recovery: {in_recovery}), not a {FROM_MAJOR} primary"
+            f"(in recovery: {in_recovery}), not a {old} primary"
         )
 
 
-def _assert_old_control_intact(leader: Node, paths: NodePaths) -> None:
+def _assert_old_control_intact(leader: Node, paths: NodePaths, old: int) -> None:
     """The old datadir's control file parses and says the old cluster is running."""
-    controldata = f"{paths.pg_bin_dirs[str(FROM_MAJOR)]}/pg_controldata"
+    controldata = f"{paths.pg_bin_dirs[str(old)]}/pg_controldata"
     out = _exec(leader.service, controldata, "-D", paths.pg_data_dir)
     state = next((ln for ln in out.splitlines() if ln.startswith("Database cluster state:")), "")
     if not state.endswith("in production"):
         raise ContractFailure(f"old control file on {leader.service} reads {state!r}")
 
 
-def _mark_leftover(leader: Node, target: str) -> None:
+def _mark_leftover(leader: Node, target: str, new: int) -> None:
     """The killed apply left its target behind; mark it so only a discard clears it."""
     version = _probe(leader.service, 'cat "$1/PG_VERSION" 2>/dev/null || echo absent', target)
-    if version != str(TO_MAJOR):
+    if version != str(new):
         raise ContractFailure(
-            f"no leftover {TO_MAJOR} target at {target} on {leader.service} ({version}); "
+            f"no leftover {new} target at {target} on {leader.service} ({version}); "
             "discard-on-resume would not be exercised"
         )
     _exec(leader.service, "touch", f"{target}/{LEFTOVER_MARKER}")
@@ -636,17 +648,17 @@ def _assert_leftover_discarded(leader: Node, target: str) -> None:
     console.print(f"discard-on-resume OK: the leftover {target} was replaced, not reused")
 
 
-def _kill_mid_apply(leader: Node, cli: Node, entry: str) -> None:
+def _kill_mid_apply(leader: Node, cli: Node, entry: str, majors: Majors) -> None:
     """SIGKILL the apply's own pg_upgrade on `leader` and assert the effect."""
     paths = node_paths(leader.service, _active_files())
-    target = target_datadir(paths.pg_data_dir, TO_MAJOR)
+    target = target_datadir(paths.pg_data_dir, majors.new)
     _exec(leader.service, "rm", "-rf", SHIM_HOLD_DIR)
 
     result: dict[str, str] = {}
 
     def apply() -> None:
         proc = _pgbattery(
-            cli.service, f"upgrade postgres --to {TO_MAJOR} --experimental --node {entry}"
+            cli.service, f"upgrade postgres --to {majors.new} --experimental --node {entry}"
         )
         result["rc"] = str(proc.returncode)
         result["output"] = (proc.stdout + proc.stderr).strip()
@@ -655,7 +667,7 @@ def _kill_mid_apply(leader: Node, cli: Node, entry: str) -> None:
     worker.start()
     _await_held(leader, worker, result)
 
-    shim = paths.pg_bin_dirs[str(TO_MAJOR)]
+    shim = paths.pg_bin_dirs[str(majors.new)]
     proc = _compose(
         "exec",
         "-T",
@@ -688,19 +700,19 @@ def _kill_mid_apply(leader: Node, cli: Node, entry: str) -> None:
     if result.get("rc") == "0":
         raise ContractFailure("apply reported success after its pg_upgrade was killed")
 
-    _assert_serves_old_major(leader)
-    _assert_old_control_intact(leader, paths)
+    _assert_serves_old_major(leader, majors.old)
+    _assert_old_control_intact(leader, paths, majors.old)
     # A failed apply that recovered the old cluster returns it to service: held
     # clients are released into the primary that answers, not kept waiting on
     # an upgrade that is no longer running.
     if _cluster_frozen(leader):
         raise ContractFailure(
-            f"after a failed apply {leader.service} serves {FROM_MAJOR}, yet the freeze still "
+            f"after a failed apply {leader.service} serves {majors.old}, yet the freeze still "
             "holds clients"
         )
-    _mark_leftover(leader, target)
+    _mark_leftover(leader, target, majors.new)
     console.print(
-        f"chaos mid-upgrade: apply failed, {leader.service} serves {FROM_MAJOR} from an intact "
+        f"chaos mid-upgrade: apply failed, {leader.service} serves {majors.old} from an intact "
         f"control file to released clients, leftover target {target} marked"
     )
 
@@ -712,10 +724,15 @@ def main(
         False, "--rollback-drill", help="Roll back instead of confirming"
     ),
     chaos: str | None = typer.Option(None, help=MID_UPGRADE),
+    from_major: int = typer.Option(18, help="PostgreSQL major the cluster starts on"),
+    to_major: int = typer.Option(19, help="PostgreSQL major it is upgraded to"),
 ) -> None:
     _token()
     if chaos not in (None, MID_UPGRADE):
         raise SystemExit(f"unknown --chaos {chaos!r}")
+    majors = Majors(old=from_major, new=to_major)
+    os.environ["PG_OLD_MAJOR"] = str(majors.old)
+    os.environ["PG_MAJOR"] = str(majors.new)
     files = compose_files(chaos)
     os.environ["COMPOSE_FILE"] = os.pathsep.join(files)
     os.environ["COMPOSE_PATH_SEPARATOR"] = os.pathsep
@@ -729,9 +746,9 @@ def main(
     leader = settle.await_settled(topo.nodes)
     console.print(f"topology: {[n.service for n in topo.nodes]}; leader={leader.service}")
     if chaos == MID_UPGRADE:
-        _install_shim(topo.nodes)
-    _require_dual_majors(topo.nodes)
-    _assert_majors(FROM_MAJOR)
+        _install_shim(topo.nodes, majors.new)
+    _require_dual_majors(topo.nodes, majors)
+    _assert_majors(majors.old)
 
     cli = topo.nodes[0]
     gateway = cli.gateway_port
@@ -747,7 +764,7 @@ def main(
             describe="the writer's first acked key",
         )
         if chaos == MID_UPGRADE:
-            _kill_mid_apply(leader, cli, entry)
+            _kill_mid_apply(leader, cli, entry, majors)
             # The resume's preflight is `doctor --strict` again: the standbys
             # the failed apply stopped must be back and sync first.
             resumed = settle.await_settled(topo.nodes)
@@ -762,7 +779,7 @@ def main(
         # preflight is the abort path this whole track leans on, and skipping it
         # here would leave it unexercised.
         proc = _pgbattery(
-            cli.service, f"upgrade postgres --to {TO_MAJOR} --experimental --node {entry}"
+            cli.service, f"upgrade postgres --to {majors.new} --experimental --node {entry}"
         )
     finally:
         writer.stop()
@@ -770,17 +787,17 @@ def main(
         raise ContractFailure(f"postgres upgrade apply failed rc={proc.returncode}")
     if chaos == MID_UPGRADE:
         paths = node_paths(leader.service, _active_files())
-        _assert_leftover_discarded(leader, target_datadir(paths.pg_data_dir, TO_MAJOR))
+        _assert_leftover_discarded(leader, target_datadir(paths.pg_data_dir, majors.new))
     _assert_preflight_backup_fresh(leader.service)
 
-    _assert_majors(TO_MAJOR)
+    _assert_majors(majors.new)
     _assert_acked_survived(cli, writer.acked)
-    _assert_retarget_durable()
+    _assert_retarget_durable(majors.new)
 
     if rollback_drill:
         refused = _pgbattery(
             cli.service,
-            f"upgrade postgres --to {TO_MAJOR} --rollback --node {entry}",
+            f"upgrade postgres --to {majors.new} --rollback --node {entry}",
         )
         if refused.returncode == 0:
             raise ContractFailure(
@@ -791,18 +808,18 @@ def main(
 
         rolled = _pgbattery(
             cli.service,
-            f"upgrade postgres --to {TO_MAJOR} --rollback --accept-write-loss --node {entry}",
+            f"upgrade postgres --to {majors.new} --rollback --accept-write-loss --node {entry}",
         )
         if rolled.returncode != 0:
             raise ContractFailure(f"rollback failed rc={rolled.returncode}")
-        _assert_majors(FROM_MAJOR)
+        _assert_majors(majors.old)
         _seed(gateway)
-        console.print(f"rollback drill OK ({TO_MAJOR} -> {FROM_MAJOR}, old cluster accepts writes)")
+        console.print(f"rollback drill OK ({majors} and back, old cluster accepts writes)")
         return
 
     confirmed = _pgbattery(
         cli.service,
-        f"upgrade postgres --to {TO_MAJOR} --confirm --node {entry}",
+        f"upgrade postgres --to {majors.new} --confirm --node {entry}",
     )
     if confirmed.returncode != 0:
         raise ContractFailure(f"postgres upgrade confirm failed rc={confirmed.returncode}")
@@ -818,10 +835,10 @@ def main(
         with conn.cursor() as cur:
             cur.execute("SELECT v FROM major_upgrade_probe WHERE k = 'pre'")
             row = cur.fetchone()
-            if not row or row[0] != "17":
+            if not row or row[0] != "seeded":
                 raise ContractFailure(f"seed row missing after upgrade: {row}")
 
-    console.print(f"pg-major-upgrade-proof OK ({FROM_MAJOR} -> {TO_MAJOR})")
+    console.print(f"pg-major-upgrade-proof OK ({majors})")
 
 
 if __name__ == "__main__":

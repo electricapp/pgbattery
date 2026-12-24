@@ -2684,7 +2684,7 @@ class CIRunner:
         threads = int(step.get("threads", 2))
         duration_sec = int(step.get("duration_sec", 10))
         min_tps = float(step.get("min_tps", 100.0))
-        pg_bin = "/usr/lib/postgresql/18/bin/pgbench"
+        pg_bin = "/usr/lib/postgresql/current/bin/pgbench"
         pg_conn = "-U postgres -h localhost -p 5434 -d postgres"
         timeout_sec = resolve_shell_timeout(step, default=duration_sec + 60)
 

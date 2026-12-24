@@ -360,9 +360,17 @@ jobs:
           - bluegreen-chaos-seal-transfer
           - bluegreen-chaos-mid-drain
           - bluegreen-chaos-blue-quorum
+        from: ["18"]
+        to: ["19"]
+        include:
+          - { case: pg-major-upgrade-proof-17-18, from: "17", to: "18" }
+          - { case: pg-major-upgrade-proof-17-19, from: "17", to: "19" }
     env:
       COMPOSE_PROJECT_NAME: pgbha_upg_${{ matrix.case }}_${{ github.run_id }}_${{ github.run_attempt }}
       PGBATTERY_PROBER_REQUIRE_TRANSPORT: direct
+      # The image's two majors. A case that is given another pair fails.
+      PG_OLD_MAJOR: ${{ matrix.from }}
+      PG_MAJOR: ${{ matrix.to }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -444,6 +452,82 @@ jobs:
       - name: Force cleanup docker compose resources
         if: always()
         run: docker compose down -v --remove-orphans || true
+
+  # Every HA suite on the newest major; a push runs them on the image's default.
+  # One job a suite, so that its cases share one image build: about two hours of
+  # runner time a night, where a job a case would take five and a half.
+  ha-postgres-19-nightly:
+    name: PostgreSQL 19 Nightly (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.run_controlplane_nightly == 'true')
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - ha-sequential
+          - ha-parallel
+          - ha-controlplane-pr
+          - ha-controlplane-nightly
+          - join-edges
+          - five-node
+    env:
+      PG_MAJOR: "19"
+      PG_OLD_MAJOR: "18"
+      COMPOSE_PROJECT_NAME: pgbha_19_${{ matrix.suite }}_${{ github.run_id }}_${{ github.run_attempt }}
+      # As in the other HA jobs: an unroutable bridge has to fail, not fall back.
+      PGBATTERY_PROBER_REQUIRE_TRANSPORT: direct
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Run the suite
+        run: |
+          set -euo pipefail
+          case "$SUITE" in
+            join-edges)
+              docker compose up -d --build node1 node2 node3
+              uv run --project testing python testing/join_edges.py \
+                --token "$PGBATTERY_MANAGEMENT_API_TOKEN"
+              ;;
+            five-node) ./testing/five_node_suite.py run-suite ;;
+            *) ./testing/ci_runner.py --suite "$SUITE" --artifact-dir "testing/artifacts/$SUITE" ;;
+          esac
+
+      # A suite that ran on another major would pass for this one.
+      - name: Check that it was PostgreSQL 19
+        run: |
+          set -euo pipefail
+          image=$(docker images --format '{{.Repository}}' | grep -E -- '-node1$' | head -1)
+          docker run --rm --entrypoint postgres "$image" --version | grep -F '(PostgreSQL) 19.'
+
+      - name: Keep the cluster's logs (failure only)
+        if: failure()
+        run: |
+          mkdir -p "testing/artifacts/$SUITE"
+          docker compose logs --no-color --tail 4000 >"testing/artifacts/$SUITE/compose.log" 2>&1 || true
+
+      - name: Upload artifacts (failure only)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postgres-19-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: testing/artifacts/${{ matrix.suite }}
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Tear down
+        if: always()
+        run: |
+          docker compose down -v --remove-orphans || true
+          ./testing/five_node_suite.py down || true
 
   # Quorum arithmetic three nodes cannot express (3 of 5 survives two
   # failures), the partition shapes only five nodes have, and RW-1 live: a

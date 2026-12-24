@@ -44,7 +44,7 @@ CI runs these cases live on every push (`upgrade-proof` in
 | Path                   | Cases                                                                                                                                                                                             |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Rolling binary upgrade | `cluster-binary-upgrade-proof`                                                                                                                                                                    |
-| In-place PostgreSQL    | `pg-major-upgrade-proof`, `pg-major-upgrade-rollback-drill`, `pg-major-upgrade-chaos-mid-upgrade`                                                                                                 |
+| In-place PostgreSQL    | `pg-major-upgrade-proof`, `pg-major-upgrade-rollback-drill`, `pg-major-upgrade-chaos-mid-upgrade`, `pg-major-upgrade-proof-17-18`, `pg-major-upgrade-proof-17-19`                                 |
 | Blue/green cutover     | `bluegreen-cutover`, `bluegreen-cutover-cli`, `bluegreen-rollback-drill`, `bluegreen-chaos-arm-seal`, `bluegreen-chaos-seal-transfer`, `bluegreen-chaos-mid-drain`, `bluegreen-chaos-blue-quorum` |
 
 Limits of that evidence: the rolling proof downloads over plain HTTP with
@@ -53,6 +53,28 @@ real signed release is checked on a throwaway pre-release instead
 ([RELEASING.md](RELEASING.md)). The reverse cutover in
 `bluegreen-rollback-drill` is driven step by step through the management API,
 not by the command.
+
+## PostgreSQL majors
+
+pgbattery runs on PostgreSQL 13 and newer. What is tested differs by major:
+
+| Major    | What CI runs on it                                                                       |
+| -------- | ---------------------------------------------------------------------------------------- |
+| 18       | Every suite on every push. The bundled image ships it                                    |
+| 19       | The supervisor's tests and the upgrades to it on every push, the HA suites every night   |
+| 17       | The supervisor's tests and the upgrades from it on every push                            |
+| 13 to 16 | Nothing. 13 is the oldest that knows every setting pgbattery writes to `postgresql.conf` |
+
+These upgrades are tested, with a client writing throughout:
+
+| From | To  | In place                                             | Blue/green                                               |
+| ---- | --- | ---------------------------------------------------- | -------------------------------------------------------- |
+| 18   | 19  | Forward, rolled back, and killed inside `pg_upgrade` | Forward, rolled back, and with nodes killed at each step |
+| 17   | 18  | Forward                                              | Not tested                                               |
+| 17   | 19  | Forward                                              | Not tested                                               |
+
+On 19 the gateway knows the grammar of 18 only, which ends some sessions at a
+failover: see [DEPLOYMENT.md](DEPLOYMENT.md#prerequisites).
 
 ## Rolling the pgbattery binary
 
@@ -263,7 +285,7 @@ service. It does not coordinate with a cluster; for a node in a cluster, use
 
 ## PostgreSQL major upgrade in place
 
-Experimental. `pgbattery upgrade postgres --to <N+1>` runs `pg_upgrade` on the
+Experimental. `pgbattery upgrade postgres --to <N>` runs `pg_upgrade` on the
 leader, rebuilds each standby from it with `pg_basebackup`, and keeps the old
 data directory as a rollback anchor until you confirm. Clients are held at the
 gateway while the primary is upgraded.
@@ -278,7 +300,7 @@ gateway while the primary is upgraded.
   pg_bin_dirs = { "17" = "/usr/lib/postgresql/17/bin", "18" = "/usr/lib/postgresql/18/bin" }
   ```
 
-- The target is exactly one major above the running data directory.
+- The target is newer than the running data directory. Majors may be skipped.
 - Backups are configured (`[backup]`). The preflight takes a fresh backup and
   proves it restores; `--allow-no-backup` skips that proof.
 - WAL archiving is on (`wal_archive_dir` under `[backup]`), or
@@ -325,8 +347,8 @@ The preflight freezes and stops nothing. It refuses unless:
 - Every node's `pg_bin_dirs` has an entry for the target major with an
   executable `postgres` that reports that major.
 - On the primary:
-  - The target is one major above `PG_VERSION`, and the active `pg_bin_dir`
-    runs the current major.
+  - The target is newer than `PG_VERSION`, and the active `pg_bin_dir` runs the
+    current major.
   - WAL archiving is on, or `--accept-write-loss` is given.
   - The transfer mode resolves, and the filesystem has room for the
     preflight's own copy of PGDATA and for the transfer.

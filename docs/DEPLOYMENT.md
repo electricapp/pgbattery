@@ -3,11 +3,16 @@
 ## Prerequisites
 
 - Three or more nodes (odd count keeps elections simple).
-- PostgreSQL 13 or newer binaries installed locally. The bundled image ships
-  PostgreSQL 18 (`ARG PG_MAJOR` in the Dockerfile); the gateway's embedded
-  SQL parser tracks PostgreSQL 18 (`pg_query` in `Cargo.toml`) — on a newer
-  server, statements in newer grammar sever on failover instead of
-  migrating, and the startup log and `pgbattery doctor` flag the gap.
+- PostgreSQL 13 or newer binaries installed locally; [UPGRADING.md](UPGRADING.md#postgresql-majors)
+  says which majors are tested. The bundled image ships PostgreSQL 18
+  (`ARG PG_MAJOR` in the Dockerfile).
+- On PostgreSQL 19, some sessions reconnect after a failover that would stay
+  open on 18. The gateway's SQL parser (`pg_query` in `Cargo.toml`) knows the
+  grammar of 18. A statement that may leave something behind in the session,
+  and that the parser cannot read, marks the session: a failover then ends it
+  with SQLSTATE 08006 instead of moving it. `CREATE TEMP TABLE … AS` over a
+  query with `IGNORE NULLS` is one. `REPACK` is not: it leaves nothing behind.
+  The startup log and `pgbattery doctor` report a server newer than the parser.
 - Ports open between nodes: `5432` (clients), `5433` (Raft), `5434`
   (internal PG), `9090` (metrics), `9091` (management).
 - Set a shared management API token on every node:

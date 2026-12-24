@@ -1,6 +1,6 @@
 # Layered on docker-compose.pgupgrade.yml by pg-major-upgrade-chaos-mid-upgrade
 # only (COMPOSE_FILE=docker-compose.pgupgrade.yml:docker-compose.pgupgrade-shim.yml).
-# Each node's config names the pg_upgrade shim as its PostgreSQL 18 bindir, and
+# Each node's config names the pg_upgrade shim as its PostgreSQL 19 bindir, and
 # the shim scripts are mounted for testing/pg_major_upgrade_proof.py to install.
 # Compose merges volumes by container path, so the config mount replaces the
 # base file's and the state volume is untouched.

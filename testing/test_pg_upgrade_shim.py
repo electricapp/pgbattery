@@ -131,13 +131,12 @@ class OnlyTheChaosCaseSeesTheShim(unittest.TestCase):
             shim = proof.node_paths(node.service, SHIM_FILES)
             plain = proof.node_paths(node.service, [proof.COMPOSE_FILE])
             self.assertEqual(shim.pg_data_dir, plain.pg_data_dir)
-            self.assertNotEqual(shim.pg_bin_dirs["18"], plain.pg_bin_dirs["18"])
-            self.assertEqual(shim.pg_bin_dirs["17"], plain.pg_bin_dirs["17"])
+            self.assertNotEqual(shim.pg_bin_dirs["19"], plain.pg_bin_dirs["19"])
 
             whole_shim = config(f"config/pgupgrade-shim/{node.service}.toml")
             whole_base = config(f"config/pgupgrade/{node.service}.toml")
-            whole_shim["pg_bin_dirs"].pop("18")
-            whole_base["pg_bin_dirs"].pop("18")
+            whole_shim["pg_bin_dirs"].pop("19")
+            whole_base["pg_bin_dirs"].pop("19")
             self.assertEqual(whole_shim, whole_base, node.service)
 
     def test_the_override_mounts_the_shim_where_the_harness_installs_from(self) -> None:
