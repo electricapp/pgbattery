@@ -39,7 +39,11 @@ pub(crate) async fn lock_owner(proc: &Path, pid: i32) -> LockOwner {
         .is_some_and(|l| l.contains('Z') || l.contains('X'));
     let cmdline = fs::read(process.join("cmdline")).await.unwrap_or_default();
     let cmdline = String::from_utf8_lossy(&cmdline);
-    let another_program = !cmdline.is_empty() && !cmdline.contains("postgres");
+    // The program alone: the arguments of any other may name a path with
+    // "postgres" in it. A server process sets a title, "postgres: ...".
+    let program = cmdline.split(['\0', ' ']).next().unwrap_or_default();
+    let program = program.rsplit('/').next().unwrap_or_default();
+    let another_program = !program.is_empty() && !program.starts_with("postgres");
     if ended || another_program {
         LockOwner::Gone
     } else {
@@ -105,14 +109,18 @@ mod tests {
             (17, RUNNING, ours),
             (20, ZOMBIE, ""),
             (21, RUNNING, "/usr/bin/tini\0--\0"),
+            (22, RUNNING, "/usr/bin/tini\0--\0/var/lib/postgresql/run\0"),
             (30, RUNNING, POSTGRES),
             (31, RUNNING, ""),
+            (32, RUNNING, "postgres: walreceiver streaming 0/3000060\0"),
         ]);
-        for gone in [17, 20, 21, 99] {
-            assert_eq!(lock_owner(proc.path(), gone).await, LockOwner::Gone);
+        for gone in [17, 20, 21, 22, 99] {
+            let owner = lock_owner(proc.path(), gone).await;
+            assert_eq!(owner, LockOwner::Gone, "pid {gone}");
         }
-        for alive in [30, 31] {
-            assert_eq!(lock_owner(proc.path(), alive).await, LockOwner::MaybeAlive);
+        for alive in [30, 31, 32] {
+            let owner = lock_owner(proc.path(), alive).await;
+            assert_eq!(owner, LockOwner::MaybeAlive, "pid {alive}");
         }
         let no_proc = tempfile::tempdir().unwrap();
         assert_eq!(
