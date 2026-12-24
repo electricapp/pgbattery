@@ -399,6 +399,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
                 },
                 Duration::from_millis(seat.timings.disconnect_ms),
                 Arc::clone(&wal_positions),
+                Arc::default(),
             ),
             postgres: Arc::new(tokio::sync::Mutex::new(pg.clone())),
             raft: Arc::clone(&raft),

@@ -24,6 +24,7 @@ pub mod state_machine;
 pub mod storage;
 pub mod tls;
 pub(crate) mod transfer;
+pub mod voter_change;
 pub mod wal_positions;
 
 /// What openraft runs on. Test builds seed the draws tokio's cannot.

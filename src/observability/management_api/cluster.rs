@@ -32,6 +32,7 @@ use crate::governor::propose::{ProposeError, propose};
 use crate::governor::raft::Raft;
 use crate::governor::state_machine::NodeId;
 use crate::governor::transfer::{StillLeading, hand_leadership_to};
+use crate::governor::voter_change::Held;
 
 use super::ManagementApiState;
 
@@ -405,7 +406,18 @@ pub(super) async fn join_cluster(
             get_current_members(&state),
         );
     }
-    if let Err(err) = membership::admit(&state.raft, req.node_id, &req.raft_addr).await {
+    let held = if standing == Standing::Voter {
+        let (_, membership) = state.leader_and_membership();
+        let stay = membership.voter_ids().filter(|id| *id != req.node_id);
+        match hold_voter_change(&state, stay.collect()).await {
+            Ok(held) => Some(held),
+            Err(refusal) => return refusal,
+        }
+    } else {
+        None
+    };
+    let admitted = membership::admit(&state.raft, req.node_id, &req.raft_addr, held.as_ref()).await;
+    if let Err(err) = admitted {
         error!(node_id = req.node_id, error = %err, "Failed to admit node");
         return membership_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -415,7 +427,7 @@ pub(super) async fn join_cluster(
         );
     }
     info!(node_id = req.node_id, was = ?standing, "Admitted node");
-    drop(guard);
+    drop((held, guard));
 
     create_replication_slot_for_joined_node(&state, req.node_id).await;
     membership_response(
@@ -424,6 +436,24 @@ pub(super) async fn join_cluster(
         format!("Node {} admitted", req.node_id),
         get_current_members(&state),
     )
+}
+
+/// Wait until the voters may become `voters` at the cost of no acknowledged
+/// write. Keep what this returns until the change has been applied.
+async fn hold_voter_change(
+    state: &ManagementApiState,
+    voters: BTreeSet<NodeId>,
+) -> Result<Held<'_>, MembershipHttpResponse> {
+    let by = *state.raft.metrics().borrow_watched().vote.leader_id();
+    state.voter_change.hold(by, voters).await.map_err(|why| {
+        warn!(%why, "Refusing a change of voters");
+        membership_response(
+            StatusCode::CONFLICT,
+            false,
+            why.to_string(),
+            get_current_members(state),
+        )
+    })
 }
 
 fn standing(state: &ManagementApiState, req: &JoinRequest) -> Standing {
@@ -511,6 +541,17 @@ fn intended_learners(intent: &[NodeId], learners: &BTreeSet<NodeId>) -> Vec<Node
         .collect()
 }
 
+/// Which of `ready` to promote in one change, of a cluster of so many voters.
+///
+/// One or two elect nobody without the leader and may grow at once: one at a
+/// time, a lone voter passes through two, which need both. Three or more take
+/// one: a second new voter raises the copies a write needs, and those would all
+/// have to be among the old ones, a dead one perhaps with them.
+fn next_voters(voters: usize, ready: Vec<NodeId>) -> BTreeSet<NodeId> {
+    let at_once = if voters <= 2 { ready.len() } else { 1 };
+    ready.into_iter().take(at_once).collect()
+}
+
 /// Carry out the committed voter intent: promote each intended voter that is
 /// a learner, through the same gate as `/promote`.
 ///
@@ -536,10 +577,11 @@ pub(super) async fn promote_intended_voters(
             .non_write_voter_ids()
             .collect();
         let intent = state.cluster_state.read().voter_intent.clone();
-        let ready: BTreeSet<NodeId> = intended_learners(&intent, &learners)
+        let ready = intended_learners(&intent, &learners)
             .into_iter()
             .filter(|id| wal_caught_up(&state, *id).0)
             .collect();
+        let ready = next_voters(membership_config.voter_ids().count(), ready);
         if ready.is_empty() {
             continue;
         }
@@ -552,8 +594,7 @@ pub(super) async fn promote_intended_voters(
     }
 }
 
-/// Validate and commit the promotion of `ids`, all in one change: one at a
-/// time, the cluster passes through two voters and needs both.
+/// Validate and commit the promotion of `ids`, all in one change.
 async fn promote(
     state: &ManagementApiState,
     ids: &BTreeSet<NodeId>,
@@ -567,7 +608,12 @@ async fn promote(
             return refusal;
         }
     }
-    if let Err(e) = membership::promote(&state.raft, ids.clone()).await {
+    let voters = membership_config.voter_ids().chain(ids.iter().copied());
+    let held = match hold_voter_change(state, voters.collect()).await {
+        Ok(held) => held,
+        Err(refusal) => return refusal,
+    };
+    if let Err(e) = membership::promote(&state.raft, ids.clone(), &held).await {
         error!(error = %e, ?ids, "Failed to promote");
         return membership_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -599,6 +645,18 @@ async fn promote(
         format!("Promoted {ids:?} to voter"),
         get_current_members(state),
     )
+}
+
+/// What the operator who took a voter out of three has now, for the answer.
+fn what_two_voters_mean(was_voter: bool, left: &[MemberInfo]) -> &'static str {
+    let voters = left.iter().filter(|m| m.role == MemberRole::Voter).count();
+    if was_voter && voters == 2 {
+        ". Two voters are left: writes stop when either is down, and the leader now acknowledges \
+         them without waiting for the other, so losing the leader's disk loses what the other \
+         had yet to receive. Add a voter to get both back"
+    } else {
+        ""
+    }
 }
 
 /// Refuse a removal that would drop quorum safety below an acceptable
@@ -748,11 +806,20 @@ pub(super) async fn remove_node(
         );
     }
 
-    if is_voter && let Err(refusal) = validate_remove_membership(membership, node_id) {
-        return refusal;
-    }
+    let held = if is_voter {
+        if let Err(refusal) = validate_remove_membership(membership, node_id) {
+            return refusal;
+        }
+        let stay = membership.voter_ids().filter(|id| *id != node_id);
+        match hold_voter_change(&state, stay.collect()).await {
+            Ok(held) => Some(held),
+            Err(refusal) => return refusal,
+        }
+    } else {
+        None
+    };
 
-    match membership::remove(&state.raft, node_id, &membership_config).await {
+    match membership::remove(&state.raft, node_id, &membership_config, held.as_ref()).await {
         Ok(()) => {
             info!(node_id = node_id, "Node removed from cluster");
             let applied = wait_for_membership_applied(
@@ -781,7 +848,10 @@ pub(super) async fn remove_node(
                 StatusCode::OK,
                 Json(MembershipResponse {
                     success: true,
-                    message: format!("Node {node_id} removed from cluster"),
+                    message: format!(
+                        "Node {node_id} removed from cluster{}",
+                        what_two_voters_mean(is_voter, &members)
+                    ),
                     members,
                 }),
             )
@@ -1108,6 +1178,30 @@ mod tests {
         let learners = BTreeSet::from([4, 5]);
         assert_eq!(intended_learners(&[2, 4, 7], &learners), vec![4]);
         assert_eq!(intended_learners(&[], &learners), Vec::<NodeId>::new());
+    }
+
+    /// Three voters to two ends synchronous replication, by design. The answer
+    /// is the last place to say so.
+    #[test]
+    fn whoever_is_left_with_two_voters_is_told_what_that_means() {
+        let voters = |ids: &[u64]| -> Vec<MemberInfo> {
+            let member = |id: &u64| MemberInfo {
+                node_id: *id,
+                addr: String::new(),
+                role: MemberRole::Voter,
+            };
+            ids.iter().map(member).collect()
+        };
+        assert!(what_two_voters_mean(true, &voters(&[1, 2])).contains("without waiting"));
+        assert_eq!(what_two_voters_mean(true, &voters(&[1, 2, 3])), "");
+        assert_eq!(what_two_voters_mean(false, &voters(&[1, 2])), "");
+    }
+
+    #[test]
+    fn a_lone_voter_grows_at_once_and_three_by_one() {
+        assert_eq!(next_voters(1, vec![2, 3]), [2, 3].into());
+        assert_eq!(next_voters(3, vec![5, 4]), [5].into());
+        assert_eq!(next_voters(3, Vec::new()), BTreeSet::new());
     }
 
     /// The caller retries a conflict, and a target still demoting from the

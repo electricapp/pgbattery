@@ -27,6 +27,7 @@ use crate::governor::reconciler;
 use crate::governor::state_machine::NodeId;
 use crate::governor::storage::RedbLogStorage;
 use crate::governor::tls::RaftTlsConfig;
+use crate::governor::voter_change::SharedVoterChange;
 use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{
     LeaderResponse, ManagementApiState, MemberInfo, start_management_api,
@@ -666,6 +667,7 @@ impl App {
         let observer_leader_rx = leader_rx.clone();
         let observer_fence_rx = fence_rx.clone();
         let wal_positions: SharedWalPositions = Arc::default();
+        let voter_change: SharedVoterChange = Arc::default();
         let reconciler = self.build_reconciler(
             (&raft, log),
             &cluster_state,
@@ -673,7 +675,7 @@ impl App {
             &lease_state,
             (&leader_rx, &fence_rx),
             (&shutdown_tx, &shutdown_rx),
-            Arc::clone(&wal_positions),
+            (Arc::clone(&wal_positions), Arc::clone(&voter_change)),
         )?;
         let fence_session = postgres_manager.lock().await.fence_session();
 
@@ -701,7 +703,7 @@ impl App {
             Arc::clone(&debug_events),
             shutdown_tx.clone(),
             fence_tx,
-            wal_positions,
+            (wal_positions, voter_change),
             local_wal,
         );
         let management_addr = self.config.get_mgmt_addr();
@@ -752,7 +754,7 @@ impl App {
             &watch::Receiver<FenceState>,
         ),
         (shutdown_tx, shutdown_rx): (&watch::Sender<bool>, &watch::Receiver<bool>),
-        wal_positions: SharedWalPositions,
+        (wal_positions, voter_change): (SharedWalPositions, SharedVoterChange),
     ) -> Result<reconciler::Driver<Supervisor, reconciler::HttpManagement>> {
         let token = self
             .config
@@ -783,6 +785,7 @@ impl App {
                 },
                 Duration::from_millis(self.config.replica_disconnect_timeout_ms),
                 wal_positions,
+                voter_change,
             ),
             postgres: Arc::clone(postgres),
             raft: Arc::clone(raft),
@@ -894,12 +897,13 @@ impl App {
         debug_events: Arc<crate::observability::debug_events::DebugEventBuffer>,
         shutdown_tx: watch::Sender<bool>,
         fence_tx: watch::Sender<FenceState>,
-        wal_positions: SharedWalPositions,
+        (wal_positions, voter_change): (SharedWalPositions, SharedVoterChange),
         local_wal: Arc<LocalWal>,
     ) -> Arc<ManagementApiState> {
         Arc::new(ManagementApiState {
             node_id: self.config.node_id,
             wal_positions,
+            voter_change,
             local_wal,
             raft: raft.clone(),
             cluster_state: cluster_state.clone(),

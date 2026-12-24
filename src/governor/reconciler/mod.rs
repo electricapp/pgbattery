@@ -15,11 +15,12 @@ pub(crate) mod follow;
 mod management;
 mod opening;
 mod replication;
+mod voters;
 
 pub(crate) use management::{HttpManagement, Management};
 pub use replication::{ReplicaHealth, ReplicaStatus};
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,8 +34,8 @@ use self::follow::Pending;
 use self::opening::{ClosedFor, Released, StaysClosed};
 use self::replication::{
     Replicas, SyncPlan, peer_voter_names, plan_sync_replication, required_sync_standbys,
-    sync_standby_list,
 };
+use self::voters::VoterWatch;
 use super::SharedLeaseState;
 use super::fence::{TICK_SQL_BUDGET, budget_ms};
 use super::pg_control::PgControl;
@@ -46,6 +47,7 @@ use super::state_machine::{
     ClusterCommand, ClusterState, CutoverPhase, NodeId, PgUpgradeState, TimelineTerms,
 };
 use super::storage::RedbLogStorage;
+use super::voter_change::SharedVoterChange;
 use super::wal_positions::SharedWalPositions;
 use crate::observability::spec_trace::{self, SpecEvent};
 use crate::supervisor::{FollowTerms, Followed, LineageTerm, PostmasterState, Supervisor};
@@ -217,8 +219,12 @@ struct View {
     has_quorum: bool,
     /// `RaftMetrics` membership voters, the yield candidates.
     raft_voters: Vec<NodeId>,
-    /// Committed voter set, which sizes the sync list.
+    /// The same as the log state has them.
     voters: HashSet<NodeId>,
+    /// Every set of voters that may elect now, which the sync list has to
+    /// serve: those of the committed membership and of the latest in the log,
+    /// each half of a joint one by itself.
+    voter_sets: Vec<BTreeSet<NodeId>>,
     /// Every committed member, the slot targets.
     members: HashSet<NodeId>,
     follow_terms: FollowTerms,
@@ -250,6 +256,7 @@ impl View {
         let leader = metrics.current_leader;
         let has_quorum = Governor::has_quorum(&metrics, leader == Some(node_id));
         let raft_voters = metrics.membership_config.voter_ids().collect();
+        let voter_sets = metrics.voter_sets();
         let term = metrics.current_term;
         let state = cluster_state.read();
         let role = match leader {
@@ -270,6 +277,7 @@ impl View {
             has_quorum,
             raft_voters,
             voters: state.voter_ids.clone(),
+            voter_sets,
             members: state.nodes.keys().copied().collect(),
             lineage_unrecorded: follow_terms.lineage == LineageTerm::Committed(None),
             follow_terms,
@@ -390,6 +398,7 @@ pub(crate) struct NodeReconciler {
     wal_positions: SharedWalPositions,
     released: Released,
     closed_for: ClosedFor,
+    voter_watch: VoterWatch,
 }
 
 impl std::fmt::Debug for NodeReconciler {
@@ -402,6 +411,10 @@ impl std::fmt::Debug for NodeReconciler {
 }
 
 impl NodeReconciler {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a node's shared handles, named at its one call site"
+    )]
     pub(crate) fn new(
         node_id: NodeId,
         self_pg_addr: SocketAddr,
@@ -410,6 +423,7 @@ impl NodeReconciler {
         client_fence: ClientFenceConfig,
         disconnect_timeout: Duration,
         wal_positions: SharedWalPositions,
+        voter_change: SharedVoterChange,
     ) -> Self {
         Self {
             node_id,
@@ -424,6 +438,7 @@ impl NodeReconciler {
             wal_positions,
             released: Released::default(),
             closed_for: ClosedFor::default(),
+            voter_watch: VoterWatch::new(voter_change),
         }
     }
 
@@ -497,7 +512,13 @@ impl NodeReconciler {
             if gate == WriteGate::Open && !view.primary_opened {
                 out.propose(view, Effect::PrimaryOpened(view.term));
             }
+            // What a change of voters waits on, a standby's flush, has no
+            // event either.
+            if self.voter_watch.is_asked() {
+                out.again_in = Some(OPENING_INTERVAL);
+            }
         } else {
+            self.voter_watch.reset();
             self.replicas.reset();
             publish_sync_durability(None, required);
         }
@@ -634,8 +655,8 @@ impl NodeReconciler {
             .collect();
         self.replicas.sweep_slots_if_due(pg, &targets, now).await;
 
-        let peers = peer_voter_names(&view.voters, self.node_id);
-        let required = required_sync_standbys(peers.len());
+        let peers = peer_voter_names(&view.voters, self.node_id).len();
+        let required = required_sync_standbys(peers);
         let stats = match tokio::time::timeout(TICK_SQL_BUDGET, pg.get_replication_stats()).await {
             Ok(Ok(stats)) => stats,
             Ok(Err(e)) => {
@@ -652,10 +673,25 @@ impl NodeReconciler {
                 return WriteGate::Unknown;
             }
         };
+        let committed_async = view.committed_sync == Some(false);
+        let durability = self.voter_watch.plan(
+            self.node_id,
+            &view.voter_sets,
+            view.term,
+            &stats,
+            committed_async,
+        );
+        let quorum = &durability.quorum;
+        let required = quorum.required;
+        let counted = if required == 0 {
+            view.voters.clone()
+        } else {
+            quorum.standbys.iter().copied().collect()
+        };
         let streaming = self.replicas.observe(
             &stats,
             &view.members,
-            &view.voters,
+            &counted,
             now,
             self.disconnect_timeout,
         );
@@ -663,11 +699,14 @@ impl NodeReconciler {
             .watchdog
             .leader_for(now)
             .is_some_and(|tenure| tenure < self.disconnect_timeout);
-        let (plan, degraded) =
-            plan_sync_replication(peers.len(), streaming, view.has_quorum, in_grace);
+        let (plan, degraded) = if durability.stays_async {
+            (SyncPlan::AsyncFallback, true)
+        } else {
+            plan_sync_replication(peers, streaming, view.has_quorum, in_grace)
+        };
         self.replicas.record_rpo(degraded);
         let list = match plan {
-            SyncPlan::FullList => sync_standby_list(&peers),
+            SyncPlan::FullList => quorum.list(),
             SyncPlan::AsyncFallback => String::new(),
         };
         let active = !list.is_empty();
@@ -676,7 +715,7 @@ impl NodeReconciler {
         // would let a later rewind discard acknowledged commits unchecked.
         // Sync only tightens, so its list goes in first, and sync is committed
         // only over a list that did.
-        let installs = active || view.committed_sync == Some(false);
+        let installs = active || committed_async;
         let installed = installs
             && match tokio::time::timeout(TICK_SQL_BUDGET, pg.set_sync_standby_names(&list)).await {
                 Ok(Ok(())) => true,
@@ -700,6 +739,13 @@ impl NodeReconciler {
         metrics::gauge!("pgbattery_replication_sync").set(if listed { 1.0 } else { 0.0 });
         #[allow(clippy::cast_precision_loss, reason = "small voter count")]
         metrics::gauge!("pgbattery_sync_standbys").set(if listed { streaming as f64 } else { 0.0 });
+        self.voter_watch.answer(
+            self.node_id,
+            durability,
+            &stats,
+            active && installed,
+            committed_async && !active,
+        );
         self.open_writes(pg, view, required).await
     }
 
@@ -1182,6 +1228,7 @@ mod tests {
             },
             disconnect_timeout,
             Arc::default(),
+            Arc::default(),
         )
     }
 
@@ -1192,6 +1239,7 @@ mod tests {
             role: Role::Leader,
             has_quorum: true,
             raft_voters: vec![1, 2, 3],
+            voter_sets: vec![[1, 2, 3].into()],
             voters: three.clone(),
             members: three,
             follow_terms: ClusterState::default().follow_terms(),
@@ -1511,6 +1559,7 @@ mod tests {
         view.voters = [1].into();
         view.members = [1].into();
         view.raft_voters = vec![1];
+        view.voter_sets = vec![[1].into()];
         view.committed_sync = None;
 
         let out = node.pass(&mut pg, &view).await;

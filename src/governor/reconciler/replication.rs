@@ -75,21 +75,25 @@ pub(crate) const fn required_sync_standbys(other_voter_count: usize) -> usize {
 /// what keeps a freshly promoted primary of three or more voters from
 /// acknowledging a commit no standby holds.
 pub(crate) fn sync_standby_list(peer_names: &[String]) -> String {
-    let required = required_sync_standbys(peer_names.len());
+    first(required_sync_standbys(peer_names.len()), peer_names)
+}
+
+/// The list that has commits wait for `required` of `names`.
+pub(super) fn first(required: usize, names: &[String]) -> String {
     if required == 0 {
         String::new()
     } else {
-        format!("FIRST {required} ({})", peer_names.join(", "))
+        format!("FIRST {required} ({})", names.join(", "))
     }
 }
 
 /// `application_name` of every voter but this node, sorted.
 pub(crate) fn peer_voter_names(voter_ids: &HashSet<NodeId>, self_id: NodeId) -> Vec<String> {
-    let mut names: Vec<String> = voter_ids
-        .iter()
-        .filter(|id| **id != self_id)
-        .map(|id| format!("pgbattery_node_{id}"))
-        .collect();
+    application_names(voter_ids.iter().filter(|id| **id != self_id))
+}
+
+pub(super) fn application_names<'a>(ids: impl Iterator<Item = &'a NodeId>) -> Vec<String> {
+    let mut names: Vec<String> = ids.map(|id| format!("pgbattery_node_{id}")).collect();
     names.sort();
     names
 }
@@ -147,7 +151,7 @@ pub(super) const fn writes_may_open(
     }
 }
 
-fn parse_replica_node_id(application_name: &str) -> Option<NodeId> {
+pub(super) fn parse_replica_node_id(application_name: &str) -> Option<NodeId> {
     application_name
         .strip_prefix("pgbattery_node_")
         .and_then(parse_node_id)
@@ -513,6 +517,8 @@ mod tests {
             lag_bytes: 0,
             lag_seconds: 0.0,
             sync_state,
+            flushed: 0,
+            primary_flushed: 0,
         }
     }
 

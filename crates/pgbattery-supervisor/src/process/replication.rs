@@ -150,6 +150,18 @@ pub struct ReplicationStat {
     pub lag_seconds: f64,
     /// Synchronous replication state (sync, potential, or async)
     pub sync_state: SyncState,
+    /// Up to where this standby has flushed, in bytes.
+    pub flushed: u64,
+    /// Up to where the primary had when it was asked.
+    pub primary_flushed: u64,
+}
+
+fn wal_bytes(name: &str, value: &str) -> Result<u64> {
+    value.parse().map_err(|e| {
+        Error::Postgres(format!(
+            "Invalid {name} '{value}' in pg_stat_replication row: {e}"
+        ))
+    })
 }
 
 impl Supervisor {
@@ -402,7 +414,9 @@ impl Supervisor {
                 -- Use pg_current_wal_lsn() not sent_lsn: during reconnect, sent_lsn < replay_lsn gives negative lag
                 greatest(coalesce(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn), 0), 0) as lag_bytes,
                 coalesce(extract(epoch from replay_lag), 0) as lag_seconds,
-                coalesce(sync_state, 'async') as sync_state
+                coalesce(sync_state, 'async') as sync_state,
+                coalesce(pg_wal_lsn_diff(flush_lsn, '0/0'), 0) as flushed,
+                pg_wal_lsn_diff(pg_current_wal_flush_lsn(), '0/0') as primary_flushed
             FROM pg_stat_replication
             WHERE application_name LIKE 'pgbattery_node_%'
         ";
@@ -417,31 +431,20 @@ impl Supervisor {
             }
 
             let mut fields = trimmed.split('|');
-            let application_name = fields.next().ok_or_else(|| {
-                Error::Postgres(format!(
-                    "Invalid pg_stat_replication row (missing application_name): {trimmed}"
-                ))
-            })?;
-            let state_str = fields.next().ok_or_else(|| {
-                Error::Postgres(format!(
-                    "Invalid pg_stat_replication row (missing state): {trimmed}"
-                ))
-            })?;
-            let lag_bytes_str = fields.next().ok_or_else(|| {
-                Error::Postgres(format!(
-                    "Invalid pg_stat_replication row (missing lag_bytes): {trimmed}"
-                ))
-            })?;
-            let lag_seconds_str = fields.next().ok_or_else(|| {
-                Error::Postgres(format!(
-                    "Invalid pg_stat_replication row (missing lag_seconds): {trimmed}"
-                ))
-            })?;
-            let sync_state_str = fields.next().ok_or_else(|| {
-                Error::Postgres(format!(
-                    "Invalid pg_stat_replication row (missing sync_state): {trimmed}"
-                ))
-            })?;
+            let mut field = |name: &str| {
+                fields.next().ok_or_else(|| {
+                    Error::Postgres(format!(
+                        "Invalid pg_stat_replication row (missing {name}): {trimmed}"
+                    ))
+                })
+            };
+            let application_name = field("application_name")?;
+            let state_str = field("state")?;
+            let lag_bytes = wal_bytes("lag_bytes", field("lag_bytes")?)?;
+            let lag_seconds_str = field("lag_seconds")?;
+            let sync_state_str = field("sync_state")?;
+            let flushed = wal_bytes("flushed", field("flushed")?)?;
+            let primary_flushed = wal_bytes("primary_flushed", field("primary_flushed")?)?;
 
             // Reject unexpected extra delimiters to avoid silently accepting malformed rows.
             if fields.next().is_some() {
@@ -450,11 +453,6 @@ impl Supervisor {
                 )));
             }
 
-            let lag_bytes = lag_bytes_str.parse::<u64>().map_err(|e| {
-                Error::Postgres(format!(
-                    "Invalid lag_bytes '{lag_bytes_str}' in pg_stat_replication row: {e}"
-                ))
-            })?;
             let lag_seconds = lag_seconds_str.parse::<f64>().map_err(|e| {
                 Error::Postgres(format!(
                     "Invalid lag_seconds '{lag_seconds_str}' in pg_stat_replication row: {e}"
@@ -467,6 +465,8 @@ impl Supervisor {
                 lag_bytes,
                 lag_seconds,
                 sync_state: SyncState::from_str(sync_state_str),
+                flushed,
+                primary_flushed,
             });
         }
 

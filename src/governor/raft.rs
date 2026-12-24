@@ -1680,10 +1680,23 @@ pub(super) struct MetricsView {
     quorum_ack_age: Option<Duration>,
     last_log_index: Option<u64>,
     committed: Option<LogIdOf<TypeConfig>>,
+    /// The latest in this node's log, committed or not.
     pub(super) membership_config: Arc<StoredMembershipOf<TypeConfig>>,
+    committed_membership_config: Arc<StoredMembershipOf<TypeConfig>>,
 }
 
 impl MetricsView {
+    /// Every set of voters that may elect: those of the committed membership,
+    /// then those of a later one still to commit. A joint membership has two.
+    pub(super) fn voter_sets(&self) -> Vec<BTreeSet<NodeId>> {
+        let (committed, latest) = (&self.committed_membership_config, &self.membership_config);
+        let mut sets = committed.membership().get_joint_config().clone();
+        if latest.log_id() != committed.log_id() {
+            sets.extend_from_slice(latest.membership().get_joint_config());
+        }
+        sets
+    }
+
     pub(super) fn from_metrics(m: &openraft::RaftMetrics<TypeConfig>) -> Self {
         Self {
             current_leader: known_leader(m),
@@ -1692,6 +1705,7 @@ impl MetricsView {
             last_log_index: m.last_log_index,
             committed: m.local_committed,
             membership_config: Arc::clone(&m.membership_config),
+            committed_membership_config: Arc::clone(&m.committed_membership_config),
         }
     }
 }

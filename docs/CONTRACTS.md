@@ -244,13 +244,18 @@ a node restarts or is removed.
 While at least one synchronous standby is present, the leader must not serve a
 write ACK until the write has been flushed to the standby's WAL.
 
-**Violation**: acked write not on standby disk before leader crash.
+With more than one standby, no majority of the voters may lack an acknowledged
+write, whoever joins, is promoted or is removed.
+
+**Violation**: acked write not on standby disk before leader crash, or a change
+of voters that leaves a majority without it.
 
 **Tests**: `acked-write-durability` (sync replication path). The standby's own
 flush is only observable when nothing can cover for it, which is
 `testing/durability_crash.py` in `cluster-crash` mode; `testing/torn_write.py`
 and `testing/torn_raft.py` cover what survives when a write reaches the disk
-only in part.
+only in part. A change of voters is held to it by the unit and property tests of
+`governor/reconciler`.
 
 ---
 

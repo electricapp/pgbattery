@@ -844,6 +844,8 @@ impl PgControl for Pg {
                     } else {
                         SyncState::Async
                     },
+                    flushed: standby.flushed,
+                    primary_flushed: end,
                 })
                 .collect()
         })

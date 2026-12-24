@@ -114,6 +114,8 @@ pub struct ManagementApiState {
     /// then its membership entry, and any other membership entry applied in
     /// between drops the addresses of a node that is no member yet.
     pub membership_lock: tokio::sync::Mutex<()>,
+    /// Where a change of voters waits for the reconciler to allow it.
+    pub voter_change: crate::governor::voter_change::SharedVoterChange,
     /// Serializes backup create/restore: two restores (or a restore racing a
     /// create) on the same PGDATA corrupt it, and the supervisor lock doesn't
     /// cover dump restores or create. `try_lock` fast-fails the second request.

@@ -16,6 +16,7 @@ use openraft::{BasicNode, ChangeMembers, Membership};
 
 use super::raft::{Raft, TypeConfig};
 use super::state_machine::NodeId;
+use super::voter_change::Held;
 use crate::config::constants::{MGMT_API_JOIN_MAX_RETRIES, MGMT_API_JOIN_RETRY_DELAY_MS};
 use crate::error::{Error, Result};
 
@@ -61,19 +62,30 @@ impl Standing {
 /// # Errors
 /// Returns an error if the change does not commit, or if `id` is a member at
 /// another address.
-pub async fn admit(raft: &Raft, id: NodeId, raft_addr: &str) -> Result<()> {
+pub async fn admit(
+    raft: &Raft,
+    id: NodeId,
+    raft_addr: &str,
+    weighed: Option<&Held<'_>>,
+) -> Result<()> {
     let membership = Arc::clone(&raft.metrics().borrow_watched().membership_config);
     match Standing::of(membership.membership(), id, raft_addr) {
         Standing::Newcomer => {
             let node = BTreeMap::from([(id, BasicNode::new(raft_addr))]);
-            return change(raft, ChangeMembers::AddNodes(node)).await;
+            return change(raft, ChangeMembers::AddNodes(node), None).await;
         }
         Standing::Elsewhere { registered } => {
             return Err(Error::Raft(format!(
                 "node {id} is a member at {registered}, not {raft_addr}"
             )));
         }
-        Standing::Voter => change(raft, ChangeMembers::RemoveVoters([id].into())).await?,
+        Standing::Voter => {
+            let Some(weighed) = weighed else {
+                return Err(Error::Raft(format!("node {id} is a voter again")));
+            };
+            let demotion = ChangeMembers::RemoveVoters([id].into());
+            change(raft, demotion, Some(weighed)).await?;
+        }
         Standing::Learner | Standing::OneOfTwo => {}
     }
     raft.trigger()
@@ -83,20 +95,25 @@ pub async fn admit(raft: &Raft, id: NodeId, raft_addr: &str) -> Result<()> {
         .map_err(|e| Error::Raft(e.to_string()))
 }
 
-/// Make learners voters, in one change.
+/// Make learners voters, in one change, as `weighed`.
 ///
 /// # Errors
 /// Returns an error if the change does not commit.
-pub async fn promote(raft: &Raft, ids: BTreeSet<NodeId>) -> Result<()> {
-    change(raft, ChangeMembers::AddVoterIds(ids)).await
+pub async fn promote(raft: &Raft, ids: BTreeSet<NodeId>, weighed: &Held<'_>) -> Result<()> {
+    change(raft, ChangeMembers::AddVoterIds(ids), Some(weighed)).await
 }
 
-/// Take `id` out, voter or learner. `seen` is the membership that allowed it:
-/// any change since then refuses this one.
+/// Take `id` out, a voter only as `weighed`. `seen` is the membership that
+/// allowed it: any change since then refuses this one.
 ///
 /// # Errors
 /// Returns an error if the change does not commit.
-pub async fn remove(raft: &Raft, id: NodeId, seen: &StoredMembershipOf<TypeConfig>) -> Result<()> {
+pub async fn remove(
+    raft: &Raft,
+    id: NodeId,
+    seen: &StoredMembershipOf<TypeConfig>,
+    weighed: Option<&Held<'_>>,
+) -> Result<()> {
     let change = ChangeMembers::Batch(vec![
         ChangeMembers::RemoveVoters([id].into()),
         ChangeMembers::RemoveNodes([id].into()),
@@ -104,17 +121,28 @@ pub async fn remove(raft: &Raft, id: NodeId, seen: &StoredMembershipOf<TypeConfi
     let unchanged = Precondition::LastMembershipLogId {
         last_membership_log_id: *seen.log_id(),
     };
-    raft.change_membership_if(change, true, [unchanged])
+    let same_leader = weighed.map(Held::precondition);
+    let preconditions = std::iter::once(unchanged).chain(same_leader);
+    raft.change_membership_if(change, true, preconditions)
         .await
         .map_err(|e| Error::Raft(e.to_string()))?;
     Ok(())
 }
 
-/// Commit one change, waiting out the one before it.
-async fn change(raft: &Raft, change: ChangeMembers<NodeId, BasicNode>) -> Result<()> {
+/// Commit one change, waiting out the one before it; one of the voters only
+/// while the leader that weighed it leads.
+async fn change(
+    raft: &Raft,
+    change: ChangeMembers<NodeId, BasicNode>,
+    weighed: Option<&Held<'_>>,
+) -> Result<()> {
     let mut retries = MGMT_API_JOIN_MAX_RETRIES;
     loop {
-        match raft.change_membership(change.clone(), true).await {
+        let same_leader = weighed.map(Held::precondition);
+        match raft
+            .change_membership_if(change.clone(), true, same_leader)
+            .await
+        {
             Ok(_) => return Ok(()),
             Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
                 ChangeMembershipError::InProgress(_)

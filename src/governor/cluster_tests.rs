@@ -1,6 +1,6 @@
 //! Three Raft nodes in one process, over the real transport and vote gate.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -14,12 +14,15 @@ use tokio::sync::watch;
 
 use super::SharedLeaseState;
 use super::lease::LeaseState;
-use super::membership::{admit, promote};
+use super::membership::{admit, promote, remove};
 use super::network::{LocalWal, RaftRpcClient, RaftRpcServer};
 use super::raft::{FenceState, Governor, Raft, age, known_leader};
 use super::state_machine::NodeId;
 use super::storage::RedbLogStorage;
+use super::voter_change::{Held, VoterChange};
 use crate::supervisor::{Supervisor, SupervisorConfig};
+
+type Leadership = openraft::impls::leader_id_adv::LeaderId<u64, NodeId>;
 
 const ELECTION_TIMEOUT_MS: u64 = 300;
 const HEARTBEAT_MS: u64 = 50;
@@ -110,6 +113,11 @@ impl Node {
         membership.voter_ids().collect()
     }
 
+    /// Whom this node voted to lead: itself, on the leader.
+    fn leadership(&self) -> Leadership {
+        *self.raft.metrics().borrow_watched().vote.leader_id()
+    }
+
     fn term(&self) -> u64 {
         self.raft.metrics().borrow_watched().current_term
     }
@@ -166,6 +174,13 @@ fn stopped_postgres(dir: &Path, lsn: u32) -> LocalWal {
         wal_archive_dir: None,
     });
     LocalWal::new(supervisor.fence_session())
+}
+
+/// Allow a change as the reconciler does: there is no `PostgreSQL` to ask here.
+async fn weighed(change: &VoterChange, by: Leadership) -> Held<'_> {
+    let allow = async { change.allow(&change.asked().unwrap()) };
+    let (held, ()) = tokio::join!(change.hold(by, BTreeSet::new()), allow);
+    held.unwrap()
 }
 
 async fn eventually(holds: impl Fn() -> bool + Send + Sync) {
@@ -272,7 +287,7 @@ async fn a_transfer_hands_over_within_a_leader_lease() {
 async fn a_join_is_answered_before_the_new_node_runs() {
     let (leader, _followers) = led(cluster([0x200; 3]).await).await;
     let not_running = free_addr().await.to_string();
-    let join = admit(&leader.raft, 4, &not_running);
+    let join = admit(&leader.raft, 4, &not_running, None);
     tokio::time::timeout(Duration::from_secs(2), join)
         .await
         .unwrap()
@@ -287,21 +302,52 @@ async fn a_voter_that_lost_its_log_holds_it_again_before_it_votes() {
     let wiped = followers.pop().unwrap();
     wiped.kill().await;
 
-    admit(&leader.raft, wiped.id, &wiped.addr.to_string())
+    let change = VoterChange::default();
+    let addr = wiped.addr.to_string();
+    let held = weighed(&change, leader.leadership()).await;
+    admit(&leader.raft, wiped.id, &addr, Some(&held))
         .await
         .unwrap();
     assert!(!leader.voters().contains(&wiped.id));
     let back = Node::start(wiped.id, wiped.addr, 0x200).await;
     back.catches_up_with(&leader).await;
-    promote(&leader.raft, [wiped.id].into()).await.unwrap();
+    promote(&leader.raft, [wiped.id].into(), &held)
+        .await
+        .unwrap();
 
     followers.pop().unwrap().kill().await;
     let newcomer = free_addr().await.to_string();
-    let commit = admit(&leader.raft, 4, &newcomer);
+    let commit = admit(&leader.raft, 4, &newcomer, None);
     tokio::time::timeout(PATIENCE, commit)
         .await
         .unwrap()
         .unwrap();
+}
+
+/// Leadership lost and won again is another one: in between, another leader
+/// may have acknowledged writes that nobody weighed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_weighed_under_an_earlier_leadership_is_not_made() {
+    let (leader, followers) = led(cluster([0x200; 3]).await).await;
+    let gone = followers.first().unwrap().id;
+    let seen = Arc::clone(&leader.raft.metrics().borrow_watched().membership_config);
+    let change = VoterChange::default();
+    let earlier = Leadership {
+        term: leader.term().saturating_sub(1),
+        ..leader.leadership()
+    };
+
+    let held = weighed(&change, earlier).await;
+    let refused = remove(&leader.raft, gone, &seen, Some(&held)).await;
+    assert!(refused.is_err(), "removed on an earlier leader's word");
+    assert_eq!(leader.voters().len(), 3);
+    drop(held);
+
+    let held = weighed(&change, leader.leadership()).await;
+    remove(&leader.raft, gone, &seen, Some(&held))
+        .await
+        .unwrap();
+    assert!(!leader.voters().contains(&gone));
 }
 
 /// Of two voters the leader alone holds every committed entry, and without the
@@ -313,13 +359,16 @@ async fn one_of_two_voters_returns_as_the_voter_it_was() {
     leader.raft.initialize(founding).await.unwrap();
     leader.sees_leader(|id| id == 1).await;
     let addr = free_addr().await;
-    admit(&leader.raft, 2, &addr.to_string()).await.unwrap();
+    let joiner = addr.to_string();
+    admit(&leader.raft, 2, &joiner, None).await.unwrap();
     let wiped = Node::start(2, addr, 0x200).await;
     wiped.catches_up_with(&leader).await;
-    promote(&leader.raft, [2].into()).await.unwrap();
+    let change = VoterChange::default();
+    let held = weighed(&change, leader.leadership()).await;
+    promote(&leader.raft, [2].into(), &held).await.unwrap();
     wiped.kill().await;
 
-    admit(&leader.raft, 2, &addr.to_string()).await.unwrap();
+    admit(&leader.raft, 2, &joiner, None).await.unwrap();
     assert_eq!(leader.voters(), [1, 2]);
     let back = Node::start(2, addr, 0x200).await;
     back.catches_up_with(&leader).await;
@@ -336,10 +385,13 @@ async fn learners_promoted_together_need_only_one_of_them() {
     let third = Node::start(3, free_addr().await, 0x200).await;
     let not_running = free_addr().await;
     for (id, addr) in [(2, not_running), (3, third.addr)] {
-        admit(&leader.raft, id, &addr.to_string()).await.unwrap();
+        let addr = addr.to_string();
+        admit(&leader.raft, id, &addr, None).await.unwrap();
     }
     third.catches_up_with(&leader).await;
-    let promoted = promote(&leader.raft, [2, 3].into());
+    let change = VoterChange::default();
+    let held = weighed(&change, leader.leadership()).await;
+    let promoted = promote(&leader.raft, [2, 3].into(), &held);
     tokio::time::timeout(PATIENCE, promoted)
         .await
         .unwrap()
