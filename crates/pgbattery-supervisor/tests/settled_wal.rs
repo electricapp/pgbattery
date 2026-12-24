@@ -12,6 +12,7 @@
 )]
 
 use std::net::{SocketAddr, TcpListener};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -178,6 +179,36 @@ async fn a_standby_confirms_nothing_once_it_has_said_where_its_wal_ends() {
             .await;
         pair.stop().await;
     }
+}
+
+/// Startup ends a walreceiver by itself once the primary is no longer the one
+/// configured, and may do so just before the signal.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_receiver_that_ends_before_its_signal_has_ended() {
+    let mut pair = Pair::start().await;
+    let SupervisorConfig {
+        pg_bin_dir,
+        pg_data_dir,
+        ..
+    } = pair.configs[1].clone();
+    let late = tempfile::tempdir().unwrap();
+    let pg_ctl = late.path().join("pg_ctl");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = kill ]; then\n\
+           kill \"$3\"; while kill -0 \"$3\" 2>/dev/null; do sleep 0.01; done\n\
+         fi\n\
+         exec {}/pg_ctl \"$@\"\n",
+        pg_bin_dir.display()
+    );
+    std::fs::write(&pg_ctl, script).unwrap();
+    std::fs::set_permissions(&pg_ctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let late = late.path().to_path_buf();
+    pair.standby.retarget_paths(late, pg_data_dir);
+
+    pair.standby_settles().await;
+    pair.stop().await;
 }
 
 /// Its replay position says less than it holds, and it has received nothing

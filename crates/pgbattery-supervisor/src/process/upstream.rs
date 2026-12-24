@@ -82,7 +82,10 @@ impl Supervisor {
                 // Again, for a pass that died before it could: startup would
                 // open the receiver anew on the settings it last loaded.
                 self.reload_config().await?;
-                self.terminate_process(pid).await?;
+                // It may have ended by itself since: the next look tells.
+                if let Err(e) = self.terminate_process(pid).await {
+                    tracing::warn!(error = %e, pid, "Could not signal the walreceiver");
+                }
                 tokio::time::sleep(RECEIVER_END_POLL).await;
             }
         };
