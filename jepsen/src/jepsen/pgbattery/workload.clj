@@ -283,17 +283,23 @@
 (defn register!
   [conn {:keys [f value] :as op}]
   (let [[k v]  value
+        server "host(inet_server_addr()) AS server"
         result (fn [f] (fn [rows] (independent/tuple k (f rows))))]
     (case f
       :read  (c/statement! conn op (result (comp :val first))
-                           "SELECT val FROM register WHERE id = ?" k)
+                           (str "SELECT " server
+                                ", (SELECT val FROM register WHERE id = ?) AS val")
+                           k)
       :write (c/statement! conn op (result (constantly v))
                            (str "INSERT INTO register (id, val) VALUES (?, ?) "
-                                "ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val")
+                                "ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val "
+                                "RETURNING " server)
                            k v)
+      ; A row comes back only if the value was the expected one.
       :cas   (let [[old new] v
-                   op' (c/statement! conn op (comp :next.jdbc/update-count first)
-                                     "UPDATE register SET val = ? WHERE id = ? AND val = ?"
+                   op' (c/statement! conn op count
+                                     (str "UPDATE register SET val = ? "
+                                          "WHERE id = ? AND val = ? RETURNING " server)
                                      new k old)]
                (assoc op'
                       :type  (if (= 1 (:value op')) :ok :fail)

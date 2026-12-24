@@ -99,6 +99,8 @@
   (let [one [(invoke 0 :read nil) (ok 0 :read nil :server "a" :session 1)]
         run (fn [& ops] (check (pc/clients) {:faults #{:kill}} (apply history ops)))]
     (is (= :unknown (:valid? (apply run one))))
+    (is (= :unknown (:valid? (run (invoke 0 :read nil) (ok 0 :read nil))))
+        "nobody can tell who served it")
     (let [r (apply run (conj one (invoke 0 :read nil) (ok 0 :read nil :server "b" :session 1)))]
       (is (true? (:valid? r)))
       (is (= 1 (:migrations r))))))

@@ -115,7 +115,6 @@
             seen     (when (= :txn (:f (first oks)))
                        (into #{} (mapcat reads) oks))]
         (cond-> {:valid?     (if (and (seq (:faults test))
-                                      (seq servers)
                                       (< (count servers) 2))
                                :unknown
                                true)

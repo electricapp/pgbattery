@@ -106,9 +106,10 @@
 
 (defn statement!
   "Runs one statement as its own transaction, and returns op as :ok with
-  (f result) for a value."
+  (f rows) for a value and the :server its first row names."
   [conn op f & sql-params]
-  (try (assoc op :type :ok, :value (f (apply sql! conn sql-params)))
+  (try (let [rows (apply sql! conn sql-params)]
+         (assoc op :type :ok, :value (f rows), :server (:server (first rows))))
        (catch PSQLException e
          (let [error (into [:statement] (error-summary e))]
            (throw (if (refused? e) (aborted error) (in-doubt error)))))))
