@@ -1,5 +1,4 @@
-Two faults of LazyFS at the commit the Dockerfile pins, both met by a base
-backup.
+Three faults of LazyFS at the commit the Dockerfile pins.
 
 lfs_readdir hands the kernel each listed file's inode and mode as if they were
 all its attributes, so listing a directory sets every file in it to size 0
@@ -11,8 +10,13 @@ another thread may be growing: only the lock itself was guarded. Creating files
 while another thread writes killed the process with SIGSEGV in
 Cache::unlockItem, and every file on the mount with it.
 
+lfs_create, lfs_mkdir and lfs_symlink leave what they make to the user LazyFS
+runs as, which is root, where a filesystem gives it to the user who asked.
+PostgreSQL refuses a data directory that is not its own, so initdb could not run
+in a directory it had made itself.
+
 diff --git a/lazyfs/src/lazyfs.cpp b/lazyfs/src/lazyfs.cpp
-index 4709ff3..4c45772 100644
+index 4709ff3..6010bff 100644
 --- a/lazyfs/src/lazyfs.cpp
 +++ b/lazyfs/src/lazyfs.cpp
 @@ -799,7 +799,7 @@ int LazyFS::lfs_readdir (const char* path,
@@ -23,6 +27,39 @@ index 4709ff3..4c45772 100644
 +        if (filler (buf, de->d_name, &st, 0, (enum fuse_fill_dir_flags)0))
              break;
      }
+ 
+@@ -874,6 +874,12 @@ int LazyFS::lfs_create (const char* path, mode_t mode, struct fuse_file_info* fi
+     if (res == -1)
+         return -errno;
+ 
++    if (fchown (res, fuse_get_context ()->uid, fuse_get_context ()->gid) == -1) {
++        int err = errno;
++        close (res);
++        return -err;
++    }
++
+     fi->fh = res;
+ 
+     struct stat stbuf;
+@@ -1873,6 +1879,9 @@ int LazyFS::lfs_symlink (const char* from, const char* to) {
+     if (res == -1)
+         return -errno;
+ 
++    if (lchown (to, fuse_get_context ()->uid, fuse_get_context ()->gid) == -1)
++        return -errno;
++
+     this_ ()->trigger_crash_fault ("symlink", "after", from, to, CLEAR);
+     this_ ()->trigger_configured_clear_fault ("symlink", "after", from, to);
+     return 0;
+@@ -1915,6 +1924,9 @@ int LazyFS::lfs_mkdir (const char* path, mode_t mode) {
+     if (res == -1)
+         return -errno;
+ 
++    if (lchown (path, fuse_get_context ()->uid, fuse_get_context ()->gid) == -1)
++        return -errno;
++
+     return 0;
+ }
  
 diff --git a/libs/libpcache/include/cache/cache.hpp b/libs/libpcache/include/cache/cache.hpp
 index 68dce2d..016a1d9 100644

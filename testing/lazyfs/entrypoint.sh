@@ -127,12 +127,14 @@ mount_lazyfs() {
 
     chmod 0644 "$logfile"
 
-    # Prove the mount is writable as postgres before anything is handed to it.
-    # A mount that exists but rejects writes is the same failure wearing a hat.
-    local probe="${mount_dir}/.lazyfs-write-probe"
+    # Prove that postgres can write to the mount, and owns what it makes there,
+    # before anything is handed to it. PostgreSQL insists on the second.
+    local probe="${mount_dir}/.lazyfs-probe"
     setpriv --reuid=postgres --regid=postgres --init-groups \
-        -- sh -c "printf ok > '${probe}' && rm -f '${probe}'" \
-        || die "postgres cannot write to the LazyFS mount at ${mount_dir}"
+        -- sh -c 'rm -rf -- "$0" && mkdir "$0" && printf ok > "$0/file" && ln -s file "$0/link" \
+            && [ "$(stat -c %U "$0" "$0/file" "$0/link" | sort -u)" = postgres ] \
+            && rm -r -- "$0"' "$probe" \
+        || die "postgres cannot write to the LazyFS mount at ${mount_dir}, or does not own what it makes there"
 
     echo "pgbattery-lazyfs: ${mount_dir} verified, control fifo ${fifo} ready"
 }
