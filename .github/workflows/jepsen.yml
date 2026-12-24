@@ -7,6 +7,10 @@ on:
     - cron: "0 6 * * 6" # Weekly, Saturday 06:00 UTC
   workflow_dispatch:
     inputs:
+      only:
+        description: "The one test to run, by its name in jepsen/tests.json (default: all)"
+        required: false
+        default: ""
       time_limit:
         description: "Seconds of faults per test (default: each test's own)"
         required: false
@@ -27,12 +31,23 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      tests: ${{ steps.choose.outputs.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install libclang
-        run: apt-get update && apt-get install -y libclang-dev clang
+      - name: Install libclang and jq
+        run: apt-get update && apt-get install -y libclang-dev clang jq
+      - name: Choose the tests
+        id: choose
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          tests=$(jq -ce --arg only "$ONLY" \
+            'map(select($only == "" or .name == $only)) | if . == [] then error("no test is named \($only)") else . end' \
+            jepsen/tests.json)
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
       - run: cargo build --profile ci --locked --bin pgbattery
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -50,66 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # What may be demanded: the same tests of one plain PostgreSQL.
-          - name: control
-            command: test-all
-            args: --db postgres
-            time_limit: 60
-          - name: append
-            command: test
-            args: -w append --nemesis partition,kill,pause
-            time_limit: 900
-          - name: wr
-            command: test
-            args: -w wr --nemesis partition,kill,pause
-            time_limit: 600
-          - name: bank
-            command: test
-            args: -w bank --nemesis partition,kill,pause
-            time_limit: 600
-          - name: long-fork
-            command: test
-            args: -w long-fork --nemesis partition,kill,pause
-            time_limit: 600
-          - name: causal-reverse
-            command: test
-            args: -w causal-reverse --nemesis partition,kill,pause
-            time_limit: 600
-          - name: monotonic
-            command: test
-            args: -w monotonic --nemesis partition,kill,pause
-            time_limit: 600
-          - name: register
-            command: test
-            args: -w register --nemesis partition,kill,pause
-            time_limit: 300
-          # The schedules that gateways have relayed lost or stale reads under.
-          - name: monotonic, a leader cut off with a follower
-            command: test
-            args: >-
-              -w monotonic --nemesis partition --partition-targets majority
-              --nemesis-interval 12 --rate 400
-            time_limit: 300
-          - name: monotonic, a lease that lapses and returns
-            command: test
-            args: >-
-              -w monotonic --nemesis partition,kill --schedule lapses --rate 400
-            time_limit: 600
-          # Mistakes the tests must catch, by the name of the model they break.
-          - name: catches commits that wait for no standby
-            command: test
-            args: >-
-              -w append --nemesis partition,kill --synchronous-commit local
-              --refutes strict-serializable
-            time_limit: 300
-          - name: catches reads from standbys
-            command: test
-            args: >-
-              -w append --route standby --isolation repeatable-read
-              --nemesis partition --partition-targets majority
-              --refutes strong-snapshot-isolation
-            time_limit: 120
+        include: ${{ fromJSON(needs.build.outputs.tests) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -151,6 +107,7 @@ jobs:
         run: lein test
 
       - name: Create the five nodes
+        timeout-minutes: 8
         working-directory: jepsen
         run: bin/nodes up
 

@@ -1,0 +1,79 @@
+[
+  {
+    "name": "control",
+    "why": "What may be demanded: the same tests of one plain PostgreSQL.",
+    "command": "test-all",
+    "args": "--db postgres",
+    "time_limit": 60
+  },
+  {
+    "name": "append",
+    "command": "test",
+    "args": "-w append --nemesis partition,kill,pause",
+    "time_limit": 900
+  },
+  {
+    "name": "wr",
+    "command": "test",
+    "args": "-w wr --nemesis partition,kill,pause",
+    "time_limit": 600
+  },
+  {
+    "name": "bank",
+    "command": "test",
+    "args": "-w bank --nemesis partition,kill,pause",
+    "time_limit": 600
+  },
+  {
+    "name": "long-fork",
+    "command": "test",
+    "args": "-w long-fork --nemesis partition,kill,pause",
+    "time_limit": 600
+  },
+  {
+    "name": "causal-reverse",
+    "command": "test",
+    "args": "-w causal-reverse --nemesis partition,kill,pause",
+    "time_limit": 600
+  },
+  {
+    "name": "monotonic",
+    "command": "test",
+    "args": "-w monotonic --nemesis partition,kill,pause",
+    "time_limit": 600
+  },
+  {
+    "name": "register",
+    "command": "test",
+    "args": "-w register --nemesis partition,kill,pause",
+    "time_limit": 300
+  },
+  {
+    "name": "monotonic, a leader cut off with a follower",
+    "why": "Gateways have relayed stale reads under this schedule.",
+    "command": "test",
+    "args": "-w monotonic --nemesis partition --partition-targets majority --nemesis-interval 12 --rate 400",
+    "time_limit": 300
+  },
+  {
+    "name": "monotonic, a lease that lapses and returns",
+    "why": "Gateways have relayed reads of commits then lost under this one.",
+    "command": "test",
+    "args": "-w monotonic --nemesis partition,kill --schedule lapses --rate 400",
+    "time_limit": 600
+  },
+  {
+    "name": "catches commits that wait for no standby",
+    "why": "A mistake the tests must catch, by the name of the model it breaks.",
+    "command": "test",
+    "args": "-w append --nemesis partition,kill --synchronous-commit local --refutes strict-serializable",
+    "time_limit": 300
+  },
+  {
+    "name": "catches reads from standbys",
+    "why": "Another.",
+    "command": "test",
+    "args": "-w append --route standby --isolation repeatable-read --nemesis partition --partition-targets majority --refutes strong-snapshot-isolation",
+    "time_limit": 120
+  }
+]

@@ -27,6 +27,49 @@ retry() {
   return 1
 }
 
+# within SECONDS WHAT COMMAND...: repeat the command until it succeeds, or say
+# what never came about and what the first host looks like.
+within() {
+  local deadline=$((SECONDS + $1)) limit=$1 what=$2
+  shift 2
+  until "$@" >/dev/null 2>&1; do
+    if ((SECONDS >= deadline)); then
+      echo "nodes: no $what within $limit s" >&2
+      describe
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+# What this machine and the first host look like, for a log nobody can go back
+# and ask.
+describe() {
+  {
+    sudo incus version
+    sudo incus list
+    sudo incus info "${nodes[0]}" --show-log
+    sudo iptables -S FORWARD
+    sudo iptables -S INPUT
+    pgrep -af dnsmasq
+    for command in "systemctl is-system-running" "systemctl --failed --no-legend" \
+      "ip -br addr" "ip route" "cat /etc/resolv.conf" "ping -c 1 -W 2 $subnet.1" \
+      "ping -c 1 -W 2 1.1.1.1" "journalctl -b -p warning --no-pager -n 40"; do
+      echo "--- in ${nodes[0]}: $command"
+      # A command and its arguments in one string; word-splitting is intended.
+      # shellcheck disable=SC2086
+      sudo timeout 20 incus exec "${nodes[0]}" -- $command
+    done
+  } >&2 || true
+}
+
+resolves() { sudo timeout 10 incus exec "$1" -- getent hosts deb.debian.org; }
+
+answers() {
+  ssh -i "$key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=2 "root@$1" true
+}
+
 down() {
   for node in "${nodes[@]}"; do
     sudo incus delete --force "$node" 2>/dev/null || true
@@ -55,8 +98,14 @@ up() {
 
   # One host is prepared, and the rest are copies of it.
   local first="${nodes[0]}"
-  retry sudo incus launch images:debian/13 "$first" --network "$bridge" "$@"
-  until sudo incus exec "$first" -- getent hosts deb.debian.org >/dev/null 2>&1; do sleep 1; done
+  sudo timeout 240 incus launch images:debian/13 "$first" --network "$bridge" --quiet "$@" || {
+    echo "nodes: $first did not launch" >&2
+    describe
+    return 1
+  }
+  echo "nodes: $first launched" >&2
+  within 90 "name lookup in $first" resolves "$first"
+  echo "nodes: $first is on the network" >&2
   retry sudo incus exec "$first" -- apt-get -qq update
   retry sudo incus exec "$first" --env DEBIAN_FRONTEND=noninteractive -- \
     apt-get -qq install -y openssh-server sudo >/dev/null
@@ -65,7 +114,13 @@ up() {
   # Two hosts with one machine id would share a DHCP lease; an empty one is
   # filled in at boot.
   sudo incus exec "$first" -- truncate -s 0 /etc/machine-id
-  sudo incus stop "$first"
+  # Without a limit this waits for ever on a host that does not shut down.
+  sudo incus stop "$first" --timeout 60 || {
+    echo "nodes: $first did not shut down" >&2
+    describe
+    return 1
+  }
+  echo "nodes: $first is prepared" >&2
 
   local hosts='' i=0
   for node in "${nodes[@]}"; do
@@ -78,8 +133,7 @@ up() {
 
   printf '%s' "$hosts" | sudo tee -a /etc/hosts >/dev/null
   for node in "${nodes[@]}"; do
-    until ssh -i "$key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-      -o LogLevel=ERROR -o ConnectTimeout=2 "root@$node" true 2>/dev/null; do sleep 1; done
+    within 60 "SSH on $node" answers "$node"
     printf '%s' "$hosts" | sudo incus exec "$node" -- tee -a /etc/hosts >/dev/null
   done
   echo "$key"
