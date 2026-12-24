@@ -1249,7 +1249,9 @@
           "type": "http",
           "method": "POST",
           "url": "http://localhost:9081/api/v1/backup/restore?filename={{backup_filename}}",
+          "comment": "The error names the archive: a restore is also refused, with the same status, by a node that cannot say where its WAL ends.",
           "expect_status": 500,
+          "body_contains": "base.tar.gz",
           "json_fields": [
             "success",
             "message"
