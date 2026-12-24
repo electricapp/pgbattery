@@ -713,8 +713,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Keep node1 writing WAL, flushed so that it is sent, until its PostgreSQL stops. Whatever node3 still takes from it after node2 promotes is past the fork, and only a rewind undoes that.",
-          "cmd": "docker compose exec -d node1 sh -c 'while psql -h 127.0.0.1 -p 5434 -U postgres -qc \"SELECT pg_logical_emit_message(false, chr(116), repeat(chr(120), 100), true)\" > /dev/null 2>&1 || pg_isready -q -h 127.0.0.1 -p 5434; do sleep 0.02; done'; at() { docker compose exec -T node1 psql -h 127.0.0.1 -p 5434 -U postgres -tAc 'SELECT pg_current_wal_insert_lsn()'; }; A=$(at); sleep 1; B=$(at); echo \"node1 writes WAL: $A -> $B\"; [ \"$A\" != \"$B\" ]"
+          "comment": "Once node2 is elected, have node1 write WAL, flushed so that it is sent, until its PostgreSQL stops. Whatever node3 still takes from it after node2 promotes is past the fork, and only a rewind undoes that. No fence stops such a message, and one that reaches a voter while node2 campaigns costs node2 the vote.",
+          "cmd": "docker compose exec -d node1 sh -c 'rm -f /tmp/written; until curl -s http://127.0.0.1:9091/api/v1/cluster/leader | grep -q leader_id.:2; do sleep 0.01; done; while psql -h 127.0.0.1 -p 5434 -U postgres -qtAc \"SELECT pg_logical_emit_message(false, chr(116), repeat(chr(120), 100), true)\" >> /tmp/written 2> /dev/null || pg_isready -q -h 127.0.0.1 -p 5434; do sleep 0.02; done'"
         },
         {
           "type": "transfer_leadership",
@@ -726,6 +726,11 @@
           "leaders": 1,
           "timeout_sec": 90,
           "min_healthy_replicas": 2
+        },
+        {
+          "type": "cmd",
+          "comment": "Prove that node1 wrote on after the election.",
+          "cmd": "docker compose exec -T node1 sh -c 'echo \"node1 wrote $(wc -l < /tmp/written) messages up to $(tail -n 1 /tmp/written)\"; [ -s /tmp/written ]'"
         },
         {
           "type": "cmd",
@@ -3478,7 +3483,8 @@
         },
         {
           "type": "cmd",
-          "cmd": "docker network connect --ip 172.28.0.11 \"${COMPOSE_PROJECT_NAME:-pgbattery}_raft_net\" \"${COMPOSE_PROJECT_NAME:-pgbattery}-node1-1\" && docker compose restart node1"
+          "comment": "Stopped before the network returns, so that one process does the whole repair: with a running node1 it may begin at once, and a restart would take the metric asserted below with it. Its walsenders give up on their standbys after 10 s.",
+          "cmd": "docker compose stop --timeout 30 node1 && docker network connect --ip 172.28.0.11 \"${COMPOSE_PROJECT_NAME:-pgbattery}_raft_net\" \"${COMPOSE_PROJECT_NAME:-pgbattery}-node1-1\" && docker compose start node1"
         },
         {
           "type": "wait_cluster",
