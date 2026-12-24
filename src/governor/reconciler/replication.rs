@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use pgbattery_core::ReplicationSlot;
+use pgbattery_core::{ReplicationSlot, parse_node_id};
 
 use crate::config::{
     MAX_REPLICATION_LAG_BYTES, MAX_REPLICATION_LAG_SECONDS, REPLICATION_SLOT_ENSURE_INTERVAL_SECS,
@@ -150,7 +150,7 @@ pub(super) const fn writes_may_open(
 fn parse_replica_node_id(application_name: &str) -> Option<NodeId> {
     application_name
         .strip_prefix("pgbattery_node_")
-        .and_then(|id| id.parse::<NodeId>().ok())
+        .and_then(parse_node_id)
 }
 
 /// Slots to create and drop so every member but this node has exactly one.
@@ -723,6 +723,7 @@ mod tests {
     fn foreign_application_names_are_ignored() {
         assert_eq!(parse_replica_node_id("pgbattery_node_12"), Some(12));
         assert_eq!(parse_replica_node_id("pgbattery_node_abc"), None);
+        assert_eq!(parse_replica_node_id("pgbattery_node_012"), None);
         assert_eq!(parse_replica_node_id("walreceiver"), None);
     }
 

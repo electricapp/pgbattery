@@ -94,10 +94,18 @@ impl std::str::FromStr for ReplicationSlot {
     /// let the demote-time orphan sweep drop an operator's slot.
     fn from_str(name: &str) -> Result<Self, ForeignSlot> {
         name.strip_prefix(Self::PREFIX)
-            .and_then(|id| id.parse().ok())
+            .and_then(parse_node_id)
             .map(Self)
             .ok_or(ForeignSlot)
     }
+}
+
+/// A node id as this cluster writes one into a name. `u64::from_str` alone
+/// also reads `007` and `+7`, which some other name carries.
+#[must_use]
+pub fn parse_node_id(text: &str) -> Option<NodeId> {
+    let ours = text == "0" || !text.starts_with(['0', '+']);
+    ours.then(|| text.parse().ok()).flatten()
 }
 
 /// A string value whose contents must never appear in logs or error output.
@@ -364,6 +372,10 @@ mod tests {
             "replica",
             "replica_archive",
             "replica_1_old",
+            // An operator's slot: `replica_1` is the name node 1's has.
+            "replica_01",
+            "replica_00",
+            "replica_+1",
             "replica_-1",
             "replica_1.0",
             "replica_ 1",
