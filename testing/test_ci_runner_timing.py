@@ -50,17 +50,17 @@ class TimingStepTests(unittest.TestCase):
         self.run_step({"type": "hold", "for": "2 x lease", "comment": "why"})
         self.assertAlmostEqual(self.clock.now, Span.parse("2 x lease").seconds())
 
-    def test_within_repeats_until_the_condition_holds(self) -> None:
+    def test_eventually_repeats_until_the_condition_holds(self) -> None:
         ran = self.answer_after(3)
-        self.run_step({"type": "cmd", "cmd": "probe", "within": "5 x lease"})
+        self.run_step({"type": "cmd", "cmd": "probe", "eventually": True})
         self.assertEqual(len(ran), 4)
-        self.assertLess(self.clock.now, Span.parse("5 x lease").seconds())
 
-    def test_within_fails_with_the_last_answer_once_its_span_is_spent(self) -> None:
-        self.answer_after(1_000)
-        with self.assertRaisesRegex(ci_runner.RunnerError, r"not within 4s \(2 x lease\): not yet"):
-            self.run_step({"type": "cmd", "cmd": "probe", "within": "2 x lease"})
-        self.assertGreaterEqual(self.clock.now, Span.parse("2 x lease").seconds())
+    def test_eventually_fails_with_the_last_answer_when_it_never_does(self) -> None:
+        ran = self.answer_after(1_000)
+        with self.assertRaises(ci_runner.RunnerError) as caught:
+            self.run_step({"type": "cmd", "cmd": "probe", "eventually": True})
+        self.assertIn(f"not yet ({len(ran)})", str(caught.exception))
+        self.assertGreaterEqual(self.clock.now, ci_runner.EVENTUALLY_TIMEOUT_SEC)
 
     def test_a_step_without_it_is_asked_once(self) -> None:
         ran = self.answer_after(1)

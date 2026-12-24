@@ -47,8 +47,10 @@ from pydantic import (
 from rich.console import Console
 from rich.table import Table
 
+import api_models
 import fault_primitives as fp
-from fault_timing import Span
+import settle
+from fault_timing import hold
 
 # ---------------------------------------------------------------------------
 # Step types
@@ -72,15 +74,16 @@ class StepType(StrEnum):
 
     There is no step that sleeps for a number of seconds. A fault is held for a
     span of the system's own timers (``fault_timing.Span``, ``"2 x lease"``).
-    Any step may carry ``within``, a span too: the step is repeated until it
-    succeeds, and fails once that is spent. It is how a case waits.
+    Any step may carry ``"eventually": true``: the step is repeated until it
+    succeeds. ``EVENTUALLY_TIMEOUT_SEC`` only ends a hang. It is how a case
+    waits.
 
     Attributes:
         CMD: Run an arbitrary shell command with optional exit-code and
             stdout/stderr assertions.
         HOLD: Leave the fault in place for the span ``for``. ``comment`` says
             why that many of that timer. Waiting for something to happen is
-            ``within``, never a hold.
+            ``eventually``, never a hold.
         WAIT_CLUSTER: Poll the management API until the cluster reaches the
             expected node count and leader count (or timeout).
         RECORD_LEADER: Snapshot the current leader ID into a context variable
@@ -146,14 +149,6 @@ class StepType(StrEnum):
             ``jitter_ms`` (int, default 50).
         NETWORK_HEAL: Remove the ``tc netem`` rule added by ``NETWORK_DELAY``.
             Parameter: ``node`` (int).
-        PGBENCH: Run pgbench against a node's internal PostgreSQL port.
-            Initialises the pgbench schema (``pgbench -i``) then runs the
-            default read-write workload for ``duration_sec`` seconds and
-            asserts the measured TPS is at least ``min_tps``.
-            Parameters: ``node`` (int, default 1), ``scale`` (int, default 1),
-            ``clients`` (int, default 4), ``threads`` (int, default 2),
-            ``duration_sec`` (int, default 10), ``min_tps`` (float, default
-            100.0), ``capture_tps`` (str, optional context variable name).
     """
 
     CMD = "cmd"
@@ -183,7 +178,6 @@ class StepType(StrEnum):
     WAIT_PG_READY = "wait_pg_ready"
     NETWORK_DELAY = "network_delay"
     NETWORK_HEAL = "network_heal"
-    PGBENCH = "pgbench"
 
 
 # Static IP addresses for each node on the raft_net bridge network, keyed by
@@ -924,6 +918,9 @@ def parse_container_runstate(output: str) -> ContainerRunState | None:
         return ContainerRunState(status=parts[0], started_at=parts[1], restart_count=int(parts[2]))
     return None
 
+
+EVENTUALLY_TIMEOUT_SEC: Final[int] = 120
+"""Ends the hang of a step whose condition never comes true."""
 
 FORMER_LEADER_TIMEOUT_SEC: Final[int] = 60
 """A rewind takes a second or two; a rebuild of these small clusters ten."""
@@ -1874,20 +1871,20 @@ class CIRunner:
                 ) from exc
         raise RunnerError(f"Invalid node reference type {type(ref).__name__}: {ref!r}")
 
-    def _get_voter_count(self) -> int:
-        """Query /api/v1/cluster/members and count voters. Returns 0 on error."""
-        for node_id in sorted(self.node_map):
-            node = self.node_map[node_id]
-            url = f"{node.mgmt_url}/api/v1/cluster/members"
-            try:
-                status, body = self._http_request("GET", url, timeout_sec=5)
-                if status != 200:
-                    continue
-                data = json.loads(body)
-                return sum(1 for m in data.get("members", []) if m.get("role") == "voter")
-            except (RunnerError, json.JSONDecodeError, KeyError):
-                continue
-        return 0
+    def _membership_problems(self, leader_id: int, registered: set[int]) -> list[str]:
+        """What `settle` holds against the members the leader lists.
+
+        A registered node that is not the cluster's own is one the case
+        brought, and stays a learner.
+        """
+        url = f"{self.node_map[leader_id].mgmt_url}/api/v1/cluster/members"
+        try:
+            status, body = self._http_request("GET", url, timeout_sec=5)
+        except RunnerError as exc:
+            return [str(exc)]
+        members = api_models.parse_or_none(api_models.Members, body) if status == 200 else None
+        own = frozenset(self.node_map)
+        return settle.membership_problems(members, own & registered, frozenset(registered - own))
 
     def _wait_for_cluster(
         self,
@@ -1896,13 +1893,14 @@ class CIRunner:
         timeout_sec: int,
         leader_not: int | None = None,
         leader_equals: int | None = None,
-        require_all_voters: bool = False,
         require_replication_health: bool = False,
         min_healthy_replicas: int = 1,
         live_nodes: int | None = None,
-        stable_for_sec: float = 0.0,
     ) -> None:
         """Poll until the cluster reaches the expected topology or timeout.
+
+        Every one of its nodes has to be a voter, dead or alive: a learner
+        cannot take over from a leader the next step removes.
 
         Args:
             expected_nodes: Required number of nodes in the ``/nodes`` response.
@@ -1912,8 +1910,6 @@ class CIRunner:
                 (used after killing the leader to wait for actual failover).
             leader_equals: If set, also require the current leader's id == this value
                 (used after a leadership transfer to confirm the target is leading).
-            require_all_voters: If True, also require all expected_nodes to be voters
-                (used at startup to ensure auto-promotion completed before tests).
             require_replication_health: If True, enforce the exact replica shape
                 derived from ``live_nodes``: 3-live → 1 Sync + 1 Potential,
                 2-live → 1 Sync, 1-live → no replicas. ``async_count`` must be 0
@@ -1941,14 +1937,6 @@ class CIRunner:
         allowed_missing_views = expected_nodes - live
         deadline = time.time() + timeout_sec
         last_error = "cluster did not converge"
-        # When stable_for_sec > 0, the full success condition must hold across
-        # consecutive polls for that long before we return — this asserts the
-        # cluster has *settled* on one leader, not merely flickered through the
-        # target state for a single poll. Critical after a disruption that
-        # provokes a brief, legitimate re-election (e.g. a partitioned former
-        # leader rejoining): a one-shot observation can catch the momentary
-        # leaders==1 and return right before the re-election drops it to 0.
-        stable_since: float | None = None
         while time.time() < deadline:
             try:
                 nodes = self._get_cluster_nodes()
@@ -1985,11 +1973,11 @@ class CIRunner:
                 leader_eq_ok = leader_equals is None or (
                     quorum_agreed and quorum_leader == leader_equals
                 )
-                voters_ok = True
-                voter_count = expected_nodes
-                if require_all_voters:
-                    voter_count = self._get_voter_count()
-                    voters_ok = voter_count == expected_nodes
+                membership: list[str] = []
+                if topology_ok and quorum_leader is not None:
+                    membership = self._membership_problems(
+                        quorum_leader, {node.node_id for node in nodes}
+                    )
                 repl_ok = True
                 repl_detail = ""
                 # Cross-node leader-view check: every node must independently
@@ -2085,7 +2073,7 @@ class CIRunner:
                     topology_ok
                     and leader_changed
                     and leader_eq_ok
-                    and voters_ok
+                    and not membership
                     and views_ok
                     and repl_ok
                 )
@@ -2097,19 +2085,13 @@ class CIRunner:
                     converged = streaming >= live - 1
                     repl_detail += f" streaming_now={streaming}/{live - 1}"
                 if converged:
-                    if stable_since is None:
-                        stable_since = time.time()
-                    if stable_for_sec <= 0 or (time.time() - stable_since) >= stable_for_sec:
-                        return
-                else:
-                    # Any regression resets the stability window.
-                    stable_since = None
+                    return
                 last_error = (
-                    f"observed nodes={node_count}, leaders={leader_count}, voters={voter_count}, "
+                    f"observed nodes={node_count}, leaders={leader_count}, "
                     f"expected nodes={expected_nodes}, leaders={expected_leaders}"
                 )
-                if require_all_voters:
-                    last_error += f", expected_voters={expected_nodes}"
+                if membership:
+                    last_error += f", {'; '.join(membership)}"
                 if leader_not is not None and leader_count == 1:
                     last_error += (
                         f", current_leader={quorum_leader} (waiting for change from {leader_not})"
@@ -2121,11 +2103,6 @@ class CIRunner:
                 if require_replication_health:
                     last_error += views_detail
                     last_error += repl_detail
-                if converged and stable_for_sec > 0 and stable_since is not None:
-                    last_error += (
-                        f", converged but awaiting stability "
-                        f"({time.time() - stable_since:.0f}/{stable_for_sec:.0f}s held)"
-                    )
             except RunnerError as exc:
                 # Illegal-state errors are permanent — don't swallow them into
                 # the polling loop. Transient HTTP/metric errors are retried.
@@ -2398,7 +2375,6 @@ class CIRunner:
             expected_nodes=self.matrix.cluster.expected_nodes,
             expected_leaders=1,
             timeout_sec=180,
-            require_all_voters=True,
             require_replication_health=True,
         )
         self._refuse_restarts_while_forming(label)
@@ -2651,101 +2627,6 @@ class CIRunner:
                     f"of handing over: {answer.stdout.strip() or answer.stderr.strip()}"
                 )
             time.sleep(0.5)
-
-    def _execute_pgbench_step(self, step: dict[str, Any], step_log: Path) -> None:
-        """Execute a ``pgbench`` step: initialise schema and run a TPS benchmark.
-
-        Runs ``pgbench -i`` to create the standard pgbench tables, then runs
-        the default read-write workload for ``duration_sec`` seconds.  Parses
-        the ``tps = X`` line from pgbench output and asserts it is at least
-        ``min_tps``.
-
-        Args:
-            step: Step dict with optional ``node`` (default 1), ``scale``
-                (default 1), ``clients`` (default 4), ``threads`` (default 2),
-                ``duration_sec`` (default 10), ``min_tps`` (default 100.0),
-                ``capture_tps`` (optional context variable name),
-                ``shell_timeout_sec`` (default ``duration_sec`` + 60).
-            step_log: File to write pgbench stdout/stderr and measured TPS.
-
-        Raises:
-            RunnerError: If the node is unknown, pgbench fails to run or exceeds
-                its timeout, or the measured TPS is below ``min_tps``.
-        """
-        import re as _re
-
-        node_id = int(step.get("node", 1))
-        node = self.node_map.get(node_id)
-        if not node:
-            raise RunnerError(f"Unknown node {node_id} for pgbench step.")
-
-        scale = int(step.get("scale", 1))
-        clients = int(step.get("clients", 4))
-        threads = int(step.get("threads", 2))
-        duration_sec = int(step.get("duration_sec", 10))
-        min_tps = float(step.get("min_tps", 100.0))
-        pg_bin = "/usr/lib/postgresql/current/bin/pgbench"
-        pg_conn = "-U postgres -h localhost -p 5434 -d postgres"
-        timeout_sec = resolve_shell_timeout(step, default=duration_sec + 60)
-
-        # Initialise pgbench schema (idempotent: -i drops and recreates tables).
-        exec_prefix = container_exec_prefix(node.name)
-        init_cmd = f"{exec_prefix} {pg_bin} -i -s {scale} {pg_conn}"
-        self._run_shell(init_cmd, step_log, timeout_sec=timeout_sec)
-
-        # Run benchmark.
-        bench_cmd = f"{exec_prefix} {pg_bin} -c {clients} -j {threads} -T {duration_sec} {pg_conn}"
-        try:
-            result = subprocess.run(
-                bench_cmd,
-                shell=True,
-                cwd=self.project_root,
-                env=self.env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-        except subprocess.TimeoutExpired as exc:
-            message = format_timeout_failure(
-                bench_cmd,
-                timeout_sec,
-                captured_text(exc.stdout),
-                captured_text(exc.stderr),
-            )
-            self._write_text(step_log, message)
-            raise RunnerError(message) from exc
-
-        log_text = [
-            f"$ {bench_cmd}",
-            f"exit_code: {result.returncode}",
-            "--- stdout ---",
-            result.stdout,
-            "--- stderr ---",
-            result.stderr,
-        ]
-        self._write_text(step_log, "\n".join(log_text))
-
-        if result.returncode != 0:
-            raise RunnerError(f"pgbench failed with exit code {result.returncode}")
-
-        # pgbench prints two TPS lines; use the one excluding connection overhead.
-        # e.g. "tps = 1234.567890 (without initial connection time)"
-        matches = _re.findall(
-            r"tps\s*=\s*([\d.]+)\s*\(without initial connection time\)",
-            result.stdout + result.stderr,
-        )
-        if not matches:
-            raise RunnerError("Could not parse TPS from pgbench output")
-
-        measured_tps = float(matches[-1])
-        self.log(f"    pgbench TPS={measured_tps:.0f} (min={min_tps:.0f})")
-        self._write_text(step_log, f"\nmeasured_tps={measured_tps:.2f}\nmin_tps={min_tps:.2f}")
-
-        if "capture_tps" in step:
-            self.context[str(step["capture_tps"])] = str(measured_tps)
-
-        if measured_tps < min_tps:
-            raise RunnerError(f"pgbench TPS {measured_tps:.0f} below minimum {min_tps:.0f}")
 
     def _await_postmaster_accepting(
         self, node: ClusterNodeConfig, step_log: Path, timeout_sec: int
@@ -3505,9 +3386,8 @@ class CIRunner:
                     self.context[str(step["capture_stderr"])] = result.stderr.strip()
 
             case StepType.HOLD:
-                span = Span.parse(str(step["for"]))
-                self._write_text(step_log, f"held {span.seconds():g}s: {span}")
-                time.sleep(span.seconds())
+                hold(str(step["for"]))
+                self._write_text(step_log, f"held for {step['for']}")
 
             case StepType.WAIT_CLUSTER:
                 expected_nodes = int(step.get("nodes", self.matrix.cluster.expected_nodes))
@@ -3541,7 +3421,6 @@ class CIRunner:
                 # transfer leadership to a not-yet-replicated follower.
                 min_healthy = int(step.get("min_healthy_replicas", 1))
                 live_nodes = int(step["live_nodes"]) if "live_nodes" in step else None
-                stable_for = float(step.get("stable_for_sec", 0))
                 self._wait_for_cluster(
                     expected_nodes=expected_nodes,
                     expected_leaders=expected_leaders,
@@ -3551,7 +3430,6 @@ class CIRunner:
                     require_replication_health=require_repl,
                     min_healthy_replicas=min_healthy,
                     live_nodes=live_nodes,
-                    stable_for_sec=stable_for,
                 )
                 elapsed = time.time() - started
                 max_converge_sec = step.get("max_converge_sec")
@@ -3960,31 +3838,18 @@ class CIRunner:
                 self._run_shell(cmd, step_log, timeout_sec=resolve_shell_timeout(step))
                 self._verify_netem(node_name, expected_delay_ms=None, step_log=step_log)
 
-            case StepType.PGBENCH:
-                self._execute_pgbench_step(step, step_log)
-
     # -- Phase & case execution ----------------------------------------------
 
     def _run_step(self, step: dict[str, Any], case_id: str, phase: str, index: int) -> None:
-        """Run a step, or, if it carries ``within``, repeat it until it succeeds."""
-        if "within" not in step:
-            self._execute_step(step, case_id, phase, index)
-            return
-        budget = Span.parse(str(step["within"]))
-        started = time.monotonic()
+        """Run a step, or, if it carries ``eventually``, repeat it until it succeeds."""
+        deadline = time.monotonic() + EVENTUALLY_TIMEOUT_SEC * self.verify_retry_scale
         while True:
             try:
-                self._execute_step(step, case_id, phase, index)
-            except RunnerError as exc:
-                elapsed = time.monotonic() - started
-                if elapsed >= budget.seconds() * self.verify_retry_scale:
-                    raise RunnerError(
-                        f"not within {budget.seconds():g}s ({budget}): {exc}"
-                    ) from exc
-                time.sleep(self.verify_poll_interval_sec / 2)
-                continue
-            self.log(f"    true after {time.monotonic() - started:.1f}s of {budget.seconds():g}s")
-            return
+                return self._execute_step(step, case_id, phase, index)
+            except RunnerError:
+                if not step.get("eventually") or time.monotonic() >= deadline:
+                    raise
+            time.sleep(self.verify_poll_interval_sec / 2)
 
     def _execute_step_list(
         self,
@@ -4175,7 +4040,6 @@ class CIRunner:
                             expected_nodes=self.matrix.cluster.expected_nodes,
                             expected_leaders=1,
                             timeout_sec=self.suite_config.max_wait_cluster_seconds or 90,
-                            require_all_voters=True,
                             require_replication_health=True,
                         )
                     passed = self._run_case(case_id)

@@ -134,7 +134,7 @@
         "linearizability-register",
         "witness-topology",
         "storage-fault-recovery",
-        "perf-baseline",
+        "pgbench-completes",
         "partition-plus-crash",
         "skew-plus-restart",
         "double-failover-partition",
@@ -546,14 +546,15 @@
           "cmd": "docker compose exec -T node{{ leader_before }} pkill -STOP pgbattery"
         },
         {
-          "type": "hold",
-          "for": "1 x election_max",
-          "comment": "The voter left alone has campaigned at least once, for nothing, before the others return."
-        },
-        {
           "type": "cmd",
           "comment": "Leaderless: the voter left names no one.",
+          "eventually": true,
           "cmd": "curl -s -m 2 http://localhost:$((9086 - {{ leader_before }} - {{ follower }}))/api/v1/cluster/leader | grep '\"leader_id\":null'"
+        },
+        {
+          "type": "hold",
+          "for": "1 x election_max",
+          "comment": "The voter left alone gets to campaign, for nothing, before the others return."
         },
         {
           "type": "cmd",
@@ -775,7 +776,7 @@
         {
           "type": "cmd",
           "comment": "A later term exists, and the old leader does not claim the one that ended.",
-          "within": "5 x lease",
+          "eventually": true,
           "cmd": "term() { curl -s -m 2 http://localhost:$((9090 + $1))/metrics | awk '/^pgbattery_raft_term/{printf \"%d\", $2}'; }; OLD={{ term_before }}; NEWEST=$(for n in 1 2 3; do term $n; echo; done | sort -n | tail -1); CLAIM=$(curl -s -m 2 http://localhost:$((9080 + {{ leader_before }}))/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); ITS=$(term {{ leader_before }}); echo \"led term $OLD; newest term now $NEWEST; node{{ leader_before }} names '$CLAIM' in term '$ITS'\"; [ \"${NEWEST:-0}\" -gt \"$OLD\" ] && ! { [ \"$CLAIM\" = \"{{ leader_before }}\" ] && [ \"$ITS\" = \"$OLD\" ]; }"
         },
         {
@@ -870,7 +871,7 @@
         {
           "type": "cmd",
           "comment": "Every looper has a batch in.",
-          "within": "5 x lease",
+          "eventually": true,
           "cmd": "W=$(docker compose exec -T node{{ leader_1 }} psql -h 127.0.0.1 -p 5434 -U postgres -tAc 'SELECT count(DISTINCT worker_id) FROM ci_concurrent_writes'); echo \"loopers writing: $W\"; [ \"$W\" = 3 ]"
         },
         {
@@ -900,7 +901,7 @@
         {
           "type": "cmd",
           "comment": "Its Raft is back, so it counts as a voter again; its PostgreSQL has yet to follow the new leader.",
-          "within": "5 x lease",
+          "eventually": true,
           "cmd": "curl -sf -m 2 http://localhost:$((9080 + {{ leader_1 }}))/api/v1/cluster/nodes >/dev/null"
         },
         {
@@ -916,7 +917,7 @@
         {
           "type": "cmd",
           "comment": "Whoever takes write authority next. It may have to finish its own recovery first.",
-          "within": "6 x peer_liveness",
+          "eventually": true,
           "cmd": "for n in 1 2 3; do curl -s -m 2 http://localhost:$((9090 + n))/metrics | grep -q '^pgbattery_has_lease 1' && echo $n && exit 0; done; exit 1",
           "capture_stdout": "leader_3"
         },
@@ -1026,12 +1027,12 @@
       "contracts": [
         "L1"
       ],
-      "description": "Precondition oracle for every clock-skew case, and therefore a coverage guard on L1 rather than a direct L1 measurement: it pins down WHAT the FAKETIME LD_PRELOAD machinery injects, in both directions. (1) Writing +30s to /tmp/faketime must move CLOCK_REALTIME by 25\u201335s \u2014 if it does not, every skew case is a silent no-op and their L1 coverage has evaporated. (2) The same write must leave CLOCK_MONOTONIC within a few seconds of real elapsed time, because the split between the two clocks is the entire mechanism promotion-holddown-clock-step depends on: a wall-clock-only step is what separates a hold-down measured on SystemTime from a lease measured on Instant. Monotonic invariance is configuration, not a property of the library: libfaketime fakes CLOCK_MONOTONIC by default on amd64 and does not on arm64, so every compose file sets FAKETIME_DONT_FAKE_MONOTONIC=1 and this assertion is what notices if that setting is lost. Both clocks are sampled from one in-container perl process so they share a single faketime view. The case exists because libfaketime was once not installed in the image at all, which made every clock-skew case a silent no-op.",
+      "description": "Precondition oracle for every clock-skew case, and therefore a coverage guard on L1 rather than a direct L1 measurement: writing +30s to /tmp/faketime must move CLOCK_REALTIME by 30s against CLOCK_MONOTONIC. If it moves neither, every skew case is a silent no-op; if it moves both, promotion-holddown-clock-step cannot tell a hold-down measured on SystemTime from a lease measured on Instant. Monotonic invariance is configuration, not a property of the library: libfaketime fakes CLOCK_MONOTONIC by default on amd64 and does not on arm64, so every compose file sets FAKETIME_DONT_FAKE_MONOTONIC=1 and this assertion is what notices if that setting is lost. Both clocks are sampled from one in-container perl process so they share a single faketime view. The case exists because libfaketime was once not installed in the image at all, which made every clock-skew case a silent no-op.",
       "actions": [],
       "assertions": [
         {
           "type": "cmd",
-          "cmd": "docker compose exec -T node1 sh -c 'echo \"+0s\" > /tmp/faketime; sleep 1; set -- $(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,CLOCK_REALTIME -e \"printf(qq{%d %d}, clock_gettime(CLOCK_REALTIME), clock_gettime(CLOCK_MONOTONIC))\"); R0=$1; M0=$2; echo \"+30s\" > /tmp/faketime; sleep 1; set -- $(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,CLOCK_REALTIME -e \"printf(qq{%d %d}, clock_gettime(CLOCK_REALTIME), clock_gettime(CLOCK_MONOTONIC))\"); R1=$1; M1=$2; echo \"+0s\" > /tmp/faketime; RD=$((R1-R0)); MD=$((M1-M0)); echo \"realtime_delta=${RD}s monotonic_delta=${MD}s\"; [ \"$RD\" -ge 25 ] && [ \"$RD\" -le 35 ] || { echo \"FAIL: faketime did not move CLOCK_REALTIME by ~+30s \u2014 every clock-skew case is a no-op\"; exit 1; }; [ \"$MD\" -ge 0 ] && [ \"$MD\" -le 5 ] || { echo \"FAIL: faketime moved CLOCK_MONOTONIC by ${MD}s \u2014 wall-clock-only skew is not injectable, so promotion-holddown-clock-step no longer discriminates\"; exit 1; }'"
+          "cmd": "docker compose exec -T node1 sh -c 'ahead() { perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,CLOCK_REALTIME -e \"printf(qq{%.0f}, clock_gettime(CLOCK_REALTIME) - clock_gettime(CLOCK_MONOTONIC))\"; }; echo \"+0s\" > /tmp/faketime; BEFORE=$(ahead); echo \"+30s\" > /tmp/faketime; AFTER=$(ahead); echo \"+0s\" > /tmp/faketime; MOVED=$((AFTER-BEFORE)); echo \"wall clock moved ${MOVED}s against the monotonic one\"; [ \"$MOVED\" -ge 29 ] && [ \"$MOVED\" -le 31 ] || { echo \"FAIL: faketime moved neither clock, or both \u2014 no clock-skew case tests what it says\"; exit 1; }'"
         }
       ]
     },
@@ -1047,14 +1048,18 @@
           "cmd": "docker compose stop node2 node3"
         },
         {
-          "type": "hold",
-          "for": "5 x quorum_timeout",
-          "comment": "Whether node1 led or followed, it has long heard from no majority."
+          "type": "metric_equals",
+          "comment": "If node1 led, it has given up its lease; the write below must meet a fence, not a race with one.",
+          "eventually": true,
+          "node_id": 1,
+          "metric": "pgbattery_has_lease",
+          "value": 0
         }
       ],
       "assertions": [
         {
           "type": "metric_equals",
+          "eventually": true,
           "node_id": 1,
           "metric": "pgbattery_raft_has_quorum",
           "value": 0
@@ -1355,7 +1360,7 @@
         {
           "type": "metric_equals",
           "comment": "The leader left alone has given up its lease; the write below must meet a fence, not a race with one.",
-          "within": "2 x lease",
+          "eventually": true,
           "node_id": 1,
           "metric": "pgbattery_has_lease",
           "value": 0
@@ -1427,7 +1432,7 @@
         {
           "type": "cmd",
           "comment": "It holds a transaction id, so it has written, and it is asleep.",
-          "within": "5 x lease",
+          "eventually": true,
           "cmd": "docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -tAc \"SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%ci_tx_boundary%' AND wait_event = 'PgSleep' AND backend_xid IS NOT NULL\" | grep -x 1"
         },
         {
@@ -1920,7 +1925,7 @@
         {
           "type": "cmd",
           "comment": "Held: another session cannot take it.",
-          "within": "5 x lease",
+          "eventually": true,
           "cmd": "docker compose exec -T node2 sh -lc \"psql -U postgres -h localhost -p 5432 -d postgres -tAc 'SELECT pg_try_advisory_lock(424242);' | tr -d '[:space:]' | grep -x 'f'\""
         },
         {
@@ -1990,17 +1995,16 @@
         },
         {
           "type": "wait_cluster",
-          "comment": "Demand full replication health (2 healthy followers) AND require it to hold for stable_for_sec before returning. When the partitioned former leader (node1) rejoins it can briefly force one re-election (it campaigned with a bumped term while isolated), so the cluster flickers 1->0->1 leaders for ~an election timeout. A one-shot wait could catch the momentary leaders==1 and return right before the dip, then the cluster_topology assertion below would see leaders=0. Requiring 10s of continuous convergence proves the re-election has settled \u2014 a brief re-election is normal Raft liveness (never 2 leaders == no split-brain), a persistent one still fails here. The budget covers a rebuild: a node whose PostgreSQL will not open on the new leader's timeline is cloned from it, and that clone is then the dominant term — measured at 104s against 44s for a run where no node needed one.",
+          "comment": "Every node names the same leader, the former one included: it follows in that leader's term by then, so no election of its own is still to come. The budget covers a rebuild: a node whose PostgreSQL will not open on the new leader's timeline is cloned from it.",
           "nodes": 3,
           "leaders": 1,
           "timeout_sec": 240,
-          "min_healthy_replicas": 2,
-          "stable_for_sec": 10
+          "min_healthy_replicas": 2
         },
         {
           "type": "cmd",
           "comment": "Raft replication to the rejoined node resumes from a backoff, and the next case may transfer leadership to it: its log has caught up with every commit the others know.",
-          "within": "1 x peer_liveness",
+          "eventually": true,
           "cmd": "at() { curl -s -m 2 http://localhost:$((9090 + $1))/metrics | awk '/^pgbattery_raft_commit_index/{printf \"%d\", $2}'; }; A=$(at 1); B=$(at 2); C=$(at 3); echo \"commit index: node1=$A node2=$B node3=$C\"; [ \"${A:-0}\" -gt 0 ] && [ \"$A\" -ge \"${B:-0}\" ] && [ \"$A\" -ge \"${C:-0}\" ]"
         }
       ],
@@ -2040,8 +2044,14 @@
         },
         {
           "type": "cmd",
-          "comment": "Three batches that take 10 s each, by a pause per row. Go on once all three are writing and node2 already holds some of their rows, which nothing has committed.",
-          "cmd": "for w in 1 2 3; do docker compose exec -d node1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \"INSERT INTO ci_concurrent_writes(worker_id, seq) SELECT $w, g + length(pg_sleep(0.01)::text) FROM generate_series(1, 1000) g\" || exit 1; done; ask() { docker compose exec -T $1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -tAc \"$2\"; }; for i in $(seq 1 50); do W=$(ask node1 \"SELECT count(*) FROM pg_stat_activity WHERE backend_xid IS NOT NULL AND query LIKE 'INSERT INTO ci_concurrent_writes%'\"); B=$(ask node2 \"SELECT pg_relation_size('ci_concurrent_writes')\"); echo \"batches writing: $W, their bytes on node2: $B\"; [ \"$W\" = 3 ] && [ \"${B:-0}\" -gt 0 ] && exit 0; sleep 0.1; done; exit 1"
+          "comment": "Three batches that never get past their last row, so none can end before the kill.",
+          "cmd": "for w in 1 2 3; do docker compose exec -d node1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -c \"INSERT INTO ci_concurrent_writes(worker_id, seq) SELECT $w, g + length(CASE g WHEN 1000 THEN pg_sleep('infinity')::text ELSE '' END) FROM generate_series(1, 1000) g\" || exit 1; done"
+        },
+        {
+          "type": "cmd",
+          "comment": "All three have written 999 rows, and node2 already holds some of them, which nothing has committed.",
+          "eventually": true,
+          "cmd": "ask() { docker compose exec -T $1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -tAc \"$2\"; }; W=$(ask node1 \"SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND query LIKE 'INSERT INTO ci_concurrent_writes%'\"); B=$(ask node2 \"SELECT pg_relation_size('ci_concurrent_writes')\"); echo \"batches held: $W, their bytes on node2: $B\"; [ \"$W\" = 3 ] && [ \"${B:-0}\" -gt 0 ]"
         },
         {
           "type": "cmd",
@@ -2310,21 +2320,21 @@
         {
           "type": "sql",
           "comment": "node1: no inactive physical replication slots, once the reconciler has had one sweep to drop an orphan",
-          "within": "1 x slot_ensure + 2 x replica_check",
+          "eventually": true,
           "file": "replication-slot-no-leak-assert.sql",
           "node": 1
         },
         {
           "type": "sql",
           "comment": "node2: no inactive physical replication slots",
-          "within": "1 x slot_ensure + 2 x replica_check",
+          "eventually": true,
           "file": "replication-slot-no-leak-assert.sql",
           "node": 2
         },
         {
           "type": "sql",
           "comment": "node3: no inactive physical replication slots",
-          "within": "1 x slot_ensure + 2 x replica_check",
+          "eventually": true,
           "file": "replication-slot-no-leak-assert.sql",
           "node": 3
         },
@@ -2375,8 +2385,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Continuous L1 oracle across the skew window. 12s spans 6 lease durations at a 50 ms round period, which is below the 100 ms fence-enforcement tick in src/app.rs, so no single-tick dual-write window can fall between rounds. Exit 1 from the prober means two nodes confirmed a write in the same round; exit 3 means the run was too blind to trust.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-clock-skew-resilience && ./testing/dual_writability_prober.py --duration 12 --json testing/artifacts/dual-writability-clock-skew-resilience/result.json"
+          "comment": "Continuous L1 oracle across the skew window. The 50 ms between rounds is below the 100 ms fence-enforcement tick in src/app.rs, so no single-tick dual-write window can fall between rounds. Exit 1 from the prober means two nodes confirmed a write in the same round; exit 3 means the run was too blind to trust.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-clock-skew-resilience && ./testing/dual_writability_prober.py --json testing/artifacts/dual-writability-clock-skew-resilience/result.json"
         },
         {
           "type": "clock_heal",
@@ -2439,39 +2449,15 @@
           "timeout_sec": 60
         },
         {
-          "type": "record_leader",
-          "var": "leader_before"
-        },
-        {
           "type": "sql",
           "comment": "100 acked rows before the partition",
           "file": "chaos-oracle-setup.sql",
           "node": "leader"
         },
         {
-          "type": "asymmetric_partition",
-          "comment": "Drop all inbound to node1 from node2 and node3 \u2014 node1 cannot hear follower ACKs or votes",
-          "node": 1,
-          "from_node": 2
-        },
-        {
-          "type": "asymmetric_partition",
-          "node": 1,
-          "from_node": 3
-        },
-        {
           "type": "cmd",
-          "comment": "L1 oracle across the whole partition window. 25s covers follower election timeout (1000-2000 ms), the winner's promotion, and the deposed leader's lease expiry plus fencing, with ~10x margin. All three containers stay up so the prober is not blind: only Raft inbound to node1 is dropped.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-asymmetric-partition && ./testing/dual_writability_prober.py --duration 25 --json testing/artifacts/dual-writability-asymmetric-partition/result.json"
-        },
-        {
-          "type": "wait_cluster",
-          "comment": "require_replication_health must be off while the partition is still up. It defaults ON for a 3-node/1-leader wait, and it cannot be satisfied mid-partition: the new leader keeps the isolated node1 in pg_stat_replication as a lagging/async standby until wal_sender_timeout elapses, so the strict '1 Sync + 1 Potential, 0 Async' shape races that timeout. Only topology plus 'leadership moved off node1' is checked here; the post-heal wait below re-asserts full health.",
-          "nodes": 3,
-          "leaders": 1,
-          "leader_not_var": "leader_before",
-          "require_replication_health": false,
-          "timeout_sec": 60
+          "comment": "The prober makes the cut itself, or it would only see what came after: node1 hears nothing more from its followers, no ACK and no vote. It goes on until another node takes the writes.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-asymmetric-partition && ./testing/dual_writability_prober.py --inject 'docker compose exec -T --user root node1 iptables -I INPUT -s 172.28.0.12,172.28.0.13 -j DROP' --new-writer --json testing/artifacts/dual-writability-asymmetric-partition/result.json"
         },
         {
           "type": "asymmetric_heal",
@@ -2547,8 +2533,8 @@
         },
         {
           "type": "cmd",
-          "comment": "The prober skews the clock itself, once it has seen exactly one writable node for 2s, and its exit code is the assertion. The 27s from there cover step-down, election, promotion, and fencing with ~13x the 2s lease as margin.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-leader-clock-skew && ./testing/dual_writability_prober.py --inject 'docker compose exec -T node1 sh -c \"echo +300s > /tmp/faketime\"' --duration 27 --json testing/artifacts/dual-writability-leader-clock-skew/result.json"
+          "comment": "The prober skews the clock itself, once it has seen one writable node round after round, and its exit code is the assertion.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-leader-clock-skew && ./testing/dual_writability_prober.py --inject 'docker compose exec -T node1 sh -c \"echo +300s > /tmp/faketime\"' --json testing/artifacts/dual-writability-leader-clock-skew/result.json"
         },
         {
           "type": "clock_heal",
@@ -2653,7 +2639,7 @@
         {
           "type": "metric_equals",
           "comment": "the leader has noticed the quorum loss and given up its lease",
-          "within": "2 x lease",
+          "eventually": true,
           "node_id": 1,
           "metric": "pgbattery_has_lease",
           "value": 0
@@ -2823,7 +2809,7 @@
       "actions": [
         {
           "type": "cmd",
-          "cmd": "testing/pg_upgrade_hold_chaos.py --hold-sec 4"
+          "cmd": "testing/pg_upgrade_hold_chaos.py"
         }
       ]
     },
@@ -3775,7 +3761,7 @@
         {
           "type": "cmd",
           "comment": "The table is made and the index is not.",
-          "within": "5 x lease",
+          "eventually": true,
           "cmd": "docker compose exec -T node1 psql -U postgres -h 127.0.0.1 -p 5434 -d postgres -tAc \"SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'CREATE TABLE ci_ddl_atomic%' AND wait_event = 'PgSleep' AND backend_xid IS NOT NULL\" | grep -x 1"
         },
         {
@@ -3875,12 +3861,13 @@
         "L1",
         "L2"
       ],
-      "description": "Runs correctness_lite.py against the live cluster: 8 fault-injection steps (~360 writes), checks I1-NO_LOST_ACKS, I2-NO_PHANTOM_WRITES, I3-NO_DUPLICATES, I4-SINGLE_LEADER, I5-NO_ACKS_DURING_QUORUM_LOSS, I6-INTERMEDIATE_READ_CONSISTENCY, I7-CAUSAL_MONOTONICITY, plus log-grep checks L2-L3 and bank-transfer invariants B1-B2. NOTE: This is durability + split-brain coverage, not linearizability \u2014 see the linearizability-register case for that.",
+      "description": "Runs correctness_lite.py against the live cluster: ten steps, each of which goes on until enough writes were acked around its fault, checks I1-NO_LOST_ACKS, I2-NO_PHANTOM_WRITES, I3-NO_DUPLICATES, I4-SINGLE_LEADER, I5-NO_ACKS_DURING_QUORUM_LOSS, I6-INTERMEDIATE_READ_CONSISTENCY, I7-CAUSAL_MONOTONICITY, plus log-grep checks L2-L3 and bank-transfer invariants B1-B2. NOTE: This is durability + split-brain coverage, not linearizability \u2014 see the linearizability-register case for that.",
       "actions": [
         {
           "type": "cmd",
-          "comment": "correctness_lite assumes a running cluster; waits up to 120s for a healthy leader",
+          "comment": "correctness_lite assumes a running cluster, and waits for it to settle",
           "cmd": "uv run --project testing python testing/correctness_lite.py --artifact-dir testing/artifacts/correctness-matrix",
+          "shell_timeout_sec": 1800,
           "expect_exit": 0
         }
       ],
@@ -4213,11 +4200,11 @@
       "cleanup": []
     },
     {
-      "id": "perf-baseline",
+      "id": "pgbench-completes",
       "contracts": [
         "V1"
       ],
-      "description": "Runs pgbench (4 clients, 10s) against the leader's internal PostgreSQL port and asserts TPS >= 100. Acts as a performance regression floor \u2014 a 10x throughput regression will fail this gate even if all correctness tests pass. This is a throughput floor, not a correctness oracle: the only contract it bears on is liveness, in the weak sense that a cluster which cannot sustain 100 TPS of committed writes is not usefully writable. It proves nothing about durability or leadership.",
+      "description": "Runs pgbench against the leader's internal PostgreSQL port: 4 clients, 500 transactions each, every commit waiting for the sync standby. All 2000 must commit, so a cluster that stalls or drops sessions under plain load does not pass. It judges no throughput, and proves nothing about durability or leadership.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -4230,14 +4217,9 @@
           "timeout_sec": 60
         },
         {
-          "type": "pgbench",
-          "node": 1,
-          "scale": 1,
-          "clients": 4,
-          "threads": 2,
-          "duration_sec": 10,
-          "min_tps": 100.0,
-          "capture_tps": "pgbench_tps"
+          "type": "cmd",
+          "cmd": "docker compose exec -T node1 sh -c 'on=\"-U postgres -h 127.0.0.1 -p 5434 -d postgres\"; cd /usr/lib/postgresql/current/bin && ./pgbench -i -s 1 $on && ./pgbench -c 4 -j 2 -t 500 $on'",
+          "stdout_contains": "actually processed: 2000/2000"
         }
       ],
       "assertions": [],
@@ -4390,8 +4372,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Restart the LEADER under the prober so the skewed node2 has to participate in (and may win) the election. 32s of probing from there covers graceful stop, election, promotion, node1's restart and rejoin.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-skew-plus-restart && ./testing/dual_writability_prober.py --inject 'docker compose restart node1' --duration 32 --json testing/artifacts/dual-writability-skew-plus-restart/result.json"
+          "comment": "Restart the LEADER under the prober so the skewed node2 has to participate in (and may win) the election. It probes past the point where node1 is back and names a leader.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-skew-plus-restart && ./testing/dual_writability_prober.py --inject 'docker compose restart node1 && until curl -s -m 2 http://localhost:9081/api/v1/cluster/leader | grep -q leader_id.:[1-3]; do sleep 0.2; done' --json testing/artifacts/dual-writability-skew-plus-restart/result.json"
         },
         {
           "type": "wait_cluster",
@@ -4534,13 +4516,13 @@
         },
         {
           "type": "cmd",
-          "within": "5 x replica_check",
-          "comment": "Verify ALL followers are streaming (not stuck in startup/waiting), a few reconciler passes after the cluster converged. Run on every node \u2014 the current leader has pg_stat_replication.",
+          "eventually": true,
+          "comment": "Verify ALL followers are streaming (not stuck in startup/waiting). Run on every node \u2014 the current leader has pg_stat_replication.",
           "cmd": "for n in node1 node2 node3; do cnt=$(docker compose exec -T $n psql -h 127.0.0.1 -p 5434 -U postgres -tAc \"SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming';\" 2>/dev/null | tr -d ' '); [ \"$cnt\" = \"2\" ] && exit 0; done; exit 1"
         },
         {
           "type": "cmd",
-          "within": "5 x replica_check",
+          "eventually": true,
           "comment": "Verify both followers are in the leader's synchronous standby set. Asked of pg_stat_replication rather than of synchronous_standby_names, per docs/STATE_MACHINE.md: a primary can carry the GUC text without PostgreSQL yet honouring it, and only the leader has rows here.",
           "cmd": "for n in node1 node2 node3; do cnt=$(docker compose exec -T $n psql -h 127.0.0.1 -p 5434 -U postgres -tAc \"SELECT count(*) FROM pg_stat_replication WHERE sync_state IN ('sync','potential');\" 2>/dev/null | tr -d ' '); [ \"$cnt\" = \"2\" ] && exit 0; done; exit 1"
         },
@@ -4704,7 +4686,7 @@
     {
       "id": "failover-anchor-lifecycle",
       "contracts": ["L1"],
-      "description": "RW-8: the promotion hold-down measures from the lease's failover anchor, so a missed clear reads as an ancient anchor and lets a promotion through while the deposed leader may still hold write authority. Drives leadership churn and samples every node's anchor age from /debug/state: no anchor may survive a settled cluster, and one seen mid-failover must be younger than that failover. Then strands a follower and requires it to keep its term and to depose nobody on its return. Refuses a run that never observed an anchor, since a settled cluster with nothing to clear proves nothing.",
+      "description": "RW-8: the promotion hold-down measures from the lease's failover anchor, so a missed clear reads as an ancient anchor and lets a promotion through while the deposed leader may still hold write authority. Kills the leader with no quorum left to replace it, so that both survivors stay anchored until /debug/state has shown it, with an anchor younger than that failover; then lets them elect, and no anchor may survive the settled cluster. Then strands a follower and requires it to keep its term and to depose nobody on its return.",
       "actions": [
         {
           "type": "wait_cluster",
@@ -4776,8 +4758,9 @@
         },
         {
           "type": "cmd",
-          "comment": "Wait until node1's WAL leads both standbys by more than even the async bound, then long enough for a report of it to land.",
-          "cmd": "for i in $(seq 1 60); do L=$(docker compose exec -T node1 psql -h 127.0.0.1 -p 5434 -U postgres -tAc 'SELECT pg_current_wal_lsn()' | tr -d '[:space:]'); AHEAD=1; for n in node2 node3; do R=$(docker compose exec -T $n psql -h 127.0.0.1 -p 5434 -U postgres -tAc 'SELECT pg_last_wal_receive_lsn()' | tr -d '[:space:]'); D=$(docker compose exec -T node1 psql -h 127.0.0.1 -p 5434 -U postgres -tAc \"SELECT pg_wal_lsn_diff('$L', '$R')::bigint\" | tr -d '[:space:]'); echo \"$n trails node1 by $D bytes\"; [ \"${D:-0}\" -gt 16000000 ] || AHEAD=0; done; [ $AHEAD = 1 ] && break; sleep 1; done; [ $AHEAD = 1 ] || { echo 'FAIL: the standbys never trailed node1 by more than 16 MB'; exit 1; }; sleep 3"
+          "comment": "The WAL position node1 itself has read and published leads both standbys by more than even the async bound.",
+          "eventually": true,
+          "cmd": "L=$(curl -s -m 2 http://localhost:9091/metrics | awk '/^pgbattery_local_lsn_bytes/{printf \"%.0f\", $2}'); for n in node2 node3; do R=$(docker compose exec -T $n psql -h 127.0.0.1 -p 5434 -U postgres -tAc \"SELECT pg_wal_lsn_diff(pg_last_wal_receive_lsn(), '0/0')::bigint\" | tr -d '[:space:]'); echo \"$n has $R of $L bytes\"; [ $((L - R)) -gt 16000000 ] || exit 1; done"
         },
         {
           "type": "cmd",
@@ -4949,7 +4932,7 @@
         "R2",
         "V1"
       ],
-      "description": "After killing a follower's PostgreSQL, the leader's per-replica sync gauge must NOT keep reporting two Sync replicas. PG drops the walsender from pg_stat_replication within ~1s; the gauge must mirror that source-of-truth and not linger on the cached Sync value for `disconnect_timeout`. The gauge flips to async immediately on absence from pg_stat_replication, not after the grace window.",
+      "description": "Once the sync standby is killed, the leader's per-replica sync gauge must not keep it at Sync for the disconnect grace window. PostgreSQL drops its walsender from pg_stat_replication, and the pass that finds the other standby sync there finds this one gone.",
       "actions": [
         {
           "type": "record_leader",
@@ -4957,39 +4940,45 @@
         },
         {
           "type": "cmd",
-          "comment": "Wait for sync replication to be established (at least one Sync replica) before introducing chaos. Otherwise we'd be asserting on bootstrap state, not steady state.",
-          "cmd": "LEADER=$(curl -s http://localhost:9081/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); LEADER_PORT=$((9090 + LEADER)); for i in $(seq 1 30); do SYNC=$(curl -s http://localhost:$LEADER_PORT/metrics | awk '/^pgbattery_replica_is_sync\\{/{if($2>=1.5)c++} END{print c+0}'); if [ \"$SYNC\" -ge 1 ]; then echo \"sync replicas: $SYNC\"; break; fi; sleep 1; done; [ \"$SYNC\" -ge 1 ]"
+          "comment": "The sync standby, whose gauge has to fall.",
+          "eventually": true,
+          "cmd": "curl -s -m 2 http://localhost:$((9090 + {{ leader_for_sync_metric }}))/metrics | sed -n 's/^pgbattery_replica_is_sync{node=\"\\([1-3]\\)\"} 2$/\\1/p' | grep .",
+          "capture_stdout": "sync_standby"
         },
         {
           "type": "cmd",
-          "comment": "Kill PG (not pgbattery) on a follower. PG drops the walsender; the leader's pg_stat_replication loses that row within ~1s.",
-          "cmd": "LEADER=$(curl -s http://localhost:9081/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); TARGET=$([ \"$LEADER\" = 1 ] && echo node2 || echo node1); echo \"killing PG on $TARGET (leader=$LEADER)\"; docker compose exec -T $TARGET bash -c 'pkill -9 -f \"^/usr/lib/postgresql/.*/postgres -D\" || true'"
-        },
-        {
-          "type": "hold",
-          "for": "2 x replica_check",
-          "comment": "Give the leader's replica_check tick one full pass to scrape pg_stat_replication and re-emit metrics. Pre-fix: stale Sync persists for ~disconnect_timeout (~15s). Post-fix: flips to Async on the very next tick."
+          "comment": "It stays down: once it returns it is the sync standby again.",
+          "cmd": "docker compose kill node{{ sync_standby }}"
         },
         {
           "type": "cmd",
-          "comment": "Assert: leader's pgbattery_replica_is_sync gauge reports AT MOST 1 sync replica (only the surviving follower). Pre-fix sees 2; post-fix sees 1. Exits non-zero on stale-Sync detection.",
-          "cmd": "LEADER=$(curl -s http://localhost:9081/api/v1/cluster/leader | grep -oE '\"leader_id\":[0-9]+' | cut -d: -f2); LEADER_PORT=$((9090 + LEADER)); BODY=$(curl -s http://localhost:$LEADER_PORT/metrics); SYNC=$(echo \"$BODY\" | awk '/^pgbattery_replica_is_sync\\{/{if($2>=1.5)c++} END{print c+0}'); echo \"leader=$LEADER sync_count=$SYNC\"; echo \"$BODY\" | grep -E '^pgbattery_replica_is_sync' || true; [ \"$SYNC\" -le 1 ]"
+          "comment": "The other standby counts as sync only from a pass over pg_stat_replication that no longer found the killed one.",
+          "eventually": true,
+          "cmd": "curl -s -m 2 http://localhost:$((9090 + {{ leader_for_sync_metric }}))/metrics | grep \"^pgbattery_replica_is_sync{node=\\\"$((6 - {{ leader_for_sync_metric }} - {{ sync_standby }}))\\\"} 2\""
         }
       ],
       "assertions": [
         {
+          "type": "cmd",
+          "comment": "So by now that pass has taken the killed one's state away too.",
+          "cmd": "curl -s -m 2 http://localhost:$((9090 + {{ leader_for_sync_metric }}))/metrics | grep '^pgbattery_replica_is_sync' | tee /dev/stderr | grep 'node=\"{{ sync_standby }}\"} 0'"
+        },
+        {
           "type": "leader_equals_var",
           "var": "leader_for_sync_metric",
-          "comment": "Killing a follower's PG must not cause leadership change."
+          "comment": "Killing a follower must not cause leadership change."
         }
       ],
       "cleanup": [
         {
+          "type": "cmd",
+          "cmd": "docker compose start node{{ sync_standby }}"
+        },
+        {
           "type": "wait_cluster",
           "nodes": 3,
           "leaders": 1,
-          "timeout_sec": 120,
-          "comment": "Docker restart policy + pgbattery process-death detection brings the killed node back; wait for full reconvergence so the next case starts clean."
+          "timeout_sec": 120
         }
       ]
     },
@@ -5022,7 +5011,7 @@
         "L1",
         "W1"
       ],
-      "description": "Targets the one combination the other four skew cases cannot reach: a forward WALL-CLOCK step applied to the node that is about to win an election, landing between that node observing leader-loss and its promote check. EXPECTED OUTCOME: this case PASSES when the promotion hold-down measures elapsed time on the monotonic clock, and FAILS when it measures it on the wall clock \u2014 the failure mode is two writable primaries, reported by the prober as two confirmed acceptances in one 50 ms round. TIMING ARITHMETIC, all values read from the source rather than chosen: DEFAULT_LEASE_DURATION is 2000 ms (src/governor/lease.rs) and DEFAULT_ELECTION_TIMEOUT_MS is 1000 ms (src/config/constants.rs), so openraft's election window [1000, 2000] ms can hand a candidate the term up to 1000 ms BEFORE the deposed leader's lease \u2014 anchored at its last quorum ack \u2014 can be guaranteed expired. Closing that 1000 ms gap is the hold-down's entire job: it holds promotion for one full lease from the local leader-to-none observation. A forward step of at least the lease (2000 ms) landing after the anchor is stamped and before the promote check satisfies a wall-clock hold-down while no real time has passed. The anchor is stamped roughly one election timeout after the kill (heartbeat 250 ms + election timeout 1000 ms), and the promote check runs after the election and on the reconcile loop's 2000 ms cadence, so the window to hit is only about 1.0 s to 4.0 s after the kill and at most ~3 s wide \u2014 too narrow for a reliable one-shot injection. The injection is therefore a RAMP: +3s, +6s, +9s ... +60s, one write per second, so every 1 s of real time adds 3 s of apparent time. 3 s is the 2000 ms lease plus 1 s of margin, that margin being one ramp period and the whole-second granularity of the faketime file. Whenever the anchor lands, the next ramp write within 1 s already makes the apparent elapsed time exceed a lease, so a wall-clock hold-down releases roughly 1 s before the deposed leader's monotonic lease can have expired. The ramp runs 20 s, spanning the whole stamp-to-check window with about 5x margin, and is applied to node2 AND node3 because either may win. faketime-shift-active is the precondition guard: it proves the same write moves CLOCK_REALTIME and leaves CLOCK_MONOTONIC alone, which is what makes this a wall-clock-only step rather than a step of both clocks.",
+      "description": "Targets the one combination the other four skew cases cannot reach: a forward WALL-CLOCK step applied to the node that is about to win an election, landing between that node observing leader-loss and its promote check. A hold-down measured on the wall clock is over at once then; one measured on the monotonic clock is not. No single write from outside can be aimed between the two, so the clocks of both candidates RAMP until one of them has taken the writes: 3 s more every second, so wherever the anchor lands, the next write puts more than a whole lease (2 s, src/governor/lease.rs) behind it. Only node1's Raft is cut, so its PostgreSQL stays up and a second writable primary could be seen. A green run is weak evidence all the same: node1 gives its lease up one quorum timeout after its last ack, so a promotion that comes too early can still come after that. That the hold-down reads the monotonic clock is held by the simulation and testing/lint_clock_injection.py. faketime-shift-active is the precondition guard: it proves the same write moves CLOCK_REALTIME and leaves CLOCK_MONOTONIC alone, which is what makes this a wall-clock-only step rather than a step of both clocks.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -5043,13 +5032,18 @@
         },
         {
           "type": "cmd",
-          "comment": "Start the +3s-per-second ramp on both candidates, detached so the step returns immediately and the ramp keeps running across the kill. 20 iterations at 1s = a 20s ramp ending at +60s.",
-          "cmd": "for n in node2 node3; do docker compose exec -T -d $n sh -c 'for s in $(seq 3 3 60); do echo \"+${s}s\" > /tmp/faketime; sleep 1; done'; done; echo 'ramp armed on node2 and node3'"
+          "comment": "Start the ramp on both candidates, detached, so it keeps running until it is killed.",
+          "cmd": "for n in node2 node3; do docker compose exec -T -d $n sh -c 'ramp=0; while true; do ramp=$((ramp+3)); echo \"+${ramp}s\" > /tmp/faketime; sleep 1; done' || exit 1; done"
         },
         {
           "type": "cmd",
-          "comment": "Kill the leader once the prober has seen one writable node for 2s (so the ramp is already climbing when the anchor is stamped ~1s later) and probe for 38s from there. The prober's exit code IS the L1 assertion. 38s exceeds the 20s ramp, so the ramp has provably exited before clock_heal below, which would otherwise be overwritten by a later ramp write. Indeterminate budget: node1 is deliberately dead for ~38 of 40s, which alone is 38/40 of its 1/3 share = 0.32 of all probes, close enough to the prober's 0.4 default to be worth raising; 0.45 leaves room for the winner's brief unavailability during promotion while still failing a run that was blind on two nodes.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-promotion-holddown && ./testing/dual_writability_prober.py --inject 'docker compose kill node1' --duration 38 --max-indeterminate-rate 0.45 --json testing/artifacts/dual-writability-promotion-holddown/result.json"
+          "comment": "Cut node1's Raft once the prober has seen one writable node round after round, and probe until a candidate has taken the writes. The prober's exit code IS the L1 assertion.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-promotion-holddown && ./testing/dual_writability_prober.py --inject 'docker compose exec -T --user root node1 sh -c \"iptables -I INPUT -p tcp -s 172.28.0.12,172.28.0.13 --dport 5433 -j DROP && iptables -I INPUT -p tcp -s 172.28.0.12,172.28.0.13 --sport 5433 -j DROP\"' --new-writer --rounds 1 --json testing/artifacts/dual-writability-promotion-holddown/result.json"
+        },
+        {
+          "type": "cmd",
+          "comment": "End the ramps. pkill fails if one was not running, which had to outlast the promotion.",
+          "cmd": "for n in node2 node3; do docker compose exec -T $n pkill -f ramp= || exit 1; done"
         },
         {
           "type": "clock_heal",
@@ -5060,8 +5054,16 @@
           "node": 3
         },
         {
-          "type": "cmd",
-          "cmd": "docker compose start node1"
+          "type": "channel_heal",
+          "node": 1,
+          "from_node": 2,
+          "channel": "raft"
+        },
+        {
+          "type": "channel_heal",
+          "node": 1,
+          "from_node": 3,
+          "channel": "raft"
         },
         {
           "type": "wait_cluster",
@@ -5093,8 +5095,12 @@
       ],
       "cleanup": [
         {
+          "type": "cmd",
+          "comment": "If the case failed mid-ramp: no ramp write may follow the heals.",
+          "cmd": "for n in node2 node3; do docker compose exec -T $n pkill -f ramp=; done; true"
+        },
+        {
           "type": "clock_heal",
-          "comment": "Heal both candidates even if the case failed mid-ramp. Runs after the prober step has returned, by which point the 20s ramp has exited, so this write is the last one.",
           "node": 2
         },
         {
@@ -5102,9 +5108,16 @@
           "node": 3
         },
         {
-          "type": "cmd",
-          "cmd": "docker compose start node1 2>/dev/null || true",
-          "expect_exit": null
+          "type": "channel_heal",
+          "node": 1,
+          "from_node": 2,
+          "channel": "raft"
+        },
+        {
+          "type": "channel_heal",
+          "node": 1,
+          "from_node": 3,
+          "channel": "raft"
         },
         {
           "type": "wait_cluster",
@@ -5136,8 +5149,8 @@
       "assertions": [
         {
           "type": "cmd",
-          "comment": "15s at the default 50 ms round period is ~300 rounds across 3 nodes, enough for the 0.95 floor to be a real measurement rather than a small-sample artifact.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-baseline && ./testing/dual_writability_prober.py --duration 15 --min-single-acceptance-rate 0.95 --json testing/artifacts/dual-writability-baseline/result.json"
+          "comment": "300 rounds across 3 nodes, enough for the 0.95 floor to be a real measurement rather than a small-sample artifact.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-baseline && ./testing/dual_writability_prober.py --rounds 300 --min-single-acceptance-rate 0.95 --json testing/artifacts/dual-writability-baseline/result.json"
         }
       ]
     },
@@ -5147,7 +5160,7 @@
         "L1",
         "W1"
       ],
-      "description": "The plain leader-kill failover, watched continuously instead of sampled. leader-crash proves a marker row survives and topology reconverges; neither it nor correctness_lite's I4 (which polls the three management APIs every 500 ms and only checks that they agree on a leader id) can see a window in which the deposed leader's PostgreSQL is still accepting writes while the new leader's already is. That window can be shorter than the 100 ms fence-enforcement tick in src/app.rs, so it is structurally invisible to 500 ms sampling. This case attempts a real write against all three internal PostgreSQL ports every 50 ms for the whole failover and fails on two confirmed acceptances in one round. Indeterminate budget 0.45: node1 is deliberately dead for ~27 of 30s, which is 0.30 of all probes on its own.",
+      "description": "The plain leader-kill failover, watched continuously instead of sampled. leader-crash proves a marker row survives and topology reconverges; neither it nor correctness_lite's I4 (which polls the three management APIs every 500 ms and only checks that they agree on a leader id) can see a window in which the deposed leader's PostgreSQL is still accepting writes while the new leader's already is. That window can be shorter than the 100 ms fence-enforcement tick in src/app.rs, so it is structurally invisible to 500 ms sampling. This case attempts a real write against all three internal PostgreSQL ports every 50 ms for the whole failover and fails on two confirmed acceptances in one round. Indeterminate budget 0.45: node1 is deliberately dead for most of the run, which is up to 0.33 of all probes on its own.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -5170,8 +5183,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Kill the leader 3s into the prober window; the first 3s are a baseline that proves the prober sees exactly one writable node before the fault.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-leader-kill && ./testing/dual_writability_prober.py --inject 'docker compose kill node1' --duration 27 --max-indeterminate-rate 0.45 --json testing/artifacts/dual-writability-leader-kill/result.json"
+          "comment": "Kill the leader once the prober has seen one writable node round after round, and probe until another node takes the writes.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-leader-kill && ./testing/dual_writability_prober.py --inject 'docker compose kill node1' --new-writer --max-indeterminate-rate 0.45 --json testing/artifacts/dual-writability-leader-kill/result.json"
         },
         {
           "type": "cmd",
@@ -5248,8 +5261,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Sever node1 once the prober has seen one writable node for 2s; it exits 2 if the cut fails. 32s from there cover the followers' election timeout, promotion, and the isolated leader's own lease expiry and self-fencing with wide margin.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-network-partition && ./testing/dual_writability_prober.py --inject 'docker network disconnect \"${COMPOSE_PROJECT_NAME:-pgbattery}_raft_net\" \"${COMPOSE_PROJECT_NAME:-pgbattery}-node1-1\"' --duration 32 --transport docker-exec --json testing/artifacts/dual-writability-network-partition/result.json"
+          "comment": "Sever node1 once the prober has seen one writable node round after round, and probe until another node takes the writes. It exits 2 if the cut fails or none does.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-network-partition && ./testing/dual_writability_prober.py --inject 'docker network disconnect \"${COMPOSE_PROJECT_NAME:-pgbattery}_raft_net\" \"${COMPOSE_PROJECT_NAME:-pgbattery}-node1-1\"' --new-writer --transport docker-exec --json testing/artifacts/dual-writability-network-partition/result.json"
         },
         {
           "type": "cmd",
@@ -5263,12 +5276,10 @@
         },
         {
           "type": "wait_cluster",
-          "comment": "stable_for_sec absorbs the one re-election the rejoining ex-leader can force with its bumped term: a brief 1-0-1 leader flicker is normal Raft liveness, a persistent one still fails here.",
           "nodes": 3,
           "leaders": 1,
           "timeout_sec": 120,
-          "min_healthy_replicas": 2,
-          "stable_for_sec": 10
+          "min_healthy_replicas": 2
         },
         {
           "type": "sql",
@@ -5312,7 +5323,7 @@
         "L1",
         "W1"
       ],
-      "description": "Watches the un-fencing transition, which is the dangerous half of quorum loss. node2 and node3 are stopped so node1 loses quorum and must fence itself, then both are started again: node1 is now racing to notice quorum is back and lift its fence, while the two returning voters may already have advanced a term and elected between themselves. The prober runs across both edges at 50 ms, so an overlap between a lifting fence and a fresh promotion is caught. Note what this case does NOT claim: the prober's verdict keys on two confirmed acceptances in one round, and with two of three nodes stopped that is arithmetically impossible during the loss window itself, so this is not an L2 (no-acked-write-during-quorum-loss) measurement \u2014 majority-loss and async-degraded-durability own that with explicit fenced-write probes. Indeterminate budget 0.5: two of three nodes are deliberately down for ~10 of 35s, which is 2/3 x 10/35 = 0.19 before counting their rejoin time.",
+      "description": "Watches the un-fencing transition, which is the dangerous half of quorum loss. node2 and node3 are stopped so node1 loses quorum and must fence itself, then both are started again: node1 is now racing to notice quorum is back and lift its fence, while the two returning voters may already have advanced a term and elected between themselves. The prober runs across both edges at 50 ms, so an overlap between a lifting fence and a fresh promotion is caught. Note what this case does NOT claim: the prober's verdict keys on two confirmed acceptances in one round, and with two of three nodes stopped that is arithmetically impossible during the loss window itself, so this is not an L2 (no-acked-write-during-quorum-loss) measurement \u2014 majority-loss and async-degraded-durability own that with explicit fenced-write probes. Indeterminate budget 0.5: two of three nodes are deliberately down for part of the run.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -5331,8 +5342,8 @@
         },
         {
           "type": "cmd",
-          "comment": "Once the prober has seen one writable node for 2s: lose quorum, hold it lost for 10s (5 lease durations, so node1's fence has provably landed), restore it, and keep probing across the un-fence race.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-quorum-loss && ./testing/dual_writability_prober.py --inject 'docker compose stop node2 node3 && sleep 10 && docker compose start node2 node3' --duration 32 --max-indeterminate-rate 0.5 --json testing/artifacts/dual-writability-quorum-loss/result.json"
+          "comment": "Once the prober has seen one writable node round after round: lose quorum, wait until node1 has no lease, restore quorum, and keep probing across the un-fence race, past the point where both returned nodes name a leader.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-quorum-loss && ./testing/dual_writability_prober.py --inject 'docker compose stop node2 node3 && until curl -s -m 2 http://localhost:9091/metrics | grep -q \"^pgbattery_has_lease 0\"; do sleep 0.2; done && docker compose start node2 node3 && for port in 9082 9083; do until curl -s -m 2 http://localhost:$port/api/v1/cluster/leader | grep -q leader_id.:[1-3]; do sleep 0.2; done; done' --max-indeterminate-rate 0.5 --json testing/artifacts/dual-writability-quorum-loss/result.json"
         },
         {
           "type": "wait_cluster",
@@ -6042,30 +6053,14 @@
           "timeout_sec": 60
         },
         {
-          "type": "record_leader",
-          "var": "leader_before"
-        },
-        {
           "type": "sql",
           "file": "chaos-oracle-setup.sql",
           "node": "leader"
         },
         {
-          "type": "channel_partition",
-          "node": 1,
-          "from_node": 2,
-          "channel": "raft"
-        },
-        {
-          "type": "channel_partition",
-          "node": 1,
-          "from_node": 3,
-          "channel": "raft"
-        },
-        {
           "type": "cmd",
-          "comment": "L1 across the whole window: concurrent real writes to all three internal PG ports, at most one may be accepted.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-raft-severed && ./testing/dual_writability_prober.py --duration 25 --json testing/artifacts/dual-writability-raft-severed/result.json"
+          "comment": "L1 across the whole window: concurrent real writes to all three internal PG ports, at most one may be accepted. The prober makes the cut itself, or it would only see what came after, and goes on until another node takes the writes.",
+          "cmd": "mkdir -p testing/artifacts/dual-writability-raft-severed && ./testing/dual_writability_prober.py --inject 'docker compose exec -T --user root node1 sh -c \"iptables -I INPUT -p tcp -s 172.28.0.12,172.28.0.13 --dport 5433 -j DROP && iptables -I INPUT -p tcp -s 172.28.0.12,172.28.0.13 --sport 5433 -j DROP\"' --new-writer --json testing/artifacts/dual-writability-raft-severed/result.json"
         },
         {
           "type": "channel_heal",

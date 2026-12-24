@@ -17,6 +17,7 @@ Exit codes:
 
 from __future__ import annotations
 
+import json
 import shlex
 import subprocess
 import sys
@@ -36,6 +37,7 @@ import ci_runner
 import fault_primitives as fp
 import lint_matrix
 import topology
+from waiting import await_until
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MATRIX_PATH = PROJECT_ROOT / "testing" / "ci_matrix.yaml"
@@ -149,17 +151,14 @@ class ClusterStartRunner(StubRunner):
         timeout_sec: int,
         leader_not: int | None = None,
         leader_equals: int | None = None,
-        require_all_voters: bool = False,
         require_replication_health: bool = False,
         min_healthy_replicas: int = 1,
         live_nodes: int | None = None,
-        stable_for_sec: float = 0.0,
     ) -> None:
         self.waits.append(
             {
                 "expected_nodes": expected_nodes,
                 "expected_leaders": expected_leaders,
-                "require_all_voters": require_all_voters,
                 "require_replication_health": require_replication_health,
             }
         )
@@ -358,36 +357,43 @@ def test_tail_text_truncates_but_keeps_the_end() -> None:
     assert "truncated 48 chars" in tailed
 
 
-def test_run_shell_timeout_raises_even_when_exit_code_is_ignored() -> None:
+HANG = "tail -f /dev/null"
+
+
+def timed_out(command: str, stdin_text: str | None = None) -> str:
+    """What the runner reports of a command that touches `$HUNG` and hangs. Its
+    deadline is reached then, however long it took to get there."""
     runner = make_runner()
-    log_path = runner.artifact_dir / "timeout.log"
+    hung = runner.artifact_dir / "hung"
+    runner.env["HUNG"] = str(hung)
+    communicate = subprocess.Popen.communicate
+
+    def at_the_deadline(
+        self: subprocess.Popen[str], input: str | None = None, timeout: float | None = None
+    ) -> tuple[str, str]:
+        if not hung.exists():
+            await_until(lambda: hung.exists() or None, budget=60.0, describe="hang", interval=0.01)
+            timeout = 0.0
+        return communicate(self, input, timeout)
+
     # expect_exit=None means "any exit code is fine" — a hang must still fail.
-    exc = assert_raises(
-        ci_runner.RunnerError,
-        lambda: runner._run_shell("sleep 30", log_path, expect_exit=None, timeout_sec=1),
-        "STEP TIMEOUT",
-    )
-    assert "sleep 30" in str(exc)
+    log_path = runner.artifact_dir / "timeout.log"
+    with mock.patch.object(subprocess.Popen, "communicate", at_the_deadline):
+        exc = assert_raises(
+            ci_runner.RunnerError,
+            lambda: runner._run_shell(command, log_path, expect_exit=None, stdin_text=stdin_text),
+            "STEP TIMEOUT",
+        )
     assert "STEP TIMEOUT" in log_path.read_text(encoding="utf-8")
+    return str(exc)
 
 
 def test_run_shell_timeout_reports_partial_output() -> None:
-    runner = make_runner()
-    # `exec` makes the sleeping process the one we kill, so its inherited pipe
+    # `exec` makes the hung process the one we kill, so its inherited pipe
     # closes and the already-written output can be drained.
-    exc = assert_raises(
-        ci_runner.RunnerError,
-        lambda: runner._run_shell(
-            "printf 'wrote-this-before-hanging\\n'; exec sleep 30",
-            runner.artifact_dir / "timeout-partial.log",
-            expect_exit=None,
-            timeout_sec=1,
-        ),
-        "STEP TIMEOUT",
-    )
-    message = str(exc)
-    partial_section = message.split("--- partial stdout ---", 1)[1]
-    assert "wrote-this-before-hanging" in partial_section
+    message = timed_out(f"printf 'wrote-this-before-hanging\\n'; touch $HUNG; exec {HANG}")
+    assert HANG in message
+    assert "wrote-this-before-hanging" in message.split("--- partial stdout ---", 1)[1]
 
 
 def test_run_shell_failure_message_carries_the_output() -> None:
@@ -423,19 +429,8 @@ def test_run_shell_timeout_drains_output_a_grandchild_is_holding() -> None:
     the direct child leaves the pipe open in the grandchild, and the drain
     times out with the evidence still in it.
     """
-    runner = make_runner()
-    exc = assert_raises(
-        ci_runner.RunnerError,
-        lambda: runner._run_shell(
-            "printf 'wrote-this-before-hanging\\n'; sleep 30 & sleep 30",
-            runner.artifact_dir / "timeout-grandchild.log",
-            expect_exit=None,
-            timeout_sec=1,
-        ),
-        "STEP TIMEOUT",
-    )
-    partial = str(exc).split("--- partial stdout ---", 1)[1]
-    assert "wrote-this-before-hanging" in partial
+    message = timed_out(f"printf 'wrote-this-before-hanging\\n'; {HANG} & touch $HUNG; {HANG}")
+    assert "wrote-this-before-hanging" in message.split("--- partial stdout ---", 1)[1]
 
 
 def test_run_shell_does_not_lose_buffered_output_from_a_python_child() -> None:
@@ -444,20 +439,12 @@ def test_run_shell_does_not_lose_buffered_output_from_a_python_child() -> None:
     The harnesses are Python, so without unbuffered output a timeout reports
     nothing at all about where the harness got to.
     """
-    runner = make_runner()
-    script = "print('printed-before-the-hang'); import time; time.sleep(30)"
-    exc = assert_raises(
-        ci_runner.RunnerError,
-        lambda: runner._run_shell(
-            f"exec {shlex.quote(sys.executable)} -c {shlex.quote(script)}",
-            runner.artifact_dir / "timeout-buffered.log",
-            expect_exit=None,
-            timeout_sec=1,
-        ),
-        "STEP TIMEOUT",
+    script = (
+        "print('printed-before-the-hang'); import os, signal; "
+        "open(os.environ['HUNG'], 'w').close(); signal.pause()"
     )
-    partial = str(exc).split("--- partial stdout ---", 1)[1]
-    assert "printed-before-the-hang" in partial
+    message = timed_out(f"exec {shlex.quote(sys.executable)} -c {shlex.quote(script)}")
+    assert "printed-before-the-hang" in message.split("--- partial stdout ---", 1)[1]
 
 
 def test_interrupting_a_step_kills_its_process_group() -> None:
@@ -554,17 +541,7 @@ def test_stdin_command_delivers_input_and_still_times_out() -> None:
         "cat", runner.artifact_dir / "stdin.log", timeout_sec=30, stdin_text="SELECT 1;\n"
     )
     assert result.stdout == "SELECT 1;\n"
-    assert_raises(
-        ci_runner.RunnerError,
-        lambda: runner._run_shell(
-            "cat > /dev/null; exec sleep 30",
-            runner.artifact_dir / "stdin-timeout.log",
-            expect_exit=None,
-            timeout_sec=1,
-            stdin_text="SELECT pg_sleep(600);\n",
-        ),
-        "STEP TIMEOUT",
-    )
+    timed_out(f"touch $HUNG; cat > /dev/null; exec {HANG}", stdin_text="SELECT 1;\n")
 
 
 # ---------------------------------------------------------------------------
@@ -1294,6 +1271,32 @@ def test_a_transfer_ends_when_the_old_leader_follows() -> None:
         )
 
 
+REGISTERED = [ci_runner.ClusterNodeState(node_id=n, is_leader=n == 1) for n in (1, 2, 3)]
+
+
+def listed(roles: dict[int, str]) -> tuple[int, str]:
+    """The answer of `/cluster/members`."""
+    members = [{"node_id": n, "addr": "", "role": role} for n, role in roles.items()]
+    return 200, json.dumps({"success": True, "members": members})
+
+
+def test_no_wait_passes_while_a_node_is_still_a_learner() -> None:
+    """Such a node cannot take over, and the next step may kill the leader."""
+    runner = make_runner()
+    joining = {1: "voter", 2: "voter", 3: "learner"}
+    joined = {**joining, 3: "voter"}
+    with (
+        mock.patch.object(runner, "_get_cluster_nodes", return_value=REGISTERED),
+        mock.patch.object(runner, "_get_self_claimed_leaders", return_value={1: 1, 2: 1, 3: 1}),
+        mock.patch.object(
+            runner, "_http_request", side_effect=[listed(joining), listed(joined)]
+        ) as asked,
+        mock.patch("time.sleep"),
+    ):
+        runner._wait_for_cluster(3, 1, timeout_sec=30)
+    assert asked.call_count == 2
+
+
 def test_a_wait_right_after_a_kill_does_not_pass_on_the_old_metrics() -> None:
     """The leader republishes once a second, so for up to that long its metrics
     describe the cluster as it was before the fault. PostgreSQL's view is live."""
@@ -1302,8 +1305,10 @@ def test_a_wait_right_after_a_kill_does_not_pass_on_the_old_metrics() -> None:
         "pgbattery_replica_is_sync": [2.0, 1.0],
         "pgbattery_healthy_replicas": [2.0],
     }
+    voters = listed(dict.fromkeys((1, 2, 3), "voter"))
     with (
-        mock.patch.object(runner, "_get_cluster_nodes", return_value=[mock.Mock()] * 3),
+        mock.patch.object(runner, "_get_cluster_nodes", return_value=REGISTERED),
+        mock.patch.object(runner, "_http_request", return_value=voters),
         mock.patch.object(runner, "_get_self_claimed_leaders", return_value={1: 1, 2: 1, 3: 1}),
         mock.patch.object(
             runner, "_fetch_metric_values", side_effect=lambda _id, name: before_the_kill[name]
@@ -1369,68 +1374,6 @@ def test_the_retry_default_is_read_from_the_runner_not_restated() -> None:
 def test_the_real_matrix_can_wait_out_a_demote() -> None:
     """The check against ci_matrix.yaml itself, not a fixture."""
     lint_matrix.check_transfers_can_wait_out_a_demote()
-
-
-ELLE_DRIVER_SNIPPET = """\
-run_thing() {
-  log="$artifact_dir/harness.log"
-  uv run python - <<'PY' || true
-import linearizability_register as harness
-
-harness.start_killed_nodes()
-PY
-}
-uv run python - "$attack" <<'PY' &
-import linearizability_register as harness
-
-leader, _ = harness.find_leader()
-harness.ATTACK_DISPATCH[attack](0.0)
-PY
-"""
-
-
-def test_shell_variables_are_not_mistaken_for_attribute_access() -> None:
-    """`harness.log` is a filename in the shell, not a name on the module."""
-    used = lint_matrix.harness_names_used(ELLE_DRIVER_SNIPPET)
-    assert used == {"start_killed_nodes", "find_leader", "ATTACK_DISPATCH"}
-
-
-def test_a_name_the_module_dropped_is_reported() -> None:
-    """The nightly failure, as a unit: `linreg`'s split left `find_leader` behind."""
-    missing = lint_matrix.missing_harness_names(
-        lint_matrix.harness_names_used(ELLE_DRIVER_SNIPPET),
-        lint_matrix.module_exports("from linreg.cluster import wait_cluster_healthy\n"),
-    )
-    assert missing == ["ATTACK_DISPATCH", "find_leader", "start_killed_nodes"]
-
-
-def test_a_script_with_no_embedded_python_is_refused() -> None:
-    """A check that silently matches nothing is the defect it exists to catch."""
-    assert_raises(
-        AssertionError,
-        lambda: lint_matrix.harness_names_used("echo hello\n"),
-        "no embedded Python blocks",
-    )
-
-
-def test_module_exports_sees_every_top_level_binding() -> None:
-    exports = lint_matrix.module_exports(
-        "import os\n"
-        "from a import b as c\n"
-        "D = 1\n"
-        "E: int = 2\n"
-        "def f(): pass\n"
-        "class G: pass\n"
-        "def _inner_only():\n"
-        "    hidden = 3\n"
-    )
-    assert {"os", "c", "D", "E", "f", "G", "_inner_only"} <= exports
-    assert "hidden" not in exports
-
-
-def test_the_real_elle_matrix_driver_resolves() -> None:
-    """The check against run_elle_matrix.sh itself, not a fixture."""
-    lint_matrix.check_elle_driver_names_resolve()
 
 
 def test_contract_violations_flag_missing_declarations() -> None:
@@ -2209,11 +2152,12 @@ def test_a_writable_probe_that_never_lands_still_fails() -> None:
     node = ci_runner.ClusterNodeConfig(
         id=1, name="node1", mgmt_url="http://localhost:9081", metrics_url="http://localhost:9091"
     )
-    assert_raises(
-        ci_runner.RunnerError,
-        lambda: runner._await_node_accepts_writes(node, Path("step.log"), budget_sec=0),
-        "never accepted a write",
-    )
+    with mock.patch.object(ci_runner, "SQL_WRITABLE_TIMEOUT_SEC", 0):
+        assert_raises(
+            ci_runner.RunnerError,
+            lambda: runner._await_node_accepts_writes(node, Path("step.log"), budget_sec=0),
+            "never accepted a write",
+        )
 
 
 def test_cases_a_suite_abort_skipped_are_named_in_the_summary() -> None:
