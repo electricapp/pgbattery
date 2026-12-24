@@ -22,6 +22,7 @@ mod cut_short;
 mod fakes;
 mod follow;
 mod locks;
+mod padding;
 mod postmaster;
 mod replication;
 mod rewind;

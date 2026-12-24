@@ -17,6 +17,8 @@ pub(super) struct Record {
     pub timeline: u32,
     pub start: u64,
     pub end: u64,
+    /// How much of it is the rest of a segment the server switched from.
+    pub padding: u64,
     /// The client write this commits; `None` for the server's own records.
     pub write: Option<u64>,
 }
@@ -51,6 +53,7 @@ impl Wal {
             timeline: 1,
             start: 0,
             end: FOUNDING_LSN,
+            padding: 0,
             write: None,
         }])
     }
@@ -89,13 +92,18 @@ impl Wal {
     /// A shutdown checkpoint. With archiving on it lands in a fresh segment,
     /// so that the last one can be archived.
     pub(super) fn shutdown_checkpoint(&mut self, archiving: bool) -> u64 {
+        if archiving {
+            self.switch_segment();
+        }
         let WalEnd { timeline, lsn } = self.end();
-        let start = if archiving {
-            (lsn / SEGMENT + 1) * SEGMENT
-        } else {
-            lsn
-        };
-        self.push(timeline, start + RECORD, None)
+        self.push(timeline, lsn + RECORD, None)
+    }
+
+    /// Leave the segment being written, whatever room it has left.
+    pub(super) fn switch_segment(&mut self) {
+        let WalEnd { timeline, lsn } = self.end();
+        let next = self.push(timeline, (lsn / SEGMENT + 1) * SEGMENT, None);
+        self.0.last_mut().unwrap().padding = next - lsn;
     }
 
     fn push(&mut self, timeline: u32, end: u64, write: Option<u64>) -> u64 {
@@ -104,6 +112,7 @@ impl Wal {
             timeline,
             start,
             end,
+            padding: 0,
             write,
         });
         end
@@ -118,6 +127,13 @@ impl Wal {
             self.0.push(*record);
         }
         true
+    }
+
+    /// How much WAL lies past `lsn`, without what a segment switch left empty.
+    pub(super) fn bytes_past(&self, lsn: u64) -> u64 {
+        let past = self.0.iter().filter(|record| record.end > lsn);
+        past.map(|record| record.end - record.start.max(lsn) - record.padding)
+            .sum()
     }
 
     /// The records past `lsn`, or `None` when it falls inside one: a standby
@@ -244,6 +260,18 @@ mod tests {
         successor.begin_timeline(2);
         assert_eq!(successor.place(standby.end()), Place::On);
         assert_eq!(successor.after(standby.end().lsn).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_segment_left_early_is_not_wal_to_lose() {
+        let (mut deposed, _) = primary_and_standby();
+        let fork = deposed.end().lsn;
+        deposed.commit(3, RECORD);
+        deposed.shutdown_checkpoint(true);
+        deposed.shutdown_checkpoint(true);
+        assert!(deposed.end().lsn - fork > SEGMENT);
+        assert_eq!(deposed.bytes_past(fork), 3 * RECORD);
+        assert_eq!(deposed.bytes_past(deposed.end().lsn), 0);
     }
 
     /// Two writers on one timeline: a walsender goes by position, so only the

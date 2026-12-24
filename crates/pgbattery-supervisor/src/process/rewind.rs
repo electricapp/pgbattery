@@ -125,42 +125,6 @@ const fn rewind_divergence_decision(
     }
 }
 
-/// Let a rewind discard the local WAL from `fork` to `local_lsn`, or refuse
-/// ([`rewind_divergence_decision`]).
-pub(super) fn judge_discard(local_lsn: u64, fork: WalEnd, async_through: u32) -> Result<()> {
-    match rewind_divergence_decision(local_lsn, fork, async_through) {
-        RewindDecision::Safe => Ok(()),
-        RewindDecision::WithinTolerance { divergence_bytes } => {
-            tracing::warn!(
-                local_lsn,
-                ?fork,
-                divergence_bytes,
-                async_through,
-                "Discarding local WAL past the fork with pg_rewind"
-            );
-            Ok(())
-        }
-        RewindDecision::Refuse { divergence_bytes } => {
-            metrics::counter!("pgbattery_pg_rewind_refused_data_loss_risk").increment(1);
-            tracing::error!(
-                local_lsn,
-                ?fork,
-                divergence_bytes,
-                async_through,
-                "Refusing pg_rewind: the local WAL past the fork exceeds what may be \
-                 discarded while sync replication was not in force. This node follows \
-                 nobody until an operator decides."
-            );
-            Err(Error::RewindDataLossRisk {
-                local_lsn_bytes: local_lsn,
-                fork_lsn_bytes: fork.lsn,
-                divergence_bytes,
-                threshold_bytes: PG_REWIND_DIVERGENCE_THRESHOLD_BYTES,
-            })
-        }
-    }
-}
-
 /// Stderr marker for a `pg_rewind` failure that is pre-copy (target intact)
 /// but cannot be resolved by retrying: the source and target already share a
 /// timeline, so no amount of waiting will make them diverge.
@@ -417,7 +381,51 @@ impl Supervisor {
             }
         };
 
-        judge_discard(local_lsn, fork, async_through)
+        self.judge_discard(local_lsn, fork, async_through).await
+    }
+
+    /// Let a rewind discard the local WAL from `fork` to `local_lsn`, or refuse
+    /// ([`rewind_divergence_decision`]). Padding between the two is no WAL.
+    pub(super) async fn judge_discard(
+        &self,
+        local_lsn: u64,
+        fork: WalEnd,
+        async_through: u32,
+    ) -> Result<()> {
+        let padding = self.padding_between(fork.lsn, local_lsn).await;
+        match rewind_divergence_decision(local_lsn - padding, fork, async_through) {
+            RewindDecision::Safe => Ok(()),
+            RewindDecision::WithinTolerance { divergence_bytes } => {
+                tracing::warn!(
+                    local_lsn,
+                    ?fork,
+                    divergence_bytes,
+                    padding,
+                    async_through,
+                    "Discarding local WAL past the fork with pg_rewind"
+                );
+                Ok(())
+            }
+            RewindDecision::Refuse { divergence_bytes } => {
+                metrics::counter!("pgbattery_pg_rewind_refused_data_loss_risk").increment(1);
+                tracing::error!(
+                    local_lsn,
+                    ?fork,
+                    divergence_bytes,
+                    padding,
+                    async_through,
+                    "Refusing pg_rewind: the local WAL past the fork exceeds what may be \
+                     discarded while sync replication was not in force. This node follows \
+                     nobody until an operator decides."
+                );
+                Err(Error::RewindDataLossRisk {
+                    local_lsn_bytes: local_lsn,
+                    fork_lsn_bytes: fork.lsn,
+                    divergence_bytes,
+                    threshold_bytes: PG_REWIND_DIVERGENCE_THRESHOLD_BYTES,
+                })
+            }
+        }
     }
 
     /// `pg_rewind` this stopped standby onto `new_leader_addr`, resolving a

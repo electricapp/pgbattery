@@ -127,7 +127,7 @@ async fn run_pg_controldata(pg_bin_dir: &Path, pg_data_dir: &Path) -> Result<Str
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn parse_controldata_fields(output: &str) -> HashMap<&str, &str> {
+pub(super) fn parse_controldata_fields(output: &str) -> HashMap<&str, &str> {
     let mut fields = HashMap::new();
     for line in output.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -171,9 +171,8 @@ impl Supervisor {
 
         // On the promotion hot path, under the supervisor mutex: bounded, so
         // a frozen volume cannot defer every failover until the disk returns.
-        let stdout = run_pg_controldata(&self.config.pg_bin_dir, &self.config.pg_data_dir)
-            .await
-            .map_err(|e| Error::Promotion(e.to_string()))?;
+        let stdout = self.controldata().await;
+        let stdout = stdout.map_err(|e| Error::Promotion(e.to_string()))?;
 
         let fields = parse_controldata_fields(&stdout);
         // Treat a missing/unparseable TimeLineID as fatal: callers feed
@@ -237,12 +236,15 @@ impl Supervisor {
         Ok(info)
     }
 
+    /// `pg_controldata`'s report on this node's own directory.
+    pub(super) async fn controldata(&self) -> Result<String> {
+        run_pg_controldata(&self.config.pg_bin_dir, &self.config.pg_data_dir).await
+    }
+
     /// Local timeline from the control file, so `PostgreSQL` can be stopped.
     /// Bounded: this sits on the demote path under the supervisor mutex.
     pub(super) async fn get_local_timeline(&self) -> Option<u64> {
-        let stdout = run_pg_controldata(&self.config.pg_bin_dir, &self.config.pg_data_dir)
-            .await
-            .ok()?;
+        let stdout = self.controldata().await.ok()?;
         parse_controldata_fields(&stdout)
             .get("Latest checkpoint's TimeLineID")
             .and_then(|value| value.parse::<u64>().ok())

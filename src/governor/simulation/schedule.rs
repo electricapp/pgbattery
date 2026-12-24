@@ -81,6 +81,8 @@ pub(super) struct Script {
     pub faults: &'static [(u64, Fault, u64)],
     /// Whoever leads once those are over is lost for good.
     pub then_loses_leader: bool,
+    /// Servers that archive their WAL.
+    pub archiving: bool,
 }
 
 /// The configured timings schedules differ in.
@@ -139,9 +141,9 @@ impl World {
         let history = History::default();
         let net = Net::new(rng.next_u64(), history.clone());
         let writes = Arc::new(AtomicU64::new(1));
-        let timings = match &plan {
-            Plan::Drawn { .. } => Timings::draw(&mut rng),
-            Plan::Scripted(script) => script.timings,
+        let (timings, archiving) = match &plan {
+            Plan::Drawn { .. } => (Timings::draw(&mut rng), archiving()),
+            Plan::Scripted(script) => (script.timings, script.archiving),
         };
         let hosts = MEMBERS
             .into_iter()
@@ -154,7 +156,7 @@ impl World {
                     rng: Arc::new(Mutex::new(SmallRng::seed_from_u64(rng.next_u64()))),
                     writes: Arc::clone(&writes),
                     timings,
-                    archiving: archiving(),
+                    archiving,
                     sabotage,
                 })
             })

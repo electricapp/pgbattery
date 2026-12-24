@@ -109,7 +109,7 @@ pub enum Error {
     /// fork does not move as the source writes on, so the node stays out
     /// until an operator inspects it.
     #[error(
-        "pg_rewind refused: local WAL ends at {local_lsn_bytes}, {divergence_bytes} bytes past the fork at {fork_lsn_bytes} (budget {threshold_bytes}); rewinding would discard WAL that may hold acknowledged commits"
+        "pg_rewind refused: local WAL ends at {local_lsn_bytes} and holds {divergence_bytes} bytes past the fork at {fork_lsn_bytes} (budget {threshold_bytes}); rewinding would discard WAL that may hold acknowledged commits"
     )]
     RewindDataLossRisk {
         local_lsn_bytes: u64,

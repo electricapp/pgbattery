@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
+use pgbattery_core::constants::PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
 use pgbattery_core::{Error, ReplicationSlot, Result, WalEnd};
 use rand::RngExt as _;
 use rand::rngs::SmallRng;
@@ -40,6 +41,8 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(10);
 const RECEIVER_TIMEOUT: Duration = Duration::from_mins(1);
 /// `wal_retrieve_retry_interval`, left at its default.
 const RECEIVER_RETRY: Duration = Duration::from_secs(5);
+/// `archive_timeout`, as pgbattery configures it.
+const ARCHIVE_TIMEOUT: Duration = Duration::from_mins(1);
 /// How long the leader probe of a demotion waits.
 const LEADER_PROBE: Duration = Duration::from_millis(1_500);
 const KEEPALIVE: Duration = Duration::from_secs(3);
@@ -413,12 +416,18 @@ impl Pg {
     /// The WAL a primary writes unasked, fenced or not. One `SELECT count(*)`
     /// on a fenced `PostgreSQL` 18 wrote 11 MB of it, for hint bits.
     async fn keep_house(self) {
+        let mut switched = self.clock.elapsed();
         loop {
             self.takes(500..8_000).await;
             let size = RECORD << self.rng.lock().random_range(0..13);
             let mut pg = self.data.0.lock();
             if pg.is_primary() {
                 pg.wal.housekeeping(size);
+                let now = self.clock.elapsed();
+                if self.archiving && now >= switched + ARCHIVE_TIMEOUT {
+                    pg.wal.switch_segment();
+                    switched = now;
+                }
                 if let Some(server) = &pg.server {
                     server.wal_moved.notify_waiters();
                 }
@@ -895,10 +904,17 @@ impl PgControl for Pg {
             .await?;
             return Ok(Followed::Settled);
         }
-        let discarded = ours.end.lsn.saturating_sub(fork.lsn);
-        let budget = crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
+        let discarded = if self.sabotage == Some(Sabotage::PaddingTakenForWal) {
+            ours.end.lsn.saturating_sub(fork.lsn)
+        } else {
+            self.data.0.lock().wal.bytes_past(fork.lsn)
+        };
         let ran_async = (0..=terms.async_through).contains(&fork.timeline);
-        if ran_async && discarded > budget {
+        if ran_async && discarded > PG_REWIND_DIVERGENCE_THRESHOLD_BYTES {
+            self.log(format_args!(
+                "does not rewind: {discarded} bytes past {}/{:X} are more than the RPO",
+                fork.timeline, fork.lsn
+            ));
             if standby {
                 self.query(|pg| self.follow(pg, None)).await?;
             } else {

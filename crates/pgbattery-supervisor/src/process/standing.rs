@@ -72,6 +72,13 @@ impl WalHistory {
         Some(WalEnd { timeline, lsn })
     }
 
+    /// The timeline the WAL just before `lsn` was written on: the newest that
+    /// began before it.
+    pub(super) fn timeline_before(&self, lsn: u64) -> u32 {
+        let later = self.left.iter().rev().take_while(|left| left.lsn >= lsn);
+        later.last().map_or(self.end.timeline, |left| left.timeline)
+    }
+
     /// The last position both histories went through, on the newest timeline
     /// they share.
     #[must_use]
@@ -170,7 +177,7 @@ impl Supervisor {
         reply.as_deref().and_then(WalHistory::parse)
     }
 
-    async fn own_history(&self) -> Option<WalHistory> {
+    pub(super) async fn own_history(&self) -> Option<WalHistory> {
         let end = if self.has_postmaster() {
             self.session.wal_end().await.ok()??
         } else {

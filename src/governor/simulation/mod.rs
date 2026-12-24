@@ -68,6 +68,8 @@ enum Sabotage {
     /// A voter says where its WAL ends, and still confirms an older leader's
     /// commits.
     SettlesWhileStreaming,
+    /// A rewind is judged by the distance to the fork, empty segments and all.
+    PaddingTakenForWal,
 }
 
 /// The leader returns to sync, and dies before its standby has heard.
@@ -89,6 +91,7 @@ const SYNC_RESTORED_UNKNOWN_TO_ITS_STANDBY: Script = Script {
         (5_400, Fault::Crash(1), 12_000),
     ],
     then_loses_leader: false,
+    archiving: false,
 };
 
 /// Under async the leader dies with writes nobody else has, and is back just
@@ -106,6 +109,7 @@ const OLD_PRIMARY_RETURNS_AS_ITS_SUCCESSOR_GOES: Script = Script {
         (4_000, Fault::Crash(1), 4_700),
     ],
     then_loses_leader: true,
+    archiving: false,
 };
 
 /// The leader gives up on returning to sync, and the return commits.
@@ -138,6 +142,7 @@ const AN_ABANDONED_RETURN_TO_SYNC_COMMITS: Script = Script {
         (11_000, Fault::SlowDisk(1), 6_000),
     ],
     then_loses_leader: false,
+    archiving: false,
 };
 
 /// Leadership moves from node 1 to node 2, which node 3 votes for and is then
@@ -161,6 +166,33 @@ const PAST_THE_FORK: Script = Script {
         (16_000, Fault::Crash(2), 20_000),
     ],
     then_loses_leader: false,
+    archiving: false,
+};
+
+/// Under async, node 1 is deposed and stays cut off for two minutes and a half.
+/// It archives, so it switches segments every minute, and comes back two of
+/// them past the fork.
+const CUT_OFF_WHILE_IT_ARCHIVES: Script = Script {
+    timings: Timings {
+        election_ms: 1_000,
+        heartbeat_ms: 250,
+        disconnect_ms: 2_000,
+    },
+    faults: &[
+        (100, Fault::Reset(1, 2), 1),
+        (100, Fault::Reset(1, 3), 1),
+        (
+            4_000,
+            Fault::Cut {
+                node: 1,
+                inbound: true,
+                outbound: true,
+            },
+            150_000,
+        ),
+    ],
+    then_loses_leader: false,
+    archiving: true,
 };
 
 /// What one seed came to.
@@ -427,6 +459,24 @@ fn a_standby_past_the_fork_confirms_nothing() {
         caught.violation
     );
     for seed in 0..20 {
+        let verdict = run(seed, None);
+        assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
+    }
+}
+
+#[test]
+fn a_node_is_not_kept_out_over_the_segments_it_left_empty() {
+    let run = |seed, sabotage| {
+        let plan = Plan::Scripted(&CUT_OFF_WHILE_IT_ARCHIVES);
+        verdict(seed, World::new(seed, plan, sabotage))
+    };
+    for seed in 0..2 {
+        let kept_out = run(seed, Some(Sabotage::PaddingTakenForWal));
+        assert!(
+            kept_out.breaks("V2"),
+            "seed {seed}: {:?}",
+            kept_out.violation
+        );
         let verdict = run(seed, None);
         assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
     }

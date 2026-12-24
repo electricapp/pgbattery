@@ -12,9 +12,7 @@ use tokio::process::Command;
 use super::config_files::{
     SYNC_NAME, clear_dir_contents, conninfo_address, with_auto_conf_setting,
 };
-use super::rewind::{
-    RewindOutcome, RewindRecovery, former_primary_rewound, judge_discard, rewind_recovery,
-};
+use super::rewind::{RewindOutcome, RewindRecovery, former_primary_rewound, rewind_recovery};
 use super::standing::{Divergence, WalStanding};
 use super::{
     PostmasterState, Supervisor, SupervisorConfig, bounded_peer_conninfo, parse_lsn_local,
@@ -688,7 +686,10 @@ impl Supervisor {
                 // Judged before anything stops: a refused node stays up and
                 // readable for the operator, following nobody, and is refused
                 // again on every pass.
-                if let Err(refused) = judge_discard(held.lsn, fork, terms.async_through) {
+                if let Err(refused) = self
+                    .judge_discard(held.lsn, fork, terms.async_through)
+                    .await
+                {
                     self.take_wal_only_from(None).await?;
                     return Err(refused);
                 }
@@ -756,7 +757,10 @@ impl Supervisor {
         Divergence { held, fork }: Divergence,
         terms: FollowTerms,
     ) -> Result<()> {
-        if let Err(refused) = judge_discard(held.lsn, fork, terms.async_through) {
+        if let Err(refused) = self
+            .judge_discard(held.lsn, fork, terms.async_through)
+            .await
+        {
             self.follow_nobody().await?;
             return Err(refused);
         }
@@ -894,7 +898,10 @@ impl Supervisor {
         match self.standing_against(new_leader_addr).await {
             WalStanding::On => {}
             WalStanding::Past(Divergence { held, fork }) => {
-                if let Err(refused) = judge_discard(held.lsn, fork, terms.async_through) {
+                if let Err(refused) = self
+                    .judge_discard(held.lsn, fork, terms.async_through)
+                    .await
+                {
                     self.follow_nobody().await?;
                     return Err(refused);
                 }
