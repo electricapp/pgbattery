@@ -44,7 +44,7 @@ impl WalHistory {
     }
 
     /// The history that the history file of `end`'s timeline leads to it.
-    fn ending_at(end: WalEnd, file: &str) -> Option<Self> {
+    pub(super) fn ending_at(end: WalEnd, file: &str) -> Option<Self> {
         let written = file
             .lines()
             .filter(|line| !line.trim().is_empty() && !line.starts_with('#'));

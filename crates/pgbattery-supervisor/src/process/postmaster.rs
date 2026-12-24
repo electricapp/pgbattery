@@ -58,6 +58,7 @@ fn data_directory_fault(line: &str) -> bool {
         "incorrect checksum in control file",
         "WAL file is from different database system",
         "is not a valid data directory",
+        "but previous recovered WAL file came from timeline",
     ];
     (line.contains("FATAL:  ") || line.contains("PANIC:  "))
         && FAULTS.iter().any(|fault| line.contains(fault))
@@ -187,9 +188,9 @@ impl Supervisor {
         }
     }
 
-    /// Whether the postmaster that just exited with `code` refused its data
-    /// directory, read from what it wrote before its stderr closed.
-    async fn exit_refused(&mut self, code: Option<i32>) -> bool {
+    /// The line in which the postmaster that just exited with `code` refused
+    /// its data directory, read from what it wrote before its stderr closed.
+    async fn refusal(&mut self, code: Option<i32>) -> Option<String> {
         const DRAIN: Duration = Duration::from_secs(2);
         let fault = match self.log_relay.take() {
             Some(relay) => tokio::time::timeout(DRAIN, relay)
@@ -199,7 +200,7 @@ impl Supervisor {
                 .flatten(),
             None => None,
         };
-        exit_was_a_refusal(code, fault.as_deref())
+        fault.filter(|fault| exit_was_a_refusal(code, Some(fault)))
     }
 
     /// Run `initdb` into an empty data directory. Only a new cluster's
@@ -235,6 +236,21 @@ impl Supervisor {
     /// # Errors
     /// As [`Self::start`].
     pub(super) async fn start_with_sync_name(&mut self) -> Result<()> {
+        let started = self.launch().await;
+        let Err(Error::PostgresRefusedToOpen(refusal)) = &started else {
+            return started;
+        };
+        match self.remove_timeline_cut_short(refusal).await {
+            Ok(true) => self.launch().await,
+            Ok(false) => started,
+            // Tried again, and no refusal: that would have it cloned unjudged.
+            Err(e) => Err(Error::Postgres(format!(
+                "{refusal}; whether that file is only a copy could not be judged: {e}"
+            ))),
+        }
+    }
+
+    async fn launch(&mut self) -> Result<()> {
         // Always reconnect SQL client after PostgreSQL restarts.
         self.invalidate_sql_client().await;
         self.exited = None;
@@ -307,9 +323,9 @@ impl Supervisor {
             // saw the exit, and reaped the child in doing so, so that verdict
             // stands on its own.
             let refused = match (&e, self.postmaster_state()) {
-                (Error::PostgresRefusedToOpen(_), _) => true,
-                (_, Ok(PostmasterState::Exited { code })) => self.exit_refused(code).await,
-                _ => false,
+                (Error::PostgresRefusedToOpen(refusal), _) => Some(refusal.clone()),
+                (_, Ok(PostmasterState::Exited { code })) => self.refusal(code).await,
+                _ => None,
             };
             // Shut down gracefully: a fast shutdown preserves replay
             // progress (restartpoints / minRecoveryPoint), while SIGKILL
@@ -331,11 +347,7 @@ impl Supervisor {
                     );
                 }
             }
-            return Err(if refused {
-                Error::PostgresRefusedToOpen(e.to_string())
-            } else {
-                e
-            });
+            return Err(refused.map_or(e, Error::PostgresRefusedToOpen));
         }
 
         tracing::info!(
@@ -462,10 +474,9 @@ impl Supervisor {
             // everything that needed the lock in between.
             if let Ok(PostmasterState::Exited { code }) = self.postmaster_state() {
                 let detail = format!("the postmaster exited during startup (exit code {code:?})");
-                return Err(if self.exit_refused(code).await {
-                    Error::PostgresRefusedToOpen(detail)
-                } else {
-                    Error::Postgres(detail)
+                return Err(match self.refusal(code).await {
+                    Some(line) => Error::PostgresRefusedToOpen(format!("{detail}: {line}")),
+                    None => Error::Postgres(detail),
                 });
             }
 
@@ -821,6 +832,7 @@ mod tests {
             "FATAL:  database files are incompatible with server",
             "FATAL:  incorrect checksum in control file",
             "FATAL:  requested timeline 2 does not contain minimum recovery point 0/30000A0 on timeline 1",
+            "FATAL:  according to history file, WAL location 0/835FEE8 belongs to timeline 6, but previous recovered WAL file came from timeline 7",
         ] {
             assert!(data_directory_fault(refusal), "missed: {refusal}");
         }
