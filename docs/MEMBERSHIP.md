@@ -90,21 +90,20 @@ node stops writes. The answer to the removal says so. A third voter restores bot
 
 ## Bringing a Removed Node Back
 
-A removed node rejoins with `join`, which discards the old data directory and
-clones the leader afresh:
+A removed node rejoins with `join`, on the data directory it has:
 
 ```bash
 pgbattery join --peer <any-member> --voter
 ```
 
-The discard is gated on lineage. `join` compares the node's `PostgreSQL` system
-identifier against the leader's `/api/v1/cluster/identity`, and clears the data
-directory only on a proven match. A match means the leader holds every write
-this node was ever told was durable — synchronous replication puts each ack on a
-standby, and a leader opens only with all of them — so nothing the
-cluster promised is lost. Anything beyond that was never acknowledged.
+Once the leader has taken it in, it follows like any member that comes back: from
+where its WAL ends, after a `pg_rewind`, or as a clone if the leader no longer
+has the WAL it needs (`docs/STATE_MACHINE.md` §3). A join that is refused leaves
+the directory as it was.
 
-An unproven lineage keeps the data and refuses the join:
+The leader's database has to be the same one. `join` compares the node's
+`PostgreSQL` system identifier against the leader's `/api/v1/cluster/identity`,
+and without a proven match it does not ask to join:
 
 ```
 Error: Data directory /var/lib/postgresql/data is not empty: it holds a database of lineage Some(7577…), and nothing proves that the leader's (Some(7586…)) replaces it. Remove it first or use an empty directory.
@@ -124,11 +123,6 @@ lists it: a torn `raft.db`, or a wiped state volume. It needs no operator. If it
 was a voter, the leader makes it a learner until it holds the log again, then
 promotes it, so for that time the cluster has one voter less. One of two voters
 returns as the voter it was: without it the other can commit nothing.
-
-The cost is a full basebackup rather than catch-up from the WAL the node already
-holds. Reattaching that WAL would additionally need the node proven no further
-ahead than the leader (see `docs/STATE_MACHINE.md` §3a); until that exists, the
-clone is the supported path.
 
 ## API Reference
 

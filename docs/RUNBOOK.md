@@ -37,9 +37,9 @@ list them. A node that still answers the leader is not let go of, and what the
 other nodes have is kept: if one has more than the leader, it leads. With two of
 five nodes lost, name each of them, and then the first one again.
 
-If the lost node turns up after all, do not start it: `pgbattery join` discards
-its data directory for a copy of the leader's. Read what is missing from a
-PostgreSQL started on a copy of that directory.
+If the lost node turns up after all, do not start it: it would follow the leader
+and discard what that one lacks. Read what is missing from a PostgreSQL started
+on a copy of its data directory.
 
 A node that answers `NotYet(NoServer)` has a database that PostgreSQL does not
 open, which may hold such writes too. Its own log says why.

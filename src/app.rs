@@ -33,7 +33,7 @@ use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{
     LeaderResponse, ManagementApiState, MemberInfo, start_management_api,
 };
-use crate::supervisor::{BackupManager, FenceSession, Supervisor, data_dir};
+use crate::supervisor::{BackupManager, FenceSession, GivenUpStore as _, Supervisor, data_dir};
 
 use openraft::BasicNode;
 
@@ -1174,14 +1174,16 @@ impl App {
     /// rejoining with the same ID. Its stale term / vote / log state would
     /// otherwise prevent it from accepting the current cluster's leader.
     ///
-    /// The PG data directory is intentionally NOT touched here — that
-    /// decision belongs to the operator. Existing PG data can be caught up
-    /// via `pg_rewind` (fast, differential) or discarded manually for a
-    /// full `pg_basebackup` (slow, pristine).
+    /// The database stays, unless the store says that it may not be one: a
+    /// rewind was at it, or it lacks WAL of the leader it was rewound onto.
     fn wipe_raft_state(&self) -> Result<()> {
         let raft_dir = self.config.get_raft_data_dir();
         if !raft_dir.exists() {
             return Ok(());
+        }
+        let on_record = RedbLogStorage::new(raft_dir.join("raft.db"))?.load()?;
+        if on_record.is_some() {
+            data_dir::give_up(&self.config.pg_data_dir)?;
         }
         warn!(
             path = %raft_dir.display(),
@@ -1228,36 +1230,22 @@ impl App {
         Ok(leader)
     }
 
-    /// Let go of a database consensus no longer accounts for.
-    ///
-    /// Reaching a join at all means the node is not resuming: it holds no Raft
-    /// state, or the cluster has said it is not a member. Keeping its database
-    /// would strand a node that lost its Raft store. Discarding it is safe only
-    /// against a leader of the same lineage, which by W1 and V1 holds every
-    /// acked write: synchronous replication puts each ack on a standby, and a
-    /// leader opens only with all of them. What this node holds beyond that
-    /// was never promised to anyone.
-    async fn release_data_dir(&self, leader_lineage: Option<u64>) -> Result<()> {
+    /// Refuse to join with a database that is not shown to be this cluster's:
+    /// the reconciler would replace it by a clone of the leader's.
+    async fn refuse_foreign_database(&self, leader_lineage: Option<u64>) -> Result<()> {
         let data_dir = &self.config.pg_data_dir;
         if !data_dir::holds_database(data_dir)? {
             return Ok(());
         }
         let lineage = self.local_cluster_lineage().await;
-        if !clone_supersedes_local_data(lineage, leader_lineage) {
-            anyhow::bail!(
-                "Data directory {} is not empty: it holds a database of lineage {lineage:?}, \
-                 and nothing proves that the leader's ({leader_lineage:?}) replaces it. Remove \
-                 it first or use an empty directory.",
-                data_dir.display()
-            );
-        }
-        warn!(
-            data_dir = %data_dir.display(),
-            lineage,
-            "Discarding a database consensus no longer accounts for; the leader of the same \
-             lineage holds every acked write"
+        anyhow::ensure!(
+            clone_supersedes_local_data(lineage, leader_lineage),
+            "Data directory {} is not empty: it holds a database of lineage {lineage:?}, \
+             and nothing proves that the leader's ({leader_lineage:?}) replaces it. Remove \
+             it first or use an empty directory.",
+            data_dir.display()
         );
-        Ok(data_dir::give_up(data_dir)?)
+        Ok(())
     }
 
     /// Ask the leader to take this node in with an empty Raft log.
@@ -1313,8 +1301,8 @@ impl App {
     /// 1. Check for existing state (rejoin detection)
     /// 2. Discover leader from peer
     /// 3. Register as Raft learner with leader
-    /// 4. Start the node, whose reconciler clones the leader's database as it
-    ///    would for any member without one
+    /// 4. Start the node, whose reconciler has its database follow the leader's,
+    ///    or clones that if it has none, as for any member
     /// 5. With `auto_promote`, the leader promotes it to voter once caught up
     ///    (committed voter intent, recorded at registration)
     ///
@@ -1323,8 +1311,8 @@ impl App {
     /// 2. Register as Raft learner (optionally auto-promote to voter)
     ///
     /// # Errors
-    /// Returns an error if the peer is unreachable, the local database cannot
-    /// be given up, or registration or node startup fails.
+    /// Returns an error if the peer is unreachable, the local database is not
+    /// shown to be the cluster's, or registration or node startup fails.
     pub async fn run_join_flow(self, peer_addr: String, auto_promote: bool) -> Result<()> {
         let client = self.join_client()?;
 
@@ -1362,8 +1350,7 @@ impl App {
                 }
                 Ok(false) => {
                     // Removed from cluster. Wipe the stale Raft state and fall
-                    // through to the join path, which re-clones from the
-                    // leader once it has proved the same lineage.
+                    // through to the join path.
                     self.wipe_raft_state()?;
                 }
                 Err(e) => {
@@ -1386,14 +1373,24 @@ impl App {
             "Starting pgbattery join process"
         );
 
-        let leader = self.discover_join_leader(&client, &peer_addr).await?;
-
-        let leader_lineage = self.peer_cluster_lineage(&client, &leader).await;
-        self.release_data_dir(leader_lineage).await?;
-        self.register_with_leader(&client, &leader, auto_promote)
-            .await?;
-
+        self.be_taken_in(&client, &peer_addr, auto_promote).await?;
         self.run_data_node(Start::Joined).await
+    }
+
+    /// Have the leader that `peer_addr` names take this node in, with whatever
+    /// database it has. That one may be the last to hold an acknowledged write,
+    /// so nothing here gives it up: the reconciler goes on from it, rewinds it
+    /// or replaces it, once a leader has opened, as for any node that comes back.
+    async fn be_taken_in(
+        &self,
+        client: &reqwest::Client,
+        peer_addr: &str,
+        voter: bool,
+    ) -> Result<()> {
+        let leader = self.discover_join_leader(client, peer_addr).await?;
+        let leader_lineage = self.peer_cluster_lineage(client, &leader).await;
+        self.refuse_foreign_database(leader_lineage).await?;
+        self.register_with_leader(client, &leader, voter).await
     }
 }
 
@@ -1502,12 +1499,17 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
 )]
 mod tests {
     use super::{
-        App, Arc, RedbLogStorage, Start, Supervisor, clone_supersedes_local_data, data_dir,
-        peer_speaks_for_lineage, retry_join_step,
+        App, Arc, LeaderResponse, RedbLogStorage, Start, Supervisor, clone_supersedes_local_data,
+        data_dir, peer_speaks_for_lineage, retry_join_step,
     };
+    use crate::observability::management_api::ClusterIdentityResponse;
     use crate::supervisor::GivenUpStore as _;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
     use pgbattery_core::{GivenUp, Rewind, WalEnd};
     use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
     /// A node with its data in `dir` and no `PostgreSQL` programs to run there.
@@ -1592,17 +1594,100 @@ mod tests {
         assert_eq!(store.load().unwrap(), Some(given_up));
     }
 
-    /// What this binary finds of a clone an older one left: it looks like a
-    /// database, and nothing proves whose.
+    /// A leader on the cluster of lineage 7 that answers every join with
+    /// `status`, and how many it was asked.
+    async fn leader_answering(status: StatusCode) -> (String, Arc<AtomicU32>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let asked = Arc::new(AtomicU32::new(0));
+        let joins = Arc::clone(&asked);
+        let leader = LeaderResponse {
+            leader_id: Some(2),
+            leader_addr: None,
+            leader_pg_addr: None,
+            leader_mgmt_addr: Some(addr.clone()),
+        };
+        let identity = ClusterIdentityResponse {
+            node_id: 2,
+            cluster_lineage: Some(7),
+        };
+        let join = move || {
+            joins.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(status)
+        };
+        let leader = serde_json::to_string(&leader).unwrap();
+        let identity = serde_json::to_string(&identity).unwrap();
+        let api = axum::Router::new()
+            .route("/api/v1/cluster/leader", get(leader))
+            .route("/api/v1/cluster/identity", get(identity))
+            .route("/api/v1/cluster/join", post(join));
+        tokio::spawn(async move { axum::serve(listener, api).await });
+        (addr, asked)
+    }
+
+    /// It may hold the last copy of an acknowledged write, which a leader that
+    /// has not opened waits for. One of another cluster is never replaced.
     #[tokio::test]
-    async fn a_database_of_unknown_lineage_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir(&data).unwrap();
-        std::fs::write(data.join("PG_VERSION"), "18").unwrap();
-        let app = app_in(dir.path());
-        app.release_data_dir(Some(7)).await.unwrap_err();
-        assert!(data_dir::holds_database(&data).unwrap());
+    async fn a_node_that_asks_to_join_keeps_its_database() {
+        for (status, lineage, asks) in [
+            (StatusCode::CONFLICT, Some(7), true),
+            (StatusCode::OK, Some(7), true),
+            (StatusCode::OK, Some(8), false),
+            (StatusCode::OK, None, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir_all(data.join("global")).unwrap();
+            std::fs::write(data.join("PG_VERSION"), "18").unwrap();
+            if let Some(lineage) = lineage {
+                std::fs::write(data.join("global/pg_control"), "").unwrap();
+                // By another process: a file this one has open for writing
+                // cannot run while a child of another test holds it too.
+                let script = "printf '#!/bin/sh\\necho Database system identifier: %s\\n' \
+                              \"$1\" > \"$0\" && chmod +x \"$0\"";
+                let written = Command::new("sh")
+                    .args(["-c", script])
+                    .arg(dir.path().join("pg_controldata"))
+                    .arg(lineage.to_string())
+                    .status()
+                    .unwrap();
+                assert!(written.success());
+            }
+            let (leader, asked) = leader_answering(status).await;
+            let app = app_in(dir.path());
+            let client = app.join_client().unwrap();
+            let taken_in = app.be_taken_in(&client, &leader, true).await;
+            assert_eq!(taken_in.is_ok(), asks && status.is_success());
+            assert_eq!(asked.load(Ordering::Relaxed), u32::from(asks));
+            assert!(
+                data_dir::holds_database(&data).unwrap(),
+                "answered {status}, lineage {lineage:?}"
+            );
+        }
+    }
+
+    /// Only the store says that a rewind left it half done. Started without
+    /// that, it would pass for a primary's.
+    #[test]
+    fn a_removed_node_forgets_its_directory_with_the_word_on_it() {
+        let (timeline, lsn) = (1, 0x0300_0060);
+        let end = WalEnd { timeline, lsn };
+        let rewind = Rewind::Begun;
+        for (on_record, kept) in [(None, true), (Some(GivenUp { end, rewind }), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let app = app_in(dir.path());
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            std::fs::write(data.join("PG_VERSION"), "18").unwrap();
+            let raft = app.config.get_raft_data_dir();
+            std::fs::create_dir(&raft).unwrap();
+            let store = RedbLogStorage::new(raft.join("raft.db")).unwrap();
+            store.save(on_record).unwrap();
+            drop(store);
+            app.wipe_raft_state().unwrap();
+            assert!(std::fs::read_dir(&raft).unwrap().next().is_none());
+            assert_eq!(data_dir::holds_database(&data).unwrap(), kept);
+        }
     }
 
     /// Being taken in anew fails for reasons outside this node, such as a

@@ -2739,7 +2739,7 @@
         },
         {
           "type": "cmd",
-          "comment": "node3's command is 'pgbattery join --peer ... --voter'. It learns it is no longer a member, wipes its Raft state, and reaches the join path with a complete data directory. That directory is discarded and re-cloned only because the leader proves the same PostgreSQL lineage (STATE_MACHINE \u00a73a) \u2014 an operator wiping it by hand is no longer the documented procedure.",
+          "comment": "node3's command is 'pgbattery join --peer ... --voter'. It learns it is no longer a member, wipes its Raft state, and joins on the complete data directory it has, which the leader's identity shows to be this cluster's (STATE_MACHINE \u00a73a).",
           "cmd": "docker compose start node3"
         },
         {
