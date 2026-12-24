@@ -6,6 +6,18 @@ Raft-based HA manager for PostgreSQL. Rust binary (`pgbattery`) that manages a 3
 
 If you observe inconsistent state (split-brain, lost writes, stuck replication, missing slots), **STOP**, root-cause, and fix it in the same session. There is no bug list: an understood-but-unfixed defect is a defect the next run will hit. Write it up only to explain a fix you are landing.
 
+### The loop for every bug
+
+1. State the invariant in one sentence.
+2. Try to break it, with random seeds and with a proof.
+3. Cut the failure down to the smallest case, and confirm it on real PostgreSQL or with Jepsen.
+4. Fix it in one place, preferably by removing the bad state instead of adding a check.
+5. Prove it, and see the same failing case turn green.
+6. Take the fix out once, and check that the test goes red again.
+7. Look for siblings, correct the model if it missed the bug, and keep the failing case forever.
+
+Not every bug needs Jepsen, but every bug needs one confirmation on a real system: a proof or a simulation covers only the model it is written in.
+
 ## State machines: `docs/STATE_MACHINE.md` is canonical
 
 Canonical reference for Raft role, lease, PG process role, sync replication, gateway routing, app orchestration, and lease enforcement — including each definitive source of truth.
