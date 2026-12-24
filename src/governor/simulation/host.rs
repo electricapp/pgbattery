@@ -207,6 +207,13 @@ impl Host {
         {
             history.elected(until, self.seat.node, term, &self.data.writes());
         }
+        let relays = {
+            let lease = parts.lease.read();
+            lease.is_leader() && lease.relays()
+        };
+        if history.begins_to_relay(self.seat.node, relays) {
+            history.showed(self.data.shows(self.seat.node));
+        }
         Some(Observation {
             led_term,
             node: self.seat.node,

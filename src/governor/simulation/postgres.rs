@@ -225,6 +225,22 @@ impl DataDirectory {
         self.0.lock().wal.writes()
     }
 
+    /// What a reader of `node`'s server sees: a commit that waits for its
+    /// standbys is not there yet.
+    pub(super) fn shows(&self, node: NodeId) -> Shown {
+        let pg = self.0.lock();
+        let waiting = pg.server.iter().flat_map(|server| &server.waiting);
+        let waiting: HashSet<u64> = waiting.map(|commit| commit.write).collect();
+        let mut writes = pg.wal.writes();
+        writes.retain(|write| !waiting.contains(write));
+        let list = pg.sync_list().filter(|_| pg.is_primary());
+        Shown {
+            node,
+            writes,
+            required: list.map_or(0, |(required, _)| required),
+        }
+    }
+
     /// How many standbys stream from this server.
     pub(super) fn standbys(&self) -> usize {
         let pg = self.0.lock();
@@ -745,9 +761,6 @@ impl PgControl for Pg {
     }
 
     async fn set_readonly(&self, readonly: bool) -> Result<()> {
-        // As the caller could last see it.
-        let log = self.log_state.get();
-        let by_async = log.is_some_and(|log| log.read().sync_replication_active == Some(false));
         self.query(|pg| {
             if pg.standby || pg.readonly == readonly {
                 return;
@@ -756,15 +769,8 @@ impl PgControl for Pg {
             if readonly {
                 self.log("writes closed");
             } else {
-                let writes = pg.wal.writes();
                 self.history
-                    .opened(self.clock.elapsed(), self.node, &writes);
-                let list = pg.sync_list().filter(|_| !by_async);
-                self.history.showed(Shown {
-                    node: self.node,
-                    writes,
-                    required: list.map_or(0, |(required, _)| required),
-                });
+                    .opened(self.clock.elapsed(), self.node, &pg.wal.writes());
             }
         })
         .await

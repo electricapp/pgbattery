@@ -411,6 +411,9 @@ pub struct ModelPg {
     /// Where this server's WAL ends, and how much of it its standbys have.
     pub wal_end: u64,
     pub standbys_flushed: u64,
+    /// This node's lease, if it lapses and returns while the standbys are
+    /// asked what they hold.
+    pub lapses: Option<super::SharedLeaseState>,
     /// Whether the postmaster this node owned has exited.
     pub exited: bool,
     /// The leader has no primary to follow yet.
@@ -448,6 +451,7 @@ impl Default for ModelPg {
             sync_standbys: 0,
             wal_end: 0,
             standbys_flushed: 0,
+            lapses: None,
             exited: false,
             leader_not_ready: false,
             readonly: std::sync::Mutex::new(false),
@@ -726,6 +730,9 @@ impl PgControl for ModelPg {
 
     async fn sync_standbys_holding(&self, end: u64) -> Result<usize> {
         self.note(&format!("sync_standbys_holding({end})"));
+        if let Some(lease) = &self.lapses {
+            lease.write().expose();
+        }
         Ok(if self.standbys_flushed < end {
             0
         } else {

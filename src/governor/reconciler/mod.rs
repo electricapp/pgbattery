@@ -711,15 +711,20 @@ impl NodeReconciler {
     /// The hold-down gates the open, not only a promotion: a leader re-elected
     /// over a primary that was never demoted promotes nothing.
     ///
-    /// Gateways relay to this primary only once this has seen writes open since
+    /// Gateways relay to this primary only once the same has been shown since
     /// it last came to show commits no standby holds (`LeaseState::expose`).
+    /// That writes are open shows nothing: the fence can still be ending
+    /// sessions when a returned lease reopens them.
     async fn open_writes<P: PgControl>(
         &mut self,
         pg: &P,
         view: &View,
         required: usize,
     ) -> WriteGate {
-        let exposures = self.lease.read().exposures();
+        let (mut exposures, mut shown) = {
+            let lease = self.lease.read();
+            (lease.exposures(), lease.shows_only_held_commits())
+        };
         let waiting = if view.has_quorum {
             WriteGate::Opening
         } else {
@@ -737,8 +742,16 @@ impl NodeReconciler {
         }
         // Open only when a reload would not close it again.
         let open = state.read_only.settled(false);
+        if !open && shown {
+            // Every start is born fenced, so this may be another server than
+            // the one last asked about.
+            let mut lease = self.lease.write();
+            lease.expose();
+            (exposures, shown) = (lease.exposures(), false);
+            drop(lease);
+        }
         // Asked whatever the mode: async may end before the last look at it.
-        let holders = if open || state.sync_list_empty {
+        let holders = if shown || state.sync_list_empty {
             0
         } else {
             self.released.holders(pg, exposures).await
@@ -746,7 +759,7 @@ impl NodeReconciler {
         // Re-read immediately before opening.
         let async_ended = self.cluster_state.read().sync_replication_active == Some(true);
         let committed_async = view.committed_sync == Some(false) && !async_ended;
-        let (lease_valid, anchor, held) = {
+        let (lease_valid, exposed_since, anchor, held) = {
             let lease = self.lease.read();
             let anchor = lease.failover_anchor();
             let held = follow::promotion_lease_holddown(
@@ -755,20 +768,20 @@ impl NodeReconciler {
                 crate::governor::DEFAULT_LEASE_DURATION,
             )
             .is_some();
-            (lease.is_valid(), anchor, held)
+            let exposed_since = lease.exposures() != exposures;
+            (lease.is_valid(), exposed_since, anchor, held)
         };
-        if open {
-            let mut lease = self.lease.write();
-            lease.saw_writes_open(exposures);
-            if !held {
-                lease.spend_failover_anchor(anchor);
-            }
-            drop(lease);
-            return WriteGate::Open;
+        if open && !held {
+            self.lease.write().spend_failover_anchor(anchor);
         }
-        let stays_closed = if !lease_valid {
+        let stays_closed = if exposed_since {
+            // What the standbys were asked about is no longer all there is.
+            Some(StaysClosed::CommitsUnheld)
+        } else if shown {
+            None
+        } else if !open && !lease_valid {
             Some(StaysClosed::NoLease)
-        } else if held {
+        } else if !open && held {
             Some(StaysClosed::HoldDown)
         } else {
             opening::undelivered(state, holders, required, committed_async)
@@ -776,6 +789,10 @@ impl NodeReconciler {
         self.closed_for.note(stays_closed);
         if stays_closed.is_some() {
             return waiting;
+        }
+        if open {
+            self.lease.write().saw_writes_open(exposures);
+            return WriteGate::Open;
         }
         // Traced as the gate admits it: the fence can see writes open before
         // the call returns.
@@ -1310,6 +1327,70 @@ mod tests {
         assert!(pg.is_readonly(), "held a new lapse to the last one's end");
     }
 
+    /// The standbys held all there was when they were asked, and then the
+    /// fence released more.
+    #[tokio::test]
+    async fn a_lapse_during_the_pass_keeps_writes_closed() {
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut pg = ModelPg {
+            sync_standbys: 1,
+            lapses: Some(Arc::clone(&node.lease)),
+            ..ModelPg::default().starting_readonly()
+        };
+        let out = node.pass(&mut pg, &leading()).await;
+        assert!(
+            pg.is_readonly(),
+            "opened on an answer from before the lapse"
+        );
+        assert_eq!(out.again_in, Some(OPENING_INTERVAL));
+
+        pg.lapses = None;
+        node.pass(&mut pg, &leading()).await;
+        assert!(!pg.is_readonly());
+    }
+
+    /// The lease was back and writes open again before the fence had ended the
+    /// last session, so that they are open says nothing of what it released.
+    #[tokio::test]
+    async fn open_writes_vouch_for_nothing_a_standby_does_not_hold() {
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut pg = ModelPg {
+            sync_standbys: 1,
+            ..ModelPg::default()
+        };
+        node.pass(&mut pg, &leading()).await;
+        assert!(node.lease.read().relays());
+
+        node.lease.write().expose();
+        pg.wal_end = 20;
+        let out = node.pass(&mut pg, &leading()).await;
+        assert!(!node.lease.read().relays(), "relayed reads of them");
+        assert_eq!(out.again_in, Some(OPENING_INTERVAL));
+
+        pg.standbys_flushed = 20;
+        node.pass(&mut pg, &leading()).await;
+        assert!(node.lease.read().relays());
+    }
+
+    /// A server that something else restarted comes back closed, over commits
+    /// its last sessions were still waiting on.
+    #[tokio::test]
+    async fn a_restarted_server_is_asked_about_again() {
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut pg = ModelPg {
+            sync_standbys: 1,
+            ..ModelPg::default().starting_readonly()
+        };
+        node.pass(&mut pg, &leading()).await;
+        assert!(node.lease.read().relays());
+
+        pg.wal_end = 20;
+        let pg = &mut pg.starting_readonly();
+        node.pass(pg, &leading()).await;
+        assert!(pg.is_readonly(), "opened on what the last server had shown");
+        assert!(!node.lease.read().relays());
+    }
+
     /// Nothing is promised of a standby then, so none is waited for.
     #[tokio::test]
     async fn a_returned_lease_waits_for_no_standby_under_committed_async() {
@@ -1586,7 +1667,10 @@ mod tests {
             out.effects
         );
 
-        let mut open = ModelPg::default();
+        let mut open = ModelPg {
+            sync_standbys: 1,
+            ..ModelPg::default()
+        };
         let out = node.pass(&mut open, &view).await;
         assert!(
             out.effects.contains(&Effect::PrimaryOpened(3)),

@@ -263,25 +263,25 @@ impl LeaseState {
     /// This node's `PostgreSQL` may show commits that no standby holds from
     /// here on: a commit still waiting for its standbys becomes visible when
     /// its session is ended, or when a crashed server starts again. No gateway
-    /// relays to it until writes are seen open afterwards.
+    /// relays to it until [`Self::saw_writes_open`] covers this.
     pub(super) const fn expose(&mut self) {
         self.exposures += 1;
     }
 
-    /// Read before the probe whose answer goes to [`Self::saw_writes_open`].
+    /// Read before the probes whose answers go to [`Self::saw_writes_open`].
     pub(crate) const fn exposures(&self) -> u64 {
         self.exposures
     }
 
-    /// Writes were seen open by a probe sent after `exposures` was read. An
-    /// exposure since then is not covered by what the probe saw.
+    /// Writes are open over standbys that hold every commit readable here, by
+    /// probes sent after `exposures` was read. They cover no exposure since.
     pub(crate) const fn saw_writes_open(&mut self, exposures: u64) {
         self.opened = exposures;
     }
 
     /// Whether every commit readable here is one its standbys hold, as far as
     /// commits wait for standbys at all.
-    const fn shows_only_held_commits(&self) -> bool {
+    pub(super) const fn shows_only_held_commits(&self) -> bool {
         self.opened == self.exposures
     }
 

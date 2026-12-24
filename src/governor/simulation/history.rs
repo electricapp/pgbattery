@@ -55,7 +55,11 @@ pub(super) struct Observation {
     pub committed_async: bool,
 }
 
-/// What a primary showed its readers as it opened.
+/// How long after async ends a leader may still act on having seen it: its
+/// last look at the mode, and the statement that opens writes.
+const MODE_SETTLES: Duration = Duration::from_millis(50);
+
+/// What a leader's readers saw as its gateways began to relay to it.
 pub(super) struct Shown {
     pub node: NodeId,
     pub writes: Vec<u64>,
@@ -83,8 +87,12 @@ struct Record {
     turned: bool,
     /// When each node was first seen writable without a lease.
     unfenced: BTreeMap<NodeId, Duration>,
-    /// Openings not yet held to the disks.
+    /// Leaders whose gateways relay to them.
+    relaying: BTreeSet<NodeId>,
+    /// What they showed as that began, not yet held to the disks.
     shown: Vec<Shown>,
+    /// When each node's log last said async.
+    async_seen: BTreeMap<NodeId, Duration>,
     violation: Option<String>,
     tally: Tally,
 }
@@ -210,17 +218,35 @@ impl History {
         }
     }
 
-    /// L4: gateways relay reads to a primary once it opens, so what it shows
-    /// then must outlive it, on the disks of as many others as a commit waits
-    /// for.
+    /// Whether gateways `relays` reads to this leader now and did not before.
+    pub(super) fn begins_to_relay(&self, node: NodeId, relays: bool) -> bool {
+        let mut record = self.0.lock();
+        if relays {
+            record.relaying.insert(node)
+        } else {
+            record.relaying.remove(&node);
+            false
+        }
+    }
+
+    /// L4: what a leader shows once gateways relay to it must outlive it, on
+    /// the disks of as many others as a commit waits for.
     pub(super) fn showed(&self, shown: Shown) {
         self.0.lock().shown.push(shown);
     }
 
-    /// Hold what primaries showed as they opened to the `disks` of the nodes:
-    /// a standby that has stopped since still has it.
+    /// Hold what leaders showed to the `disks` of the nodes: a standby that
+    /// has stopped since still has it.
     pub(super) fn hold_shown(&self, at: Duration, disks: impl Fn() -> Vec<(NodeId, Vec<u64>)>) {
-        let shown = std::mem::take(&mut self.0.lock().shown);
+        let shown: Vec<Shown> = {
+            let mut record = self.0.lock();
+            let shown = std::mem::take(&mut record.shown);
+            let by_async = |node| {
+                let seen = record.async_seen.get(&node);
+                seen.is_some_and(|seen| at.saturating_sub(*seen) < MODE_SETTLES)
+            };
+            shown.into_iter().filter(|s| !by_async(s.node)).collect()
+        };
         if shown.is_empty() {
             return;
         }
@@ -245,8 +271,8 @@ impl History {
                     at,
                     "L4",
                     format_args!(
-                        "node{node} opened over {} writes that {holding} other nodes have on \
-                         disk, not {required}",
+                        "node{node} serves reads of {} writes that {holding} other nodes have \
+                         on disk, not {required}",
                         writes.len()
                     ),
                 );
@@ -331,6 +357,9 @@ impl History {
     fn follow_mode(&self, at: Duration, host: &Observation) {
         let mut record = self.0.lock();
         let node = host.node;
+        if host.committed_async {
+            record.async_seen.insert(node, at);
+        }
         if !host.committed_async {
             if record.committed_async.remove(&node) {
                 record.turned = true;
@@ -358,7 +387,9 @@ impl History {
 
     /// Forget how long `node` has been writable: it did not run meanwhile.
     pub(super) fn stopped_running(&self, node: NodeId) {
-        self.0.lock().unfenced.remove(&node);
+        let mut record = self.0.lock();
+        record.unfenced.remove(&node);
+        record.relaying.remove(&node);
     }
 }
 

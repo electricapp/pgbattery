@@ -59,7 +59,7 @@ impl ClosedFor {
     pub(super) fn note(&mut self, reason: Option<StaysClosed>) {
         if self.0 != reason {
             if let Some(reason) = reason {
-                info!(?reason, "Writes stay closed");
+                info!(?reason, "Primary stays closed to clients");
             }
             self.0 = reason;
         }
