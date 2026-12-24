@@ -68,6 +68,12 @@ If lag keeps growing:
 2. Check disk I/O on the follower.
 3. If lag stays high, demote to learner and investigate before promoting again.
 
+If a follower is up but follows nobody, and `pgbattery_pg_rewind_refused_data_loss_risk` keeps rising on it, it holds more than 16 MB of WAL the leader lacks from a time when commits were acknowledged without a standby. Some of them may exist nowhere else, so pgbattery does not discard them:
+
+1. Read what the leader is missing from the follower's own PostgreSQL port. It is up, and read-only.
+2. Copy what you need to the leader.
+3. Stop the node, empty its data directory and start it again: it clones the leader.
+
 ## 6. Management API Hints
 
 - `GET /api/v1/cluster/leader` – who’s leader right now?

@@ -25,7 +25,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use pgbattery_core::{NodeId, Result, WalEnd};
 
-use crate::supervisor::{Followed, PgWriteState, RunningWal, TimelineInfo};
+use crate::supervisor::{Followed, PgWriteState, TimelineInfo};
 
 /// The `PostgreSQL` operations the orchestration layer performs.
 ///
@@ -186,8 +186,8 @@ impl PgFence for crate::supervisor::FenceSession {
 /// Boxed futures, unlike its neighbours: [`super::network::LocalWal`] is held
 /// by every peer connection, and a type parameter would reach all of Raft.
 pub trait VoteSession: std::fmt::Debug + Send + Sync {
-    /// Where the running server's WAL ends.
-    fn wal_end(&self) -> BoxFuture<'_, Result<RunningWal>>;
+    /// Where the running server's WAL ends, `None` while it cannot say.
+    fn wal_end(&self) -> BoxFuture<'_, Result<Option<WalEnd>>>;
 
     fn has_data_directory(&self) -> bool;
 
@@ -202,7 +202,7 @@ pub trait VoteSession: std::fmt::Debug + Send + Sync {
 }
 
 impl VoteSession for crate::supervisor::FenceSession {
-    fn wal_end(&self) -> BoxFuture<'_, Result<RunningWal>> {
+    fn wal_end(&self) -> BoxFuture<'_, Result<Option<WalEnd>>> {
         Box::pin(Self::wal_end(self))
     }
 

@@ -26,6 +26,7 @@ use super::net::{Net, mgmt_addr, node_at, pg_addr, raft_addr};
 use super::postgres::{DataDirectory, FenceSession, Pg};
 use super::runtime::HostClock;
 use super::schedule::Timings;
+use super::wal::RECORD;
 use crate::config::PeerConfig;
 use crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
 use crate::governor::core::Core;
@@ -445,7 +446,10 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
 async fn client(pg: Pg, writes: Arc<AtomicU64>) {
     loop {
         pg.takes(20..150).await;
-        pg.write(writes.fetch_add(1, Ordering::Relaxed)).await;
+        let write = writes.fetch_add(1, Ordering::Relaxed);
+        // Of any size, so two histories do not line up by accident.
+        let size = RECORD << pg.rng.lock().random_range(0..6);
+        pg.write(write, size).await;
     }
 }
 

@@ -6,7 +6,8 @@
 # `types`: every name must resolve to an enum/struct/trait/type or enum variant
 #          in src/ or crates/, unless listed under [foreign].
 
-enums.StandbyAction = ["NoOp", "Defer", "Detach", "Repoint", "Rewind", "Reprovision"]
+enums.StandbyAction = ["NoOp", "Defer", "Attach", "Repoint", "Rewind", "TurnBack", "Reprovision"]
+enums.WalStanding = ["On", "Past", "Unplaced", "Unknown"]
 enums.ReplicaHealth = ["Healthy", "Lagging", "Unhealthy"]
 enums.ClusterCommand = [
   "AddNode",
@@ -110,7 +111,6 @@ types = [
   "LocalWal",
   "VoteFrame",
   "WalEnd",
-  "RunningWal",
   "TimelineClaim",
   "TimelineTerms",
   "PromotionStep",

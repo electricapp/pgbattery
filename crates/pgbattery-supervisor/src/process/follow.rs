@@ -9,11 +9,21 @@ use pgbattery_core::{Error, ReplicationSlot, Result};
 use tokio::fs;
 use tokio::process::Command;
 
-use super::config_files::{clear_dir_contents, with_auto_conf_setting};
-use super::rewind::{RewindOutcome, RewindRecovery, former_primary_rewound, rewind_recovery};
+use super::config_files::{
+    SYNC_NAME, clear_dir_contents, conninfo_address, with_auto_conf_setting,
+};
+use super::rewind::{
+    RewindOutcome, RewindRecovery, former_primary_rewound, judge_discard, rewind_recovery,
+};
+use super::standing::{Divergence, WalStanding};
 use super::{
     PostmasterState, Supervisor, SupervisorConfig, bounded_peer_conninfo, parse_lsn_local,
 };
+
+/// How long a standby just started gets to say where its WAL ends, before the
+/// next pass asks it, and how often it is asked.
+const PLACE_BUDGET: Duration = Duration::from_secs(1);
+const PLACE_POLL: Duration = Duration::from_millis(20);
 
 /// Outcome of a timeline comparison against the leader.
 ///
@@ -136,47 +146,52 @@ const fn former_primary_action(timeline: TimelineCheck) -> FormerPrimaryAction {
 enum StandbyAction {
     /// Already streaming from the requested leader on a matching timeline.
     NoOp,
-    /// Decision deferred (leader unreachable, transient streaming gap, or
-    /// another cluster's data at its address). Caller returns Ok(()) and lets
-    /// the reconcile loop retry.
+    /// Decision deferred (leader unreachable or not a primary yet, transient
+    /// streaming gap, or another cluster's data at its address). Caller
+    /// returns Ok(()) and lets the reconcile loop retry.
     Defer,
-    /// The new leader does not answer as a primary yet. Stop taking WAL from
-    /// the former one: what it still writes may be past the point the new
-    /// leader forks at, and only a rewind undoes that. Then retry.
-    Detach,
-    /// Config differs but timelines are compatible — rewrite the conninfo
-    /// and reload; the walreceiver reconnects to the new leader with no
-    /// restart and no `pg_rewind`.
+    /// The leader's history cannot be held against this standby's WAL before
+    /// that is replayed. Stream from it without the sync name, then retry.
+    Attach,
+    /// All of this standby's WAL is on the leader's history — rewrite the
+    /// conninfo, sync name included, and reload; the walreceiver reconnects
+    /// to the new leader with no restart and no `pg_rewind`.
     Repoint,
-    /// Timeline divergence (either via remote probe or via local-LSN-ahead
-    /// detection) — `pg_rewind` required before restart.
-    Rewind,
+    /// This standby holds WAL the leader's history does not have — `pg_rewind`
+    /// it, or follow nobody if that may cost more than the RPO allows.
+    Rewind(Divergence),
+    /// This standby is headed for a promotion that came to nothing — restart
+    /// it without that one's history. See [`Supervisor::dead_branches`].
+    TurnBack,
     /// The leader no longer holds WAL this standby still needs — discard the
     /// directory and clone the leader's. See [`streaming_gap_action`].
     Reprovision,
 }
 
-/// What a "timelines match but we are not streaming" gap means for the
-/// standby, given the two probes that can distinguish the cases.
+/// How a standby follows a leader it is not configured for, by where its WAL
+/// stands against that leader's history.
+const fn action_to_follow(standing: WalStanding) -> StandbyAction {
+    match standing {
+        WalStanding::On => StandbyAction::Repoint,
+        WalStanding::Past(divergence) => StandbyAction::Rewind(divergence),
+        WalStanding::Unplaced => StandbyAction::Attach,
+        WalStanding::Unknown => StandbyAction::Defer,
+    }
+}
+
+/// What it means that a standby on its leader's history is not streaming.
 ///
-/// `local_ahead` is `Supervisor::local_ahead_of_leader`; `can_continue` is
-/// `Supervisor::replay_can_continue`. `None` from either is a probe that could
-/// not answer, and nothing is done on an unanswered probe.
-const fn streaming_gap_action(
-    local_ahead: Option<bool>,
-    can_continue: Option<bool>,
-) -> StandbyAction {
-    match (local_ahead, can_continue) {
-        // The leader was rewound past our replay position (a backup restore,
-        // say): PG can never reconnect, and `pg_rewind` is what converges us.
-        (Some(true), _) => StandbyAction::Rewind,
-        // The leader is at-or-ahead, we hold no WAL past where replay stopped,
-        // and the leader no longer holds the segment it stopped in. No node
-        // holds WAL from before it was leader, so no retry and no rewind
-        // reaches across the hole — only a fresh clone does.
-        (Some(false), Some(false)) => StandbyAction::Reprovision,
+/// `can_continue` is `Supervisor::replay_can_continue`. `None` is a probe that
+/// could not answer, and nothing is done on an unanswered probe.
+const fn streaming_gap_action(can_continue: Option<bool>) -> StandbyAction {
+    match can_continue {
+        // We hold no WAL past where replay stopped, and the leader no longer
+        // holds the segment it stopped in. No node holds WAL from before it
+        // was leader, so no retry and no rewind reaches across the hole — only
+        // a fresh clone does.
+        Some(false) => StandbyAction::Reprovision,
         // There is WAL left to replay or receive, so PG recovers this itself.
-        (Some(false), Some(true) | None) | (None, _) => StandbyAction::Defer,
+        Some(true) | None => StandbyAction::Defer,
     }
 }
 
@@ -205,35 +220,11 @@ impl Supervisor {
     /// into the writer means the orchestration layer can stay dumb and
     /// trust this layer.
     pub(super) async fn configure_standby(&self, leader_addr: SocketAddr) -> Result<bool> {
-        let existing = self.read_auto_conf().await?;
-        let new_config = Self::compute_standby_auto_conf(&existing, leader_addr, &self.config);
-
-        if new_config == existing {
-            tracing::debug!(leader = %leader_addr, "postgresql.auto.conf already current");
-            return Ok(false);
-        }
-
-        self.write_file_durably(&self.auto_conf_path(), new_config.as_bytes())
-            .await?;
-        tracing::debug!(leader = %leader_addr, "Standby configured (preserved existing settings)");
-        Ok(true)
-    }
-
-    /// Stop the walreceiver by clearing `primary_conninfo`, which reloads.
-    /// Idempotent: a standby that has already left is not reloaded again.
-    async fn leave_former_primary(&self, new_leader_addr: SocketAddr) -> Result<()> {
-        let existing = self.read_auto_conf().await?;
-        let detached = with_auto_conf_setting(&existing, "primary_conninfo", None);
-        if detached == existing {
-            return Ok(());
-        }
-        self.write_file_durably(&self.auto_conf_path(), detached.as_bytes())
-            .await?;
-        tracing::info!(
-            new_leader = %new_leader_addr,
-            "Left the former primary; waiting for the new one to open"
-        );
-        self.reload_config().await
+        let follow =
+            |existing: &str| Self::compute_standby_auto_conf(existing, leader_addr, &self.config);
+        let changed = self.rewrite_auto_conf(follow).await?;
+        tracing::debug!(leader = %leader_addr, changed, "Standby configured");
+        Ok(changed)
     }
 
     /// Idempotency check: would [`Self::configure_standby`] rewrite the file?
@@ -256,7 +247,7 @@ impl Supervisor {
     /// replicas, blocking ALL writes — including the ALTER SYSTEM needed
     /// to fix it. Clearing here means every promotion starts with an empty
     /// (async) sync config until promotion installs the voter set's list.
-    fn compute_standby_auto_conf(
+    pub(super) fn compute_standby_auto_conf(
         existing: &str,
         leader_addr: SocketAddr,
         cfg: &SupervisorConfig,
@@ -273,9 +264,8 @@ impl Supervisor {
     /// in lockstep.
     fn primary_conninfo_for(leader_addr: SocketAddr, cfg: &SupervisorConfig) -> String {
         format!(
-            "host={} port={} user={} application_name=pgbattery_node_{}",
-            leader_addr.ip(),
-            leader_addr.port(),
+            "{}user={} {SYNC_NAME}{}",
+            conninfo_address(leader_addr),
             cfg.pg_user,
             cfg.node_id
         )
@@ -485,18 +475,6 @@ impl Supervisor {
         }
     }
 
-    /// Given whether local replay is ahead of the leader (`None` = probe
-    /// failed), decide the action for a config-changed timeline *mismatch*:
-    /// ahead → real divergence, rewind; at-or-behind → clean re-point and
-    /// stream; unknown → leave the former primary and retry.
-    const fn standby_action_for_mismatch(local_ahead: Option<bool>) -> StandbyAction {
-        match local_ahead {
-            Some(true) => StandbyAction::Rewind,
-            Some(false) => StandbyAction::Repoint,
-            None => StandbyAction::Detach,
-        }
-    }
-
     /// Probe local + leader state to decide the demote action. Pure decision
     /// logic — no `stop()`, no config writes, no `pg_rewind` — so the caller
     /// can act atomically once it has the answer. See [`StandbyAction`] for
@@ -514,29 +492,13 @@ impl Supervisor {
             // or just restart with new conninfo.
             let check = self.check_timeline_state(new_leader_addr, lineage).await;
             let action = match check {
-                TimelineCheck::Match(_) => StandbyAction::Repoint,
-                TimelineCheck::Mismatch(_) => {
-                    // A timeline mismatch alone is NOT divergence. A
-                    // just-promoted leader is one timeline ahead of a clean
-                    // follower that hasn't switched yet (the local timeline here
-                    // is the lagging `pg_controldata` checkpoint TLI, while the
-                    // leader's is its live write TLI), and such a follower can
-                    // adopt the new timeline by streaming
-                    // (`recovery_target_timeline='latest'`) with NO rewind. Only
-                    // rewind when this node's replayed WAL is actually ahead of
-                    // the leader — i.e. it holds WAL on the old timeline the
-                    // leader forked away from. If it is at-or-behind, re-point
-                    // and stream (Repoint). A misclassification is safe: a
-                    // still-diverged node fails to stream and the next tick's
-                    // config-unchanged `Mismatch -> Rewind` path catches it, and
-                    // the `pg_rewind` divergence gate is the final data-loss
-                    // backstop regardless.
-                    Self::standby_action_for_mismatch(
-                        self.local_ahead_of_leader(new_leader_addr).await,
-                    )
+                // The timelines alone say nothing of divergence: a follower
+                // that has not reached the leader's new one yet adopts it by
+                // streaming, and one past the fork must not stream at all.
+                TimelineCheck::Match(_) | TimelineCheck::Mismatch(_) => {
+                    action_to_follow(self.standing_against(new_leader_addr).await)
                 }
-                TimelineCheck::Unknown => StandbyAction::Detach,
-                TimelineCheck::Foreign => StandbyAction::Defer,
+                TimelineCheck::Unknown | TimelineCheck::Foreign => StandbyAction::Defer,
             };
             return Ok((action, check.followed()));
         }
@@ -552,11 +514,17 @@ impl Supervisor {
         }
 
         // Streaming broken with unchanged config. Either transient (PG will
-        // retry) or timeline divergence (e.g. after backup restore). Probe
-        // the leader to decide.
+        // retry) or the leader's history has left this standby behind (e.g.
+        // after a backup restore). Ask the leader which.
         let check = self.check_timeline_state(new_leader_addr, lineage).await;
         let action = match check {
-            TimelineCheck::Mismatch(_) => StandbyAction::Rewind,
+            TimelineCheck::Match(_) | TimelineCheck::Mismatch(_) => {
+                match self.standing_against(new_leader_addr).await {
+                    WalStanding::Past(divergence) => StandbyAction::Rewind(divergence),
+                    WalStanding::On => self.classify_streaming_gap(new_leader_addr).await,
+                    WalStanding::Unplaced | WalStanding::Unknown => StandbyAction::Defer,
+                }
+            }
             TimelineCheck::Unknown => {
                 tracing::debug!(
                     new_leader = %new_leader_addr,
@@ -565,7 +533,6 @@ impl Supervisor {
                 StandbyAction::Defer
             }
             TimelineCheck::Foreign => StandbyAction::Defer,
-            TimelineCheck::Match(_) => self.classify_streaming_gap(new_leader_addr).await,
         };
         Ok((action, check.followed()))
     }
@@ -630,83 +597,69 @@ impl Supervisor {
         }
     }
 
-    /// Resolve a "timelines match but we're not streaming" gap by comparing
-    /// LSNs: if local is ahead, the leader was rewound past our replay LSN
-    /// (e.g. backup restore) and we must `pg_rewind` to converge; otherwise
-    /// PG's own retry will recover and we defer.
+    /// What to do about a standby on its leader's history that is not
+    /// streaming: `PostgreSQL`'s own retry recovers it, unless it is headed
+    /// elsewhere, or the leader recycled the WAL it needs next.
     async fn classify_streaming_gap(&self, new_leader_addr: SocketAddr) -> StandbyAction {
-        let local_ahead = self.local_ahead_of_leader(new_leader_addr).await;
-        // Only asked when the answer can change the action, which keeps the
-        // extra round trip off every path but a standby that is already stuck.
-        let can_continue = if local_ahead == Some(false) {
-            self.replay_can_continue(new_leader_addr).await
-        } else {
-            None
-        };
-        match streaming_gap_action(local_ahead, can_continue) {
-            StandbyAction::Rewind => {
-                tracing::warn!(
-                    new_leader = %new_leader_addr,
-                    "Local replay is ahead of leader's WAL — pg_rewind required \
-                     (leader was likely restored from backup)"
-                );
-                StandbyAction::Rewind
-            }
-            StandbyAction::Reprovision => {
-                report_wal_hole(new_leader_addr);
-                StandbyAction::Reprovision
-            }
-            _ => {
-                tracing::debug!(
-                    new_leader = %new_leader_addr,
-                    ?local_ahead,
-                    ?can_continue,
-                    "Streaming broken with the WAL we need still on the leader; deferring \
-                     (PG will retry)"
-                );
-                StandbyAction::Defer
-            }
+        if !self.dead_branches(new_leader_addr).await.is_empty() {
+            return StandbyAction::TurnBack;
         }
+        let can_continue = self.replay_can_continue(new_leader_addr).await;
+        let action = streaming_gap_action(can_continue);
+        if action == StandbyAction::Reprovision {
+            report_wal_hole(new_leader_addr);
+        } else {
+            tracing::debug!(
+                new_leader = %new_leader_addr,
+                ?can_continue,
+                "Streaming broken with the WAL we need still on the leader; deferring \
+                 (PG will retry)"
+            );
+        }
+        action
     }
 
     /// Demote's in-recovery half: a standby that is already following
     /// someone, pointed at `new_leader_addr`.
     ///
     /// Decision tree, ordered cheapest-first to keep the hot path
-    /// (steady-state follower) at one local SQL round-trip:
+    /// (steady-state follower) at two local SQL round-trips:
     ///
-    ///   1. `standby_config_would_change` — local file read.
-    ///   2. `streaming_active`            — local SQL: is our
+    ///   1. `take_wal_only_from`          — a local file read, and local SQL:
+    ///      is a walreceiver open to anyone else? Its end comes before the
+    ///      comparison, or this node could run past the fork after it.
+    ///   2. `standby_config_would_change` — local file read.
+    ///   3. `streaming_active`            — local SQL: is our
     ///      `pg_stat_wal_receiver` row in 'streaming' state?
-    ///   3. `check_timeline_state`        — remote psql to leader,
+    ///   4. `check_timeline_state`        — remote psql to leader,
     ///      <=1.5s wall-clock, `Unknown` on unreachable.
+    ///   5. `standing_against`            — a second one, for its history.
     ///
-    /// Truth table:
+    /// Truth table, by what the last says of this node's WAL:
     ///
-    ///   `config_changed=true`                      → reload with new conninfo
-    ///   `config_changed=false`, streaming OK       → no-op (steady state)
-    ///   `config_changed=false`, streaming broken   → probe leader timeline:
-    ///       `timeline=Mismatch` → `pg_rewind`
-    ///       `timeline=Match`    → no-op (transient disconnect; PG retries)
-    ///       `timeline=Unknown`  → defer (leader unreachable)
+    /// ```text
+    ///                  On                      Past       Unplaced  Unknown
+    /// config changes   repoint                 pg_rewind  attach    defer
+    /// it is the same   PG retries, or it is    pg_rewind  defer     defer
+    ///                  turned back or cloned
+    /// ```
     ///
-    /// The Unknown branch keeps the supervisor task responsive after a leader
-    /// dies; the streaming check keeps the cascade path fast by skipping the
-    /// remote probe when streaming is healthy (timelines must match in that
-    /// case by definition).
+    /// Streaming under an unchanged config is the steady state, and asks the
+    /// leader nothing.
     async fn repoint_standby(
         &mut self,
         new_leader_addr: SocketAddr,
         terms: FollowTerms,
     ) -> Result<Followed> {
+        self.take_wal_only_from(Some(new_leader_addr)).await?;
         let (action, followed) = self
             .decide_standby_action(new_leader_addr, terms.lineage)
             .await?;
         match action {
             StandbyAction::NoOp => return Ok(followed),
             StandbyAction::Defer => return Ok(Followed::Deferred),
-            StandbyAction::Detach => {
-                self.leave_former_primary(new_leader_addr).await?;
+            StandbyAction::Attach => {
+                self.attach_without_sync_name(new_leader_addr).await?;
                 return Ok(Followed::Deferred);
             }
             StandbyAction::Reprovision => {
@@ -714,16 +667,32 @@ impl Supervisor {
                     .await?;
                 return Ok(followed);
             }
+            StandbyAction::TurnBack => {
+                let dead = self.dead_branches(new_leader_addr).await;
+                tracing::warn!(new_leader = %new_leader_addr, ?dead, "Restarting to turn back");
+                self.stop().await?;
+                for timeline in dead {
+                    self.forget_history_of(timeline).await?;
+                }
+                self.start().await?;
+                return Ok(Followed::Deferred);
+            }
             StandbyAction::Repoint => {
                 // `primary_conninfo` and `primary_slot_name` reload from
                 // PostgreSQL 13: the walreceiver reconnects to the new leader
-                // with no restart. One that cannot follow the new timeline
-                // shows on the next pass as a mismatch, which rewinds.
+                // with no restart.
                 tracing::info!(new_leader = %new_leader_addr, "Re-pointing standby to new primary");
                 self.configure_standby(new_leader_addr).await?;
                 self.reload_config().await?;
             }
-            StandbyAction::Rewind => {
+            StandbyAction::Rewind(Divergence { held, fork }) => {
+                // Judged before anything stops: a refused node stays up and
+                // readable for the operator, following nobody, and is refused
+                // again on every pass.
+                if let Err(refused) = judge_discard(held.lsn, fork, terms.async_through) {
+                    self.take_wal_only_from(None).await?;
+                    return Err(refused);
+                }
                 // Both read while PG is still up: the divergence gate's local
                 // LSN, and where replay goes next, which decides what to do
                 // with a directory pg_rewind finds nothing to discard in.
@@ -732,29 +701,28 @@ impl Supervisor {
                 self.stop().await?;
                 tracing::warn!(
                     new_leader = %new_leader_addr,
-                    "Timeline mismatch detected while already in recovery - running pg_rewind"
+                    "Standby is past the leader's history - running pg_rewind"
                 );
                 match self
                     .rewind_onto_leader(new_leader_addr, pre_stop_lsn, terms)
                     .await?
                 {
                     RewindOutcome::Reprovisioned => return Ok(followed),
-                    // Not diverged, so not ahead of the leader: the gap on a
-                    // matching timeline. Restarting it unchanged would only
-                    // bring it back here.
+                    // Nothing to discard on disk, so a gap in the WAL it needs
+                    // next. Restarting it unchanged would only bring it back
+                    // here.
                     RewindOutcome::OnLeaderHistory
-                        if streaming_gap_action(Some(false), can_continue)
-                            == StandbyAction::Reprovision =>
+                        if streaming_gap_action(can_continue) == StandbyAction::Reprovision =>
                     {
                         report_wal_hole(new_leader_addr);
                         self.reprovision_from(new_leader_addr, terms.lineage)
                             .await?;
                         return Ok(followed);
                     }
-                    RewindOutcome::Rewound | RewindOutcome::OnLeaderHistory => {}
+                    outcome @ (RewindOutcome::Rewound | RewindOutcome::OnLeaderHistory) => {
+                        self.start_after_rewind(new_leader_addr, outcome).await?;
+                    }
                 }
-                self.configure_standby(new_leader_addr).await?;
-                self.start().await?;
             }
         }
         // Sweep slots this node may still own from a prior leadership term.
@@ -762,6 +730,59 @@ impl Supervisor {
             tracing::warn!(error = %e, "Could not enumerate slots to sweep after demote");
         }
         Ok(followed)
+    }
+
+    /// Start on a directory `pg_rewind` is done with, as a standby of
+    /// `new_leader_addr`. One it rewound holds the leader's own WAL and starts
+    /// under the sync name. One it left alone starts without: `pg_rewind`
+    /// goes by what was replayed, and does not see received WAL past the fork.
+    async fn start_after_rewind(
+        &mut self,
+        new_leader_addr: SocketAddr,
+        outcome: RewindOutcome,
+    ) -> Result<()> {
+        self.configure_standby(new_leader_addr).await?;
+        if outcome == RewindOutcome::Rewound {
+            self.start_with_sync_name().await
+        } else {
+            self.start().await
+        }
+    }
+
+    /// Rewind a stopped node whose clean stop left it past the leader's
+    /// history. Refused, it starts as a standby of nobody, for an operator.
+    async fn rewind_stopped_node(
+        &mut self,
+        new_leader_addr: SocketAddr,
+        Divergence { held, fork }: Divergence,
+        terms: FollowTerms,
+    ) -> Result<()> {
+        if let Err(refused) = judge_discard(held.lsn, fork, terms.async_through) {
+            self.follow_nobody().await?;
+            return Err(refused);
+        }
+        let outcome = self
+            .rewind_onto_leader(new_leader_addr, Some(held.lsn), terms)
+            .await?;
+        if outcome != RewindOutcome::Reprovisioned {
+            self.start_after_rewind(new_leader_addr, outcome).await?;
+        }
+        Ok(())
+    }
+
+    /// Follow `new_leader_addr` as [`Self::repoint_standby`] decides, once the
+    /// standby just started can say where its WAL ends. One with more to
+    /// replay than fits in here is left to the next pass.
+    async fn place(&mut self, new_leader_addr: SocketAddr, terms: FollowTerms) -> Result<()> {
+        let placed = async {
+            while !matches!(self.session.wal_end().await, Ok(Some(_))) {
+                tokio::time::sleep(PLACE_POLL).await;
+            }
+        };
+        if tokio::time::timeout(PLACE_BUDGET, placed).await.is_ok() {
+            self.repoint_standby(new_leader_addr, terms).await?;
+        }
+        Ok(())
     }
 
     /// Bring a stopped `PostgreSQL` back as a standby of `new_leader_addr`,
@@ -772,15 +793,29 @@ impl Supervisor {
     /// checkpoint — fails identically at every boot, and the node has no
     /// leader address to repair against until Raft has started. So it leaves
     /// `PostgreSQL` down and the reconcile loop, which does know the leader,
-    /// arrives here.
+    /// arrives here. So does a node whose rewind failed with it stopped.
     async fn restart_or_repair_standby(
         &mut self,
         new_leader_addr: SocketAddr,
-        lineage: LineageTerm,
+        terms: FollowTerms,
     ) -> Result<()> {
+        let lineage = terms.lineage;
+        let check = self.check_timeline_state(new_leader_addr, lineage).await;
+        if former_primary_action(check) == FormerPrimaryAction::Rewind
+            && let WalStanding::Past(divergence) = self.standing_against(new_leader_addr).await
+        {
+            return self
+                .rewind_stopped_node(new_leader_addr, divergence, terms)
+                .await;
+        }
+        // A clean stop says where a standby's replay ended and not what it had
+        // received, and a crash not even that. `start` withholds the sync name
+        // until the running server can say.
         self.configure_standby(new_leader_addr).await?;
         match self.start().await {
-            Ok(()) => return Ok(()),
+            // At once and not a pass later: until it has its name, commits may
+            // wait for this standby alone.
+            Ok(()) => return self.place(new_leader_addr, terms).await,
             // A start that did not finish is not a directory that will not
             // open: a postmaster killed from outside, or a recovery slower
             // than the readiness budget, both come back on a later tick.
@@ -826,7 +861,7 @@ impl Supervisor {
         terms: FollowTerms,
     ) -> Result<Followed> {
         if self.postmaster_state()? == PostmasterState::NotRunning {
-            self.restart_or_repair_standby(new_leader_addr, terms.lineage)
+            self.restart_or_repair_standby(new_leader_addr, terms)
                 .await?;
             return Ok(Followed::Settled);
         }
@@ -857,6 +892,16 @@ impl Supervisor {
             );
             return Ok(Followed::Deferred);
         }
+        match self.standing_against(new_leader_addr).await {
+            WalStanding::On => {}
+            WalStanding::Past(Divergence { held, fork }) => {
+                if let Err(refused) = judge_discard(held.lsn, fork, terms.async_through) {
+                    self.follow_nobody().await?;
+                    return Err(refused);
+                }
+            }
+            WalStanding::Unplaced | WalStanding::Unknown => return Ok(Followed::Deferred),
+        }
 
         // For demoting a former primary:
         // 1. Capture the divergence gate's local-LSN input while PG is
@@ -867,15 +912,16 @@ impl Supervisor {
         // 2. Run pg_rewind to sync with new primary's timeline
         //    This is necessary because the former primary may have WAL on a different timeline
         tracing::info!("Running pg_rewind to sync timelines");
-        if let Err(e) = self
+        let outcome = match self
             .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.async_through)
             .await
             .and_then(former_primary_rewound)
         {
+            Ok(outcome) => outcome,
             // Same recovery as the in-recovery path: a directory this leader
             // cannot be followed from in place is rebuilt from it, never left
             // stopped for someone to notice. See `rewind_recovery`.
-            match rewind_recovery(&e) {
+            Err(e) => match rewind_recovery(&e) {
                 RewindRecovery::RestartInPlace => return Err(e),
                 RewindRecovery::Reprovision => {
                     metrics::counter!("pgbattery_pg_rewind_target_compromised").increment(1);
@@ -884,19 +930,16 @@ impl Supervisor {
                         .await?;
                     return Ok(check.followed());
                 }
-            }
-        }
+            },
+        };
 
         // 3. Create standby.signal (pg_rewind does not manage this — see ensure_standby_signal)
         self.ensure_standby_signal().await?;
 
-        // 4. Configure primary_conninfo
-        self.configure_standby(new_leader_addr).await?;
+        // 4. Configure primary_conninfo and start as standby
+        self.start_after_rewind(new_leader_addr, outcome).await?;
 
-        // 5. Start as standby
-        self.start().await?;
-
-        // 6. Verify we're actually in recovery mode now
+        // 5. Verify we're actually in recovery mode now
         // start() already waits for pg_isready; query recovery state directly.
         let in_recovery_now = self.is_in_recovery().await.map_err(|e| {
             Error::Postgres(format!(
@@ -921,37 +964,6 @@ impl Supervisor {
         metrics::gauge!("pgbattery_pg_is_primary").set(0.0);
 
         Ok(check.followed())
-    }
-
-    /// Have we replayed PAST the leader's current WAL position?
-    ///
-    /// When streaming is broken but timelines match, this distinguishes:
-    ///   - **Leader was rewound** (e.g. backup restore): `leader_lsn` < our
-    ///     `replay_lsn` → PG can never reconnect; we need `pg_rewind` to roll
-    ///     back to a position the leader actually has.
-    ///   - **Transient disconnect**: `leader_lsn` >= our `replay_lsn` → PG's
-    ///     walreceiver will reconnect on its own; just defer.
-    ///
-    /// Returns `Some(true)` when local replay is ahead of the leader,
-    /// `Some(false)` when we're at-or-behind, and `None` on probe failure
-    /// (caller treats as defer — same as the leader-unreachable case).
-    async fn local_ahead_of_leader(&self, leader_addr: SocketAddr) -> Option<bool> {
-        let local_str = self
-            .execute_sql("SELECT pg_last_wal_replay_lsn()::text;")
-            .await
-            .ok()?;
-        let local = parse_lsn_local(local_str.trim())?;
-        let remote = self.get_remote_lsn(leader_addr).await?;
-        Some(local > remote)
-    }
-
-    /// Leader's current WAL position (`pg_current_wal_lsn`), as a parsed
-    /// 64-bit value.
-    async fn get_remote_lsn(&self, addr: SocketAddr) -> Option<u64> {
-        let answer = self
-            .query_peer(addr, "SELECT pg_current_wal_lsn()::text;")
-            .await?;
-        parse_lsn_local(&answer)
     }
 
     /// Are we currently streaming WAL from the configured leader?
@@ -1211,7 +1223,8 @@ impl Supervisor {
         }
         self.ensure_standby_signal().await?;
         self.configure_standby(source_addr).await?;
-        self.start().await?;
+        // All its WAL is the source's.
+        self.start_with_sync_name().await?;
         tracing::info!(
             source = %source_addr,
             "Re-provisioned from the leader and restarted as a standby"
@@ -1260,41 +1273,15 @@ impl Supervisor {
 mod tests {
     use std::path::PathBuf;
 
-    use pgbattery_core::{PgAuthMode, WalLevel};
+    use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
 
-    use super::super::config_files::with_writes_fenced;
+    use super::super::config_files::{
+        follows_another, with_writes_fenced, without_sync_name, without_upstream,
+    };
     use super::*;
 
-    #[test]
-    fn test_standby_action_for_mismatch_only_rewinds_on_real_divergence() {
-        // Regression: a clean follower re-pointing to a just-promoted leader
-        // sees a timeline mismatch (its checkpoint TLI lags the leader's live
-        // write TLI) but has NOT diverged — it must re-point and stream, not
-        // pay a full stop/rewind/start every failover.
-        assert_eq!(
-            Supervisor::standby_action_for_mismatch(Some(false)),
-            StandbyAction::Repoint
-        );
-        // Genuinely ahead of the leader → holds divergent WAL → rewind.
-        assert_eq!(
-            Supervisor::standby_action_for_mismatch(Some(true)),
-            StandbyAction::Rewind
-        );
-        // Probe inconclusive → never a blind rewind, and nothing more from the
-        // former primary until it answers.
-        assert_eq!(
-            Supervisor::standby_action_for_mismatch(None),
-            StandbyAction::Detach
-        );
-    }
-
-    /// Two writers share `postgresql.auto.conf`: the standby config and the
-    /// start fence. Each must leave the other's output alone, or the standby
-    /// check sees a change after every start and restarts the standby on
-    /// every reconcile tick — each restart ending its walreceiver.
-    #[test]
-    fn a_fenced_standby_config_is_left_alone_by_both_writers() {
-        let config = SupervisorConfig {
+    fn config() -> SupervisorConfig {
+        SupervisorConfig {
             pg_bin_dir: PathBuf::from("/nonexistent"),
             pg_data_dir: PathBuf::from("/nonexistent"),
             pg_port: 5_432,
@@ -1303,7 +1290,73 @@ mod tests {
             node_id: 1,
             pg_auth_mode: PgAuthMode::Trust,
             wal_archive_dir: None,
+        }
+    }
+
+    #[test]
+    fn only_a_standby_on_the_leaders_history_follows_it_by_name() {
+        assert_eq!(action_to_follow(WalStanding::On), StandbyAction::Repoint);
+        let divergence = Divergence {
+            held: WalEnd {
+                timeline: 1,
+                lsn: 200,
+            },
+            fork: WalEnd {
+                timeline: 1,
+                lsn: 100,
+            },
         };
+        assert_eq!(
+            action_to_follow(WalStanding::Past(divergence)),
+            StandbyAction::Rewind(divergence)
+        );
+        assert_eq!(
+            action_to_follow(WalStanding::Unplaced),
+            StandbyAction::Attach
+        );
+        assert_eq!(action_to_follow(WalStanding::Unknown), StandbyAction::Defer);
+    }
+
+    /// What `start` leaves of the sync name: nothing that a sync list matches,
+    /// and a configuration the next pass finds changed.
+    #[test]
+    fn a_start_takes_the_sync_name_and_a_pass_gives_it_back() {
+        let config = config();
+        let leader: SocketAddr = "172.28.0.12:5434".parse().unwrap();
+        let named = Supervisor::compute_standby_auto_conf("", leader, &config);
+        assert!(named.contains("application_name=pgbattery_node_1'"));
+        let started = without_sync_name(&named);
+        assert!(!started.contains("pgbattery_node_"), "{started}");
+        assert!(started.contains("host=172.28.0.12 port=5434"));
+        assert_eq!(without_sync_name(&started), started);
+        let given_back = Supervisor::compute_standby_auto_conf(&started, leader, &config);
+        assert_eq!(given_back, named);
+    }
+
+    /// A standby attached without its sync name follows its leader as much as
+    /// one with it: read as another's, it would be detached on every pass.
+    #[test]
+    fn a_standby_follows_another_by_address_and_not_by_name() {
+        let leader: SocketAddr = "172.28.0.12:5434".parse().unwrap();
+        let named = Supervisor::compute_standby_auto_conf("", leader, &config());
+        for attached in [without_sync_name(&named), named] {
+            assert!(!follows_another(&attached, Some(leader)));
+            assert!(follows_another(&attached, None));
+            let another = "172.28.0.1:5434".parse().unwrap();
+            assert!(follows_another(&attached, Some(another)));
+            let detached = without_upstream(&attached);
+            assert!(!follows_another(&detached, Some(another)));
+            assert!(!follows_another(&detached, None));
+        }
+    }
+
+    /// Two writers share `postgresql.auto.conf`: the standby config and the
+    /// start fence. Each must leave the other's output alone, or the standby
+    /// check sees a change after every start and restarts the standby on
+    /// every reconcile tick — each restart ending its walreceiver.
+    #[test]
+    fn a_fenced_standby_config_is_left_alone_by_both_writers() {
+        let config = config();
         let leader: SocketAddr = "172.28.0.12:5434".parse().unwrap();
         let primary_before = "# Do not edit this file manually!\n\
                               default_transaction_read_only = 'off'\n\
@@ -1325,42 +1378,17 @@ mod tests {
     fn a_standby_replay_cannot_carry_forward_is_rebuilt() {
         // "PG will retry" is only true while there is WAL left to reach.
         assert_eq!(
-            streaming_gap_action(Some(false), Some(false)),
+            streaming_gap_action(Some(false)),
             StandbyAction::Reprovision
         );
         assert_eq!(
-            streaming_gap_action(Some(false), Some(true)),
+            streaming_gap_action(Some(true)),
             StandbyAction::Defer,
             "a backlog left to replay, or a leader that still holds the segment"
         );
-    }
-
-    #[test]
-    fn a_streaming_gap_acts_on_nothing_a_probe_could_not_answer() {
-        // Both probes cross a process boundary and a network; neither failing
-        // is evidence for discarding a data directory.
-        assert_eq!(
-            streaming_gap_action(Some(false), None),
-            StandbyAction::Defer
-        );
-        assert_eq!(streaming_gap_action(None, None), StandbyAction::Defer);
-        assert_eq!(
-            streaming_gap_action(None, Some(false)),
-            StandbyAction::Defer
-        );
-    }
-
-    #[test]
-    fn a_standby_ahead_of_its_leader_rewinds_rather_than_rebuilds() {
-        // Rewind runs the divergence gate; a rebuild would discard the WAL
-        // that gate exists to protect.
-        for can_continue in [Some(true), Some(false), None] {
-            assert_eq!(
-                streaming_gap_action(Some(true), can_continue),
-                StandbyAction::Rewind,
-                "{can_continue:?}"
-            );
-        }
+        // The probe crosses a process boundary and a network; its failing is
+        // no evidence for discarding a data directory.
+        assert_eq!(streaming_gap_action(None), StandbyAction::Defer);
     }
 
     #[test]

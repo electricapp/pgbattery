@@ -12,7 +12,7 @@ use tokio::process::Command;
 use tokio::time::sleep;
 
 use super::Supervisor;
-use super::config_files::clear_dir_contents;
+use super::config_files::{clear_dir_contents, without_sync_name};
 use super::locks::release_if_stale;
 
 /// What a liveness poll found of the postmaster.
@@ -216,11 +216,25 @@ impl Supervisor {
 
     /// Start `PostgreSQL` on an existing data directory.
     ///
+    /// Without the sync name, if it has an upstream: the leader at that
+    /// address may have forked before the WAL here ends, and would take it for
+    /// a standby that has every commit up to there. The next pass gives the
+    /// name back once the running server has shown where it stands.
+    ///
     /// # Errors
     /// `PostgresRefusedToOpen` when there is no data directory or the
     /// postmaster refused it; otherwise configuration, launch, or readiness
     /// failures.
     pub async fn start(&mut self) -> Result<()> {
+        self.rewrite_auto_conf(without_sync_name).await?;
+        self.start_with_sync_name().await
+    }
+
+    /// Start as configured, on a directory just made from its leader's own.
+    ///
+    /// # Errors
+    /// As [`Self::start`].
+    pub(super) async fn start_with_sync_name(&mut self) -> Result<()> {
         // Always reconnect SQL client after PostgreSQL restarts.
         self.invalidate_sql_client().await;
         self.exited = None;
@@ -586,39 +600,37 @@ impl Supervisor {
     /// Returns an error if the `pg_ctl reload` command fails to run or exits
     /// non-zero.
     pub async fn reload_config(&self) -> Result<()> {
-        let pg_ctl = self.config.pg_bin_dir.join("pg_ctl");
-
-        // Bounded: `pg_ctl reload` only sends SIGHUP and exits. A timeout
-        // here means the wrapper itself is wedged (e.g. unable to read PID
-        // file off a frozen disk) — fail loud rather than pin the lock.
-        let reload_cmd = Command::new(&pg_ctl)
-            .arg("reload")
-            .arg("-D")
-            .arg(&self.config.pg_data_dir)
-            .kill_on_drop(true)
-            .status();
-        let status =
-            match tokio::time::timeout(Duration::from_millis(PG_CTL_RELOAD_TIMEOUT_MS), reload_cmd)
-                .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    return Err(Error::Postgres(format!("Failed to reload config: {e}")));
-                }
-                Err(_) => {
-                    metrics::counter!("pgbattery_pg_ctl_reload_timeouts").increment(1);
-                    return Err(Error::Postgres(format!(
-                        "pg_ctl reload exceeded {PG_CTL_RELOAD_TIMEOUT_MS} ms"
-                    )));
-                }
-            };
-
-        if !status.success() {
-            return Err(Error::Postgres("pg_ctl reload failed".to_string()));
-        }
-
+        let mut reload = Command::new(self.config.pg_bin_dir.join("pg_ctl"));
+        reload.arg("reload").arg("-D").arg(&self.config.pg_data_dir);
+        self.signal_server("reload", reload).await?;
         tracing::debug!("PostgreSQL configuration reloaded");
         Ok(())
+    }
+
+    /// End the server process `pid`, a walreceiver.
+    pub(super) async fn terminate_process(&self, pid: &str) -> Result<()> {
+        let mut kill = Command::new(self.config.pg_bin_dir.join("pg_ctl"));
+        kill.arg("kill").arg("TERM").arg(pid);
+        self.signal_server("kill", kill).await
+    }
+
+    /// Bounded: `pg_ctl` only sends a signal here and exits. A timeout means
+    /// the wrapper itself is wedged (e.g. unable to read the PID file off a
+    /// frozen disk), which fails loud rather than pin the lock.
+    async fn signal_server(&self, what: &str, mut pg_ctl: Command) -> Result<()> {
+        let status = pg_ctl.kill_on_drop(true).status();
+        let budget = Duration::from_millis(PG_CTL_RELOAD_TIMEOUT_MS);
+        match tokio::time::timeout(budget, status).await {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(_)) => Err(Error::Postgres(format!("pg_ctl {what} failed"))),
+            Ok(Err(e)) => Err(Error::Postgres(format!("Failed to run pg_ctl {what}: {e}"))),
+            Err(_) => {
+                metrics::counter!("pgbattery_pg_ctl_reload_timeouts").increment(1);
+                Err(Error::Postgres(format!(
+                    "pg_ctl {what} exceeded {PG_CTL_RELOAD_TIMEOUT_MS} ms"
+                )))
+            }
+        }
     }
 }
 

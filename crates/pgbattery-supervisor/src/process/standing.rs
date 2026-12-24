@@ -1,0 +1,341 @@
+//! Where this node's WAL stands against a leader's history.
+//!
+//! `PostgreSQL` counts a standby before it has compared the two. A walreceiver
+//! opens by reporting its own position as flushed, and the primary releases
+//! every commit up to there before it tells a standby that is past the fork
+//! that its timeline ended earlier. So a standby gets the name a sync list
+//! counts it by only where [`Supervisor::standing_against`] has found it on
+//! the leader's history, or its directory was just made from the leader's.
+
+use std::net::SocketAddr;
+
+use pgbattery_core::WalEnd;
+use tokio::fs;
+
+use super::controldata::read_stopped_wal_end;
+use super::timelines::history_file_name;
+use super::{Supervisor, parse_lsn_local};
+
+/// The way a server's WAL came: where it left each earlier timeline, oldest
+/// first, and where it ends now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalHistory {
+    pub left: Vec<WalEnd>,
+    pub end: WalEnd,
+}
+
+impl WalHistory {
+    /// What a primary is asked for: its timeline and position on the first
+    /// line, and below them that timeline's history file, which timeline 1
+    /// does not have.
+    const SQL: &'static str = "SELECT left(file, 8) || '|' || lsn || E'\\n' || \
+         coalesce(pg_read_file('pg_wal/' || left(file, 8) || '.history', 0, 1048576, true), '') \
+         FROM (SELECT pg_current_wal_lsn() AS lsn, pg_walfile_name(pg_current_wal_lsn()) AS file) \
+         AS at;";
+
+    fn parse(reply: &str) -> Option<Self> {
+        let (at, file) = reply.split_once('\n').unwrap_or((reply, ""));
+        let (timeline, lsn) = at.split_once('|')?;
+        let end = WalEnd {
+            timeline: u32::from_str_radix(timeline, 16).ok()?,
+            lsn: parse_lsn_local(lsn)?,
+        };
+        Self::ending_at(end, file)
+    }
+
+    /// The history that the history file of `end`'s timeline leads to it.
+    fn ending_at(end: WalEnd, file: &str) -> Option<Self> {
+        let written = file
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.starts_with('#'));
+        let left = written.map(|line| {
+            let mut fields = line.split_whitespace();
+            Some(WalEnd {
+                timeline: fields.next()?.parse().ok()?,
+                lsn: parse_lsn_local(fields.next()?)?,
+            })
+        });
+        let left: Vec<WalEnd> = left.collect::<Option<_>>()?;
+        // Without its file a later timeline's past is unknown, not empty.
+        (end.timeline == 1 || !left.is_empty()).then_some(Self { left, end })
+    }
+
+    /// Where this history leaves `timeline`, or ends on it.
+    ///
+    /// The lowest position from there on. A server that is headed for a newer
+    /// timeline and promotes before it gets there writes down where that one
+    /// began, further on than where it turned away itself.
+    fn until(&self, timeline: u32) -> Option<WalEnd> {
+        let ends = self.left.iter().chain([&self.end]);
+        let from = ends.skip_while(|end| end.timeline != timeline);
+        let lsn = from.map(|end| end.lsn).min()?;
+        Some(WalEnd { timeline, lsn })
+    }
+
+    /// The last position both histories went through, on the newest timeline
+    /// they share.
+    #[must_use]
+    pub fn fork_with(&self, other: &Self) -> Option<WalEnd> {
+        let mut newest_first = std::iter::once(&self.end).chain(self.left.iter().rev());
+        newest_first.find_map(|ours| {
+            let (ours, theirs) = (self.until(ours.timeline)?, other.until(ours.timeline)?);
+            Some(ours.min(theirs))
+        })
+    }
+}
+
+/// WAL of this node's that the leader's history does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Divergence {
+    pub held: WalEnd,
+    pub fork: WalEnd,
+}
+
+/// Where a node stands against a leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WalStanding {
+    /// All of its WAL is on the leader's history.
+    On,
+    /// It runs past the point where the two part.
+    Past(Divergence),
+    /// Where its own WAL ends is not known until it has replayed it.
+    Unplaced,
+    /// The leader's history could not be read.
+    Unknown,
+}
+
+impl WalStanding {
+    fn of(ours: &WalHistory, leaders: &WalHistory) -> Self {
+        match ours.fork_with(leaders) {
+            Some(fork) if fork == ours.end => Self::On,
+            Some(fork) => Self::Past(Divergence {
+                held: ours.end,
+                fork,
+            }),
+            // Every history begins on timeline 1.
+            None => Self::Unknown,
+        }
+    }
+}
+
+impl Supervisor {
+    /// Compare this node's WAL, its server running or stopped, with the
+    /// history of the primary at `leader`.
+    pub(super) async fn standing_against(&self, leader: SocketAddr) -> WalStanding {
+        // Ours first: the leader's only grows.
+        let ours = self.own_history().await;
+        let Some(leaders) = self.history_of(leader).await else {
+            return WalStanding::Unknown;
+        };
+        let Some(ours) = ours else {
+            // Received and not replayed yet. Startup asks for a timeline only
+            // when all it holds is on the way there, so nothing else does.
+            let received = self.timeline_received_from(leader).await;
+            return if received == Some(leaders.end.timeline) {
+                WalStanding::On
+            } else {
+                WalStanding::Unplaced
+            };
+        };
+        let standing = WalStanding::of(&ours, &leaders);
+        if let WalStanding::Past(Divergence { held, fork }) = standing {
+            tracing::warn!(%leader, ?held, ?fork, "This node's WAL runs past the leader's history");
+        }
+        standing
+    }
+
+    /// The timelines newer than this node's own that it has a history of, and
+    /// that the leader's went past without: promotions that came to nothing.
+    ///
+    /// Startup heads for the newest timeline it hears of, and from there only
+    /// for one that branched off that. A standby that heard of one of these
+    /// gets nothing from `leader` before it restarts without the file.
+    pub(super) async fn dead_branches(&self, leader: SocketAddr) -> Vec<u32> {
+        let (Some(ours), Some(leaders)) = (self.own_history().await, self.history_of(leader).await)
+        else {
+            return Vec::new();
+        };
+        let mut dead = Vec::new();
+        for timeline in ours.end.timeline + 1..leaders.end.timeline {
+            let passed = leaders.left.iter().any(|left| left.timeline == timeline);
+            if !passed && self.knows_history_of(timeline).await {
+                dead.push(timeline);
+            }
+        }
+        dead
+    }
+
+    async fn history_of(&self, leader: SocketAddr) -> Option<WalHistory> {
+        let reply = self.query_peer(leader, WalHistory::SQL).await;
+        reply.as_deref().and_then(WalHistory::parse)
+    }
+
+    async fn own_history(&self) -> Option<WalHistory> {
+        let end = if self.has_postmaster() {
+            self.session.wal_end().await.ok()??
+        } else {
+            let stopped = read_stopped_wal_end(&self.config.pg_bin_dir, &self.config.pg_data_dir);
+            stopped.await.ok()??
+        };
+        let file = if end.timeline == 1 {
+            String::new()
+        } else {
+            let name = history_file_name(end.timeline);
+            let path = self.config.pg_data_dir.join("pg_wal").join(name);
+            fs::read_to_string(path).await.ok()?
+        };
+        WalHistory::ending_at(end, &file)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
+mod tests {
+    use super::*;
+
+    const fn at(timeline: u32, lsn: u64) -> WalEnd {
+        WalEnd { timeline, lsn }
+    }
+
+    fn history(left: &[WalEnd], end: WalEnd) -> WalHistory {
+        WalHistory {
+            left: left.to_vec(),
+            end,
+        }
+    }
+
+    /// Word for word what `psql` prints for a primary on its third timeline.
+    #[test]
+    fn a_history_reads_from_the_leaders_answer() {
+        let reply = "00000003|0/5003A10\n\
+                     1\t0/4001EF0\tno recovery target specified\n\n\
+                     2\t0/5000148\tno recovery target specified";
+        assert_eq!(
+            WalHistory::parse(reply),
+            Some(history(
+                &[at(1, 0x0400_1EF0), at(2, 0x0500_0148)],
+                at(3, 0x0500_3A10)
+            ))
+        );
+        assert_eq!(
+            WalHistory::parse("00000001|0/5003A10"),
+            Some(history(&[], at(1, 0x0500_3A10)))
+        );
+    }
+
+    #[test]
+    fn an_unreadable_history_is_no_history() {
+        for reply in [
+            "",
+            "00000003",
+            "00000003|",
+            // Its history file is gone, or holds a placeholder.
+            "00000003|0/5003A10",
+            "00000003|0/5003A10\n# pgbattery: timeline 3 is held",
+            "00000003|0/5003A10\n1\t0/4001EF0\treason\n2",
+        ] {
+            assert_eq!(WalHistory::parse(reply), None, "{reply}");
+        }
+    }
+
+    /// The point that counts is where the leader left the timeline this node
+    /// is on, however many timelines ago, and never the leader's position.
+    #[test]
+    fn a_node_is_on_a_history_up_to_where_that_left_its_timeline() {
+        let leaders = history(&[at(1, 100), at(2, 200)], at(4, 900));
+        for ours in [
+            history(&[], at(1, 100)),
+            history(&[], at(1, 7)),
+            history(&[at(1, 100)], at(2, 200)),
+            history(&[at(1, 100), at(2, 200)], at(4, 900)),
+        ] {
+            assert_eq!(
+                WalStanding::of(&ours, &leaders),
+                WalStanding::On,
+                "{ours:?}"
+            );
+        }
+        // All of them behind the leader's position, but the last.
+        for (ours, fork) in [
+            (history(&[], at(1, 101)), at(1, 100)),
+            (history(&[at(1, 100)], at(2, 201)), at(2, 200)),
+            // Headed for timeline 2 and promoted before it got there: the file
+            // it wrote says both.
+            (history(&[at(1, 100), at(2, 80)], at(5, 85)), at(2, 80)),
+            // Its own promotion, onto a timeline the leader never had.
+            (history(&[at(1, 90)], at(3, 95)), at(1, 90)),
+            (history(&[at(1, 100), at(2, 150)], at(3, 160)), at(2, 150)),
+            (history(&[at(1, 100), at(2, 200)], at(4, 901)), at(4, 900)),
+        ] {
+            assert_eq!(
+                WalStanding::of(&ours, &leaders),
+                WalStanding::Past(Divergence {
+                    held: ours.end,
+                    fork
+                }),
+                "{ours:?}"
+            );
+        }
+    }
+
+    /// Node 1 stopped on timeline 1, and the leader came to 4 from there by
+    /// 3. What it has of 2 is a dead end, a placeholder of 2 is not, and 3 is
+    /// on the way.
+    #[tokio::test]
+    async fn a_timeline_the_leader_went_past_without_is_a_dead_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = super::super::fakes::supervisor_running(
+            dir.path(),
+            &[
+                (
+                    "pg_controldata",
+                    "echo 'Database cluster state: shut down in recovery'\n\
+                     echo 'Latest checkpoint location: 0/3000028'\n\
+                     echo \"Latest checkpoint's TimeLineID: 1\"\n\
+                     echo 'Minimum recovery ending location: 0/30000A0'\n\
+                     echo \"Min recovery ending loc's timeline: 1\"",
+                ),
+                (
+                    "psql",
+                    "echo '00000004|0/5003A10'\n\
+                     printf '1\\t0/4001EF0\\treason\\n3\\t0/5000148\\treason\\n'",
+                ),
+            ],
+        );
+        let leader = "127.0.0.1:5434".parse().unwrap();
+        let pg_wal = dir.path().join("data/pg_wal");
+        std::fs::create_dir(&pg_wal).unwrap();
+        std::fs::create_dir(dir.path().join("data/global")).unwrap();
+        std::fs::write(dir.path().join("data/global/pg_control"), "").unwrap();
+        for timeline in [2, 3] {
+            let history = pg_wal.join(history_file_name(timeline));
+            std::fs::write(history, "1\t0/4001EF0\treason\n").unwrap();
+        }
+        assert_eq!(supervisor.dead_branches(leader).await, [2]);
+
+        supervisor.forget_history_of(2).await.unwrap();
+        assert_eq!(supervisor.dead_branches(leader).await, [0; 0]);
+        supervisor.prepare_promotion_onto(3).await.unwrap();
+        assert_eq!(supervisor.dead_branches(leader).await, [0; 0]);
+    }
+
+    /// The same of a leader. It has nothing of timeline 1 past 80, whatever
+    /// position it says it left that at.
+    #[test]
+    fn a_leader_left_a_timeline_where_it_was_when_it_turned_away() {
+        let leaders = history(&[at(1, 100), at(2, 80)], at(3, 900));
+        let ours = history(&[], at(1, 90));
+        assert_eq!(
+            WalStanding::of(&ours, &leaders),
+            WalStanding::Past(Divergence {
+                held: at(1, 90),
+                fork: at(1, 80)
+            })
+        );
+        let ours = history(&[], at(1, 80));
+        assert_eq!(WalStanding::of(&ours, &leaders), WalStanding::On);
+    }
+}

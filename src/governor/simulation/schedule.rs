@@ -30,6 +30,8 @@ const RECOVERY_BOUND: Duration = Duration::from_secs(30);
 const RESYNC_BOUND: Duration = Duration::from_mins(2);
 /// Docker's restart of a process that exited.
 const RESTART: Duration = Duration::from_secs(1);
+/// How often [`Fault::HintBits`] writes.
+const HINT_BITS_EVERY: Duration = Duration::from_millis(50);
 
 /// What a fault does, and what ends it.
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +53,9 @@ pub(super) enum Fault {
     Transfer {
         to: NodeId,
     },
+    /// Queries read a table for the first time since it was written, for as
+    /// long as this lasts: that is WAL, on a fenced primary too.
+    HintBits(NodeId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -466,6 +471,13 @@ impl World {
                 leader.transfer(to);
                 self.history.tally(|t| t.transfers += 1);
             }
+            Fault::HintBits(node) => {
+                self.host(node).data().write_hint_bits();
+                if let Some(left) = lasts.checked_sub(HINT_BITS_EVERY) {
+                    self.schedule(HINT_BITS_EVERY, Event::Apply(fault, left));
+                }
+                return;
+            }
         }
         self.history
             .fault(now, format_args!("{fault:?} for {lasts:?}"));
@@ -491,7 +503,7 @@ impl World {
             Fault::Suspend(node) => self.host(node).resume(now),
             Fault::Storm => self.net.set_weather(Weather::CALM),
             Fault::SlowDisk(node) => self.host(node).set_slowest_fsync(Host::ORDINARY_FSYNC),
-            Fault::Reset(..) | Fault::Transfer { .. } => return,
+            Fault::Reset(..) | Fault::Transfer { .. } | Fault::HintBits(_) => return,
         }
         self.history.fault(now, format_args!("{fault:?} ends"));
     }

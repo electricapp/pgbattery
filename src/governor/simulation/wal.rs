@@ -4,10 +4,13 @@
 use pgbattery_core::WalEnd;
 use serde::{Deserialize, Serialize};
 
-/// Where every founding data directory ends.
-const FOUNDING_LSN: u64 = 0x0100_0000;
+use crate::supervisor::WalHistory;
+
+/// Where every founding data directory ends, as anywhere inside a segment.
+const FOUNDING_LSN: u64 = 0x0101_0000;
 const SEGMENT: u64 = 16 * 1024 * 1024;
-const RECORD: u64 = 128;
+/// The size of a short record.
+pub(super) const RECORD: u64 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Record {
@@ -16,6 +19,17 @@ pub(super) struct Record {
     pub end: u64,
     /// The client write this commits; `None` for the server's own records.
     pub write: Option<u64>,
+}
+
+/// Where a standby's WAL ends, as its primary's walsender takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    /// On its history: what comes next can be sent.
+    On,
+    /// Past the point the two part, in a segment that begins before it.
+    Past,
+    /// Not on its history.
+    Off,
 }
 
 /// The records of one data directory, oldest first and never empty.
@@ -53,10 +67,17 @@ impl Wal {
         self.0.iter().filter_map(|record| record.write).collect()
     }
 
-    /// Commit `write` locally; returns where its record ends.
-    pub(super) fn commit(&mut self, write: u64) -> u64 {
+    /// Commit `write` locally, in `size` bytes; returns where its record ends.
+    pub(super) fn commit(&mut self, write: u64, size: u64) -> u64 {
         let WalEnd { timeline, lsn } = self.end();
-        self.push(timeline, lsn + RECORD, Some(write))
+        self.push(timeline, lsn + size, Some(write))
+    }
+
+    /// `size` bytes the server writes unasked: a vacuum, or a query that sets
+    /// hint bits.
+    pub(super) fn housekeeping(&mut self, size: u64) {
+        let WalEnd { timeline, lsn } = self.end();
+        self.push(timeline, lsn + size, None);
     }
 
     /// The record a promotion opens its timeline with.
@@ -109,13 +130,36 @@ impl Wal {
         self.0.get(next..)
     }
 
-    /// Whether a standby at `from` is on this history, as a walsender checks
-    /// it: by timeline and position, never by content.
-    pub(super) fn serves(&self, from: WalEnd) -> bool {
-        self.spans()
-            .iter()
-            .find(|span| span.timeline == from.timeline)
-            .is_some_and(|span| from.lsn <= span.end.unwrap_or_else(|| self.end().lsn))
+    /// What this WAL's history files say of it.
+    pub(super) fn history(&self) -> WalHistory {
+        let left = self.spans().into_iter().filter_map(|span| {
+            Some(WalEnd {
+                timeline: span.timeline,
+                lsn: span.end?,
+            })
+        });
+        WalHistory {
+            left: left.collect(),
+            end: self.end(),
+        }
+    }
+
+    /// How a walsender takes a standby at `from`. It goes by timeline and
+    /// position, never by content, and by the start of the segment `from` is
+    /// in, which is where a walreceiver asks to begin.
+    pub(super) fn place(&self, from: WalEnd) -> Place {
+        let spans = self.spans();
+        let Some(span) = spans.iter().find(|span| span.timeline == from.timeline) else {
+            return Place::Off;
+        };
+        let left = span.end.unwrap_or_else(|| self.end().lsn);
+        if from.lsn <= left && self.after(from.lsn).is_some() {
+            Place::On
+        } else if from.lsn / SEGMENT * SEGMENT < left {
+            Place::Past
+        } else {
+            Place::Off
+        }
     }
 
     /// Where this WAL and `source` part, as `pg_rewind` finds it; `None` when
@@ -169,9 +213,9 @@ mod tests {
     /// A primary with writes 1 and 2, and a standby that got only the first.
     fn primary_and_standby() -> (Wal, Wal) {
         let mut primary = Wal::founding();
-        primary.commit(1);
+        primary.commit(1, RECORD);
         let standby = primary.clone();
-        primary.commit(2);
+        primary.commit(2, RECORD);
         (primary, standby)
     }
 
@@ -180,12 +224,14 @@ mod tests {
         let (mut deposed, mut successor) = primary_and_standby();
         let fork = successor.end();
         successor.begin_timeline(2);
-        successor.commit(3);
+        successor.commit(3, RECORD);
 
-        assert!(!successor.serves(deposed.end()));
+        assert_eq!(successor.place(deposed.end()), Place::Past);
         assert_eq!(deposed.fork_from(&successor), Some(fork));
+        let (ours, theirs) = (deposed.history(), successor.history());
+        assert_eq!(ours.fork_with(&theirs), Some(fork));
         deposed.truncate(fork.lsn);
-        assert!(successor.serves(deposed.end()));
+        assert_eq!(successor.place(deposed.end()), Place::On);
         let missing = successor.after(deposed.end().lsn).unwrap().to_vec();
         assert!(deposed.append(&missing));
         assert_eq!(deposed, successor);
@@ -196,7 +242,7 @@ mod tests {
         let (primary, standby) = primary_and_standby();
         let mut successor = primary;
         successor.begin_timeline(2);
-        assert!(successor.serves(standby.end()));
+        assert_eq!(successor.place(standby.end()), Place::On);
         assert_eq!(successor.after(standby.end().lsn).unwrap().len(), 2);
     }
 
@@ -205,9 +251,19 @@ mod tests {
     #[test]
     fn divergence_on_one_timeline_is_served_and_not_refused() {
         let (mut one, mut other) = primary_and_standby();
-        one.commit(4);
-        other.commit(5);
-        assert!(one.serves(other.end()));
+        one.commit(4, RECORD);
+        other.commit(5, RECORD);
+        assert_eq!(one.place(other.end()), Place::On);
         assert_eq!(other.fork_from(&one), None);
+    }
+
+    /// A segment on, the start of the segment it asks from is past the fork
+    /// too, and only then is it told so.
+    #[test]
+    fn a_standby_a_segment_past_the_fork_is_off_the_history() {
+        let (mut deposed, mut successor) = primary_and_standby();
+        successor.begin_timeline(2);
+        deposed.commit(4, SEGMENT);
+        assert_eq!(successor.place(deposed.end()), Place::Off);
     }
 }

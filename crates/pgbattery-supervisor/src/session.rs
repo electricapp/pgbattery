@@ -276,6 +276,36 @@ impl SqlSession {
         .await
     }
 
+    /// Where the running server's WAL ends, as `IDENTIFY_SYSTEM` names it: a
+    /// primary's flush position, a standby's received one. `None` for a
+    /// standby that holds WAL `IDENTIFY_SYSTEM` leaves out:
+    ///
+    /// - received on a timeline its replay has not reached, which nothing
+    ///   names. The receive position is read first, so one that only grew in
+    ///   between is never mistaken for it;
+    /// - on its disk since before it started, and yet to be replayed. Startup
+    ///   waits for WAL, or asks a primary for it, only once it has replayed
+    ///   all of that.
+    ///
+    /// A primary's received position says nothing: it is from before the
+    /// promotion, and may lie in a record that one wrote over.
+    pub(crate) async fn wal_end(&self) -> Result<Option<WalEnd>> {
+        let received = self
+            .execute_sql(
+                "SELECT CASE WHEN NOT pg_is_in_recovery() THEN '0/0' \
+                 ELSE coalesce(pg_last_wal_receive_lsn()::text, \
+                     (SELECT '0/0' FROM pg_stat_activity WHERE backend_type = 'startup' \
+                      AND wait_event IN ('RecoveryRetrieveRetryInterval', 'RecoveryWalStream'))) \
+                 END",
+            )
+            .await?;
+        let end = self.identify_system().await?;
+        let received = crate::process::parse_lsn_local(&received);
+        Ok(received
+            .is_some_and(|received| received <= end.lsn)
+            .then_some(end))
+    }
+
     /// Send `sql` as one simple query and render its rows.
     ///
     /// The connection is taken out for the query and put back only after a
@@ -469,15 +499,6 @@ impl SqlSession {
     }
 }
 
-/// Where a running server's WAL ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunningWal {
-    /// Every record it holds is at or before this, on this timeline's history.
-    At(WalEnd),
-    /// It received WAL on a timeline its replay has not reached yet.
-    Unplaced,
-}
-
 /// The local server's write path, read and closed on a session of its own.
 ///
 /// The lease loop fences through this, never through the supervisor's lock:
@@ -526,26 +547,12 @@ impl FenceSession {
         self.session.terminate_client_backends().await
     }
 
-    /// Where the running server's WAL ends, as `IDENTIFY_SYSTEM` names it.
-    ///
-    /// A standby that received WAL on a timeline its replay has not reached
-    /// holds records `IDENTIFY_SYSTEM` leaves out, and nothing names their
-    /// timeline: that reads as [`RunningWal::Unplaced`]. The receive position
-    /// is read first, so one that only grew in between is never mistaken for
-    /// it.
+    /// Where the running server's WAL ends, `None` while it cannot say.
     ///
     /// # Errors
     /// The server did not answer.
-    pub async fn wal_end(&self) -> Result<RunningWal> {
-        let received = self
-            .session
-            .execute_sql("SELECT pg_last_wal_receive_lsn()::text")
-            .await?;
-        let end = self.session.identify_system().await?;
-        Ok(match crate::process::parse_lsn_local(&received) {
-            Some(received) if received > end.lsn => RunningWal::Unplaced,
-            _ => RunningWal::At(end),
-        })
+    pub async fn wal_end(&self) -> Result<Option<WalEnd>> {
+        self.session.wal_end().await
     }
 
     /// Whether `node`'s standby has flushed everything this primary has.

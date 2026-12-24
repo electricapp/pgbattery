@@ -22,7 +22,7 @@ fn history_timeline(name: &str) -> Option<u32> {
         .flatten()
 }
 
-fn history_file_name(timeline: u32) -> String {
+pub(super) fn history_file_name(timeline: u32) -> String {
     format!("{timeline:08X}.history")
 }
 
@@ -62,6 +62,23 @@ impl Supervisor {
             }
         }
         Ok(newest)
+    }
+
+    /// Whether this directory holds the history of `timeline`, and not only
+    /// its place.
+    pub(super) async fn knows_history_of(&self, timeline: u32) -> bool {
+        let pg_wal = self.config.pg_data_dir.join("pg_wal");
+        let history = fs::read_to_string(pg_wal.join(history_file_name(timeline))).await;
+        history.is_ok_and(|history| !history.starts_with(HELD))
+    }
+
+    /// Remove the history of `timeline`, if it is here.
+    pub(super) async fn forget_history_of(&self, timeline: u32) -> Result<()> {
+        let pg_wal = self.config.pg_data_dir.join("pg_wal");
+        match fs::remove_file(pg_wal.join(history_file_name(timeline))).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            Ok(()) | Err(_) => Ok(()),
+        }
     }
 
     /// Make this standby's next promotion create `claimed`: a placeholder for

@@ -35,7 +35,6 @@ use super::state_machine::NodeId;
 use super::tls::RaftTlsConfig;
 use crate::error::{Error, Result};
 use crate::observability::spec_trace::{self, SpecEvent, VoterWal};
-use crate::supervisor::RunningWal;
 use pgbattery_core::WalEnd;
 
 /// Maximum RPC frame size. A snapshot travels in one frame and is a few KB:
@@ -716,13 +715,10 @@ impl LocalWal {
     /// moves the record on.
     pub async fn read(&self) -> OwnWal {
         let read = async {
-            if let Ok(Ok(running)) =
+            if let Ok(Ok(end)) =
                 tokio::time::timeout(Self::SQL_BUDGET, self.session.wal_end()).await
             {
-                return match running {
-                    RunningWal::At(end) => OwnWal::At(end),
-                    RunningWal::Unplaced => OwnWal::Unknown,
-                };
+                return end.map_or(OwnWal::Unknown, OwnWal::At);
             }
             if !self.session.has_data_directory() {
                 return OwnWal::Empty;

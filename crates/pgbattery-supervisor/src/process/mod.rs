@@ -24,7 +24,9 @@ mod locks;
 mod postmaster;
 mod replication;
 mod rewind;
+mod standing;
 mod timelines;
+mod upstream;
 
 pub(crate) use controldata::read_stopped_wal_end;
 pub use controldata::read_system_identifier;
@@ -32,6 +34,7 @@ pub use follow::{FollowTerms, Followed, LineageTerm, Timelines};
 pub(crate) use locks::{LockOwner, lock_owner, lock_pid};
 pub use postmaster::PostmasterState;
 pub use replication::{ReplicationStat, ReplicationState, SyncState};
+pub use standing::WalHistory;
 
 /// How long one node's `PostgreSQL` waits on another's: a libpq client we
 /// spawn, to connect and to have data acknowledged; a walsender, for a standby

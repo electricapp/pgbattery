@@ -2,6 +2,7 @@
 //! `pg_hba.conf` blocks, the start-time write fence in `postgresql.auto.conf`,
 //! and the crash-atomic writer every one of them goes through.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use pgbattery_core::{Error, PgAuthMode, Result, WalLevel};
@@ -30,6 +31,37 @@ fn archive_command(dir: &str) -> String {
 /// never writable before the lease loop opens it.
 pub(super) fn with_writes_fenced(existing: &str) -> String {
     with_auto_conf_setting(existing, "default_transaction_read_only", Some("'on'"))
+}
+
+/// How a standby names itself to its leader, before its node id. The leader's
+/// sync list counts it by this name (`governor::reconciler::replication`).
+pub(super) const SYNC_NAME: &str = "application_name=pgbattery_node_";
+
+/// The name in its place that no sync list has.
+const WITHHELD_NAME: &str = "application_name=pgbattery_unplaced_";
+
+/// `postgresql.auto.conf` with the sync name taken out of its conninfo.
+pub(super) fn without_sync_name(existing: &str) -> String {
+    existing.replace(SYNC_NAME, WITHHELD_NAME)
+}
+
+/// `postgresql.auto.conf` that follows nobody.
+pub(super) fn without_upstream(existing: &str) -> String {
+    with_auto_conf_setting(existing, "primary_conninfo", None)
+}
+
+/// How a `primary_conninfo` for `leader` begins, whatever name follows.
+pub(super) fn conninfo_address(leader: SocketAddr) -> String {
+    format!("host={} port={} ", leader.ip(), leader.port())
+}
+
+/// Whether this `postgresql.auto.conf` attaches the node to a primary other
+/// than `leader`; to any, for `None`.
+pub(super) fn follows_another(existing: &str, leader: Option<SocketAddr>) -> bool {
+    let at_leader = leader.is_some_and(|leader| {
+        existing.contains(&format!("primary_conninfo = '{}", conninfo_address(leader)))
+    });
+    !at_leader && without_upstream(existing) != existing
 }
 
 /// `postgresql.auto.conf` with `key` set to `value` (quoted by the caller),
@@ -258,6 +290,10 @@ port = {}
 wal_level = '{}'
 max_wal_senders = 10
 wal_sender_timeout = '{}s'
+# A primary ignores what a standby reports while its walsender still catches
+# up. A standby that reconnects with nothing left to fetch reports again only
+# after this long (10 s by default), and the commits it holds wait with it.
+wal_receiver_status_interval = '1s'
 max_replication_slots = 10
 hot_standby = on
 hot_standby_feedback = on
@@ -374,13 +410,22 @@ host all all ::/0 {auth_method}
     /// lease loop opens them again. A missing file is empty; any other read
     /// failure stops the start rather than rewrite settings it could not read.
     pub(super) async fn fence_writes_at_start(&self) -> Result<()> {
+        self.rewrite_auto_conf(with_writes_fenced).await.map(drop)
+    }
+
+    /// Put `postgresql.auto.conf` through `change`. True when that changed it.
+    pub(super) async fn rewrite_auto_conf(
+        &self,
+        change: impl FnOnce(&str) -> String,
+    ) -> Result<bool> {
         let existing = self.read_auto_conf().await?;
-        let fenced = with_writes_fenced(&existing);
-        if fenced != existing {
-            self.write_file_durably(&self.auto_conf_path(), fenced.as_bytes())
-                .await?;
+        let changed = change(&existing);
+        if changed == existing {
+            return Ok(false);
         }
-        Ok(())
+        self.write_file_durably(&self.auto_conf_path(), changed.as_bytes())
+            .await?;
+        Ok(true)
     }
 
     pub(super) fn auto_conf_path(&self) -> PathBuf {

@@ -61,6 +61,10 @@ enum Sabotage {
     SyncListNeverLands,
     /// Every sync standby is taken to hold what its primary shows.
     StandbysTakenAsLevel,
+    /// A standby follows under its sync name without showing that its WAL is
+    /// on the leader's history: from every start, and on a re-point if it is
+    /// behind the leader's position.
+    FollowsUnshown,
 }
 
 /// The leader returns to sync, and dies before its standby has heard.
@@ -129,6 +133,29 @@ const AN_ABANDONED_RETURN_TO_SYNC_COMMITS: Script = Script {
         (2_590, Fault::SlowDisk(2), 5_600),
         (8_280, Fault::Crash(2), 9_440),
         (11_000, Fault::SlowDisk(1), 6_000),
+    ],
+    then_loses_leader: false,
+};
+
+/// Leadership moves from node 1 to node 2, which node 3 votes for and is then
+/// cut off from. Still attached to node 1, it takes what that writes after the
+/// fork: a query sets hint bits there. Node 1 follows node 2, and its stream
+/// breaks. `PostgreSQL` opens it again only 5 s later, so commits wait on node
+/// 2, which writes on past node 3's position unasked. Then node 3 finds its new
+/// leader, and that one dies before anybody has what it told its clients.
+const PAST_THE_FORK: Script = Script {
+    timings: Timings {
+        election_ms: 1_000,
+        heartbeat_ms: 250,
+        disconnect_ms: 60_000,
+    },
+    faults: &[
+        (8_000, Fault::Transfer { to: 2 }, 1),
+        (8_010, Fault::CutPair(2, 3), 6_090),
+        (10_250, Fault::HintBits(1), 350),
+        (13_500, Fault::Reset(1, 2), 1),
+        (13_520, Fault::HintBits(2), 500),
+        (16_000, Fault::Crash(2), 20_000),
     ],
     then_loses_leader: false,
 };
@@ -375,6 +402,31 @@ fn a_leader_that_fell_back_to_async_is_not_overtaken_by_its_return_to_sync() {
     for seed in 0..25 {
         let plan = Plan::Scripted(&AN_ABANDONED_RETURN_TO_SYNC_COMMITS);
         let verdict = verdict(seed, World::new(seed, plan, None));
+        assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
+    }
+}
+
+/// `PostgreSQL` takes a standby past the fork for one that has every commit up
+/// to its position, so pgbattery must not show it one by the sync name.
+#[test]
+fn a_standby_past_the_fork_confirms_nothing() {
+    let run = |seed, sabotage| {
+        let plan = Plan::Scripted(&PAST_THE_FORK);
+        verdict(seed, World::new(seed, plan, sabotage))
+    };
+    let told = (0..20).map(|seed| run(seed, Some(Sabotage::FollowsUnshown)));
+    let told: Vec<Verdict> = told.filter(|verdict| verdict.breaks("R2")).collect();
+    let Some(caught) = told.first() else {
+        panic!("the schedule gets nobody past the fork");
+    };
+    println!(
+        "FollowsUnshown: {} of 20 seeds, the first {}, {:?}",
+        told.len(),
+        caught.seed,
+        caught.violation
+    );
+    for seed in 0..20 {
+        let verdict = run(seed, None);
         assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
     }
 }
