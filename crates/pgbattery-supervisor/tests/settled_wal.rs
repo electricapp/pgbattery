@@ -254,6 +254,59 @@ async fn a_restarted_standby_answers_only_once_it_has_replayed_its_wal() {
     pair.stop().await;
 }
 
+/// The stopped standby had begun to receive timeline 2, which leaves the first
+/// where its WAL ends, and was cut off eight pages short of that.
+fn cut_short(pg_wal: &Path, fork: WalEnd) {
+    const PAGE: u64 = 8_192;
+    const SEGMENT: u64 = 16 << 20;
+    assert_eq!(fork.timeline, 1);
+    let history = format!("1\t0/{:X}\tno recovery target specified\n", fork.lsn);
+    std::fs::write(pg_wal.join("00000002.history"), history).unwrap();
+    let written = usize::try_from((fork.lsn % SEGMENT / PAGE - 8) * PAGE).unwrap();
+    let number = format!("{:016X}", fork.lsn / SEGMENT);
+    let mut segment = std::fs::read(pg_wal.join(format!("00000001{number}"))).unwrap();
+    segment[written..].fill(0);
+    std::fs::write(pg_wal.join(format!("00000002{number}")), segment).unwrap();
+}
+
+/// Its old leader is gone and a new one waits for its answer. All it confirmed
+/// is on its own disk. Left to itself, `PostgreSQL` refuses such a directory or
+/// waits for a primary on it.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_standby_cut_off_before_a_fork_answers_from_its_own_wal() {
+    for replays_from in ["before the cut", "behind the cut"] {
+        let mut pair = Pair::start().await;
+        pair.primary.execute_sql("CHECKPOINT").await.unwrap();
+        let much = "INSERT INTO acked SELECT generate_series(10, 30000)";
+        pair.primary.execute_sql(much).await.unwrap();
+        let acked = pair.acknowledged_write().await;
+        // The last record is a checkpoint after an orderly stop.
+        let mode = if replays_from == "behind the cut" {
+            "fast"
+        } else {
+            "immediate"
+        };
+        let stop = Command::new(pair.configs[0].pg_bin_dir.join("pg_ctl"))
+            .args(["stop", "-m", mode, "-D"])
+            .arg(&pair.configs[0].pg_data_dir)
+            .status();
+        assert!(stop.unwrap().success());
+        let (fork, _) = pair.standby_settles().await;
+        pair.standby.stop().await.unwrap();
+        cut_short(&pair.configs[1].pg_data_dir.join("pg_wal"), fork);
+
+        let started = Instant::now();
+        let start = tokio::time::timeout(Duration::from_secs(20), pair.standby.start()).await;
+        println!("{replays_from}: {start:?} after {:?}", started.elapsed());
+        assert!(start.is_ok(), "{replays_from}: it is still starting");
+        start.unwrap().unwrap();
+        let (end, _) = pair.standby_settles().await;
+        assert!(end.lsn >= acked, "{replays_from}: {end:?} lacks {acked}");
+        pair.standby.stop().await.unwrap();
+    }
+}
+
 fn copy(from: &Path, to: &Path) {
     let copied = Command::new("cp").arg("-a").args([from, to]).status();
     assert!(copied.unwrap().success());

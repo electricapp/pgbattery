@@ -235,21 +235,7 @@ impl Supervisor {
     /// failures.
     pub async fn start(&mut self) -> Result<()> {
         self.rewrite_auto_conf(without_sync_name).await?;
-        let started = self.launch().await;
-        let Err(Error::PostgresRefusedToOpen(refusal)) = &started else {
-            return started;
-        };
-        match self.remove_timeline_cut_short(refusal).await {
-            Ok(true) => self.launch().await,
-            Ok(false) => started,
-            // Tried again, and no refusal: that would have it cloned unjudged.
-            Err(e) => Err(Error::Postgres(format!(
-                "{refusal}; whether that file is only a copy could not be judged: {e}"
-            ))),
-        }
-    }
 
-    async fn launch(&mut self) -> Result<()> {
         // Always reconnect SQL client after PostgreSQL restarts.
         self.invalidate_sql_client().await;
         self.exited = None;
@@ -267,6 +253,7 @@ impl Supervisor {
         self.configure_postgresql().await?;
         self.fence_writes_at_start().await?;
         self.release_held_timelines().await?;
+        self.remove_timelines_cut_short().await?;
 
         // Ensure correct permissions on data directory (PostgreSQL requires 700)
         #[cfg(unix)]
