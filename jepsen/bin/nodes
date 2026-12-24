@@ -52,7 +52,9 @@ describe() {
     sudo iptables -S FORWARD
     sudo iptables -S INPUT
     pgrep -af dnsmasq
-    for command in "systemctl is-system-running" "systemctl --failed --no-legend" \
+    for command in "systemctl is-system-running" "systemctl list-jobs --no-pager" \
+      "systemctl status --no-pager --full --state=activating,deactivating,failed" \
+      "ps -eo pid,ppid,stat,wchan:24,args" \
       "ip -br addr" "ip route" "cat /etc/resolv.conf" "ping -c 1 -W 2 $subnet.1" \
       "ping -c 1 -W 2 1.1.1.1" "journalctl -b -p warning --no-pager -n 40"; do
       echo "--- in ${nodes[0]}: $command"
@@ -60,6 +62,12 @@ describe() {
       # shellcheck disable=SC2086
       sudo timeout 20 incus exec "${nodes[0]}" -- $command
     done
+    echo "--- console of ${nodes[0]}"
+    sudo timeout 20 incus console "${nodes[0]}" --show-log | tail -60
+    echo "--- its processes, from outside"
+    pstree -alp "$(sudo incus list "${nodes[0]}" -c p -f csv)"
+    echo "--- refused by AppArmor on this machine"
+    sudo dmesg | grep -iE 'apparmor="?DENIED' | tail -40
   } >&2 || true
 }
 
@@ -98,13 +106,16 @@ up() {
 
   # One host is prepared, and the rest are copies of it.
   local first="${nodes[0]}"
+  # Without nesting, a Debian 13 container on Ubuntu 26.04 stops in early boot,
+  # before it has a journal or a network. A virtual machine has no such setting.
+  [ "${1:-}" = --vm ] || set -- --config security.nesting=true "$@"
   sudo timeout 240 incus launch images:debian/13 "$first" --network "$bridge" --quiet "$@" || {
     echo "nodes: $first did not launch" >&2
     describe
     return 1
   }
   echo "nodes: $first launched" >&2
-  within 90 "name lookup in $first" resolves "$first"
+  within 60 "name lookup in $first" resolves "$first"
   echo "nodes: $first is on the network" >&2
   retry sudo incus exec "$first" -- apt-get -qq update
   retry sudo incus exec "$first" --env DEBIAN_FRONTEND=noninteractive -- \
