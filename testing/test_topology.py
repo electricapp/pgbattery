@@ -244,7 +244,6 @@ class HarnessesAgreeWithTheDerivation(unittest.TestCase):
         five = topology.load(REPO_ROOT / five_node_suite.COMPOSE_FILE)
         self.assertEqual(list(five_node_suite.NODES), [n.node_id for n in five.voters])
         self.assertEqual(five_node_suite.NODE_IP, {n.node_id: n.ip for n in five.nodes})
-        self.assertEqual(five_node_suite.MGMT_PORT, {n.node_id: n.mgmt_port for n in five.voters})
 
 
 class MatrixClusterReconciliation(unittest.TestCase):

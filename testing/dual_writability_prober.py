@@ -27,12 +27,11 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import signal
 import socket
 import subprocess
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -114,6 +113,9 @@ PG_DBNAME: Final[str] = "postgres"
 DEFAULT_ROUND_PERIOD_S: Final[float] = 0.05
 """Target cadence. Chosen below the 100 ms lease fence tick in
 `src/governor/fence.rs` so a single-tick dual-write window cannot fall between rounds."""
+
+DEFAULT_ROUNDS: Final[int] = 300
+"""Fifteen seconds at that cadence; a slow machine takes longer, and sees as many."""
 
 ATTEMPT_TIMEOUT_FRACTION: Final[float] = 0.6
 """Per-attempt deadline as a fraction of the round period. Bounded well under
@@ -1245,7 +1247,7 @@ class DualWritabilityProber:
 
         prober = DualWritabilityProber()
         prober.setup()
-        report = prober.run_for(60.0)
+        report = prober.run_for(DEFAULT_ROUNDS)
         prober.close()
 
     Background oracle around a fault schedule:
@@ -1512,46 +1514,51 @@ class DualWritabilityProber:
         self._ended_ns = time.monotonic_ns()
         return self.report()
 
-    def run_for(self, duration_s: float) -> ProbeReport:
-        """Probe for a fixed duration, then stop and report."""
+    def run_for(self, rounds: int) -> ProbeReport:
+        """Probe for `rounds` rounds, then stop and report."""
         self.start()
-        self._stop.wait(duration_s)
+        self._await_rounds(lambda seen: len(seen) >= rounds, f"{rounds} rounds")
         return self.stop()
 
-    def run_across(self, fault: str, duration_s: float) -> ProbeReport:
-        """Run the shell command `fault` against a cluster seen writable, and
-        probe for `duration_s` from there.
+    def run_across(
+        self, inject: Callable[[], None], rounds: int = DEFAULT_ROUNDS, *, new_writer: bool = False
+    ) -> ProbeReport:
+        """Call `inject` against a cluster seen writable, and probe until it is
+        steadily writable again, for at least `rounds` rounds.
 
-        On an observation, not a timer: a fault that races the setup lands
-        before the first round on a slow machine, and one that never lands
-        leaves a healthy cluster to pass.
+        Observations bound the run at both ends. A fault that races the setup
+        lands before the first round on a slow machine, and a run of a fixed
+        length ends there before the fault has shown any effect. `new_writer`
+        demands that effect: another node takes the writes.
 
         Raises:
-            ProberError: The cluster was never steadily writable, or the
-                command failed.
+            ProberError: The cluster was not steadily writable before or after.
         """
         self.start()
-        deadline = time.monotonic() + BASELINE_TIMEOUT_S
-        while not steadily_writable(self.snapshot()):
+        writer = self._await_rounds(steadily_writable, "one writable node, so no fault injected")
+        inject()
+        injected = len(self.snapshot())
+
+        def over(seen: Sequence[ProbeRound]) -> bool:
+            after = seen[injected:]
+            return (
+                len(after) >= rounds
+                and steadily_writable(after)
+                and not (new_writer and after[-1].accepted[0].node_id == writer)
+            )
+
+        what = f"a writer other than node{writer}" if new_writer else "a writable node"
+        self._await_rounds(over, f"{what} after the fault")
+        return self.stop()
+
+    def _await_rounds(self, wanted: Callable[[Sequence[ProbeRound]], bool], what: str) -> int:
+        """Wait for rounds that satisfy `wanted`; the node that took the last write."""
+        deadline = time.monotonic() + ROUNDS_TIMEOUT_S
+        while not wanted(seen := self.snapshot()):
             if time.monotonic() > deadline:
-                raise ProberError(
-                    f"no fault injected: never saw {BASELINE_ROUNDS} rounds in a row with "
-                    f"exactly one writable node within {BASELINE_TIMEOUT_S:.0f}s"
-                )
+                raise ProberError(f"never saw {what} within {ROUNDS_TIMEOUT_S:.0f}s")
             self._stop.wait(self.config.round_period_s)
-        with subprocess.Popen(
-            fault, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-        ) as injected:
-            self._stop.wait(duration_s)
-            report = self.stop()
-            try:
-                output, _ = injected.communicate(timeout=FAULT_TIMEOUT_S)
-            except subprocess.TimeoutExpired as exc:
-                injected.kill()
-                raise ProberError(f"the fault never finished: {fault}") from exc
-        if injected.returncode != 0:
-            raise ProberError(f"the fault failed (rc={injected.returncode}): {output.strip()}")
-        return report
+        return next((r.accepted[0].node_id for r in reversed(seen) if r.accepted), 0)
 
     def snapshot(self) -> tuple[ProbeRound, ...]:
         """Rounds recorded so far. Safe to call while probing."""
@@ -1577,8 +1584,9 @@ BASELINE_ROUNDS: Final[int] = 40
 """Two seconds at the default round period: longer than any gap between rounds
 a settled cluster shows."""
 
-BASELINE_TIMEOUT_S: Final[float] = 60.0
-FAULT_TIMEOUT_S: Final[float] = 60.0
+ROUNDS_TIMEOUT_S: Final[float] = 180.0
+FAULT_TIMEOUT_S: Final[float] = 120.0
+"""Both only end a hang."""
 
 
 def steadily_writable(rounds: Sequence[ProbeRound]) -> bool:
@@ -1587,22 +1595,39 @@ def steadily_writable(rounds: Sequence[ProbeRound]) -> bool:
     return len(last) == BASELINE_ROUNDS and all(r.acceptance_count == 1 for r in last)
 
 
-@contextlib.contextmanager
-def background_oracle(config: ProberConfig | None = None) -> Iterator[DualWritabilityProber]:
-    """Run the prober for the duration of a `with` block.
+def write_report(report: ProbeReport, path: Path) -> None:
+    """The full report, including every violating round, as JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
 
-    The report is available from `prober.stop()` inside the block, or from
-    `prober.report()` after it.
+
+def prove_single_writer(
+    inject: Callable[[], None], artifact: Path, nodes: tuple[NodeTarget, ...] = NODES
+) -> None:
+    """Probe across `inject` until another node takes the writes.
+
+    Raises:
+        ProberError: That does not show L1 held. An inconclusive run is no proof.
     """
-    prober = DualWritabilityProber(config)
-    prober.setup()
-    prober.start()
+    config = ProberConfig(nodes=nodes, require_transport=os.environ.get(REQUIRE_TRANSPORT_ENV, ""))
+    with DualWritabilityProber(config) as prober:
+        report = prober.run_across(inject, new_writer=True)
+    write_report(report, artifact)
+    if report.verdict is not Verdict.PASS:
+        raise ProberError(report.headline)
+
+
+def run_fault_command(command: str) -> None:
+    """Run the shell command a fault consists of; one that fails is no fault."""
     try:
-        yield prober
-    finally:
-        with contextlib.suppress(Exception):
-            prober.stop()
-        prober.close()
+        done = subprocess.run(
+            command, shell=True, capture_output=True, text=True, timeout=FAULT_TIMEOUT_S
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ProberError(f"the fault never finished: {command}") from exc
+    if done.returncode != 0:
+        output = (done.stdout + done.stderr).strip()
+        raise ProberError(f"the fault failed (rc={done.returncode}): {output}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1747,25 +1772,19 @@ console = Console()
 
 @app.command()
 def run(
-    duration: float = typer.Option(
-        60.0,
-        "--duration",
-        help="Seconds to probe. Use --until-stopped to run until signalled.",
-    ),
-    until_stopped: bool = typer.Option(
-        False,
-        "--until-stopped",
-        help="Probe until stopped instead of for --duration; the report is "
-        "still printed and --json still written. Stop with Ctrl-C/SIGINT. "
-        "SIGTERM also works, but only when the module is run through the "
-        "interpreter directly: the uv shebang wrapper forwards SIGINT to the "
-        "child and does not forward SIGTERM.",
+    rounds: int = typer.Option(
+        DEFAULT_ROUNDS, "--rounds", help="Rounds to probe; with --inject, at least, from there."
     ),
     inject: str = typer.Option(
         "",
         "--inject",
         help="Shell command that injects the fault. Runs once the cluster is seen "
-        "steadily writable; --duration counts from there. Exit 2 if it fails.",
+        "steadily writable, and probing goes on until it is again. Exit 2 if it fails.",
+    ),
+    new_writer: bool = typer.Option(
+        False,
+        "--new-writer",
+        help="With --inject: go on until another node takes the writes. Exit 2 if none does.",
     ),
     round_ms: float = typer.Option(
         DEFAULT_ROUND_PERIOD_S * 1000,
@@ -1861,28 +1880,14 @@ def run(
         console.print(f"[{style}]{note}[/]")
 
     try:
-        if until_stopped:
-            console.print("[dim]probing until interrupted (SIGINT or SIGTERM)[/]")
-            stop_requested = threading.Event()
-            # SIGTERM as well as SIGINT: a supervising harness kills with
-            # SIGTERM, and the report is the whole point of the run.
-            previous = signal.signal(signal.SIGTERM, lambda *_: stop_requested.set())
-            prober.start()
-            try:
-                while not stop_requested.wait(0.5):
-                    pass
-            except KeyboardInterrupt:
-                pass
-            finally:
-                signal.signal(signal.SIGTERM, previous)
-            console.print("[dim]stop requested[/]")
-            report = prober.stop()
-        elif inject:
-            console.print(f"[dim]probing for {duration:.0f}s across: {inject}[/]")
-            report = prober.run_across(inject, duration)
+        if inject:
+            console.print(f"[dim]probing across: {inject}[/]")
+            report = prober.run_across(
+                lambda: run_fault_command(inject), rounds, new_writer=new_writer
+            )
         else:
-            console.print(f"[dim]probing for {duration:.0f}s[/]")
-            report = prober.run_for(duration)
+            console.print(f"[dim]probing for {rounds} rounds[/]")
+            report = prober.run_for(rounds)
     except ProberError as exc:
         console.print(f"[bold red]INFRASTRUCTURE ERROR:[/] {exc}")
         raise typer.Exit(code=EXIT_INFRA) from exc
@@ -1892,10 +1897,8 @@ def run(
     render_report(report, console)
 
     if json_out:
-        path = Path(json_out)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
-        console.print(f"[dim]report written to {path}[/]")
+        write_report(report, Path(json_out))
+        console.print(f"[dim]report written to {json_out}[/]")
 
     raise typer.Exit(code=report.exit_code)
 
@@ -1913,7 +1916,6 @@ __all__ = [
     "Verdict",
     "ViolationWindow",
     "analyze",
-    "background_oracle",
     "classify_failure",
     "render_report",
     "violation_windows",

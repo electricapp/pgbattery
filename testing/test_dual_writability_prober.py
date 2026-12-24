@@ -19,8 +19,11 @@ Run with:
 
 from __future__ import annotations
 
-import subprocess
+import contextlib
+import tempfile
 import unittest
+from collections.abc import Callable
+from pathlib import Path
 from unittest import mock
 
 import dual_writability_prober as dwp
@@ -116,31 +119,67 @@ def make_round(seq: int, *probes: NodeProbe, started_ns: int | None = None) -> P
 class FaultInjectionTests(unittest.TestCase):
     """The fault lands on a cluster seen writable, or the run says it did not."""
 
-    def prober(self, one_writable: bool) -> dwp.DualWritabilityProber:
+    def prober(self, writer: int) -> dwp.DualWritabilityProber:
+        """One whose rounds find `self.writer` taking the writes; 0 is nobody.
+        Its clock ticks once a round, so a wait gives up after so many."""
+        self.writer = writer
         prober = dwp.DualWritabilityProber(dwp.ProberConfig(round_period_s=0.001))
+        self.addCleanup(prober.close)
         prober._workers = [mock.Mock()]
-        first = accepted(1) if one_writable else rejected(1)
         prober.probe_round = (  # type: ignore[method-assign]
-            lambda seq: make_round(seq, first, rejected(2), rejected(3))
+            lambda seq: make_round(
+                seq, *(accepted(n) if n == self.writer else rejected(n) for n in (1, 2, 3))
+            )
         )
+        clock = mock.patch("time.monotonic", lambda: float(len(prober.snapshot())))
+        clock.start()
+        self.addCleanup(clock.stop)
         return prober
 
-    def test_the_fault_waits_for_a_writable_cluster(self) -> None:
-        report = self.prober(one_writable=True).run_across("true", 0.05)
-        self.assertGreaterEqual(report.total_rounds, dwp.BASELINE_ROUNDS)
+    def moves_to(self, writer: int) -> Callable[[], None]:
+        def inject() -> None:
+            self.writer = writer
+
+        return inject
+
+    def test_a_run_lasts_its_rounds(self) -> None:
+        self.assertGreaterEqual(self.prober(writer=1).run_for(70).total_rounds, 70)
+
+    def test_a_run_goes_on_until_the_new_writer_is_steady(self) -> None:
+        report = self.prober(writer=1).run_across(self.moves_to(2), 1, new_writer=True)
+        self.assertGreaterEqual(report.total_rounds, 2 * dwp.BASELINE_ROUNDS)
+
+    def test_a_fault_that_changed_nothing_is_not_a_pass(self) -> None:
+        with self.assertRaisesRegex(ProberError, "a writer other than node1"):
+            self.prober(writer=1).run_across(self.moves_to(1), 1, new_writer=True)
+
+    def test_a_cluster_that_stays_closed_is_not_a_pass(self) -> None:
+        with self.assertRaisesRegex(ProberError, "a writable node after the fault"):
+            self.prober(writer=1).run_across(self.moves_to(0), 1)
 
     def test_a_cluster_never_writable_gets_no_fault(self) -> None:
-        with (
-            mock.patch.object(dwp, "BASELINE_TIMEOUT_S", 0.1),
-            mock.patch.object(subprocess, "Popen") as injected,
-            self.assertRaisesRegex(ProberError, "no fault injected"),
-        ):
-            self.prober(one_writable=False).run_across("true", 0.05)
-        injected.assert_not_called()
+        inject = mock.Mock()
+        with self.assertRaisesRegex(ProberError, "no fault injected"):
+            self.prober(writer=0).run_across(inject)
+        inject.assert_not_called()
 
-    def test_a_fault_that_fails_is_not_a_pass(self) -> None:
+    def test_only_a_passing_report_proves_a_single_writer(self) -> None:
+        clean = analyze([make_round(0, accepted(1), rejected(2), rejected(3))])
+        dual = analyze([make_round(0, accepted(1), accepted(2), rejected(3))])
+        for report, proven in ((clean, True), (dual, False), (analyze([]), False)):
+            prober = mock.MagicMock()
+            prober.__enter__.return_value.run_across.return_value = report
+            with (
+                self.subTest(report.verdict),
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.object(dwp, "DualWritabilityProber", return_value=prober),
+                contextlib.nullcontext() if proven else self.assertRaises(ProberError),
+            ):
+                dwp.prove_single_writer(mock.Mock(), Path(td) / "result.json")
+
+    def test_a_fault_command_that_fails_is_not_a_pass(self) -> None:
         with self.assertRaisesRegex(ProberError, "rc=3"):
-            self.prober(one_writable=True).run_across("exit 3", 0.05)
+            dwp.run_fault_command("exit 3")
 
 
 class RoundVerdictTests(unittest.TestCase):
