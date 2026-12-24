@@ -54,13 +54,18 @@ fn config(dir: &Path, node_id: u64) -> SupervisorConfig {
     }
 }
 
-/// Polls `probe` until it answers true.
+/// Polls `probe` until it answers true. An error is no answer yet: a standby
+/// may still have to replay the table it asks for.
 async fn eventually(server: &Supervisor, probe: &str) {
     let started = Instant::now();
-    while server.execute_sql(probe).await.unwrap().trim() != "t" {
+    loop {
+        let answer = server.execute_sql(probe).await;
+        if matches!(&answer, Ok(rows) if rows.trim() == "t") {
+            return;
+        }
         assert!(
             started.elapsed() < Duration::from_secs(30),
-            "never: {probe}"
+            "never: {probe}, last {answer:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
