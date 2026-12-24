@@ -10,12 +10,16 @@ name: pgbattery
 # to run as root, so every node restart-loops with no management API. The build
 # still succeeds and the image is valid, which leaves a cluster that never
 # converges as the only symptom. `lint_matrix.py` refuses an implicit target.
+#
+# PG_MAJOR and PG_OLD_MAJOR come from the environment; unset, the Dockerfile's
+# own defaults hold.
 
 services:
   node1:
     build:
       context: .
       target: runtime
+      args: [PG_MAJOR, PG_OLD_MAJOR]
     hostname: node1
     # `unless-stopped` (not `on-failure:5`) so a sustained PG-death scenario
     # — rapid failover triggering pg_rewind loops that each exit non-zero —
@@ -56,6 +60,7 @@ services:
     build:
       context: .
       target: runtime
+      args: [PG_MAJOR, PG_OLD_MAJOR]
     hostname: node2
     # `unless-stopped` (not `on-failure:5`) so a sustained PG-death scenario
     # — rapid failover triggering pg_rewind loops that each exit non-zero —
@@ -94,6 +99,7 @@ services:
     build:
       context: .
       target: runtime
+      args: [PG_MAJOR, PG_OLD_MAJOR]
     hostname: node3
     # `unless-stopped` (not `on-failure:5`) so a sustained PG-death scenario
     # — rapid failover triggering pg_rewind loops that each exit non-zero —
@@ -134,6 +140,7 @@ services:
     build:
       context: .
       target: runtime
+      args: [PG_MAJOR, PG_OLD_MAJOR]
     hostname: witness
     restart: "no"
     command: ["sh", "-c", "mkdir -p /var/lib/postgresql/data /var/lib/postgresql/raft && echo '+0s' > /tmp/faketime && exec pgbattery join --peer 172.28.0.11:9091 --node-id 4"]
@@ -222,7 +229,7 @@ networks:
 # Docker pre-populates from the image (content, ownership and all). Two things
 # follow, and both are no-ops in default mode:
 #   - `uid=999,gid=999` in the mount options. 999:999 is `postgres` in the
-#     `postgres:18` base image, which is the uid the container runs as; without
+#     `postgres` base image, which is the uid the container runs as; without
 #     it the process cannot write its own state directory.
 #   - each service's command starts with `mkdir -p /var/lib/postgresql/{data,raft}`.
 #     The image creates those directories, but the mount hides them, and

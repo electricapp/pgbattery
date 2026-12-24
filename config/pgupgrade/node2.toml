@@ -2,8 +2,8 @@ node_id = 2
 listen_addr = "0.0.0.0:5432"
 raft_addr = "0.0.0.0:5433"
 metrics_addr = "0.0.0.0:9090"
-pg_bin_dir = "/usr/lib/postgresql/17/bin"
-pg_bin_dirs = { "17" = "/usr/lib/postgresql/17/bin", "18" = "/usr/lib/postgresql/18/bin" }
+pg_bin_dir = "/usr/lib/postgresql/old/bin"
+pg_bin_dirs = { "17" = "/usr/lib/postgresql/17/bin", "18" = "/usr/lib/postgresql/18/bin", "19" = "/usr/lib/postgresql/19/bin" }
 pg_data_dir = "/var/lib/postgresql/data"
 pg_internal_port = 5434
 pg_auth_mode = "trust"

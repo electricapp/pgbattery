@@ -1,8 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
-# PostgreSQL major for the runtime image. Supported window: 13 (floor set by
-# the managed GUCs) through this default; CI can matrix it via --build-arg.
+# The PostgreSQL major the image runs, and the older one beside it to upgrade
+# from. Every compose file takes both from the environment, so
+# `PG_MAJOR=19 PG_OLD_MAJOR=18 docker compose build` makes a cluster on 19.
 ARG PG_MAJOR=18
+ARG PG_OLD_MAJOR=17
 
 FROM rust:1.100 AS builder
 WORKDIR /app
@@ -55,19 +57,22 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM postgres:${PG_MAJOR} AS runtime-base
 ARG PG_MAJOR
+ARG PG_OLD_MAJOR
 WORKDIR /app
 
-# postgresql-17 sits beside the image major (18) so Track B can prove a live
-# 17→18 `pg_upgrade` and Track C can run blue@17 / green@18. Refuse the
-# build if either postgres binary is missing — a single-major image makes
-# every major-upgrade case pass while blind.
+# The old major is there for Track B to run `pg_upgrade` from and for Track C's
+# blue cluster. Refuse the build if either postgres binary is missing — a
+# single-major image makes every major-upgrade case pass while blind.
+# The configs name `current` and `old`, so they hold for any pair of majors.
 # python3 is for testing/cluster_binary_upgrade_proof.py, which serves the
 # miniature release layout over the compose network from inside node1 — the
 # upgrade client has to fetch it from an address its peers can reach.
 RUN apt-get update && apt-get install -y tini libfaketime iproute2 iptables procps curl \
-        python3 postgresql-17 && \
-    test -x /usr/lib/postgresql/17/bin/postgres && \
-    test -x /usr/lib/postgresql/${PG_MAJOR}/bin/postgres && \
+        python3 postgresql-${PG_OLD_MAJOR} && \
+    ln -s ${PG_MAJOR} /usr/lib/postgresql/current && \
+    ln -s ${PG_OLD_MAJOR} /usr/lib/postgresql/old && \
+    /usr/lib/postgresql/current/bin/postgres --version | grep -F "(PostgreSQL) ${PG_MAJOR}." && \
+    /usr/lib/postgresql/old/bin/postgres --version | grep -F "(PostgreSQL) ${PG_OLD_MAJOR}." && \
     command -v python3 && \
     rm -rf /var/lib/apt/lists/*
 

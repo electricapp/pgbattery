@@ -1,6 +1,7 @@
-# Track B major-upgrade proof: boots on PostgreSQL 17 with 18 binaries present
-# (`config/pgupgrade/`). Separate project/subnet/ports from the default 3-node
-# compose. Topology via COMPOSE_FILE + testing/topology.py.
+# Track B major-upgrade proof: boots on the image's old PostgreSQL with the
+# current one present (`config/pgupgrade/`). testing/pg_major_upgrade_proof.py
+# sets which two majors those are. Separate project/subnet/ports from the
+# default 3-node compose. Topology via COMPOSE_FILE + testing/topology.py.
 #
 # The mounted config is a read-only template; each node runs from a copy on its
 # state volume, because an upgrade rewrites pg_bin_dir / pg_data_dir there and
@@ -17,7 +18,7 @@ x-node-env: &node-env
 
 services:
   node1:
-    build: { context: ., target: runtime }
+    build: { context: ., target: runtime, args: [PG_MAJOR, PG_OLD_MAJOR] }
     hostname: node1
     restart: unless-stopped
     command:
@@ -36,7 +37,7 @@ services:
       raft_net: { ipv4_address: 172.31.0.11 }
 
   node2:
-    build: { context: ., target: runtime }
+    build: { context: ., target: runtime, args: [PG_MAJOR, PG_OLD_MAJOR] }
     hostname: node2
     restart: unless-stopped
     command:
@@ -55,7 +56,7 @@ services:
       raft_net: { ipv4_address: 172.31.0.12 }
 
   node3:
-    build: { context: ., target: runtime }
+    build: { context: ., target: runtime, args: [PG_MAJOR, PG_OLD_MAJOR] }
     hostname: node3
     restart: unless-stopped
     command:

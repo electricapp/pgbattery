@@ -21,6 +21,7 @@ x-lazyfs-node: &lazyfs-node
   build:
     context: .
     target: runtime-lazyfs
+    args: [PG_MAJOR, PG_OLD_MAJOR]
   restart: unless-stopped
   # Starts as root so the entrypoint can mount FUSE; it drops to postgres
   # before exec'ing pgbattery, because PostgreSQL refuses to run as root.
@@ -124,6 +125,7 @@ services:
     build:
       context: .
       target: runtime-lazyfs
+      args: [PG_MAJOR, PG_OLD_MAJOR]
     user: root
     # The suite runs initdb and the postmaster itself: it needs to create,
     # tear and recover the cluster under its own control rather than have a

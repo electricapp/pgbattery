@@ -1,12 +1,12 @@
 # config/pgupgrade/node2.toml for pg-major-upgrade-chaos-mid-upgrade only:
-# pg_bin_dirs["18"] names the pg_upgrade shim (testing/pg_upgrade_shim/).
+# pg_bin_dirs["19"] names the pg_upgrade shim (testing/pg_upgrade_shim/).
 # testing/test_pg_upgrade_shim.py holds every other key equal to the original.
 node_id = 2
 listen_addr = "0.0.0.0:5432"
 raft_addr = "0.0.0.0:5433"
 metrics_addr = "0.0.0.0:9090"
-pg_bin_dir = "/usr/lib/postgresql/17/bin"
-pg_bin_dirs = { "17" = "/usr/lib/postgresql/17/bin", "18" = "/tmp/pg_upgrade_shim/bin" }
+pg_bin_dir = "/usr/lib/postgresql/old/bin"
+pg_bin_dirs = { "17" = "/usr/lib/postgresql/17/bin", "18" = "/usr/lib/postgresql/18/bin", "19" = "/tmp/pg_upgrade_shim/bin" }
 pg_data_dir = "/var/lib/postgresql/data"
 pg_internal_port = 5434
 pg_auth_mode = "trust"
