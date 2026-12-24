@@ -25,6 +25,7 @@ from typing import Any, Final, TypedDict
 import psycopg
 
 import fault_primitives as fp
+import settle
 import topology
 
 PG_USER: Final[str] = "postgres"
@@ -346,10 +347,8 @@ def run_case(*, mode: str, writes: int, weaken: bool) -> WriteLog:
     # The DDL names the victim, not the wait before it: leadership can move
     # between the two, and killing the node that was leader a moment ago would
     # leave the real leader running and the crash unmeasured.
-    leader = ensure_table(await_writable_leader(CONVERGE_TIMEOUT_S))
-
+    leader = ensure_table(settle.healthy_leader(CONVERGE_TIMEOUT_S))
     victims = [leader] if mode == "leader-crash" else list(topology.NODES)
-    await_postgres_running(victims, CONVERGE_TIMEOUT_S)
 
     if weaken:
         freeze_wal_flush(victims)

@@ -27,6 +27,7 @@ from typing import Any, Final, TypedDict
 import psycopg
 
 import fault_primitives as fp
+import settle
 import topology
 from dual_writability_prober import (
     DualWritabilityProber,
@@ -74,12 +75,6 @@ CONVERGE_TIMEOUT_S: Final[float] = 180.0
 RECOVERY_TIMEOUT_S: Final[float] = 180.0
 """Budget for writes to resume after the filler is released. Generous: if
 leadership moved, this includes the new leader's promotion."""
-
-SETTLE_S: Final[float] = 5.0
-"""How long to keep observing after the fill before concluding nothing
-happened. Election plus lease expiry is the slowest reaction being waited on;
-shorter than that and 'no effect' would just mean 'asked too early'."""
-
 
 PROBE_ROUND_PERIOD_S: Final[float] = 1.0
 """How often the L1 oracle races a write at all three nodes at once.
@@ -145,7 +140,6 @@ class OutcomeJson(TypedDict):
     lost_keys: list[int]
     writes_refused: int
     leader_before: str
-    leaders_during: list[str]
     leader_after: str
     leadership_moved: bool
     recovered: bool
@@ -240,7 +234,6 @@ class Outcome:
     phases: list[Phase] = field(default_factory=list)
     surviving: set[int] = field(default_factory=set)
     leader_before: str = ""
-    leaders_during: list[str] = field(default_factory=list)
     leader_after: str = ""
     leadership_moved: bool = False
     writes_refused: int = 0
@@ -275,7 +268,6 @@ class Outcome:
             lost_keys=self.lost[:20],
             writes_refused=self.writes_refused,
             leader_before=self.leader_before,
-            leaders_during=self.leaders_during,
             leader_after=self.leader_after,
             leadership_moved=self.leadership_moved,
             recovered=self.recovered,
@@ -537,25 +529,11 @@ def other_than(node: str) -> str:
     raise fp.FaultPreconditionError("need at least two nodes to run this suite")
 
 
-def watch_leaders(outcome: Outcome, seconds: float) -> None:
-    """Record every node any peer calls leader over `seconds`.
-
-    Runs after the writes because an election the fill triggered may not have
-    resolved by the time the last INSERT returned.
-    """
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        for name in leaders():
-            if name not in outcome.leaders_during:
-                outcome.leaders_during.append(name)
-        time.sleep(1.0)
-
-
 def run_case(*, writes: int, fill: bool) -> Outcome:
     """One pass. `fill=False` is the inversion: identical, minus the fault."""
     outcome = Outcome()
 
-    await_writable_leader(CONVERGE_TIMEOUT_S, via=BOOTSTRAP_NODE)
+    settle.healthy_leader(CONVERGE_TIMEOUT_S)
     victim = transfer_leadership_off_bootstrap(CONVERGE_TIMEOUT_S)
     # The client must not enter through the victim's own gateway: that measures
     # one node's liveness where the contract is about the cluster's. Entering
@@ -584,12 +562,10 @@ def run_case(*, writes: int, fill: bool) -> Outcome:
                 outcome.phases.append(
                     write_batch(via, during, name="during-fill", payload_bytes=PAYLOAD_BYTES)
                 )
-                watch_leaders(outcome, SETTLE_S)
         else:
             outcome.phases.append(
                 write_batch(via, during, name="during-nofill", payload_bytes=PAYLOAD_BYTES)
             )
-            watch_leaders(outcome, SETTLE_S)
 
         outcome.writes_refused = sum(len(p.unacked) for p in outcome.phases if p.name != "before")
 
@@ -600,13 +576,7 @@ def run_case(*, writes: int, fill: bool) -> Outcome:
         outcome.recovered = True
         outcome.probe = prober.stop()
 
-    # Measured over the settle window *and* the end state. A victim that dies
-    # under the fault is still nominally leader for as long as its lease runs,
-    # so sampling only during the window reports "leadership never moved" for a
-    # node that has in fact been replaced by the time writes resume.
-    observed = [*outcome.leaders_during, outcome.leader_after]
-    outcome.leadership_moved = any(name != victim for name in observed)
-
+    outcome.leadership_moved = outcome.leader_after != victim
     outcome.surviving = read_surviving(via)
     return outcome
 

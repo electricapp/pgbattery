@@ -26,6 +26,7 @@ from typing import Any, Final, TypedDict
 import psycopg
 
 import fault_primitives as fp
+import settle
 import topology
 
 RAFT_DB: Final[str] = f"{fp.LAZYFS_RAFT.root_dir}/{fp.RAFT_DB_FILE}"
@@ -388,75 +389,6 @@ def drive_elections(victim: str, target: str, timeout_s: float) -> int:
     return elections
 
 
-def voter_views() -> dict[str, set[str]]:
-    """Each reachable node's view of who the committed voters are.
-
-    Kept per-node rather than reduced to one set, because a node that has not
-    yet applied the membership entry the others have is exactly the state this
-    is waiting out.
-    """
-    views: dict[str, set[str]] = {}
-    for node in topology.NODES:
-        info = mgmt(node, "/cluster/members")
-        if not info:
-            continue
-        views[node] = {
-            f"node{member['node_id']}"
-            for member in info.get("members", [])
-            if member.get("role") == "voter"
-        }
-    return views
-
-
-def await_settled_cluster(timeout_s: float) -> str:
-    """Wait until every node is a committed voter, and name the leader.
-
-    A leader is not enough to damage a node's Raft store against, because
-    `await_leader` returns the moment the bootstrap node calls itself leader --
-    which it does at a voter set of `{1}`, while the others are still running
-    their initial join.
-
-    Damaging a node the cluster does not list is not a test of anything:
-    `run_join_flow` in `src/app.rs` wipes the local store and joins fresh when
-    the peer does not list this node, so the damage is deleted rather than
-    opened and the node comes back healthy having never read it. Membership is
-    the fact that branch turns on, so it is the fact to wait for here.
-
-    Every node must answer, and every answer must name every node a voter. A
-    view collected only from reachable nodes would let a node that cannot
-    serve its own management API count as settled.
-    """
-    expected = set(topology.NODES)
-    deadline = time.monotonic() + timeout_s
-    detail = "nothing was read before the deadline"
-    while True:
-        found = leaders()
-        views = voter_views()
-        every_node_answered = set(views) == expected
-        every_answer_is_full = all(view == expected for view in views.values())
-        if len(found) == 1 and every_node_answered and every_answer_is_full:
-            return found[0]
-        detail = (
-            f"leaders={found or 'none'}, voters="
-            f"{ {node: sorted(v) for node, v in views.items()} or 'no node answered' }"
-        )
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(2)
-    # Name what stalled, not just that something did. A bare convergence
-    # timeout reads as a slow cluster; the two occurrences in CI were a node
-    # shut down on the fence threshold over a catalog it could not open, and a
-    # join that met a populated data directory. Both say so in their own logs.
-    stalled = [node for node in sorted(expected) if views.get(node) != expected]
-    diagnosis = fp.cluster_stall_report(stalled) if stalled else "every node answered"
-    raise fp.FaultPreconditionError(
-        f"the cluster was not a full voter set within {timeout_s:g}s ({detail}); "
-        f"tearing a node that is not a committed member measures nothing, because "
-        f"pgbattery wipes its own store and rejoins rather than opening it. "
-        f"What stalled: {diagnosis}"
-    )
-
-
 Connector = Callable[[str], Any]
 """Opens a session to a node's gateway. The seam a test swaps."""
 
@@ -525,7 +457,7 @@ def await_writable_leader(timeout_s: float) -> str:
     window this waits out is one in which it can still move.
     """
     deadline = time.monotonic() + timeout_s
-    await_settled_cluster(timeout_s)
+    settle.healthy_leader(timeout_s)
     refusal = "no write was attempted"
     while time.monotonic() < deadline:
         current = leaders()
@@ -965,7 +897,7 @@ def reset_cluster() -> None:
     started = fp.run("docker compose up -d node1 node2 node3", timeout_s=300.0)
     if not started.ok:
         raise fp.FaultPreconditionError(f"could not restart the cluster: {started.output}")
-    await_settled_cluster(CONVERGE_TIMEOUT_S)
+    settle.healthy_leader(CONVERGE_TIMEOUT_S)
     # A settled voter set says nothing about whether the nodes can receive a
     # fault yet. Without this the real run reached a node still restarting its
     # LazyFS and failed writing to a control FIFO that did not exist.
@@ -1058,7 +990,9 @@ def prove_oracle() -> None:
     without this a green run below could not be told apart from a fault that
     injected nothing.
     """
-    lead = await_settled_cluster(CONVERGE_TIMEOUT_S)
+    # The victim has to be a committed member: `run_join_flow` wipes the store of
+    # a node its peer does not list, so the damage would be deleted, not opened.
+    lead = settle.healthy_leader(CONVERGE_TIMEOUT_S)
     victim = next(n for n in topology.NODES if n != lead)
 
     mangle_raft_db(victim)

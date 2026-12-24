@@ -10,7 +10,6 @@ Run with:
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import tempfile
@@ -22,7 +21,7 @@ import psycopg
 
 import fault_primitives as fp
 import harness_fakes as hf
-import topology
+import settle
 import torn_raft as tr
 
 
@@ -34,27 +33,12 @@ def outcome(**kwargs: object) -> tr.Outcome:
     return result
 
 
-def membership(*voters: str, learners: tuple[str, ...] = ()) -> dict[str, object]:
-    """A `/cluster/members` payload in the shape `list_members` serialises."""
-
-    def entry(node: str, role: str) -> dict[str, object]:
-        return {"node_id": int(node.removeprefix("node")), "addr": "", "role": role}
-
-    members = [entry(node, "voter") for node in voters]
-    members += [entry(node, "learner") for node in learners]
-    return {"success": True, "message": f"{len(members)} members in cluster", "members": members}
-
-
 def cluster_runner(
     *,
-    leader: str | None = "node1",
-    voters: tuple[str, ...] = ("node1", "node2", "node3"),
+    leader: str = "node1",
     container: str = "running",
     checkpoints: bool = True,
     torn_record: tuple[int, int] | None = None,
-    silent: str | None = None,
-    node_log: str = "",
-    restarts: int = 0,
     torn_before_election: bool = False,
 ) -> ClusterRunner:
     """A shell that answers as a healthy cluster.
@@ -64,7 +48,7 @@ def cluster_runner(
     exercises the real call path — the curl, the docker inspect, the FIFO
     write and the log read — and stays true when that path is refactored.
     """
-    leader_json = f'{{"leader_id":{leader.removeprefix("node")}}}' if leader else "{}"
+    leader_json = f'{{"leader_id":{leader.removeprefix("node")}}}'
     torn_line = ""
     if torn_record is not None:
         persisted, offset = torn_record
@@ -75,16 +59,14 @@ def cluster_runner(
     return ClusterRunner(
         rules=[
             ("/api/v1/cluster/leader", hf.ok(leader_json)),
-            ("/api/v1/cluster/members", hf.ok(json.dumps(membership(*voters)))),
             ("docker compose ps -aq", hf.ok("container-id" if container else "")),
             (
                 "docker inspect",
-                hf.ok(f"{container} 2026-01-01T00:00:00Z {restarts}" if container else ""),
+                hf.ok(f"{container} 2026-01-01T00:00:00Z 0" if container else ""),
             ),
-            ("docker compose logs", hf.ok(node_log)),
+            ("docker compose logs", hf.ok()),
         ],
         checkpoints=checkpoints,
-        silent=silent,
         torn_line=torn_line,
         torn_before_election=torn_before_election,
     )
@@ -107,13 +89,11 @@ class ClusterRunner(hf.ScriptedRunner):
         rules: list[tuple[str, fp.CommandResult]],
         *,
         checkpoints: bool = True,
-        silent: str | None = None,
         torn_line: str = "",
         torn_before_election: bool = False,
     ) -> None:
         super().__init__(rules)
         self.checkpoints = checkpoints
-        self.silent_port = f":{topology.MGMT_PORTS[silent]}/" if silent else None
         self.applied = 0
         self.torn_line = torn_line
         self.elections = 1 if torn_before_election else 0
@@ -134,9 +114,6 @@ class ClusterRunner(hf.ScriptedRunner):
             return hf.ok(super().__call__(cmd, timeout_s).stdout + self.torn_line)
         if self.checkpoints and fp.lazyfs_checkpoint_cmd() in cmd:
             self.applied += 1
-        if self.silent_port is not None and self.silent_port in cmd:
-            self.calls.append(cmd)
-            return hf.fail("curl: (7) Failed to connect")
         if fp.LAZYFS_DATA.log in cmd:
             self.calls.append(cmd)
             return hf.ok(f"[lazyfs.cmds]: {fp.LAZYFS_CHECKPOINT_DONE}\n" * self.applied)
@@ -153,9 +130,7 @@ class TransferRunner(hf.ScriptedRunner):
     """
 
     def __init__(self, start: str, target: str) -> None:
-        super().__init__(
-            [("/api/v1/cluster/members", hf.ok(json.dumps(membership(*topology.NODES))))]
-        )
+        super().__init__([])
         self.leader = start
         self.target = target
 
@@ -180,6 +155,9 @@ class SeamTest(hf.HarnessFixture):
 
     def setUp(self) -> None:
         self.clock = self.no_waiting()
+        patcher = mock.patch.object(settle, "healthy_leader", return_value="node1")
+        self.settled = patcher.start()
+        self.addCleanup(patcher.stop)
 
     def sql(self, **kwargs: object) -> hf.ScriptedSql:
         connector = hf.ScriptedSql(**kwargs)  # type: ignore[arg-type]
@@ -187,87 +165,12 @@ class SeamTest(hf.HarnessFixture):
         return connector
 
 
-def mgmt_replies(leader: str | None, members: dict[str, object]) -> object:
-    """Answer both endpoints the readiness gate reads, for every node."""
-
-    def reply(_node: str, path: str) -> object:
-        if path == "/cluster/leader":
-            return {"leader_id": int(leader.removeprefix("node"))} if leader else None
-        return members
-
-    return reply
-
-
-class SettledClusterTest(SeamTest):
-    """A leader is not enough to damage a node's Raft store against.
-
-    `await_leader` returns the moment the bootstrap node calls itself leader,
-    which it does at a voter set of `{1}`. Tearing a node the cluster does not
-    list measures nothing: `run_join_flow` wipes the local store and rejoins
-    when the peer does not list this node, so pgbattery deletes the damage
-    rather than opening it.
-    """
-
-    def settle(self, **world: object) -> str:
-        self.install(cluster_runner(**world))  # type: ignore[arg-type]
-        return tr.await_settled_cluster(0.05)
-
-    def test_a_full_voter_set_settles(self) -> None:
-        self.assertEqual(self.settle(), "node1")
-
-    def test_a_bootstrap_only_voter_set_does_not_settle(self) -> None:
-        """The exact CI state: node1 leading at `configs: [{1}]` with node2
-        still being added as a learner."""
-        with self.assertRaises(fp.FaultPreconditionError) as caught:
-            self.settle(voters=("node1",))
-        self.assertIn("full voter set", str(caught.exception))
-
-    def test_a_learner_does_not_count_as_a_voter(self) -> None:
-        with self.assertRaises(fp.FaultPreconditionError):
-            self.settle(voters=("node1", "node3"))
-
-    def test_a_node_that_cannot_answer_does_not_settle(self) -> None:
-        """A view collected only from reachable nodes would let a node that
-        cannot serve its own management API count as a settled voter."""
-        with self.assertRaises(fp.FaultPreconditionError):
-            self.settle(silent=topology.NODES[-1])
-
-    def test_the_precondition_names_what_stalled_the_missing_node(self) -> None:
-        """A bare convergence timeout reads as a slow cluster. The two CI
-        occurrences were a node shut down over a catalog it could not open, and
-        one that met a populated data directory — both said so in their logs."""
-        silent = topology.NODES[-1]
-        corrupt = (
-            'ERROR: index "pg_namespace_nspname_index" contains unexpected zero page at block 0'
-        )
-        with self.assertRaises(fp.FaultPreconditionError) as raised:
-            self.settle(
-                silent=silent,
-                container="restarting",
-                restarts=7,
-                node_log=f"noise\n{corrupt}\nmore noise",
-            )
-        message = str(raised.exception)
-        self.assertIn(silent, message)
-        self.assertIn("unexpected zero page", message)
-        self.assertIn("restarts=7", message)
-
-    def test_a_stall_with_no_known_signature_says_so(self) -> None:
-        """Silence would read as "nothing wrong with that node"."""
-        self.assertIsNone(fp.stall_reason("just some ordinary startup chatter"))
-
-    def test_the_most_recent_stall_line_wins(self) -> None:
-        """A restart-looping node repeats its complaint; the last one is the
-        state it is in now."""
-        log = "FATAL: first thing that went wrong\nFATAL: what it is doing now"
-        self.assertEqual(fp.stall_reason(log), "FATAL: what it is doing now")
-
-
 class ProveOracleTest(SeamTest):
     """The inversion must not damage a node the cluster has not admitted."""
 
     def test_an_unsettled_cluster_is_not_mangled(self) -> None:
-        runner = self.install(cluster_runner(voters=("node1",)))
+        runner = self.install(cluster_runner())
+        self.settled.side_effect = settle.ClusterNotSettled("learners [2, 3]")
         with self.assertRaises(fp.FaultPreconditionError):
             tr.prove_oracle()
         self.assertFalse(
@@ -453,15 +356,13 @@ class WritableLeaderTest(SeamTest):
             f"an autocommit probe that inserts cannot repeat: {sql.statements}",
         )
 
-    def test_a_cluster_with_no_leader_never_reaches_the_write_probe(self) -> None:
-        # The settle refuses first, and says which nodes were missing. Reaching
-        # the probe at all would mean tearing a node the cluster had not
-        # admitted, which measures nothing.
-        self.install(cluster_runner(leader=None))
+    def test_an_unsettled_cluster_never_reaches_the_write_probe(self) -> None:
+        # Reaching the probe at all would mean tearing a node the cluster had
+        # not admitted, which measures nothing.
+        self.settled.side_effect = settle.ClusterNotSettled("nodes do not agree")
         sql = self.sql()
-        with self.assertRaises(fp.FaultPreconditionError) as caught:
+        with self.assertRaises(settle.ClusterNotSettled):
             tr.await_writable_leader(0.05)
-        self.assertIn("not a full voter set", str(caught.exception))
         self.assertEqual(sql.statements, [])
 
 

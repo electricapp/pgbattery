@@ -17,6 +17,7 @@ Does not cover redb, torn WAL, or torn ``pg_control``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import time
@@ -26,6 +27,7 @@ from typing import Final, TypedDict
 import typer
 
 import fault_primitives as fp
+from waiting import WaitTimeout, await_until
 
 SERVICE: Final[str] = "pg"
 """The bare-PostgreSQL service in docker-compose.lazyfs.yml, behind the
@@ -159,6 +161,19 @@ def pg_ctl(action: str, *, expect_ok: bool = True) -> fp.CommandResult:
     if expect_ok and not result.ok:
         raise fp.FaultPreconditionError(f"pg_ctl {action} failed: {result.output}")
     return result
+
+
+def await_tear(path: str) -> int | None:
+    """How much LazyFS kept of the write it tore; `None` if it tore none."""
+
+    def torn() -> int | None:
+        with contextlib.suppress(fp.FaultEffectNotObserved):
+            return fp.verify_torn_write_injected(SERVICE, path)
+        return None
+
+    with contextlib.suppress(WaitTimeout):
+        return await_until(torn, budget=START_TIMEOUT_S, describe=f"tear of {path}")
+    return None
 
 
 def reset_cluster() -> None:
@@ -408,11 +423,7 @@ def run_metadata_cycle(*, target: str, mangle: bool) -> MetadataTearJson:
         for key in range(50, 120):
             psql(f"INSERT INTO {WAL_TABLE} VALUES ({key})", expect_ok=False)
         psql("CHECKPOINT", expect_ok=False)
-        time.sleep(2)
-        try:
-            torn = fp.verify_torn_write_injected(SERVICE, path)
-        except fp.FaultEffectNotObserved:
-            torn = None
+        torn = await_tear(path)
 
     remount_lazyfs()
     started = pg_ctl("-w start", expect_ok=False)
