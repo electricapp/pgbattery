@@ -157,6 +157,8 @@ impl Supervisor {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
+    use pgbattery_core::Rewind;
+
     use super::super::fakes::supervisor_running;
     use super::*;
 
@@ -179,7 +181,7 @@ mod tests {
         // Nor does it keep the others waiting if it knows what it held.
         let (timeline, lsn) = (3, 700);
         let end = WalEnd { timeline, lsn };
-        supervisor.give_up(end, false).await.unwrap();
+        supervisor.give_up(end, Rewind::None).await.unwrap();
         let settled = supervisor.settled_wal(leader).await.unwrap();
         assert_eq!(settled, SettledWal::GaveUp(end));
     }

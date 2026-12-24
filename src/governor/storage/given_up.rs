@@ -48,7 +48,7 @@ impl GivenUpStore for RedbLogStorage {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
-    use pgbattery_core::WalEnd;
+    use pgbattery_core::{Rewind, WalEnd};
 
     use super::*;
 
@@ -60,7 +60,7 @@ mod tests {
         let (timeline, lsn) = (2, 0x0100_4F80);
         let given_up = Some(GivenUp {
             end: WalEnd { timeline, lsn },
-            rewinding: true,
+            rewind: Rewind::Onto("172.28.0.12:5434".parse().unwrap()),
         });
         open().save(given_up).unwrap();
         assert_eq!(open().load().unwrap(), given_up);

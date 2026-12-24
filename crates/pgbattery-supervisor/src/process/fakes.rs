@@ -29,7 +29,8 @@ pub(super) fn supervisor_running(dir: &Path, programs: &[(&str, &str)]) -> Super
     let config = SupervisorConfig {
         pg_bin_dir: dir.to_path_buf(),
         pg_data_dir,
-        pg_port: 5_432,
+        // Nobody listens there.
+        pg_port: 1,
         pg_user: "postgres".to_string(),
         wal_level: WalLevel::Replica,
         node_id: 1,

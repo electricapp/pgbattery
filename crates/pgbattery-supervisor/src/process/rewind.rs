@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use pgbattery_core::constants::{
     PG_REWIND_DIVERGENCE_THRESHOLD_BYTES, PG_REWIND_MAX_RETRIES, PG_REWIND_RETRY_DELAY_MS,
 };
-use pgbattery_core::{Error, Result, WalEnd};
+use pgbattery_core::{Error, Result, Rewind, WalEnd};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::sleep;
@@ -583,6 +583,8 @@ impl Supervisor {
         async_through: u32,
     ) -> Result<RewindOutcome> {
         let budget_deadline = Instant::now() + PG_REWIND_BUDGET;
+        let on_record = self.on_record().await?;
+        let before = on_record.map_or(Rewind::None, |given_up| given_up.rewind);
 
         let inner = async {
             let pg_rewind = self.config.pg_bin_dir.join("pg_rewind");
@@ -629,7 +631,8 @@ impl Supervisor {
                 return Ok(RewindOutcome::OnLeaderHistory);
             };
             // Nothing past the fork was acknowledged: see `give_up_for`.
-            self.give_up(fork, !unrewindable)
+            let rewind = if unrewindable { before } else { Rewind::Begun };
+            self.give_up(fork, rewind)
                 .await
                 .map_err(|e| rewind_untouched(format!("could not record what is given up: {e}")))?;
             if unrewindable {
@@ -703,8 +706,13 @@ impl Supervisor {
                     PG_REWIND_BUDGET.as_secs()
                 )))
             });
-        let mixed = matches!(&outcome, Err(e) if rewind_recovery(e) == RewindRecovery::Reprovision);
-        self.end_rewind(!mixed).await?;
+        match &outcome {
+            Ok(_) => self.set_rewind(Rewind::Onto(source_addr)).await?,
+            Err(e) if rewind_recovery(e) == RewindRecovery::Reprovision => {
+                self.give_up_half_rewound().await?;
+            }
+            Err(_) => self.set_rewind(before).await?,
+        }
         outcome
     }
 
@@ -964,12 +972,13 @@ mod tests {
             let run = supervisor.run_pg_rewind(leader, Some(fork.lsn + 100), 0);
             let (ran, during) = tokio::join!(run, began);
             ran.unwrap_err();
-            let entry = |rewinding| {
+            let entry = |rewind| {
                 let end = fork;
-                Some(GivenUp { end, rewinding })
+                Some(GivenUp { end, rewind })
             };
-            assert_eq!(during, entry(true), "{fails}");
-            assert_eq!(supervisor.given_up.load().unwrap(), entry(false), "{fails}");
+            assert_eq!(during, entry(Rewind::Begun), "{fails}");
+            let after = supervisor.given_up.load().unwrap();
+            assert_eq!(after, entry(Rewind::None), "{fails}");
             assert_eq!(super::super::data_dir::holds_database(data).unwrap(), whole);
         }
     }

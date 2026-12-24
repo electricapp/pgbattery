@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::constants::PG_CTL_PROMOTE_TIMEOUT_MS;
-use pgbattery_core::{Error, ReplicationSlot, Result};
+use pgbattery_core::{Error, ReplicationSlot, Result, Rewind};
 use tokio::fs;
 use tokio::process::Command;
 
@@ -724,7 +724,7 @@ impl Supervisor {
                     {
                         report_wal_hole(new_leader_addr);
                         // Its control file does not say it received this much.
-                        self.give_up(fork, false).await?;
+                        self.give_up(fork, Rewind::None).await?;
                         self.reprovision_from(new_leader_addr, terms.lineage)
                             .await?;
                         return Ok(followed);
@@ -784,6 +784,24 @@ impl Supervisor {
         Ok(())
     }
 
+    /// See to a server that runs on a directory put in place of this node's and
+    /// takes no session yet. It replays what came with that, or waits for more
+    /// from the leader it was rewound onto. Once that one leads no longer, it
+    /// may wait for ever, and is cloned from the one that does.
+    async fn await_consistency(
+        &mut self,
+        leader: SocketAddr,
+        lineage: LineageTerm,
+    ) -> Result<Followed> {
+        if self.lost_its_source(leader).await? {
+            tracing::warn!(%leader, "The leader this node was rewound onto leads no longer");
+            self.reprovision_from(leader, lineage).await?;
+            return Ok(Followed::Settled);
+        }
+        self.attach_without_sync_name(leader).await?;
+        Ok(Followed::Deferred)
+    }
+
     /// Rewind a stopped node whose clean stop left it past the leader's
     /// history. Refused, it starts as a standby of nobody, for an operator.
     async fn rewind_stopped_node(
@@ -824,7 +842,9 @@ impl Supervisor {
         terms: FollowTerms,
     ) -> Result<()> {
         let lineage = terms.lineage;
-        if !data_dir::holds_database(&self.config.pg_data_dir)? {
+        if !data_dir::holds_database(&self.config.pg_data_dir)?
+            || self.lost_its_source(new_leader_addr).await?
+        {
             return self.reprovision_from(new_leader_addr, lineage).await;
         }
         let check = self.check_timeline_state(new_leader_addr, lineage).await;
@@ -889,11 +909,17 @@ impl Supervisor {
                 .await?;
             return Ok(Followed::Settled);
         }
-        let in_recovery = self.is_in_recovery().await.map_err(|e| {
-            Error::Postgres(format!(
-                "Failed to probe recovery state before demotion: {e}"
-            ))
-        })?;
+        let in_recovery = match self.is_in_recovery().await {
+            Ok(in_recovery) => in_recovery,
+            Err(_) if self.on_record().await?.is_some() => {
+                return self.await_consistency(new_leader_addr, terms.lineage).await;
+            }
+            Err(e) => {
+                return Err(Error::Postgres(format!(
+                    "Failed to probe recovery state before demotion: {e}"
+                )));
+            }
+        };
         if in_recovery {
             return self.repoint_standby(new_leader_addr, terms).await;
         }
@@ -964,6 +990,10 @@ impl Supervisor {
 
         // 4. Configure primary_conninfo and start as standby
         self.start_on(new_leader_addr, terms.lineage).await?;
+        if self.given_up().await?.is_some() {
+            // It takes no session yet: `await_consistency` is next.
+            return Ok(Followed::Deferred);
+        }
 
         // 5. Verify we're actually in recovery mode now
         // start() already waits for pg_isready; query recovery state directly.
@@ -1239,6 +1269,8 @@ impl Supervisor {
         self.give_up_for(source_addr).await?;
         self.stop().await?;
         let incoming = data_dir::begin(&self.config.pg_data_dir).await?;
+        // The copy brings all the WAL it needs.
+        self.set_rewind(Rewind::None).await?;
         self.run_pg_basebackup(source_addr, &incoming).await?;
         data_dir::finish(&self.config.pg_data_dir).await?;
         self.start_on(source_addr, lineage).await?;
@@ -1292,7 +1324,7 @@ impl Supervisor {
 mod tests {
     use std::path::PathBuf;
 
-    use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
+    use pgbattery_core::{GivenUp, PgAuthMode, WalEnd, WalLevel};
 
     use super::super::config_files::{
         follows_another, with_writes_fenced, without_sync_name, without_upstream,
@@ -1345,6 +1377,55 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
             assert!(data.join(file).exists(), "{file} is missing");
         }
         assert!(!supervisor.crashed_as_primary().await);
+    }
+
+    /// Rewound, it takes no session before it has all the WAL its source had.
+    /// While that one leads it is left to get there, and after that nobody may
+    /// have the rest.
+    #[tokio::test]
+    async fn a_rewound_node_is_cloned_once_its_source_leads_no_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = supervisor_running(
+            dir.path(),
+            &[
+                (
+                    "pg_ctl",
+                    "[ \"$1\" != stop ] || kill \"$(cat \"$(dirname \"$0\")/pid\")\"",
+                ),
+                ("psql", "echo 7000"),
+                (
+                    "pg_basebackup",
+                    "echo \"$@\" >> \"$(dirname \"$0\")/clones\"; exit 1",
+                ),
+            ],
+        );
+        let data = dir.path().join("data");
+        std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
+        let server = Command::new("sleep").arg("60").kill_on_drop(true).spawn();
+        let server = server.unwrap();
+        std::fs::write(dir.path().join("pid"), server.id().unwrap().to_string()).unwrap();
+        supervisor.child = Some(server);
+        let [source, next]: [SocketAddr; 2] = [2, 3].map(|port| ([127, 0, 0, 1], port).into());
+        let (timeline, lsn) = (1, 0x0300_0060);
+        let end = WalEnd { timeline, lsn };
+        let onto = Rewind::Onto(source);
+        supervisor.give_up(end, onto).await.unwrap();
+        let terms = FollowTerms {
+            async_through: 0,
+            lineage: LineageTerm::Unenforced,
+        };
+        let clones = || std::fs::read_to_string(dir.path().join("clones")).unwrap_or_default();
+
+        let followed = supervisor.demote(source, terms).await.unwrap();
+        assert_eq!((followed, clones()), (Followed::Deferred, String::new()));
+        assert!(supervisor.is_alive().unwrap());
+
+        supervisor.demote(next, terms).await.unwrap_err();
+        assert!(clones().contains("port=3 "), "{}", clones());
+        // A clone brings its WAL along, and waits for nobody.
+        let rewind = Rewind::None;
+        let on_record = supervisor.on_record().await.unwrap();
+        assert_eq!(on_record, Some(GivenUp { end, rewind }));
     }
 
     fn config() -> SupervisorConfig {

@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
 use pgbattery_supervisor::{
-    FollowTerms, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor, SupervisorConfig,
+    FollowTerms, Followed, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor,
+    SupervisorConfig,
 };
 use tokio::task::JoinHandle;
 
@@ -311,6 +312,89 @@ async fn a_standby_put_back_to_a_backup_answers_with_what_it_confirmed() {
     assert_eq!(pair.standby.given_up().await.unwrap(), None);
     assert!(pair.standby.wal_end().await.unwrap().unwrap() >= end);
     pair.acknowledged_write().await;
+    pair.stop().await;
+}
+
+/// The programs in `bin`, but for a `pg_rewind` whose source dies as it ends.
+fn programs_that_lose_the_source(bin: &Path, source: &Path) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for program in std::fs::read_dir(bin).unwrap() {
+        let program = program.unwrap();
+        if program.file_name() != "pg_rewind" {
+            std::os::unix::fs::symlink(program.path(), dir.path().join(program.file_name()))
+                .unwrap();
+        }
+    }
+    let (bin, source) = (bin.display(), source.display());
+    let script = format!(
+        "#!/bin/sh\n\
+         {bin}/pg_rewind \"$@\" || exit\n\
+         case \"$*\" in *--dry-run*) exit 0 ;; esac\n\
+         {bin}/pg_ctl stop -m immediate -D {source}\n"
+    );
+    let pg_rewind = dir.path().join("pg_rewind");
+    std::fs::write(&pg_rewind, script).unwrap();
+    std::fs::set_permissions(&pg_rewind, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// Node 1 is rewound onto node 2, which writes on meanwhile and dies with WAL
+/// that node 1 would need. Node 3 has none of it and leads next.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_node_rewound_onto_a_lost_leader_answers_the_next_and_is_cloned_from_it() {
+    let mut pair = Pair::start().await;
+    let [first, second] = pair.configs.clone();
+    let third = config(first.pg_data_dir.parent().unwrap(), 3);
+    let address = |config: &SupervisorConfig| SocketAddr::from(([127, 0, 0, 1], config.pg_port));
+    let (lost, next) = (address(&second), address(&third));
+    let mut third = supervisor(third);
+    pair.primary.create_replication_slot(3).await.unwrap();
+    third.demote(pair.primary_addr, TERMS).await.unwrap();
+    let acked = pair.acknowledged_write().await;
+    eventually(&third, "SELECT count(*) = 1 FROM acked").await;
+    third.take_wal_only_from(None).await.unwrap();
+
+    pair.standby.promote("").await.unwrap();
+    pair.standby.set_readonly(false).await.unwrap();
+    pair.standby.create_replication_slot(1).await.unwrap();
+    let writer = supervisor(second.clone());
+    let load = tokio::spawn(async move {
+        let insert = "INSERT INTO held SELECT generate_series(1, 20000)";
+        while writer.execute_sql(insert).await.is_ok() {}
+    });
+    let programs = programs_that_lose_the_source(&first.pg_bin_dir, &second.pg_data_dir);
+    let bin = programs.path().to_path_buf();
+    pair.primary.retarget_paths(bin, first.pg_data_dir);
+    let rewound = tokio::time::timeout(Duration::from_secs(30), pair.primary.demote(lost, TERMS));
+    let rewound = rewound.await.expect("holds the supervisor");
+    assert_eq!(rewound.unwrap(), Followed::Deferred);
+    load.await.unwrap();
+    let session = pair.primary.is_in_recovery().await;
+    session.expect_err("it had all the WAL it needs");
+
+    let settled = pair.primary.settled_wal(next).await.unwrap();
+    let SettledWal::GaveUp(end) = settled else {
+        panic!("{settled:?}");
+    };
+    assert!(end.lsn >= acked, "{end:?} lacks {acked}");
+    // The lost one may come back.
+    let waits = pair.primary.demote(lost, TERMS).await.unwrap();
+    assert_eq!(waits, Followed::Deferred);
+
+    third.prepare_promotion_onto(3).await.unwrap();
+    third.promote("").await.unwrap();
+    third.set_readonly(false).await.unwrap();
+    third.create_replication_slot(1).await.unwrap();
+    pair.primary.demote(next, TERMS).await.unwrap();
+    eventually(&pair.primary, "SELECT count(*) = 1 FROM acked").await;
+    assert_eq!(pair.primary.given_up().await.unwrap(), None);
+    third
+        .execute_sql("INSERT INTO acked VALUES (2)")
+        .await
+        .unwrap();
+    eventually(&pair.primary, "SELECT count(*) = 2 FROM acked").await;
+    third.stop().await.unwrap();
     pair.stop().await;
 }
 

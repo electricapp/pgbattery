@@ -16,7 +16,7 @@ use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use pgbattery_core::{Error, GivenUp, Result, WalEnd};
+use pgbattery_core::{Error, GivenUp, Result, Rewind, WalEnd};
 
 use super::standing::{Divergence, WalStanding};
 use super::{Supervisor, data_dir};
@@ -60,7 +60,7 @@ impl Supervisor {
             .map_err(|e| Error::Postgres(format!("record of what was given up: {e}")))?
     }
 
-    async fn on_record(&self) -> Result<Option<GivenUp>> {
+    pub(super) async fn on_record(&self) -> Result<Option<GivenUp>> {
         self.in_store(|store| store.load()).await
     }
 
@@ -98,12 +98,20 @@ impl Supervisor {
     ///
     /// A record that is there keeps its end: this node has confirmed nothing
     /// since, and its directory may hold less by now.
-    pub(super) async fn give_up(&self, end: WalEnd, rewinding: bool) -> Result<()> {
+    pub(super) async fn give_up(&self, end: WalEnd, rewind: Rewind) -> Result<()> {
         self.in_store(move |store| {
             let end = store.load()?.map_or(end, |first| first.end);
-            store.save(Some(GivenUp { end, rewinding }))
+            store.save(Some(GivenUp { end, rewind }))
         })
         .await
+    }
+
+    /// Note in the record, if there is one, what the directory is by now.
+    pub(super) async fn set_rewind(&self, rewind: Rewind) -> Result<()> {
+        match self.on_record().await? {
+            Some(before) if before.rewind != rewind => self.give_up(before.end, rewind).await,
+            Some(_) | None => Ok(()),
+        }
     }
 
     /// Before this directory is cleared for a copy of `leader`'s: give up what
@@ -127,7 +135,7 @@ impl Supervisor {
             }
         };
         match shared {
-            Some(end) => self.give_up(end, false).await,
+            Some(end) => self.give_up(end, Rewind::None).await,
             None => Ok(()),
         }
     }
@@ -144,25 +152,33 @@ impl Supervisor {
             let end = self.session.wal_end().await?.ok_or_else(|| {
                 Error::Postgres("this node has yet to replay its WAL to the end".to_string())
             })?;
-            self.give_up(end, false).await?;
+            self.give_up(end, Rewind::None).await?;
         }
-        self.stop().await
+        self.stop().await?;
+        self.set_rewind(Rewind::None).await
     }
 
-    /// Close the record of a `pg_rewind`, if one began. Unless it left the
-    /// directory `whole`, what is there is a mix of two databases, and is given
-    /// up. At a start, it was cut short by the end of this process.
+    /// Give up what a `pg_rewind` left that began and did not end: a mix of two
+    /// databases. At a start, it died with the process before this one.
     ///
     /// # Errors
     /// The directory could not be given up, or the record not changed.
-    pub async fn end_rewind(&self, whole: bool) -> Result<()> {
-        let Some(begun) = self.on_record().await?.filter(|entry| entry.rewinding) else {
-            return Ok(());
-        };
-        if !whole {
+    pub async fn give_up_half_rewound(&self) -> Result<()> {
+        let on_record = self.on_record().await?;
+        if on_record.is_some_and(|given_up| given_up.rewind == Rewind::Begun) {
             data_dir::give_up(&self.config.pg_data_dir)?;
+            self.set_rewind(Rewind::None).await?;
         }
-        self.give_up(begun.end, false).await
+        Ok(())
+    }
+
+    /// Whether this directory still lacks WAL of a leader it was rewound onto,
+    /// and `leader` is another. What it lacks may be gone with that one, and a
+    /// server would wait for it for ever.
+    pub(super) async fn lost_its_source(&self, leader: SocketAddr) -> Result<bool> {
+        let on_record = self.on_record().await?;
+        let source = on_record.map(|given_up| given_up.rewind);
+        Ok(matches!(source, Some(Rewind::Onto(source)) if source != leader))
     }
 }
 
@@ -238,7 +254,7 @@ mod tests {
         // Whatever is given up next was not confirmed since.
         for lsn in [0, u64::MAX] {
             let next = WalEnd { timeline, lsn };
-            supervisor.give_up(next, false).await.unwrap();
+            supervisor.give_up(next, Rewind::None).await.unwrap();
             assert_eq!(supervisor.given_up().await.unwrap(), Some(shared));
         }
     }

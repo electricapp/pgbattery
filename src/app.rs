@@ -417,7 +417,7 @@ impl App {
         crate::supervisor::recover_interrupted_restore(&self.config.pg_data_dir)?;
         // Nor may a rewind that died with the process pass for a primary's: it
         // removes `standby.signal` before it copies.
-        supervisor.end_rewind(false).await?;
+        supervisor.give_up_half_rewound().await?;
 
         if data_dir::holds_database(&self.config.pg_data_dir)? {
             // standby.signal takes precedence: a node demoted to standby stays
@@ -1499,7 +1499,7 @@ mod tests {
         peer_speaks_for_lineage, retry_join_step,
     };
     use crate::supervisor::GivenUpStore as _;
-    use pgbattery_core::{GivenUp, WalEnd};
+    use pgbattery_core::{GivenUp, Rewind, WalEnd};
     use std::path::Path;
     use std::time::Duration;
 
@@ -1553,7 +1553,7 @@ mod tests {
         let (timeline, lsn) = (1, 0x0300_0060);
         let mut given_up = GivenUp {
             end: WalEnd { timeline, lsn },
-            rewinding: true,
+            rewind: Rewind::Begun,
         };
         store.save(Some(given_up)).unwrap();
 
@@ -1562,7 +1562,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!data_dir::holds_database(&data).unwrap());
-        given_up.rewinding = false;
+        given_up.rewind = Rewind::None;
         assert_eq!(store.load().unwrap(), Some(given_up));
     }
 

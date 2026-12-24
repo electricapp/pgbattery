@@ -6,6 +6,7 @@
 //! vocabulary without dragging in heavyweight deps.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::PathBuf;
 
@@ -30,8 +31,19 @@ pub struct GivenUp {
     /// The node held all WAL up to here, and past here no write that was
     /// acknowledged.
     pub end: WalEnd,
-    /// `pg_rewind` is overwriting the directory, or was when the node died.
-    pub rewinding: bool,
+    pub rewind: Rewind,
+}
+
+/// What `pg_rewind` made of a directory that is given up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rewind {
+    /// It has not touched what is there now.
+    None,
+    /// It is overwriting the directory, or was when the node died.
+    Begun,
+    /// It ended, and the directory is consistent only with more WAL of the
+    /// leader at this address.
+    Onto(SocketAddr),
 }
 
 /// A physical replication slot this cluster owns, identified by the node it

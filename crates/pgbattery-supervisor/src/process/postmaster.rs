@@ -16,6 +16,10 @@ use super::config_files::without_sync_name;
 use super::data_dir;
 use super::locks::release_if_stale;
 
+/// How long a start waits for a server to be consistent on a directory that was
+/// put in place of this node's. The next pass looks again.
+const CONSISTENCY_BUDGET: Duration = Duration::from_secs(5);
+
 /// What a liveness poll found of the postmaster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostmasterState {
@@ -217,7 +221,8 @@ impl Supervisor {
     }
 
     /// Start `PostgreSQL` on an existing data directory. A primary that did not
-    /// stop cleanly comes up as a standby.
+    /// stop cleanly comes up as a standby. One that gave its own directory up
+    /// may take no session yet when this returns.
     ///
     /// Without the sync name, if it has an upstream: the leader at that
     /// address may have forked before the WAL here ends, and would take it for
@@ -307,7 +312,8 @@ impl Supervisor {
         self.child = Some(child);
 
         // Wait for PostgreSQL to be ready
-        if let Err(e) = self.wait_for_ready(30).await {
+        let replaced = self.on_record().await?.is_some();
+        if let Err(e) = self.wait_for_ready(30, replaced).await {
             // A postmaster that gave up on this directory will give up on it
             // again; one still running was merely slow, and one killed from
             // outside says nothing about the directory at all. Read that before
@@ -431,7 +437,11 @@ impl Supervisor {
     ///   base budget would never finish.
     /// - exit 2/3 (no response / probe not attempted) — only the caller's
     ///   base `timeout_secs` applies.
-    async fn wait_for_ready(&mut self, timeout_secs: u64) -> Result<()> {
+    ///
+    /// A server that is alive on a directory `replaced` by another node's is
+    /// given [`CONSISTENCY_BUDGET`] and left up. It may wait for WAL that only a
+    /// lost leader has, and a pass that waits with it holds the supervisor lock.
+    async fn wait_for_ready(&mut self, timeout_secs: u64, replaced: bool) -> Result<()> {
         /// Budget for a postmaster that is alive and replaying WAL
         /// (`pg_isready` exit 1). Sized for worst-case crash recovery of a
         /// busy node, not for connection establishment.
@@ -481,6 +491,10 @@ impl Supervisor {
                 base_deadline
             };
             let now = Instant::now();
+            if rejecting && replaced && now >= start + CONSISTENCY_BUDGET {
+                tracing::warn!("PostgreSQL has yet to reach a consistent state; leaving it to");
+                return Ok(());
+            }
             if now >= deadline {
                 return Err(Error::PostgresNotReady(format!(
                     "{}s (pg_isready exit code {})",

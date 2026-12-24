@@ -352,7 +352,8 @@ enum Effect {
 struct Outcome {
     /// The postmaster this node owns exited.
     died: bool,
-    /// A postmaster is running, so the liveness probe has something to ask.
+    /// A postmaster is running that takes sessions if it is well, so the
+    /// liveness probe has something to ask.
     running: bool,
     /// Pass again this soon rather than after `PASS_INTERVAL`: what this node
     /// waits on has no event.
@@ -472,12 +473,15 @@ impl NodeReconciler {
     async fn pass<P: PgControl>(&mut self, pg: &mut P, view: &View) -> Outcome {
         let now = self.lease.read().now();
         let mut out = Outcome::default();
+        let gave_up = pg.given_up().await.is_ok_and(|end| end.is_some());
         match pg.postmaster_state() {
             Ok(PostmasterState::Exited { .. }) => {
                 out.died = true;
                 return out;
             }
-            Ok(PostmasterState::Running) => out.running = true,
+            // One that has yet to be consistent takes no session, and no
+            // restart changes that.
+            Ok(PostmasterState::Running) => out.running = !gave_up,
             // A standby that would not open is left down for the follow
             // below to rewind or rebuild.
             Ok(PostmasterState::NotRunning) => {}
@@ -514,7 +518,7 @@ impl NodeReconciler {
                     Some(addr) => {
                         // Its primary is about to come up, and opens writes
                         // only once a standby streams from it.
-                        if self.follow(pg, addr, view).await == Followed::Deferred
+                        if self.follow(pg, addr, view, gave_up).await == Followed::Deferred
                             && view.primary == PrimaryRecord::NotYet
                         {
                             out.again_in = Some(OPENING_INTERVAL);
@@ -561,7 +565,16 @@ impl NodeReconciler {
     /// A follower's side of the pass: take WAL from no older leader, tell this
     /// one where ours ends, and attach to it once it is cleared. An uncleared
     /// one may lack WAL this node has, and following it could discard that.
-    async fn follow<P: PgControl>(&self, pg: &mut P, leader: SocketAddr, view: &View) -> Followed {
+    ///
+    /// A node that `gave_up` its WAL confirms nothing to anyone, and its server
+    /// may take no session in which it could be told to leave an older leader.
+    async fn follow<P: PgControl>(
+        &self,
+        pg: &mut P,
+        leader: SocketAddr,
+        view: &View,
+        gave_up: bool,
+    ) -> Followed {
         let term = view.term;
         if follow::leaves_stopped_standby(
             view.pg_upgrade.leaves_stopped(self.node_id),
@@ -575,7 +588,7 @@ impl NodeReconciler {
             });
             return Followed::Settled;
         }
-        if !follow::leave_older_leaders(pg, leader).await {
+        if !gave_up && !follow::leave_older_leaders(pg, leader).await {
             return Followed::Deferred;
         }
         if view.primary == PrimaryRecord::Open || self.clearance.may_attach(term) {
@@ -1855,7 +1868,9 @@ mod tests {
     async fn a_node_answers_with_what_it_gave_up_and_leaves_the_lead_to_another() {
         let mut pg = ModelPg {
             in_recovery: true,
-            has_postmaster: false,
+            // Rewound onto that leader, its server waits for WAL and takes no
+            // session: a fence would fail, and so would a liveness probe.
+            fails: Some(ModelOp::IsInRecovery),
             given_up: Some(MODEL_WAL_END),
             ..ModelPg::default()
         };
@@ -1867,7 +1882,9 @@ mod tests {
             pg_addr: Some(SocketAddr::from(([10, 0, 0, 2], 5_434))),
             mgmt_addr: None,
         };
-        node.pass(&mut pg, &view).await;
+        let out = node.pass(&mut pg, &view).await;
+        assert!(!out.running, "taken for hung, the node would be shut down");
+        assert!(!pg.calls().iter().any(|call| call == "set_readonly(true)"));
         let ask = AskSettled {
             term: 3,
             cleared: false,
