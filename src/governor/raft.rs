@@ -2781,7 +2781,7 @@ mod tests {
         assert!(!governor.fence_tx.borrow().fenced);
 
         let _handing_over =
-            super::super::lease::HandOver::begin(&governor.lease, &governor.fence_tx);
+            super::super::lease::HandOver::begin(&governor.lease, &governor.fence_tx).await;
         assert!(governor.fence_tx.borrow().fenced);
         governor.update_lease_state(true, acked_at);
         governor.update_fencing_state(Some(1), true, 1);

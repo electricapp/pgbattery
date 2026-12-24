@@ -63,6 +63,9 @@ enum Sabotage {
     ListTakenForItsEffect,
     /// Every sync standby is taken to hold what its primary shows.
     StandbysTakenAsLevel,
+    /// A leader forgets how long it told a follower that its lease holds, and
+    /// one that boots does not reckon with it.
+    PromisesForgotten,
     /// A standby follows under its sync name without showing that its WAL is
     /// on the leader's history: from every start, and on a re-point if it is
     /// behind the leader's position.
@@ -164,7 +167,7 @@ const PAST_THE_FORK: Script = Script {
         disconnect_ms: 60_000,
     },
     faults: &[
-        (8_000, Fault::Transfer { to: 2 }, 1),
+        (7_150, Fault::Transfer { to: 2 }, 1),
         (8_010, Fault::CutPair(2, 3), 6_090),
         (10_250, Fault::HintBits(1), 350),
         (13_500, Fault::Reset(1, 2), 1),
@@ -221,7 +224,7 @@ const LOSES_ITS_SOURCE_IN_A_REWIND: Script = Script {
             },
             8_000,
         ),
-        (5_000, Fault::Transfer { to: 2 }, 1),
+        (4_150, Fault::Transfer { to: 2 }, 1),
         (8_000, Fault::Crash(1), 1_000),
         (8_000, Fault::Crash(2), 25_000),
     ],
@@ -240,7 +243,7 @@ const LOST_WITH_WHAT_A_REWIND_GAVE_UP: Script = Script {
     faults: &[
         (2_000, Fault::Reset(1, 3), 1),
         (2_000, CUT_OFF_NODE_3, 8_000),
-        (5_000, Fault::Transfer { to: 2 }, 1),
+        (4_150, Fault::Transfer { to: 2 }, 1),
         (8_000, Fault::Crash(1), 1_000),
         (8_000, Fault::Lose(2), 1),
         (20_000, Fault::Remove(2), 1),
@@ -254,7 +257,7 @@ const DIES_AS_IT_LETS_GO: Script = Script {
     faults: &[
         (2_000, Fault::Reset(1, 3), 1),
         (2_000, CUT_OFF_NODE_3, 8_000),
-        (5_000, Fault::Transfer { to: 2 }, 1),
+        (4_150, Fault::Transfer { to: 2 }, 1),
         (8_000, Fault::Crash(1), 1_000),
         (8_000, Fault::Lose(2), 1),
         (20_000, Fault::Remove(2), 1),
@@ -275,6 +278,31 @@ const LOST_WITH_ITS_STANDBY_ALIVE: Script = Script {
         (25_000, Fault::Remove(1), 1),
     ],
     ..LOSES_ITS_SOURCE_IN_A_REWIND
+};
+
+/// The leader dies while a short cut holds back its last commits, and its node
+/// is back at once: the network is well again and has yet to deliver them, and
+/// the followers still relay to it on its promise.
+const BACK_WITHIN_ITS_PROMISE: Script = Script {
+    timings: Timings {
+        election_ms: 1_000,
+        heartbeat_ms: 250,
+        disconnect_ms: 60_000,
+    },
+    faults: &[
+        (
+            8_000,
+            Fault::Cut {
+                node: 1,
+                inbound: true,
+                outbound: true,
+            },
+            200,
+        ),
+        (8_100, Fault::Crash(1), 5),
+    ],
+    then_loses_leader: false,
+    archiving: false,
 };
 
 /// What one seed came to.
@@ -494,6 +522,7 @@ fn every_sabotage_is_caught() {
         (Sabotage::CommitWaitsForNobody, "R2"),
         (Sabotage::SyncListNeverLands, "V1"),
         (Sabotage::StandbysTakenAsLevel, "L4"),
+        (Sabotage::PromisesForgotten, "L4"),
     ] {
         let Some(caught) = first_caught(200, contract, sabotage) else {
             panic!("200 seeds of {sabotage:?} did not break {contract}");
@@ -626,6 +655,24 @@ fn a_node_is_not_kept_out_over_the_segments_it_left_empty() {
             "seed {seed}: {:?}",
             kept_out.violation
         );
+        let verdict = run(seed, None);
+        assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
+    }
+}
+
+/// A server that starts shows every commit in its WAL, also those its last
+/// clients still waited on.
+#[test]
+fn a_leader_back_at_once_shows_no_reader_what_only_it_has() {
+    let run = |seed, sabotage| {
+        let plan = Plan::Scripted(&BACK_WITHIN_ITS_PROMISE);
+        verdict(seed, World::new(seed, plan, sabotage))
+    };
+    let forgets = (0..20).map(|seed| run(seed, Some(Sabotage::PromisesForgotten)));
+    let read = forgets.filter(|verdict| verdict.breaks("L4")).count();
+    println!("PromisesForgotten: {read} of 20 seeds");
+    assert!(read > 0, "no follower still relayed to the leader");
+    for seed in 0..20 {
         let verdict = run(seed, None);
         assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
     }

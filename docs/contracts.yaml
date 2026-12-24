@@ -64,6 +64,7 @@ contracts:
       - tla/read_lease.inv-evidence-from-arrival.cfg
       - tla/read_lease.inv-answer-runs-to-lease-end.cfg
       - tla/read_lease.inv-serves-before-reopening.cfg
+      - tla/read_lease.inv-promise-broken.cfg
       - every_sabotage_is_caught
 
   V1:

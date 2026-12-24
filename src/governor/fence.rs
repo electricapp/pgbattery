@@ -199,8 +199,17 @@ const fn failure_is_split_brain_risk(error: &pgbattery_core::Error) -> bool {
 /// End every client session, which shows the commits they were waiting on.
 /// The lease may be back by now, so that is on record first, and after the
 /// close: writes seen open since then were opened again.
+///
+/// Left to a later tick while a follower still relays on this node's word: a
+/// lease can go early, to a hand-over or a higher term.
 async fn evict<F: PgFence>(session: &F, lease: &SharedLeaseState) {
-    lease.write().expose();
+    {
+        let mut lease = lease.write();
+        if !lease.promised_for().is_zero() {
+            return;
+        }
+        lease.expose();
+    }
     log_termination(
         tokio::time::timeout(TICK_SQL_BUDGET, session.terminate_client_backends()).await,
     );
@@ -299,6 +308,7 @@ fn log_termination(outcome: Result<pgbattery_core::Result<String>, tokio::time::
 mod tests {
     use super::*;
     use crate::governor::lease::LeaseState;
+    use crate::governor::lease::tests::promising_leader;
     use crate::governor::pg_control::{ModelOp, ModelPg};
     use std::sync::Arc;
 
@@ -314,6 +324,25 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(model)),
             Arc::new(parking_lot::RwLock::new(lease)),
         )
+    }
+
+    /// A leader that hears of a higher term loses its lease at once. Writes
+    /// close at once too, and what waits for a standby stays unseen until no
+    /// follower relays here any more.
+    #[tokio::test(start_paused = true)]
+    async fn sessions_outlast_the_lease_until_every_promise_has_run_out() {
+        let (lease, promised) = promising_leader();
+        lease.write().update_from_raft(false, None);
+        let pg = Arc::new(tokio::sync::Mutex::new(ModelPg::default()));
+        let ended = |calls: Vec<String>| calls.iter().any(|c| c == "terminate_client_backends");
+
+        tick(&pg, &lease, &mut 0, &mut None).await;
+        assert!(pg.lock().await.is_readonly(), "left writes open");
+        assert!(!ended(pg.lock().await.calls()), "broke its word");
+
+        tokio::time::sleep(promised).await;
+        tick(&pg, &lease, &mut 0, &mut None).await;
+        assert!(ended(pg.lock().await.calls()), "left the sessions writing");
     }
 
     #[tokio::test]

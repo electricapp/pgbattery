@@ -106,6 +106,7 @@ struct DataNodeSpawnInputs {
     shutdown_rx: watch::Receiver<bool>,
     lease_state: crate::governor::SharedLeaseState,
     raft_tls_config: Option<RaftTlsConfig>,
+    found_primary: bool,
 }
 
 impl std::fmt::Debug for DataNodeSpawnInputs {
@@ -187,7 +188,8 @@ impl App {
 
         let mut supervisor =
             Supervisor::new(self.config.supervisor_config(), Arc::new(storage.clone()));
-        self.start_supervisor(&mut supervisor, start, is_member)
+        let found_primary = self
+            .start_supervisor(&mut supervisor, start, is_member)
             .await?;
 
         let raft_tls_config = self.setup_raft_tls()?;
@@ -226,6 +228,7 @@ impl App {
                 shutdown_rx: shutdown_rx.clone(),
                 lease_state,
                 raft_tls_config,
+                found_primary,
             })
             .await?;
 
@@ -404,12 +407,14 @@ impl App {
         }
     }
 
+    /// Start `PostgreSQL`, or leave it down for the reconcile loop. Returns
+    /// whether that one is to start a primary found here.
     async fn start_supervisor(
         &self,
         supervisor: &mut Supervisor,
         start: Start,
         is_member: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // A full restore interrupted by process death leaves a partial tree at
         // the canonical PGDATA with the intact pre-restore copy staged beside
         // it. Roll that back before probing the directory, so the role
@@ -425,14 +430,12 @@ impl App {
             if self.config.pg_data_dir.join("standby.signal").exists() {
                 info!("Starting as replica (standby.signal present)");
                 Self::start_standby_or_defer_repair(supervisor).await;
-                return Ok(());
+                return Ok(false);
             }
-            // Last a primary, so its data may be on a stale timeline by now; it
-            // comes up fenced, as every start does, until the lease loop
-            // unfences.
-            info!("Starting as primary (fenced until Raft confirms leadership)");
-            supervisor.start().await?;
-            return Ok(());
+            // Last a primary, so its data may be on a stale timeline by now, and
+            // followers may still relay to it (`Driver::start_found_primary`).
+            info!("Found a primary's data; starting it, fenced, once no old promise can run");
+            return Ok(true);
         }
 
         // The cluster has the database this node is missing, and an initdb here
@@ -443,13 +446,13 @@ impl App {
                 "No database here; leaving PostgreSQL down for the reconciler to clone \
                  the leader's"
             );
-            return Ok(());
+            return Ok(false);
         }
         if start == Start::Bootstrap {
             info!("No existing data, will run initdb for new cluster...");
             supervisor.initialize().await?;
             supervisor.start().await?;
-            return Ok(());
+            return Ok(false);
         }
 
         anyhow::bail!(
@@ -629,6 +632,7 @@ impl App {
             shutdown_rx,
             lease_state,
             raft_tls_config,
+            found_primary,
         } = input;
 
         // Cloned before the gateway takes ownership of these receivers.
@@ -647,6 +651,7 @@ impl App {
             (Arc::clone(&wal_positions), Arc::clone(&voter_change)),
             Arc::clone(&following),
             RaftRpcClient::new(raft_tls_config.as_ref()),
+            found_primary,
         )?;
         let (fence_session, drain) = {
             let supervisor = postgres_manager.lock().await;
@@ -731,6 +736,7 @@ impl App {
         (wal_positions, voter_change): (SharedWalPositions, SharedVoterChange),
         following: SharedFollowing,
         peers: RaftRpcClient,
+        found_primary: bool,
     ) -> Result<reconciler::Driver<Supervisor, reconciler::HttpManagement>> {
         let token = self
             .config
@@ -779,6 +785,7 @@ impl App {
                 mgmt_port: self.config.get_mgmt_addr().port(),
             },
             peers,
+            found_primary,
         })
     }
 
@@ -1537,6 +1544,25 @@ mod tests {
                 .await
                 .unwrap_err();
         }
+    }
+
+    /// Followers may still relay to it on the word of the process before this
+    /// one. There is no `PostgreSQL` here to start: it would fail.
+    #[tokio::test]
+    async fn a_primary_found_at_boot_is_left_for_the_reconcile_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_in(dir.path());
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("PG_VERSION"), "18").unwrap();
+        let store = Arc::new(RedbLogStorage::new(dir.path().join("raft.db")).unwrap());
+        let mut supervisor = Supervisor::new(app.config.supervisor_config(), store);
+        let found = app.start_supervisor(&mut supervisor, Start::Resume, true);
+        assert!(found.await.unwrap());
+
+        std::fs::write(data.join("standby.signal"), "").unwrap();
+        let found = app.start_supervisor(&mut supervisor, Start::Resume, true);
+        assert!(!found.await.unwrap(), "a standby promised nobody anything");
     }
 
     /// `pg_rewind` removes `standby.signal` before it copies, and overwrites the

@@ -57,7 +57,7 @@ pub(crate) async fn hand_leadership_to(
     fence_tx: &watch::Sender<FenceState>,
     session: &dyn DrainSession,
 ) -> Result<Option<NodeId>, StillLeading> {
-    let _handing_over = HandOver::begin(lease, fence_tx);
+    let _handing_over = HandOver::begin(lease, fence_tx).await;
     let drain = Duration::from_millis(LEADERSHIP_TRANSFER_DRAIN_MS);
     if tokio::time::timeout(drain, drained_to(target, session))
         .await

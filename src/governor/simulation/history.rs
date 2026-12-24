@@ -57,7 +57,8 @@ pub(super) struct Observation {
 /// last look at the mode, and the statement that opens writes.
 const MODE_SETTLES: Duration = Duration::from_millis(50);
 
-/// What a leader's readers saw as its gateways began to relay to it.
+/// What a leader's readers saw, as a gateway began to relay to it or as it came
+/// to show more than it had acknowledged.
 pub(super) struct Shown {
     pub node: NodeId,
     pub writes: Vec<u64>,
@@ -80,9 +81,9 @@ struct Record {
     turned: bool,
     /// When each node was first seen writable without a lease.
     unfenced: BTreeMap<NodeId, Duration>,
-    /// Leaders whose gateways relay to them.
-    relaying: BTreeSet<NodeId>,
-    /// What they showed as that began, not yet held to the disks.
+    /// The leader each node's gateway relays to.
+    relaying: BTreeMap<NodeId, NodeId>,
+    /// What leaders showed their readers, not yet held to the disks.
     shown: Vec<Shown>,
     /// When each node's log last said async.
     async_seen: BTreeMap<NodeId, Duration>,
@@ -211,21 +212,21 @@ impl History {
         }
     }
 
-    /// Whether gateways `relays` reads to this leader now and did not before.
-    pub(super) fn begins_to_relay(&self, node: NodeId, relays: bool) -> bool {
+    /// Whether the gateway of `node` relays reads to `leader` now and did not
+    /// before.
+    pub(super) fn begins_to_relay(&self, node: NodeId, leader: Option<NodeId>) -> bool {
         let mut record = self.0.lock();
-        if relays {
-            record.relaying.insert(node)
-        } else {
+        let Some(leader) = leader else {
             record.relaying.remove(&node);
-            false
-        }
+            return false;
+        };
+        record.relaying.insert(node, leader) != Some(leader)
     }
 
     /// L4: what a leader shows once gateways relay to it must outlive it, on
     /// the disks of as many others as a commit waits for.
-    pub(super) fn showed(&self, shown: Shown) {
-        self.0.lock().shown.push(shown);
+    pub(super) fn showed(&self, shown: Option<Shown>) {
+        self.0.lock().shown.extend(shown);
     }
 
     /// Hold what leaders showed to the `disks` of the nodes: a standby that

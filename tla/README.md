@@ -62,6 +62,7 @@ does not — a target that silently skipped one would read as coverage.
 | `read_lease`            | evidence counted from the asking, not the answer         | `RelaysOnlyUnderTheLease`       |
 | `read_lease`            | the answer runs to the leader's fence, not its lease     | `RelaysOnlyUnderTheLease`       |
 | `read_lease`            | no answer until writes are open again                    | `RelaysOnlyUnderTheLease`       |
+| `read_lease`            | no session ended before the last answer has run out      | `RelaysOnlyUnderTheLease`       |
 | `clearance`             | each of the five rules it rests on, one config each      | `AckedSurvives`                 |
 | `timeline_verification` | pg_rewind's divergence gate                              | `TimelineMonotonic`             |
 | `cutover_authority`     | green refuses to self-elect while blue unreachable       | `FailClosedWhenBlueUnreachable` |
@@ -127,8 +128,11 @@ the donor does not hold authority, so it still cannot arm.
 
 - `RelaysOnlyUnderTheLease` — whenever a follower's evidence of its leader's lease
   still holds, the leader has not fenced itself since its writes last opened, and
-  no successor has opened. The question and its answer may each take any time, and
-  either process may freeze.
+  no successor has opened. The question and its answer may each take any time,
+  either process may freeze, and the lease may go early, to a hand-over or a
+  higher term.
+- `NoPromiseOutlivesTheHoldDown` — the sessions kept for such an answer are free
+  to end before a successor opens, so keeping them costs contract L1 nothing.
 - Takes one thing from `lease_fencing.tla`: a successor opens no earlier than
   `QuorumTimeout` after the deposed leader's last quorum ack.
 - Scope: that writes open again only over standbys that hold what the primary

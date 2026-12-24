@@ -88,6 +88,10 @@ struct Flushed(u64);
 
 /// One node's data directory, which a crash keeps, and its server, which a
 /// crash does not.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is a fact a data directory holds by itself"
+)]
 struct Postgres {
     wal: Wal,
     /// The newest timeline a history file here names.
@@ -100,6 +104,12 @@ struct Postgres {
     sync_names: String,
     slots: HashSet<String>,
     server: Option<Server>,
+    /// Whether its last server shut down. A primary that did not comes up as a
+    /// standby of nobody.
+    shut_down: bool,
+    /// How often it has come to show commits it never acknowledged since the
+    /// oracle last looked.
+    releases: u32,
     /// How often it has promoted since the oracle last looked.
     promotions: u32,
     /// Whom it told where its WAL ends, and what, until it attaches or opens:
@@ -150,6 +160,15 @@ impl Postgres {
 
     fn client_writable(&self) -> bool {
         self.is_primary() && !self.readonly
+    }
+
+    /// End the client sessions, answering none. The commits they waited on are
+    /// there to read from now on. Returns how many there were.
+    fn end_sessions(&mut self) -> usize {
+        let waiting = self.server.as_mut().map(|server| &mut server.waiting);
+        let ended = waiting.map_or(0, |waiting| waiting.drain(..).count());
+        self.releases += u32::from(ended > 0);
+        ended
     }
 
     /// `FIRST k (a, b)`, as the standbys it names and how many must hold a
@@ -235,6 +254,8 @@ impl DataDirectory {
             sync_names: if node == primary { "" } else { NO_STANDBY }.to_string(),
             slots: HashSet::new(),
             server: None,
+            shut_down: true,
+            releases: 0,
             promotions: 0,
             said: None,
             given_up: None,
@@ -253,6 +274,11 @@ impl DataDirectory {
         self.0.lock().client_writable()
     }
 
+    /// Whether it has no `standby.signal`.
+    pub(super) fn is_a_primarys(&self) -> bool {
+        !self.0.lock().standby
+    }
+
     /// Where its WAL ends, as `(timeline, lsn)`.
     pub(super) fn wal_end(&self) -> (u32, u64) {
         let end = self.0.lock().wal.end();
@@ -263,20 +289,25 @@ impl DataDirectory {
         self.0.lock().wal.writes()
     }
 
-    /// What a reader of `node`'s server sees: a commit that waits for its
-    /// standbys is not there yet.
-    pub(super) fn shows(&self, node: NodeId) -> Shown {
+    /// What a reader of `node`'s server sees, if it runs: a commit that waits
+    /// for its standbys is not there yet.
+    pub(super) fn shows(&self, node: NodeId) -> Option<Shown> {
         let pg = self.0.lock();
-        let waiting = pg.server.iter().flat_map(|server| &server.waiting);
+        let waiting = pg.server.as_ref()?.waiting.iter();
         let waiting: HashSet<u64> = waiting.map(|commit| commit.write).collect();
         let mut writes = pg.wal.writes();
         writes.retain(|write| !waiting.contains(write));
-        let list = pg.sync_list().filter(|_| pg.is_primary());
-        Shown {
+        Some(Shown {
             node,
             writes,
-            required: list.map_or(0, |(required, _)| required),
-        }
+            required: pg.sync_list().map_or(0, |(required, _)| required),
+        })
+    }
+
+    /// Whether it has come to show commits it never acknowledged since this was
+    /// last asked: their sessions ended, or it started over them.
+    pub(super) fn has_released(&self) -> bool {
+        std::mem::take(&mut self.0.lock().releases) > 0
     }
 
     /// How many standbys stream from this server under their sync names.
@@ -301,15 +332,9 @@ impl DataDirectory {
         }
     }
 
-    /// The host died: its server went with it. The supervisor starts a primary
-    /// that did not stop cleanly as a standby of nobody.
+    /// The host died: its server went with it.
     pub(super) fn lost_server(&self) {
-        let mut pg = self.0.lock();
-        if pg.is_primary() {
-            pg.standby = true;
-            pg.upstream = None;
-        }
-        pg.server = None;
+        self.0.lock().server = None;
     }
 }
 
@@ -438,6 +463,12 @@ impl Pg {
 
     /// Bring a server up on the directory as it stands.
     fn launch(&self, pg: &mut Postgres) {
+        if !pg.standby && !pg.shut_down {
+            pg.standby = true;
+            pg.upstream = None;
+        }
+        pg.shut_down = false;
+        pg.releases += 1;
         let upstream = pg.upstream.filter(|_| pg.standby);
         pg.server = Some(Server {
             standbys: BTreeMap::new(),
@@ -696,8 +727,8 @@ impl Pg {
             let mut pg = self.data.0.lock();
             let primary = pg.is_primary();
             let last = primary.then(|| pg.wal.shutdown_checkpoint(self.archiving));
+            pg.end_sessions();
             if let Some(server) = pg.server.as_mut() {
-                server.waiting.clear();
                 server.housekeeper.abort();
                 server.wal_moved.notify_waiters();
             }
@@ -714,7 +745,12 @@ impl Pg {
         {
             sleep(Duration::from_millis(20)).await;
         }
-        let server = self.data.0.lock().server.take();
+        let server = {
+            let mut pg = self.data.0.lock();
+            let server = pg.server.take();
+            pg.shut_down |= server.is_some();
+            server
+        };
         if let Some(server) = server {
             for task in server.receiver.into_iter().chain([server.postmaster]) {
                 // Awaited, or its port would outlive it into the next start.
@@ -1238,11 +1274,7 @@ impl PgFence for FenceSession {
     }
 
     async fn terminate_client_backends(&self) -> Result<String> {
-        let severing = self.0.query(|pg| {
-            let severed = pg.server.as_mut().map(|s| std::mem::take(&mut s.waiting));
-            severed.map_or(0, |severed| severed.len()).to_string()
-        });
-        severing.await
+        self.0.query(|pg| pg.end_sessions().to_string()).await
     }
 }
 

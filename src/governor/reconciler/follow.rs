@@ -283,9 +283,9 @@ pub(super) const fn leaves_stopped_standby(awaits_rejoin: bool, has_postmaster: 
 /// and a primary is fenced and counts no standby. Returns whether it came to
 /// that; the next pass retries.
 ///
-/// It ends no session, which is the lease fence's to do. One may still commit,
-/// and a standby yet to hear of the new leader may still stream; with no
-/// standby that counts, such a commit is never confirmed.
+/// It ends no session, which is the lease fence's to time (`LeaseState::promise`).
+/// One may still commit, and a standby yet to hear of the new leader may still
+/// stream; with no standby that counts, such a commit is never confirmed.
 pub(super) async fn leave_older_leaders<P: PgControl>(pg: &mut P, leader: SocketAddr) -> bool {
     if should_fence_before_demote(pg.has_postmaster(), pg.is_in_recovery().await.ok()) {
         if let Err(e) = pg.set_readonly(true).await {

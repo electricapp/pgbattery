@@ -143,8 +143,11 @@ other node holds, so no gateway passes on what it answers after that lease. A
 follower's gateway relays only while it can show that the lease holds, by the
 leader's answer to a question it asked. A lease that lapsed and came back
 covers no read until writes are open again, which takes standbys that hold
-every commit readable on the leader. With it, SERIALIZABLE transactions through
-the gateway are strictly serializable, as they are on one PostgreSQL. Under a
+every commit readable on the leader. A lease given up early, to a hand-over or a
+higher term, ends no session before the last answer given to a follower has run
+out, and a primary found at boot is not started before then. With all of it,
+SERIALIZABLE transactions through the gateway are strictly serializable, as they
+are on one PostgreSQL. Under a
 committed async fallback nothing is waited for: a value that was read can be
 lost with the leader, as an acknowledged write can (W1).
 
@@ -170,7 +173,9 @@ followers name it throughout, so they relay to it before its lease is back as
 well as after. For the time after,
 `a_returned_lease_serves_nobody_until_a_standby_holds_what_was_released` in
 `governor/reconciler/mod.rs` and the simulation hold the write gate to this
-contract. The rule itself is `tla/read_lease.tla`.
+contract. For a lease that goes early, the simulation looks at what a server
+shows whenever it ends sessions or starts while a gateway relays to it. The rule
+itself is `tla/read_lease.tla`.
 
 ---
 

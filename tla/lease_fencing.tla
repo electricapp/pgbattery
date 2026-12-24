@@ -115,6 +115,11 @@
  * at all until it happens to (StepDown), which is the node the whole safety
  * argument turns on.
  *
+ * Sessions already open outlast that step while a follower has been promised
+ * reads: never past QuorumTimeout after the last quorum ack, where the Fence of
+ * a leader that heard nothing would end them too. See read_lease.tla,
+ * NoPromiseOutlivesTheHoldDown.
+ *
  * === MODELING NOTE 3: what is still abstracted ===
  *
  * The Raft log is not modeled, so nothing here says the winner's data is

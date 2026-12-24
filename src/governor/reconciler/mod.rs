@@ -40,6 +40,7 @@ use self::replication::{
 use self::voters::VoterWatch;
 use super::SharedLeaseState;
 use super::fence::{TICK_SQL_BUDGET, budget_ms};
+use super::lease::LONGEST_PROMISE;
 use super::network::RaftRpcClient;
 use super::pg_control::PgControl;
 use super::promotion_watchdog::{
@@ -593,7 +594,11 @@ impl NodeReconciler {
         if !gave_up && !follow::leave_older_leaders(pg, leader).await {
             return Followed::Deferred;
         }
-        if view.primary == PrimaryRecord::Open || self.clearance.may_attach(term) {
+        // Attaching ends every session of a former leader, to which a follower
+        // may still relay. Settling, which the new one waits for, ends none.
+        let promised = !self.lease.read().promised_for().is_zero();
+        let cleared = view.primary == PrimaryRecord::Open || self.clearance.may_attach(term);
+        if cleared && !promised {
             return follow::demote_to_leader(pg, leader, view.follow_terms).await;
         }
         if !pg.has_postmaster()
@@ -1081,6 +1086,8 @@ pub(crate) struct Driver<P, M> {
     pub management: M,
     /// For asking the voters.
     pub peers: RaftRpcClient,
+    /// This node booted on a primary's directory, and has yet to start it.
+    pub found_primary: bool,
 }
 
 impl<P, M> std::fmt::Debug for Driver<P, M> {
@@ -1100,6 +1107,9 @@ impl<P: PgControl, M: Management> Driver<P, M> {
         reason = "the supervisor guard spans the pass so it decides after the wait"
     )]
     pub(crate) async fn run(mut self) {
+        if self.found_primary {
+            self.start_found_primary().await;
+        }
         let mut wait = Duration::ZERO;
         let mut probe_failures: u32 = 0;
         let mut last_probe: Option<Instant> = None;
@@ -1160,6 +1170,20 @@ impl<P: PgControl, M: Management> Driver<P, M> {
                     wait = wait.min(OPENING_INTERVAL);
                 }
             }
+        }
+    }
+
+    /// Start the primary this node found as it booted, fenced as every start is.
+    ///
+    /// It shows every commit its last sessions still waited on, and the process
+    /// that ran here before may have promised a follower reads
+    /// (`LeaseState::promise`). Nobody remembers until when, so this waits out
+    /// the longest promise there is, while Raft runs.
+    async fn start_found_primary(&self) {
+        tokio::time::sleep(LONGEST_PROMISE).await;
+        if let Err(e) = self.postgres.lock().await.start().await {
+            error!(error = %e, "PostgreSQL did not start; shutting down");
+            let _ = self.shutdown_tx.send(true);
         }
     }
 
@@ -1978,6 +2002,40 @@ mod tests {
         assert!(!demoted(&pg), "{:?}", pg.calls());
 
         assert_eq!(answer(&node, true), settled);
+        node.pass(&mut pg, &view).await;
+        assert!(demoted(&pg), "{:?}", pg.calls());
+    }
+
+    /// Following ends every session of a former primary, and with them the wait
+    /// of commits its followers were promised not to see. The new leader waits
+    /// only for its position, and hears that at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_former_leader_settles_at_once_and_follows_once_its_promise_has_run_out() {
+        let (lease, promised) = crate::governor::lease::tests::promising_leader();
+        lease.write().update_from_raft(false, None);
+        let mut node = reconciler(Duration::from_secs(5));
+        node.lease = lease;
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        view.role = Role::Follower {
+            leader: 2,
+            pg_addr: Some(SocketAddr::from(([10, 0, 0, 2], 5_434))),
+            mgmt_addr: None,
+        };
+        let mut pg = ModelPg::default();
+        let demoted = |pg: &ModelPg| pg.calls().iter().any(|call| call.starts_with("demote("));
+        let (term, cleared) = (view.term, true);
+        let answer = |node: &NodeReconciler| {
+            let mut following = node.clearance.following.write();
+            following.answer(AskSettled { term, cleared })
+        };
+        answer(&node);
+
+        node.pass(&mut pg, &view).await;
+        assert_eq!(answer(&node), Answer::Settled(Some(MODEL_WAL_END)));
+        assert!(!demoted(&pg), "{:?}", pg.calls());
+
+        tokio::time::sleep(promised).await;
         node.pass(&mut pg, &view).await;
         assert!(demoted(&pg), "{:?}", pg.calls());
     }

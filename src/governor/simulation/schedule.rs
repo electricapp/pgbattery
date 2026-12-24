@@ -297,6 +297,7 @@ impl World {
             .filter_map(|host| host.step(self.now))
             .collect();
         self.history.observe(self.now, &seen);
+        self.notice_readers();
         self.history.hold_shown(self.now, || {
             let disks = MEMBERS.into_iter().zip(&self.hosts);
             disks
@@ -319,6 +320,22 @@ impl World {
                     .fault(self.now, format_args!("node{node} exited"));
                 self.hosts[index].crash(self.now);
                 self.schedule(RESTART, Event::End(Fault::Crash(node)));
+            }
+        }
+    }
+
+    /// Note what a leader shows whenever a gateway begins to relay to it, and
+    /// whenever it releases commits while one does.
+    fn notice_readers(&self) {
+        let relayed_to: Vec<Option<NodeId>> = self.hosts.iter().map(Host::relays_to).collect();
+        let released: Vec<bool> = self.hosts.iter().map(|h| h.data().has_released()).collect();
+        for (reader, leader) in MEMBERS.into_iter().zip(&relayed_to) {
+            let begins = self.history.begins_to_relay(reader, *leader);
+            let shown = MEMBERS.into_iter().zip(&self.hosts).zip(&released);
+            for ((node, host), released) in shown {
+                if *leader == Some(node) && (begins || *released) {
+                    self.history.showed(host.data().shows(node));
+                }
             }
         }
     }

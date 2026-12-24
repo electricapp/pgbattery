@@ -217,12 +217,8 @@ impl Host {
         {
             history.promoted(until, self.seat.node, term, &self.data.writes());
         }
-        let relays = {
-            let lease = parts.lease.read();
-            lease.is_leader() && lease.relays()
-        };
-        if history.begins_to_relay(self.seat.node, relays) {
-            history.showed(self.data.shows(self.seat.node));
+        if self.seat.sabotage == Some(Sabotage::PromisesForgotten) {
+            parts.lease.write().forget_promises();
         }
         Some(Observation {
             node: self.seat.node,
@@ -234,6 +230,20 @@ impl Host {
 
     fn parts(&self) -> Option<&Parts> {
         self.running.as_ref()?.parts.get()
+    }
+
+    /// The leader whose `PostgreSQL` this node's gateway relays to now.
+    pub(super) fn relays_to(&self) -> Option<NodeId> {
+        let up = self.running.as_ref().filter(|_| self.is_running())?;
+        let _reads_its_clock = up.runtime.enter();
+        let lease = up.parts.get()?.lease.read();
+        if !lease.relays() {
+            None
+        } else if lease.is_leader() {
+            Some(self.seat.node)
+        } else {
+            lease.shown_leader()
+        }
     }
 
     /// Whether this node believes it leads.
@@ -344,7 +354,8 @@ fn peer(node: NodeId) -> PeerConfig {
 }
 
 /// Start a node in the order `App::run_data_node` does: `PostgreSQL` fenced,
-/// then Raft, then the components that act on both.
+/// unless its directory is a primary's, then Raft, then the components that act
+/// on both.
 #[allow(
     clippy::too_many_lines,
     reason = "one node's wiring, in the order it happens"
@@ -352,9 +363,13 @@ fn peer(node: NodeId) -> PeerConfig {
 async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Parts>>) {
     let clock = pg.clock;
     let node = seat.node;
-    crate::governor::pg_control::PgControl::start(&mut pg.clone())
-        .await
-        .unwrap();
+    let forgets = seat.sabotage == Some(Sabotage::PromisesForgotten);
+    let found_primary = pg.data.is_a_primarys() && !forgets;
+    if !found_primary {
+        crate::governor::pg_control::PgControl::start(&mut pg.clone())
+            .await
+            .unwrap();
+    }
     for _ in 0..CLIENTS {
         drop(tokio::spawn(client(pg.clone(), Arc::clone(&seat.writes))));
     }
@@ -442,6 +457,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
             shutdown_tx: shutdown_tx.clone(),
             management,
             peers: RaftRpcClient::over(seat.net.dialer(node, clock)),
+            found_primary,
         },
         fence_session: FenceSession(pg.clone()),
         lease: Arc::clone(&lease),

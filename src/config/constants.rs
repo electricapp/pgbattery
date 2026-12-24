@@ -318,11 +318,12 @@ mod tests {
             "a busy target must answer before its caller gives up"
         );
         let worst_ms = black_box(ELECT_READINESS_CLIENT_TIMEOUT_SECS) * 1_000
+            + black_box(QUORUM_TIMEOUT_MS)
             + black_box(LEADERSHIP_TRANSFER_DRAIN_MS)
             + black_box(LEADERSHIP_TRANSFER_WAIT_MS);
         assert!(
             worst_ms < crate::observability::management_api::MGMT_API_REQUEST_TIMEOUT_SECS * 1_000,
-            "readiness, drain and handover ({worst_ms} ms) must fit in one request"
+            "readiness, promises, drain and handover ({worst_ms} ms) must fit in one request"
         );
     }
 

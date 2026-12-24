@@ -27,6 +27,10 @@ use crate::observability::spec_trace::{self, SpecEvent};
 /// Leader must renew within this window or lose write authority
 pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(2);
 
+/// The most a follower is told of its leader's lease ([`LeaseState::fence_free`]).
+pub const LONGEST_PROMISE: Duration =
+    Duration::from_millis(crate::config::constants::QUORUM_TIMEOUT_MS);
+
 /// How often to check lease validity in background tasks
 pub const LEASE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -54,8 +58,11 @@ pub struct LeaseState {
     /// Updated by Governor, used for metrics/logging
     is_leader: bool,
 
-    /// This leader is giving leadership away ([`HandOver`]): no renewal.
-    handing_over: bool,
+    /// How far this leader is in giving leadership away ([`HandOver`]).
+    handing_over: HandingOver,
+
+    /// When the last answer to a follower runs out ([`Self::promise`]).
+    promised_until: Instant,
 
     /// The promotion hold-down anchor: the latest instant a deposed leader
     /// could still hold quorum, stamped by the governor on this clock. Not
@@ -74,6 +81,16 @@ pub struct LeaseState {
     opened: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandingOver {
+    No,
+    /// It promises followers nothing more, and leads on while an old promise
+    /// runs.
+    Announced,
+    /// It renews no lease.
+    Begun,
+}
+
 impl std::fmt::Debug for LeaseState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LeaseState")
@@ -81,6 +98,7 @@ impl std::fmt::Debug for LeaseState {
             .field("duration", &self.duration)
             .field("is_leader", &self.is_leader)
             .field("handing_over", &self.handing_over)
+            .field("promised_until", &self.promised_until)
             .field("failover_anchor", &self.failover_anchor)
             .field("leader_lease", &self.leader_lease)
             .field("exposures", &self.exposures)
@@ -113,7 +131,8 @@ impl LeaseState {
             expires_at,
             duration: DEFAULT_LEASE_DURATION,
             is_leader: false,
-            handing_over: false,
+            handing_over: HandingOver::No,
+            promised_until: now,
             failover_anchor: None,
             leader_lease: None,
             exposures: 1,
@@ -165,7 +184,9 @@ impl LeaseState {
     fn renew(&mut self, is_leader: bool, quorum_acked_at: Option<Instant>) {
         self.is_leader = is_leader;
         self.expires_at = match quorum_acked_at {
-            Some(acked_at) if is_leader && !self.handing_over => acked_at + self.duration,
+            Some(acked_at) if is_leader && self.handing_over != HandingOver::Begun => {
+                acked_at + self.duration
+            }
             _ => just_past(self.clock.now()),
         };
     }
@@ -280,12 +301,29 @@ impl LeaseState {
     /// may return a commit that no other node holds.
     #[must_use]
     pub fn fence_free(&self) -> Duration {
-        if !self.is_valid() || !self.shows_only_held_commits() {
+        let promises = self.handing_over == HandingOver::No && self.shows_only_held_commits();
+        if !promises || !self.is_valid() {
             return Duration::ZERO;
         }
-        let quorum_timeout = Duration::from_millis(crate::config::constants::QUORUM_TIMEOUT_MS);
         self.remaining()
-            .saturating_sub(self.duration.saturating_sub(quorum_timeout))
+            .saturating_sub(self.duration.saturating_sub(LONGEST_PROMISE))
+    }
+
+    /// Answer a follower with [`Self::fence_free`]. It relays reads for that
+    /// long, so whatever becomes of the lease, no session here is ended before.
+    pub(super) fn promise(&mut self) -> Duration {
+        let left = self.fence_free();
+        self.promised_until = self.promised_until.max(self.clock.now() + left);
+        left
+    }
+
+    /// How long until the last answer given to a follower has run out. Never
+    /// longer than a quorum's silence takes to end the lease, which a
+    /// successor waits out in any case.
+    #[must_use]
+    pub(super) fn promised_for(&self) -> Duration {
+        self.promised_until
+            .saturating_duration_since(self.clock.now())
     }
 
     /// Until when this node's gateway may pass bytes between a client and the
@@ -398,22 +436,32 @@ pub type SharedLeaseState = Arc<RwLock<LeaseState>>;
 pub struct HandOver(SharedLeaseState);
 
 impl HandOver {
-    /// The fence goes up first: sessions hold for the next leader, where an
-    /// expired lease alone would sever them.
-    #[must_use]
-    pub fn begin(lease: &SharedLeaseState, fence: &watch::Sender<FenceState>) -> Self {
+    /// Lead on until the last answer given to a follower has run out, then
+    /// expire the lease. A session kept past that for a promise could still
+    /// commit after the target was found to hold everything.
+    ///
+    /// The gateway's fence goes up first: sessions hold for the next leader,
+    /// where an expired lease alone would sever them.
+    pub async fn begin(lease: &SharedLeaseState, fence: &watch::Sender<FenceState>) -> Self {
+        let promised = {
+            let mut state = lease.write();
+            state.handing_over = HandingOver::Announced;
+            state.promised_for()
+        };
+        let handing_over = Self(Arc::clone(lease));
+        tokio::time::sleep(promised).await;
         let mut state = lease.write();
-        state.handing_over = true;
+        state.handing_over = HandingOver::Begun;
         fence.send_modify(|fence| fence.fenced = true);
         state.expire();
         drop(state);
-        Self(Arc::clone(lease))
+        handing_over
     }
 }
 
 impl Drop for HandOver {
     fn drop(&mut self) {
-        self.0.write().handing_over = false;
+        self.0.write().handing_over = HandingOver::No;
     }
 }
 
@@ -436,9 +484,43 @@ pub fn new_shared_lease_with_duration(duration: Duration) -> SharedLeaseState {
     clippy::panic,
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use parking_lot::Mutex;
+
+    impl LeaseState {
+        /// The leader this follower was last shown a lease of.
+        pub(in crate::governor) fn shown_leader(&self) -> Option<NodeId> {
+            self.leader_lease.map(|shown| shown.leader)
+        }
+
+        pub(in crate::governor) fn forget_promises(&mut self) {
+            self.promised_until = self.clock.now();
+        }
+    }
+
+    /// Tokio's clock, which a paused test moves on by sleeping.
+    struct TokioClock;
+
+    impl Clock for TokioClock {
+        fn now(&self) -> Instant {
+            tokio::time::Instant::now().into_std()
+        }
+    }
+
+    /// A leader on Tokio's clock with its writes open, which has just promised
+    /// a follower the time returned.
+    pub(in crate::governor) fn promising_leader() -> (SharedLeaseState, Duration) {
+        let mut lease = LeaseState::with_clock(Arc::new(TokioClock));
+        lease.update_from_raft(true, Some(lease.now()));
+        lease.saw_writes_open(lease.exposures());
+        let promised = lease.promise();
+        assert_eq!(
+            promised, LONGEST_PROMISE,
+            "the quorum ack is this instant's"
+        );
+        (Arc::new(RwLock::new(lease)), promised)
+    }
 
     /// Manually-advanced clock used by lease tests. Anchored at
     /// `Instant::now()` once at construction; `advance` bumps the
@@ -511,6 +593,24 @@ mod tests {
         assert!(lease.allows_relay(true));
         lease.expire();
         assert!(!lease.allows_relay(true));
+    }
+
+    /// Told "one second", a follower relays reads for a second. The fence that
+    /// ends sessions comes as soon as the lease is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_over_keeps_the_promise_made_to_a_follower() {
+        let (lease, promised) = promising_leader();
+        let runs_out = tokio::time::Instant::now() + promised;
+        let fence = watch::channel(FenceState::unfenced()).0;
+        let mut handing_over = Box::pin(HandOver::begin(&lease, &fence));
+        let early = tokio::time::timeout(promised / 2, &mut handing_over).await;
+        assert!(early.is_err(), "expired the lease within the promise");
+        assert!(lease.read().is_valid(), "it leads on meanwhile");
+        assert_eq!(lease.write().promise(), Duration::ZERO, "promised anew");
+
+        let _handing_over = handing_over.await;
+        assert!(tokio::time::Instant::now() >= runs_out);
+        assert!(!lease.read().is_valid());
     }
 
     /// The lease coming back says nothing of the commits its lapse released.
@@ -621,13 +721,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_leader_handing_over_holds_no_lease_until_it_stops() {
+    #[tokio::test]
+    async fn a_leader_handing_over_holds_no_lease_until_it_stops() {
         let lease = new_shared_lease();
         let acked_at = Some(lease.read().now());
         lease.write().update_from_raft(true, acked_at);
 
-        let handing_over = HandOver::begin(&lease, &watch::channel(FenceState::unfenced()).0);
+        let fence = watch::channel(FenceState::unfenced()).0;
+        let handing_over = HandOver::begin(&lease, &fence).await;
         assert!(!lease.read().is_valid());
         lease.write().update_from_raft(true, acked_at);
         assert!(!lease.read().is_valid(), "a quorum ack renewed it");

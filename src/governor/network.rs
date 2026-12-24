@@ -665,7 +665,7 @@ impl RpcService {
                 append_frame_serialize(out, reply, corr_id, &resp)
             }
             RpcType::LeaseQuery => {
-                let left = self.lease.read().fence_free();
+                let left = self.lease.write().promise();
                 let millis = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
                 append_frame_serialize(out, reply, corr_id, &LeaseLeft { millis })
             }
