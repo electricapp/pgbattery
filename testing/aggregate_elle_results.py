@@ -215,17 +215,18 @@ class AttackRow:
 def _check_fault_waves(d: Path, meta: am.MatrixMeta | None, row: AttackRow) -> None:
     """Assert the run injected the faults it planned.
 
-    Wave 1 is the harness's own injector, started unconditionally at
-    `--fault-at`; it leaves no artifact of its own, so it is counted as planned
-    and attempted. Waves 2..N come from run_elle_matrix.sh's sibling driver,
-    which records every injection in fault_waves.json.
+    Wave 1 is the harness's own injector. It leaves no artifact of its own, and
+    a run in which it did not land has no verdict, so it is counted as landed.
+    Waves 2..N come from run_elle_matrix.sh's sibling driver, which records
+    every injection in fault_waves.json.
     """
     waves = am.load(am.FaultWaves, d / "fault_waves.json")
     if waves is None:
         row.errors.append("missing fault_waves.json — the fault-wave driver never ran")
         return
 
-    row.faults = f"{len(waves.injected) + 1}/{len(waves.planned) + 1}"
+    landed = len(waves.injected) - len(waves.ineffective)
+    row.faults = f"{landed + 1}/{len(waves.planned) + 1}"
 
     if not waves.marker_seen:
         row.errors.append(
@@ -236,12 +237,8 @@ def _check_fault_waves(d: Path, meta: am.MatrixMeta | None, row: AttackRow) -> N
             f"only {len(waves.injected)} of {len(waves.planned)} extra fault waves were injected"
         )
 
-    if waves.ineffective:
-        offsets = ", ".join(f"t={w.offset_s}s" for w in waves.ineffective)
-        row.notes.append(
-            f"{len(waves.ineffective)} fault wave(s) found no leader to hit ({offsets}) — "
-            "that much of the schedule tested nothing"
-        )
+    for wave in waves.ineffective:
+        row.errors.append(f"the fault wave at t={wave.offset_s}s did not land: {wave.error}")
 
     if meta is not None and meta.fault_waves_dropped > 0:
         row.notes.append(

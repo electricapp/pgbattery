@@ -69,10 +69,10 @@ jobs:
           # (bring-up 550 s, one `kill` attack at 30 s workload = 43 s):
           #   per attack, full density ~= 90 s workload + ~50 s setup, recovery,
           #     scrub and Elle = ~140 s; hard cap ELLE_TIMEOUT=600 s.
-          #   one job, 16 attacks: 550 + 16*140 = 2790 s (46 min) typical, but
-          #     550 + 16*600 = 169 min worst case — past the 60 min job timeout,
+          #   one job, 15 attacks: 550 + 15*140 = 2650 s (44 min) typical, but
+          #     550 + 15*600 = 159 min worst case — past the 60 min job timeout,
           #     which would kill the job mid-matrix and silently skip attacks.
-          #   4 shards of 4: 550 + 4*140 = 19 min typical and 550 + 4*600 =
+          #   4 shards of at most 4: 550 + 4*140 = 19 min typical and 550 + 4*600 =
           #     49 min worst case, so even an all-timeouts nightly finishes and
           #     reports instead of being cut off. Shards run in parallel, so
           #     wall clock stays where it is today at 4x the per-attack depth.

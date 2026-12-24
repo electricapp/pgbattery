@@ -69,6 +69,7 @@ class FaultWave(BaseModel):
     offset_s: float | None = None
     mode: str = ""
     effective: bool = False
+    error: str | None = None
 
 
 class FaultWaves(BaseModel):
@@ -84,7 +85,7 @@ class FaultWaves(BaseModel):
 
     @property
     def ineffective(self) -> list[FaultWave]:
-        """Waves that were attempted and found nothing to hit."""
+        """Waves that were attempted and did not take effect."""
         return [w for w in self.injected if not w.effective]
 
 

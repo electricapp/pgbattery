@@ -7,6 +7,7 @@ Run with:
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -34,6 +35,20 @@ class NoShardReported(unittest.TestCase):
             self.assertIn("## Infrastructure errors", summary)
             self.assertIn("**kill**", summary)
             self.assertIn("**partition**", summary)
+
+
+class FaultWaveEvidence(unittest.TestCase):
+    def test_a_wave_that_did_not_land_is_an_error_and_not_counted(self) -> None:
+        landed = {"offset_s": 11.0, "mode": "overlap", "effective": True, "error": None}
+        missed = {"offset_s": 31.0, "mode": "recover", "effective": False, "error": "node1 is up"}
+        waves = {"marker_seen": True, "planned": [landed, missed], "injected": [landed, missed]}
+        row = agg.AttackRow(attack="kill")
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "fault_waves.json").write_text(json.dumps(waves), encoding="utf-8")
+            agg._check_fault_waves(Path(tmp), None, row)
+        self.assertEqual(row.faults, "2/3")
+        self.assertEqual(len(row.errors), 1)
+        self.assertIn("t=31.0s did not land: node1 is up", row.errors[0])
 
 
 if __name__ == "__main__":

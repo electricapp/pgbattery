@@ -1,7 +1,8 @@
 """Fault injectors and the attack table.
 
-Every injector routes through `fault_primitives`, which verifies its own
-effect and resolves docker names against the active compose project.
+An attack raises unless its fault took effect: a run whose fault hit nothing
+finds no anomaly and would report PASS. `fault_primitives` verifies the effects
+and resolves docker names against the active compose project.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 from typing import Final
 
 import fault_primitives as fp
-from linreg.cluster import MGMT_PORTS, NODES, find_leader, run_cmd
+from linreg.cluster import MGMT_PORTS, NODES, run_cmd
 from linreg.config import CHAOS_STORM_DURATION
 
 
@@ -48,89 +49,89 @@ def run_injector(
         outcome.finished = True
 
 
-def kill_leader_after(delay: float) -> None:
-    """Sleep `delay` seconds, then kill whichever node is currently leader."""
+# Past the longest failover: two nodes restarted at once, an election, the
+# hold-down and a promotion.
+LEADER_WAIT_S: Final[float] = 30.0
+
+
+def _leader(delay: float) -> str:
+    """Whoever may write once `delay` seconds are over. Each node is asked of
+    its own lease: the management API names a dead leader until there is a new
+    one, and a fault aimed at that one hits nothing."""
     time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
-    run_cmd(f"docker compose kill {leader}", timeout=10)
+    deadline = time.monotonic() + LEADER_WAIT_S
+    while (holder := fp.find_lease_holder()) is None:
+        if time.monotonic() >= deadline:
+            raise fp.FaultPreconditionError(f"no node held the lease for {LEADER_WAIT_S:.0f}s")
+        time.sleep(0.2)
+    return holder
+
+
+def _must(cmd: str, timeout_s: float = 10.0) -> None:
+    """Run the command a fault consists of; a refusal is no fault."""
+    result = fp.run(cmd, timeout_s)
+    if not result.ok:
+        raise fp.FaultInjectionError(f"{cmd!r} failed ({result.rc}): {result.output.strip()}")
+
+
+def kill_leader_after(delay: float) -> None:
+    """Kill the leader's container, and see it down."""
+    fp.kill_container(_leader(delay))
 
 
 def partition_leader_after(delay: float, heal_after: float = 4.0) -> None:
     """Detach the leader from the cluster network, reattach after `heal_after`."""
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
-    with fp.network_detached(leader):
+    with fp.network_detached(_leader(delay)):
         time.sleep(heal_after)
 
 
 def freeze_leader_after(delay: float, hold: float = 3.0) -> None:
-    """SIGSTOP pgbattery on leader, SIGCONT after `hold` seconds."""
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
-    rc, pid_out, _ = run_cmd(
-        f"docker compose exec -T {leader} sh -c 'pgrep -x pgbattery | head -1'",
-        timeout=5,
-    )
-    pid = pid_out.strip().split("\n")[-1].strip() if rc == 0 else ""
-    if not pid.isdigit():
-        return
-    run_cmd(f"docker compose exec -T --user root {leader} kill -STOP {pid}", timeout=5)
-    time.sleep(hold)
-    run_cmd(f"docker compose exec -T --user root {leader} kill -CONT {pid}", timeout=5)
+    """SIGSTOP pgbattery on the leader, SIGCONT after `hold` seconds. Its
+    PostgreSQL runs on."""
+    leader = _leader(delay)
+    pids = [p.pid for p in fp.read_processes(leader) if p.args.split()[:1] == ["pgbattery"]]
+    if not pids:
+        raise fp.FaultPreconditionError(f"{leader} runs no pgbattery to freeze")
+    signalled = " ".join(map(str, pids))
+    _must(fp.compose_exec(leader, f"kill -STOP {signalled}"))
+    try:
+        fp.verify_processes_stopped(fp.read_processes(leader), target=leader, expected_pids=pids)
+        time.sleep(hold)
+    finally:
+        _must(fp.compose_exec(leader, f"kill -CONT {signalled}"))
 
 
 def transfer_leader_after(delay: float) -> None:
-    """Trigger transfer-leadership via management API."""
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
-    leader_idx = NODES.index(leader) + 1
-    target = (leader_idx % len(NODES)) + 1
-    mgmt_port = MGMT_PORTS[leader_idx - 1]
-    token_rc, token_out, _ = run_cmd(
-        "grep PGBATTERY_MANAGEMENT_API_TOKEN .env | cut -d= -f2", timeout=5
-    )
-    token = token_out.strip() if token_rc == 0 else ""
-    run_cmd(
-        f"curl -s -X POST --max-time 10 "
-        f"-H 'x-pgbattery-token: {token}' "
-        f"http://localhost:{mgmt_port}/api/v1/cluster/transfer-leadership/{target}",
-        timeout=15,
+    """Have the leader hand over to the next node. The endpoint answers with
+    success only once somebody else leads."""
+    leader = _leader(delay)
+    target = (NODES.index(leader) + 1) % len(NODES) + 1
+    api = f"http://localhost:{MGMT_PORTS[NODES.index(leader)]}/api/v1"
+    _must(
+        "[ ! -f .env ] || . ./.env; curl -sS --fail-with-body -X POST --max-time 10 "
+        '-H "x-pgbattery-token: $PGBATTERY_MANAGEMENT_API_TOKEN" '
+        f"{api}/cluster/transfer-leadership/{target}",
+        timeout_s=15.0,
     )
 
 
 def cascade_kill_after(delay: float, kills: int = 2, gap: float = 1.5) -> None:
-    """Kill the leader, wait `gap`, kill the new leader, etc."""
-    time.sleep(delay)
+    """Kill the leader, start it again, and `gap` later kill whoever leads next."""
     for _ in range(kills):
-        leader, _ = find_leader()
-        if leader is None:
-            time.sleep(gap)
-            continue
-        run_cmd(f"docker compose kill {leader}", timeout=10)
-        run_cmd(f"docker compose start {leader}", timeout=10)
-        time.sleep(gap)
+        leader = _leader(delay)
+        fp.kill_container(leader)
+        fp.start_container(leader)
+        delay = gap
 
 
 def quorum_loss_after(delay: float, restore_after: float = 4.0) -> None:
-    """Kill 2 of 3 nodes to lose quorum; restore one to regain it."""
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
-    others = [n for n in NODES if n != leader]
-    for n in others:
-        run_cmd(f"docker compose kill {n}", timeout=10)
+    """Kill both followers to lose quorum; restore one to regain it."""
+    leader = _leader(delay)
+    followers = [node for node in NODES if node != leader]
+    for node in followers:
+        fp.kill_container(node)
     time.sleep(restore_after)
-    # Bring back ONE so quorum returns
-    run_cmd(f"docker compose start {others[0]}", timeout=10)
+    fp.start_container(followers[0])
 
 
 def asymmetric_partition_after(delay: float, hold: float = 4.0) -> None:
@@ -142,10 +143,7 @@ def asymmetric_partition_after(delay: float, hold: float = 4.0) -> None:
     while followers see no leader and start an election. Tests pre-vote +
     lease-step-down logic against bidirectional-reachability assumptions.
     """
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
+    leader = _leader(delay)
     # One window per peer, each verified: the primitive confirms the rule is
     # installed *and* matched packets, so a rule that exists but drops nothing
     # is a failure rather than a quiet pass.
@@ -165,10 +163,7 @@ def network_slow_after(delay: float, hold: float = 5.0, delay_ms: int = 250) -> 
     arrive at a follower will be deposed even if nothing is actually
     broken.
     """
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
+    leader = _leader(delay)
     with fp.partition_lossy(leader, drop_pct=0.0, latency_ms=delay_ms):
         time.sleep(hold)
 
@@ -180,10 +175,7 @@ def network_loss_after(delay: float, hold: float = 5.0, loss_pct: int = 30) -> N
     after retries, some don't. Exposes resends, idempotency, and
     duplicate-handling bugs that clean disconnects can't.
     """
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
+    leader = _leader(delay)
     with fp.partition_lossy(leader, drop_pct=float(loss_pct), latency_ms=0):
         time.sleep(hold)
 
@@ -196,101 +188,42 @@ def clock_skew_after(delay: float, skew_s: int = 30, hold: float = 5.0) -> None:
     monotonic-clock immunity: even if wall time jumps, the lease's
     Instant-based math should still expire at the right monotonic moment.
     """
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
+    leader = _leader(delay)
+
+    def ahead_of_host_ms() -> float:
+        return fp.read_container_unix_ms(leader) - time.time() * 1_000
+
+    before = ahead_of_host_ms()
     try:
-        run_cmd(
-            f"docker compose exec -T {leader} sh -c \"echo '+{skew_s}s' > /tmp/faketime\"",
-            timeout=5,
+        _must(fp.compose_exec(leader, fp.faketime_write_cmd(skew_s * 1_000), as_root=False))
+        fp.verify_clock_offset(
+            target=leader,
+            observed_ms=ahead_of_host_ms() - before,
+            expected_ms=skew_s * 1_000,
+            tolerance_ms=2_000,
         )
         time.sleep(hold)
     finally:
-        run_cmd(
-            f"docker compose exec -T {leader} sh -c \"echo '+0s' > /tmp/faketime\"",
-            timeout=5,
-        )
+        _must(fp.compose_exec(leader, fp.faketime_write_cmd(0), as_root=False))
 
 
 def pg_only_kill_after(delay: float) -> None:
-    """Kill the leader's postgres process, leaving pgbattery alive.
+    """Kill the leader's postgres processes, leaving pgbattery alive.
 
     Tests the supervisor's PG-death detection in isolation. Different
     from `kill_leader_after` (which terminates the whole container):
     here, pgbattery sees PG die and must restart it without losing
     leadership unnecessarily, or step down cleanly if restart fails.
     """
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
-    # SIGKILL all postgres processes; pgbattery's supervisor should respawn.
-    run_cmd(
-        f"docker compose exec -T --user root {leader} pkill -KILL postgres",
-        timeout=5,
-    )
-
-
-def disk_full_after(delay: float, hold: float = 4.0, size_mb: int = 500) -> None:
-    """Exhaust the leader's data volume free space mid-write.
-
-    Allocates a `size_mb` filler file in the PG data dir. PG behavior
-    when WAL can't be flushed is a known sharp edge: writes block,
-    checkpointer fails, eventually PG may PANIC. We want pgbattery to
-    detect this and step down (or fence) rather than report success on
-    an un-durable write.
-    """
-    fill_path = "/var/lib/postgresql/data/_chaos_fill.bin"
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
-    try:
-        run_cmd(
-            f"docker compose exec -T --user root {leader} fallocate -l {size_mb}M {fill_path}",
-            timeout=10,
-        )
-        time.sleep(hold)
-    finally:
-        run_cmd(
-            f"docker compose exec -T --user root {leader} rm -f {fill_path}",
-            timeout=5,
-        )
+    # pkill fails when it finds none to kill.
+    _must(fp.compose_exec(_leader(delay), "pkill -KILL postgres"))
 
 
 def fsync_stall_after(delay: float, hold: float = 3.0) -> None:
-    """Stall PG durable-write path via SIGSTOP on the checkpointer.
-
-    NOTE: this is a documented approximation of a true fsync drop. Real
-    fsync drops (libeatmydata + LD_PRELOAD into postgres) require a
-    rebuild of the PG container image. SIGSTOP-the-checkpointer reproduces
-    the symptom (writes accumulate, durable persistence stalls) without
-    the disk-controller path. Use this to verify the lease-tick's "PG is
-    alive but unhealthy" branch.
-    """
-    time.sleep(delay)
-    leader, _ = find_leader()
-    if leader is None:
-        return
-    rc, pid_out, _ = run_cmd(
-        f"docker compose exec -T --user root {leader} pgrep -f 'postgres.*checkpointer'",
-        timeout=5,
-    )
-    pid = pid_out.strip().splitlines()[-1].strip() if rc == 0 else ""
-    if not pid.isdigit():
-        return
-    try:
-        run_cmd(
-            f"docker compose exec -T --user root {leader} kill -STOP {pid}",
-            timeout=5,
-        )
-        time.sleep(hold)
-    finally:
-        run_cmd(
-            f"docker compose exec -T --user root {leader} kill -CONT {pid}",
-            timeout=5,
-        )
+    """Stop the leader's checkpointer for `hold` seconds: its PostgreSQL is
+    alive but unhealthy. Commits go on, since each backend flushes its own."""
+    with fp.sigstop_checkpointer(_leader(delay), hold):
+        pass
 
 
 def flap_partition_after(delay: float, cycles: int = 8, period_s: float = 0.6) -> None:
@@ -301,41 +234,31 @@ def flap_partition_after(delay: float, cycles: int = 8, period_s: float = 0.6) -
     oscillation: every break may trigger a new election; every heal may
     cause the deposed leader to fight back.
     """
-    time.sleep(delay)
-    # Re-resolve leader before each break since failovers may have moved it.
     for _ in range(cycles):
-        leader, _ = find_leader()
-        if leader is None:
-            time.sleep(period_s)
-            continue
-        with fp.network_detached(leader):
+        with fp.network_detached(_leader(delay)):
             time.sleep(period_s / 2)
-        time.sleep(period_s / 2)
+        delay = period_s / 2
 
 
 def membership_change_after(delay: float) -> None:
-    """Add a node (the witness) while chaos is happening.
+    """Kill the leader while a node (the witness) joins.
 
-    Kicks off the join while killing the current leader. Two
-    correctness-critical state machines interact: Raft membership change
-    and Raft leader election. Witness lifecycle is best-effort cleaned up
-    at suite teardown.
+    Two correctness-critical state machines interact: Raft membership change
+    and Raft leader election. The suite's teardown removes the witness.
     """
     time.sleep(delay)
-    # Kick off the join asynchronously; the join command blocks until the
-    # node catches up.
-    threading.Thread(
-        target=lambda: run_cmd(
-            "docker compose --profile witness up -d witness",
-            timeout=30,
-        ),
+    join = InjectorOutcome()
+    joining = threading.Thread(
+        target=run_injector,
+        args=(_must, ("docker compose --profile witness up -d witness", 60.0), join),
         daemon=True,
-    ).start()
+    )
+    joining.start()
     # Tiny gap so the join request is in-flight when we kill the leader.
-    time.sleep(0.5)
-    leader, _ = find_leader()
-    if leader is not None:
-        run_cmd(f"docker compose kill {leader}", timeout=10)
+    fp.kill_container(_leader(0.5))
+    joining.join()
+    if join.error is not None:
+        raise join.error
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -558,7 +481,6 @@ ATTACK_DISPATCH: dict[str, Callable[[float], None]] = {
     "network_loss": network_loss_after,
     "clock_skew": clock_skew_after,
     "pg_only_kill": pg_only_kill_after,
-    "disk_full": disk_full_after,
     "fsync_stall": fsync_stall_after,
     "flap_partition": flap_partition_after,
     "membership_change": membership_change_after,

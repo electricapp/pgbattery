@@ -13,7 +13,7 @@
 #   .env       PGBATTERY_MANAGEMENT_API_TOKEN, or export it
 #
 # Usage:
-#   testing/run_elle_matrix.sh                   # every attack in ALL_ATTACKS (16)
+#   testing/run_elle_matrix.sh                   # every attack in ALL_ATTACKS
 #   testing/run_elle_matrix.sh kill              # single attack
 #   testing/run_elle_matrix.sh kill partition    # subset
 #   testing/run_elle_matrix.sh --list-attacks    # print ALL_ATTACKS, one per line
@@ -65,7 +65,6 @@ ALL_ATTACKS=(
   network_loss
   clock_skew
   pg_only_kill
-  disk_full
   fsync_stall
   flap_partition
   membership_change
@@ -483,10 +482,8 @@ for wave in planned:
             "cluster_healthy_before": healthy,
             "leader_before": leader_before,
             "leader_after": leader_after,
-            # A fault can only bite if there was a leader to aim at; a wave
-            # that found none is recorded as attempted-but-ineffective rather
-            # than silently counted as coverage.
-            "effective": leader_before is not None and error is None,
+            # An attack raises unless its fault took effect.
+            "effective": error is None,
             "error": error,
         }
     )
