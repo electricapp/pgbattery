@@ -761,10 +761,10 @@ class SealRaceWriter(threading.Thread):
                             )
                             self.acked.append(key)
                             i += 1
-                            time.sleep(0.02)
+                            self._stop_event.wait(0.02)
             except (psycopg.Error, OSError):
                 self.errors += 1
-                time.sleep(0.2)
+                self._stop_event.wait(0.2)
 
     def acked_now(self) -> set[str]:
         return set(self.acked)
@@ -1060,8 +1060,6 @@ def _run_prober() -> None:
             "./testing/dual_writability_prober.py",
             "--topology",
             "bluegreen",
-            "--duration",
-            "15",
             "--user",
             APP_ROLE,
             # A run where nothing ever accepts is not evidence that at most
@@ -1147,42 +1145,39 @@ def _await_survivor_leader(nodes: list[Node], dead: Node, budget: float = 90.0) 
         raise ContractFailure(f"no survivor took over after {dead.service} died: {exc}") from exc
 
 
-def _assert_green_stays_fenced(green_leader: Node, window_sec: float, why: str) -> None:
-    """U4: green refuses app-role writes across the whole window.
+def _assert_green_stayed_fenced(green_leader: Node, before: dict[str, Any], why: str) -> None:
+    """U4: green refuses app-role writes, and never took them meanwhile.
 
-    Elapsed time is the point here: green must not take authority on its own
-    at any moment while the donor is down, so this probes continuously
-    instead of once after a blind sleep.
+    Authority moves only by an entry in green's own log, and each one shows in
+    its status: one that still reads as `before` has had none.
     """
-    deadline = time.monotonic() + window_sec
-    probes = 0
-    while time.monotonic() < deadline:
-        if _psql_allowed(
-            green_leader,
-            "INSERT INTO bg_kv(k, v) VALUES ('chaos', 'x') "
-            "ON CONFLICT (k) DO UPDATE SET v = excluded.v;",
-            APP_ROLE,
-        ):
-            raise ContractFailure(f"U4 violated: green accepted an app-role write {why}")
-        probes += 1
-        time.sleep(1.0)
-    console.print(f"green refused {probes} app-role writes over {window_sec:g}s {why}")
+    if _psql_allowed(
+        green_leader,
+        "INSERT INTO bg_kv(k, v) VALUES ('chaos', 'x') "
+        "ON CONFLICT (k) DO UPDATE SET v = excluded.v;",
+        APP_ROLE,
+    ):
+        raise ContractFailure(f"U4 violated: green accepted an app-role write {why}")
+    if (after := _cutover_status(green_leader)) != before:
+        raise ContractFailure(f"U4 violated: green moved from {before} to {after} {why}")
 
 
 def _chaos_arm_seal(blue_leader: Node, green_leader: Node, blue: list[Node]) -> None:
     _post(blue_leader, "arm", {"target_cluster_id": GREEN_CLUSTER}).raise_for_status()
+    before = _cutover_status(green_leader)
     _kill_and_await_down(blue_leader)
     survivor = _await_survivor_leader(blue, dead=blue_leader)
-    _assert_green_stays_fenced(green_leader, 10.0, "with blue's leader dead after ARM")
+    _assert_green_stayed_fenced(green_leader, before, "with blue's leader dead after ARM")
     console.print(f"chaos arm-seal OK: kill landed, {survivor.service} took blue, green read-only")
 
 
 def _chaos_seal_transfer(blue_leader: Node, green_leader: Node, blue: list[Node]) -> None:
     _post(blue_leader, "arm", {"target_cluster_id": GREEN_CLUSTER}).raise_for_status()
     _post(blue_leader, "seal", {"app_roles": [APP_ROLE]}).raise_for_status()
+    before = _cutover_status(green_leader)
     _kill_and_await_down(blue_leader)
     survivor = _await_survivor_leader(blue, dead=blue_leader)
-    _assert_green_stays_fenced(green_leader, 10.0, "with blue's leader dead after SEAL")
+    _assert_green_stayed_fenced(green_leader, before, "with blue's leader dead after SEAL")
     console.print(
         f"chaos seal-transfer OK: kill landed, {survivor.service} took blue, green read-only"
     )

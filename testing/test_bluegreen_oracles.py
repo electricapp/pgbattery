@@ -465,17 +465,23 @@ class ChaosEffectTest(unittest.TestCase):
         with mock.patch.object(bg, "_compose", side_effect=fake_compose):
             bg._kill_and_await_down(_node("blue1"), budget=1.0)
 
-    def test_a_green_that_accepts_mid_window_is_caught(self) -> None:
+    def green_stayed_fenced(self, *, allowed: bool, epoch: int) -> None:
         with (
-            mock.patch.object(bg, "_psql_allowed", return_value=True),
-            self.assertRaises(bg.ContractFailure) as caught,
+            mock.patch.object(bg, "_psql_allowed", return_value=allowed),
+            mock.patch.object(bg, "_cutover_status", return_value={"epoch": epoch}),
         ):
-            bg._assert_green_stays_fenced(_node("green1"), 5.0, "in the test window")
-        self.assertIn("U4 violated", str(caught.exception))
+            bg._assert_green_stayed_fenced(_node("green1"), {"epoch": 3}, "in the test")
 
-    def test_a_green_that_refuses_throughout_passes(self) -> None:
-        with mock.patch.object(bg, "_psql_allowed", return_value=False):
-            bg._assert_green_stays_fenced(_node("green1"), 0.1, "in the test window")
+    def test_a_green_that_accepts_a_write_is_caught(self) -> None:
+        with self.assertRaisesRegex(bg.ContractFailure, "accepted an app-role write"):
+            self.green_stayed_fenced(allowed=True, epoch=3)
+
+    def test_a_green_that_took_authority_and_lost_it_again_is_caught(self) -> None:
+        with self.assertRaisesRegex(bg.ContractFailure, "green moved from"):
+            self.green_stayed_fenced(allowed=False, epoch=4)
+
+    def test_a_green_that_never_moved_passes(self) -> None:
+        self.green_stayed_fenced(allowed=False, epoch=3)
 
 
 class RelayLocalGrowthTest(unittest.TestCase):

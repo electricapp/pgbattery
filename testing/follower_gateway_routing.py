@@ -50,10 +50,9 @@ TABLE: Final[str] = "rw6_writes"
 # for the new primary to open; the window ends as soon as both are seen.
 PARTITION_BUDGET_S: Final[float] = 90.0
 # Acks the writer must collect from the new primary before the window closes,
-# so the change of route is observed, not inferred.
+# and again once it has, so every change of route is observed, not inferred.
 ACKS_ON_NEW_PRIMARY: Final[int] = 10
 WRITE_INTERVAL_S: Final[float] = 0.02
-TAIL_S: Final[float] = 3.0
 
 
 class RoutingError(RuntimeError):
@@ -182,9 +181,7 @@ class GatewayWriter(threading.Thread):
                         conn.close()
                 conn = None
                 n += 1
-                time.sleep(0.05)
-                continue
-            time.sleep(WRITE_INTERVAL_S)
+            self._stop_event.wait(WRITE_INTERVAL_S)
         if conn is not None:
             with contextlib.suppress(psycopg.Error):
                 conn.close()
@@ -300,7 +297,14 @@ def main() -> None:
                     f"through {service} after the change",
                 )
         final = settle.await_settled(nodes)
-        time.sleep(TAIL_S)
+        for service, writer in writers.items():
+            await_writer(
+                writer,
+                final.ip,
+                acks_from(writer, final.ip) + ACKS_ON_NEW_PRIMARY,
+                PARTITION_BUDGET_S,
+                f"through {service} after the heal",
+            )
     finally:
         for writer in writers.values():
             writer.stop()

@@ -20,7 +20,6 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
-import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -30,6 +29,7 @@ import yaml
 
 import pg_major_upgrade_proof as proof
 import topology
+from waiting import await_until
 
 SHIM_DIR: Final[Path] = topology.REPO_ROOT / "testing/pg_upgrade_shim"
 WRAPPER: Final[Path] = SHIM_DIR / "pg_upgrade"
@@ -43,13 +43,14 @@ def executable(path: Path, body: str) -> Path:
     return path
 
 
-def await_file(path: Path, budget: float = 5.0) -> str:
-    deadline = time.monotonic() + budget
-    while time.monotonic() < deadline:
-        if path.exists() and path.read_text(encoding="utf-8").strip():
-            return path.read_text(encoding="utf-8").strip()
-        time.sleep(0.01)
-    raise AssertionError(f"{path} never appeared")
+def await_file(path: Path) -> str:
+    """The wrapper moves the file into place, so it is there whole or not at all."""
+    return await_until(
+        lambda: path.read_text(encoding="utf-8").strip() if path.exists() else None,
+        budget=60.0,
+        describe=str(path),
+        interval=0.01,
+    )
 
 
 class WrapperHoldsOnlyTheApply(unittest.TestCase):
@@ -70,23 +71,22 @@ class WrapperHoldsOnlyTheApply(unittest.TestCase):
             [self.bindir / "pg_upgrade", "--old-datadir", "d", "--check", "--copy"],
             env=self.env,
             check=True,
-            timeout=5,
+            timeout=60,
         )
         self.assertIn("--check", self.out.read_text(encoding="utf-8"))
         self.assertFalse((self.hold / "held.pid").exists())
 
     def test_apply_waits_for_release_then_execs_under_the_same_pid(self) -> None:
+        record = f'[ -e "{self.hold}/release" ] && echo "$$ $*" > "{self.out}"'
+        executable(self.bindir / "pg_upgrade.real", record)
         held = subprocess.Popen(
             [self.bindir / "pg_upgrade", "--old-datadir", "d", "--copy"], env=self.env
         )
         try:
             pid = await_file(self.hold / "held.pid")
             self.assertEqual(int(pid), held.pid)
-            time.sleep(0.2)
-            self.assertIsNone(held.poll(), "the apply ran without being released")
-            self.assertFalse(self.out.exists())
             (self.hold / "release").touch()
-            self.assertEqual(held.wait(timeout=5), 0)
+            self.assertEqual(held.wait(timeout=60), 0, "the apply ran without being released")
         finally:
             held.kill()
         self.assertEqual(

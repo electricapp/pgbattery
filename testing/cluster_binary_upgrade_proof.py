@@ -115,39 +115,6 @@ def _wait_versions(expected: str, timeout: float = 300.0) -> None:
     raise SystemExit(f"timeout waiting for version {expected}: {got}")
 
 
-def _leader_node(topo: Topology, timeout: float = 180.0) -> Node:
-    """The actual leader, from the management API — never an assumed node."""
-    last = ""
-
-    def leader() -> Node | None:
-        nonlocal last
-        for n in topo.nodes:
-            try:
-                r = httpx.get(
-                    f"http://127.0.0.1:{n.mgmt_port}/api/v1/cluster/leader",
-                    timeout=2.0,
-                )
-            except httpx.HTTPError as exc:
-                last = str(exc)
-                continue
-            if r.status_code != 200:
-                last = r.text
-                continue
-            lid = r.json().get("leader_id")
-            if lid is None:
-                last = r.text
-                continue
-            for cand in topo.nodes:
-                if cand.node_id == int(lid):
-                    return cand
-        return None
-
-    try:
-        return await_until(leader, budget=timeout, describe="a leader via the management API")
-    except WaitTimeout as exc:
-        raise SystemExit(f"no leader: {last} ({exc})") from exc
-
-
 class Writer(threading.Thread):
     """Continuous keyed gateway writes across the roll; records only acks."""
 
@@ -182,10 +149,10 @@ class Writer(threading.Thread):
                             )
                             self.acked.append(key)
                             i += 1
-                            time.sleep(0.05)
+                            self._stop_event.wait(0.05)
             except (psycopg.Error, OSError):
                 self.errors += 1
-                time.sleep(0.5)
+                self._stop_event.wait(0.5)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -236,9 +203,8 @@ def _assert_acked_survived(service: str, acked: set[str]) -> None:
     console.print(f"W1 OK: all {len(acked)} acked keys survived the roll")
 
 
-def _await_sync_recovered(topo: Topology, timeout: float = 180.0) -> None:
+def _await_sync_recovered(topo: Topology, leader: Node, timeout: float = 180.0) -> None:
     """Every follower reports is_synced after the roll, per its own lag API."""
-    leader = _leader_node(topo)
     followers = [n for n in topo.voters if n.node_id != leader.node_id]
     last: dict[str, object] = {}
 
@@ -345,8 +311,7 @@ fi
 cd "$ROOT"
 python3 -m http.server {RELEASE_PORT} --bind 0.0.0.0 >/tmp/release-http.log 2>&1 &
 echo $! > /tmp/pgbattery-release-http.pid
-sleep 0.5
-curl -sf "http://127.0.0.1:{RELEASE_PORT}/latest" | grep -qx "{next_v}"
+until curl -sf "http://127.0.0.1:{RELEASE_PORT}/latest" | grep -qx "{next_v}"; do sleep 0.1; done
 """
     _exec(entry.service, "sh", "-c", setup, user="root")
 
@@ -432,8 +397,9 @@ curl -sf "http://127.0.0.1:{RELEASE_PORT}/latest" | grep -qx "{next_v}"
 
     # Read the ledger from the current leader: a standby can lag acks it has
     # not yet applied, and a key missing there is replication lag, not loss.
-    _assert_acked_survived(_leader_node(topo).service, set(writer.acked))
-    _await_sync_recovered(topo)
+    leader = settle.await_settled(topo.voters)
+    _assert_acked_survived(leader.service, set(writer.acked))
+    _await_sync_recovered(topo, leader)
     console.print(f"cluster-binary-upgrade-proof OK ({cur_v} → {next_v})")
 
 

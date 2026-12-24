@@ -73,7 +73,6 @@ LEFTOVER_MARKER: Final[str] = ".harness_leftover_target"
 """Dropped into the killed apply's target; only a discard can remove it."""
 HELD_METRIC: Final[str] = "pgbattery_connections_held_during_upgrade"
 """Counts sessions the gateway parked on the committed upgrade freeze."""
-FREEZE_PROBE_SEC: Final[float] = 5.0
 APPLY_BUDGET_SEC: Final[float] = 600.0
 
 KILL_HELD_PG_UPGRADE: Final[str] = r"""
@@ -188,7 +187,7 @@ def freeze_verdict(
     """Whether one idle query through a gateway shows the committed upgrade freeze.
 
     Frozen is a query left unanswered while the gateway's held counter moved;
-    thawed is a prompt answer with the counter still. Anything else is not an
+    thawed is an answer with the counter still. Anything else is not an
     answer either way and raises.
     """
     held = held_after > held_before
@@ -567,8 +566,13 @@ def _cluster_frozen(node: Node) -> bool:
             done.set()
 
     threading.Thread(target=query, name="freeze-probe", daemon=True).start()
-    answered = done.wait(FREEZE_PROBE_SEC)
-    return freeze_verdict(answered, outcome.get("error"), before, _metric(node, HELD_METRIC))
+    await_until(
+        lambda: done.is_set() or _metric(node, HELD_METRIC) > before or None,
+        budget=60.0,
+        describe=f"{node.service} to answer the query or to park it",
+        interval=0.2,
+    )
+    return freeze_verdict(done.is_set(), outcome.get("error"), before, _metric(node, HELD_METRIC))
 
 
 def _await_held(leader: Node, worker: threading.Thread, result: dict[str, str]) -> None:

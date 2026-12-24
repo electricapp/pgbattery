@@ -35,6 +35,8 @@ import psycopg
 import typer
 from rich.console import Console
 
+import fault_primitives as fp
+import settle
 import topology
 from topology import Node, Topology, load
 from waiting import WaitTimeout, await_until
@@ -73,39 +75,6 @@ def _compose(
         )
     except subprocess.TimeoutExpired as exc:
         raise SystemExit(f"docker compose {' '.join(args)} hung for {timeout:g}s") from exc
-
-
-def _leader_node(topo: Topology, timeout: float = 120.0) -> Node:
-    """The actual leader, from the management API — never an assumed node."""
-    last = ""
-
-    def leader() -> Node | None:
-        nonlocal last
-        for n in topo.nodes:
-            try:
-                r = httpx.get(
-                    f"http://127.0.0.1:{n.mgmt_port}/api/v1/cluster/leader",
-                    timeout=2.0,
-                )
-            except httpx.HTTPError as exc:
-                last = str(exc)
-                continue
-            if r.status_code != 200:
-                last = r.text
-                continue
-            lid = r.json().get("leader_id")
-            if lid is None:
-                last = r.text
-                continue
-            for cand in topo.nodes:
-                if cand.node_id == int(lid):
-                    return cand
-        return None
-
-    try:
-        return await_until(leader, budget=timeout, describe="a leader via the management API")
-    except WaitTimeout as exc:
-        raise SystemExit(f"no leader: {last} ({exc})") from exc
 
 
 def _kill_and_await_down(node: Node, budget: float = 30.0) -> None:
@@ -254,10 +223,10 @@ class Writer(threading.Thread):
                             )
                             self.acked.append(key)
                             i += 1
-                            time.sleep(0.05)
+                            self._stop_event.wait(0.05)
             except (psycopg.Error, OSError):
                 self.errors += 1
-                time.sleep(0.2)
+                self._stop_event.wait(0.2)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -303,7 +272,7 @@ def _held_connections(node: Node) -> int | None:
     return 0
 
 
-def _await_gateway_holding(node: Node, before: int, timeout: float = 30.0) -> None:
+def _await_gateway_holding(node: Node, before: int, timeout: float = 90.0) -> None:
     """The freeze commits before gateways observe it; the counter says when."""
 
     def holding() -> bool | None:
@@ -321,16 +290,25 @@ def _await_gateway_holding(node: Node, before: int, timeout: float = 30.0) -> No
         raise ContractFailure(f"freeze committed but {exc}") from exc
 
 
+def _assert_still_held(gateways: list[Node], writers: list[Writer], held_from: int) -> None:
+    """Every gateway parks a writer that comes now, and none before it was acked."""
+    for n in gateways:
+        parked = _held_connections(n) or 0
+        writers.append(Writer(n.gateway_port, f"w-late-{n.service}"))
+        writers[-1].start()
+        _await_gateway_holding(n, parked)
+    if acked := _acked_total(writers) - held_from:
+        raise ContractFailure(f"L1/V1 violated: {acked} writes acked while frozen")
+    console.print("hold OK: 0 writes acked, and late ones are parked too")
+
+
 @app.command()
-def main(
-    chaos: str | None = typer.Option(None, help="mid-freeze | mid-unfreeze"),
-    hold_sec: float = typer.Option(5.0, "--hold-sec"),
-) -> None:
+def main(chaos: str | None = typer.Option(None, help="mid-freeze | mid-unfreeze")) -> None:
     if chaos not in (None, "mid-freeze", "mid-unfreeze"):
         raise SystemExit(f"unknown --chaos {chaos!r}")
     _headers()
     topo = load()
-    leader = _leader_node(topo)
+    leader = settle.await_settled(topo.voters)
     survivors = [n for n in topo.voters if n.node_id != leader.node_id]
     if len(survivors) < 2:
         raise SystemExit(f"need two non-leader gateways, got {[n.service for n in survivors]}")
@@ -351,14 +329,15 @@ def main(
             f"writers acked nothing before the freeze; the run proves nothing: {exc}"
         ) from exc
 
-    held_before = _held_connections(survivors[0]) or 0
+    held_before = {n.service: _held_connections(n) or 0 for n in survivors}
     killed: Node | None = None
     try:
         _set_freeze(topo, True)
-        _await_gateway_holding(survivors[0], held_before)
-        # Baseline taken after a surviving gateway is demonstrably holding, so
-        # any later ack is a write that got through the hold, not through the
-        # window before it took effect.
+        for n in survivors:
+            _await_gateway_holding(n, held_before[n.service])
+        # Baseline taken after every surviving gateway is demonstrably holding,
+        # so any later ack is a write that got through the hold, not through
+        # the window before it took effect.
         held_from = _acked_total(writers)
 
         if chaos == "mid-freeze":
@@ -368,29 +347,7 @@ def main(
             console.print(
                 f"{leader.service} confirmed down; {new_leader.service} leads while frozen"
             )
-            # Elapsed time is the point: the freeze is committed state and must
-            # keep holding across the whole window the failover sits inside.
-            time.sleep(hold_sec)
-            during = _acked_total(writers) - held_from
-            if during > 0:
-                raise ContractFailure(
-                    f"L1/V1 violated: {during} writes acked through surviving gateways "
-                    f"while frozen, spanning the failover to {new_leader.service}"
-                )
-            console.print(
-                f"mid-freeze OK: 0 acks through surviving gateways across {hold_sec:g}s "
-                "spanning a leader kill and re-election"
-            )
-        else:
-            time.sleep(hold_sec)
-            during = _acked_total(writers) - held_from
-            # The whole point of the freeze is that clients stop making
-            # progress; a freeze that did nothing passes without this.
-            if during > 0:
-                raise ContractFailure(
-                    f"hold did not hold: {during} writes acked during a {hold_sec:g}s freeze"
-                )
-            console.print(f"hold OK: 0 writes acked across {hold_sec:g}s")
+        _assert_still_held(survivors, writers, held_from)
 
         if chaos == "mid-unfreeze":
             # The kill lands inside the unfreeze window: after the unfreeze
@@ -426,7 +383,10 @@ def main(
 
     # W1 reads from the current leader: a standby can lag acks it has not yet
     # applied, and a key missing there is replication lag, not loss.
-    _assert_acked_survived(_leader_node(topo), acked)
+    holder = fp.find_lease_holder()
+    if holder is None:
+        raise ContractFailure("writers resumed, and no node holds the lease")
+    _assert_acked_survived(topo.by_service(holder), acked)
     console.print(
         f"acked total={len(acked)} during_hold=0 "
         f"after_unfreeze={_acked_total(writers) - resumed_from} errors={errors}"

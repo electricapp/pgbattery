@@ -35,6 +35,7 @@ import trace_lease
 import trace_timeline
 from topology import Node, load
 from trace_run import EventReader, judge
+from waiting import await_until
 
 app = typer.Typer(add_completion=False)
 console = Console()
@@ -43,7 +44,7 @@ PROJECT_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 ARTIFACT_DIR: Final[Path] = PROJECT_ROOT / "testing" / "artifacts" / "trace-validation"
 # An election past the partitioned leader, its hold-down, and the open.
 PARTITION_BUDGET_S: Final[float] = 90.0
-TAIL_S: Final[float] = 3.0
+FOLLOWERS_METRIC: Final[str] = "pgbattery_healthy_replicas"
 
 
 class TraceValidationError(RuntimeError):
@@ -90,8 +91,13 @@ def failover(reader: EventReader, nodes: list[Node]) -> Node:
                     f"{new_leader.service} recorded no open after seq {mark}"
                 )
             time.sleep(0.2)
-    settle.await_settled(nodes)
-    time.sleep(TAIL_S)
+    # The deposed leader's steps onto the new one belong to the trace too.
+    leads = settle.await_settled(nodes)
+    await_until(
+        lambda: fp.read_metric(leads.service, FOLLOWERS_METRIC) == len(peers) or None,
+        budget=PARTITION_BUDGET_S,
+        describe=f"{leader.service} to follow {leads.service}",
+    )
     return new_leader
 
 

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
@@ -74,7 +73,7 @@ class EventReader(threading.Thread):
     def run(self) -> None:
         while not self._stop_event.is_set():
             self.read_once()
-            time.sleep(POLL_INTERVAL_S)
+            self._stop_event.wait(POLL_INTERVAL_S)
 
     def stop(self) -> None:
         self._stop_event.set()
