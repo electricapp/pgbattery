@@ -244,6 +244,10 @@ impl Governor {
             // A node that cannot win, isolated or behind a voter's WAL, asks
             // first and so never moves the term.
             enable_pre_vote: Some(true),
+            // A voter that hears a leader does not vote, so one that too few
+            // answer falls silent for as long as the others need to elect:
+            // the lease it gave them, and one longest timeout.
+            quorum_loss_probe_interval: Some(election_timeout_ms * 4),
             ..Default::default()
         };
         let config = Arc::new(config.validate().map_err(|e| Error::Raft(e.to_string()))?);
@@ -1648,7 +1652,7 @@ pub fn known_leader(m: &openraft::RaftMetrics<TypeConfig>) -> Option<NodeId> {
 
 /// How long ago openraft made `stamp`, as of now rather than of the metric's
 /// publication: a process suspended in between must not see it fresh.
-fn age(stamp: Option<SerdeInstantOf<TypeConfig>>) -> Option<Duration> {
+pub(super) fn age(stamp: Option<SerdeInstantOf<TypeConfig>>) -> Option<Duration> {
     // clock-lint: allow — openraft keeps its stamps opaque to any other clock.
     stamp.map(|at| at.elapsed())
 }

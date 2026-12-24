@@ -16,7 +16,7 @@ use super::SharedLeaseState;
 use super::lease::LeaseState;
 use super::membership::{admit, promote};
 use super::network::{LocalWal, RaftRpcClient, RaftRpcServer};
-use super::raft::{FenceState, Governor, Raft, known_leader};
+use super::raft::{FenceState, Governor, Raft, age, known_leader};
 use super::state_machine::NodeId;
 use super::storage::RedbLogStorage;
 use crate::supervisor::{Supervisor, SupervisorConfig};
@@ -381,6 +381,24 @@ async fn a_follower_stops_relaying_to_a_leader_without_a_quorum() {
         .unwrap()
         .unwrap();
     assert_eq!(kept.known_leader(), Some(leader.id), "it hears from it yet");
+}
+
+/// A voter neither votes nor campaigns while it hears its leader. Of five
+/// nodes, the three that lost the leader may need the one that did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_that_no_quorum_answers_falls_silent() {
+    let (leader, mut followers) = led(cluster([0x200; 5]).await).await;
+    let kept = followers.pop().unwrap();
+    for lost in &followers {
+        lost.kill().await;
+    }
+    let vote_lease = Duration::from_millis(ELECTION_TIMEOUT_MS * 2);
+    eventually(|| {
+        let heard = kept.raft.metrics().borrow_watched().last_leader_contact;
+        age(heard).is_some_and(|age| age > vote_lease)
+    })
+    .await;
+    assert_eq!(leader.term(), kept.term(), "nobody was elected meanwhile");
 }
 
 /// An isolated follower never sees a new term, and openraft goes on naming the
