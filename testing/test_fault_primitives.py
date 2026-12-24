@@ -167,6 +167,11 @@ flowid 1:1 not_in_hw (rule hit 40 success 7)
   match ac1c000c/ffffffff at 16 (success 7 )
 """
 
+PS_CONTAINER = """\
+    1 Ss   /usr/bin/tini -- sh -c mkdir -p /var/lib/postgresql/data && exec pgbattery run
+    7 Sl   pgbattery run
+"""
+
 PS_LEADER = """\
    20 S    /usr/lib/postgresql/18/bin/postgres -D /var/lib/postgresql/data -p 5434
    22 Ss   postgres: io worker 0
@@ -688,9 +693,15 @@ class ProcessVerificationTests(unittest.TestCase):
         self.assertIn("vanished instead of stopping", str(caught.exception))
 
     def test_scope_check_is_red_when_everything_is_stopped(self) -> None:
+        processes = parse_ps(PS_CONTAINER + PS_ALL_STOPPED)
         with self.assertRaises(FaultEffectNotObserved) as caught:
-            verify_scope_unaffected(parse_ps(PS_ALL_STOPPED), target="node3", stopped_pids=[47])
+            verify_scope_unaffected(processes, target="node3", stopped_pids=[47])
         self.assertIn("escaped its scope", str(caught.exception))
+
+    def test_a_path_among_the_arguments_makes_no_postgres(self) -> None:
+        processes = parse_ps(PS_CONTAINER + PS_LEADER)
+        found = [process.pid for process in processes if process.is_postgres]
+        self.assertEqual(found, [process.pid for process in parse_ps(PS_LEADER)])
 
     def test_scope_check_is_green_when_the_postmaster_still_runs(self) -> None:
         verify_scope_unaffected(

@@ -1439,6 +1439,13 @@ class ProcessInfo:
         return self.state == "T"
 
     @property
+    def is_postgres(self) -> bool:
+        """By its program. The container's init has a path with "postgres" in
+        it among its arguments."""
+        program = self.args.split(maxsplit=1)[0]
+        return program.rsplit("/", 1)[-1] in ("postgres", "postgres:")
+
+    @property
     def pg_title(self) -> str | None:
         """The part after ``postgres: `` for a PG auxiliary/backend process."""
         if not self.args.startswith("postgres: "):
@@ -1692,7 +1699,7 @@ def verify_scope_unaffected(
     others_running = [
         process
         for process in processes
-        if process.pid not in stopped and "postgres" in process.args and not process.is_stopped
+        if process.is_postgres and process.pid not in stopped and not process.is_stopped
     ]
     if not others_running:
         raise FaultEffectNotObserved(

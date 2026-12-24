@@ -93,7 +93,7 @@ def wedge_postmaster(service: str) -> list[int]:
     would still be delivered by them. The wedge has to cover the whole engine
     for the fence to actually have no path.
     """
-    pids = [p.pid for p in fp.read_processes(service) if "postgres" in p.args]
+    pids = [p.pid for p in fp.read_processes(service) if p.is_postgres]
     if not pids:
         raise TailError(f"no postgres processes found on {service}")
     _root(service, f"kill -STOP {' '.join(map(str, pids))}")
