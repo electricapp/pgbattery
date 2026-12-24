@@ -446,7 +446,7 @@ mod tests {
     async fn a_valid_lease_never_opens_writes() {
         // Opening is the reconciler's, under the supervisor lock.
         let mut lease = LeaseState::new();
-        lease.update_from_raft(true, true, Duration::ZERO);
+        lease.update_from_raft(true, Some(lease.now()));
         let lease = Arc::new(parking_lot::RwLock::new(lease));
         let pg = Arc::new(tokio::sync::Mutex::new(
             ModelPg::default().starting_readonly(),

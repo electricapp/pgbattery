@@ -192,7 +192,8 @@ impl Host {
         if self.seat.sabotage == Some(Sabotage::LeaseIgnoresQuorum) {
             let mut lease = parts.lease.write();
             if lease.is_leader() {
-                lease.update_from_raft(true, true, Duration::ZERO);
+                let now = lease.now();
+                lease.update_from_raft(true, Some(now));
             }
         }
         let committed_mode = parts.cluster_state.read().sync_replication_active;

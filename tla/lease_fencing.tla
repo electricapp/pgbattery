@@ -54,7 +54,7 @@
  * === THE THREE MECHANISMS THIS SPEC MODELS ===
  *
  *   1. Lease anchored at the last quorum ack.
- *      CODE: governor/lease.rs renew(): expires_at = (now - quorum_ack_age) + duration.
+ *      CODE: governor/lease.rs renew(): expires_at = quorum_acked_at + duration.
  *      Here: RenewLease sets leaseRemaining = LeaseDuration - quorumAckAge, so a
  *      leader whose last ack is already stale gets LESS than a full duration — its
  *      authority still ends LeaseDuration after the real ack, not after `now`.

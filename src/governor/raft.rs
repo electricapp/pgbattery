@@ -376,14 +376,22 @@ impl Governor {
                 () = &mut asking => {}
             }
 
+            // Before the ages in the metrics are taken: a pause in between then
+            // only makes the quorum ack read older than it is.
+            let observed_at = self.lease.read().now();
             let metrics = MetricsView::from_metrics(&metrics_rx.borrow_watched());
-            self.process_metrics_update(&metrics, &mut runtime);
+            self.process_metrics_update(&metrics, observed_at, &mut runtime);
         }
 
         Ok(())
     }
 
-    fn process_metrics_update(&self, metrics: &MetricsView, runtime: &mut GovernorRunState) {
+    fn process_metrics_update(
+        &self,
+        metrics: &MetricsView,
+        observed_at: Instant,
+        runtime: &mut GovernorRunState,
+    ) {
         let leader_id = metrics.current_leader;
         if (metrics.current_term, leader_id) != (runtime.prev_term, runtime.prev_leader_id) {
             spec_trace::record(SpecEvent::Raft {
@@ -447,9 +455,12 @@ impl Governor {
         runtime.prev_term = metrics.current_term;
 
         let has_quorum = Self::has_quorum(metrics, is_leader);
-        let quorum_ack_age = Self::quorum_ack_age(metrics, is_leader);
+        let voter_count = metrics.membership_config.membership().voter_ids().count();
         // Lease first: the fence follows it.
-        self.update_lease_state(is_leader, has_quorum, quorum_ack_age);
+        self.update_lease_state(
+            is_leader,
+            Self::quorum_acked_at(observed_at, voter_count, metrics.quorum_ack_age),
+        );
         self.update_fencing_state(leader_id, has_quorum, metrics.current_term);
         self.log_leadership_changes(leader_id, is_leader, runtime);
         self.emit_raft_metrics(metrics, leader_id, has_quorum);
@@ -486,17 +497,21 @@ impl Governor {
             })
     }
 
-    /// How long ago the request behind this leader's latest quorum ack was
-    /// sent: what its lease is anchored on. A sole voter is its own quorum.
-    fn quorum_ack_age(metrics: &MetricsView, is_leader: bool) -> Duration {
-        if !is_leader {
-            return Duration::ZERO;
+    /// When the request behind a leader's latest quorum ack was sent, which is
+    /// what its lease runs from; `None` without a quorum. A sole voter is its
+    /// own quorum.
+    fn quorum_acked_at(
+        observed_at: Instant,
+        voter_count: usize,
+        quorum_ack_age: Option<Duration>,
+    ) -> Option<Instant> {
+        if !Self::has_quorum_decision(true, true, voter_count, quorum_ack_age) {
+            return None;
         }
-        let voter_count = metrics.membership_config.membership().voter_ids().count();
         if voter_count == 1 {
-            return Duration::ZERO;
+            return Some(observed_at);
         }
-        metrics.quorum_ack_age.unwrap_or_default()
+        observed_at.checked_sub(quorum_ack_age?)
     }
 
     /// Whether this tick's Raft term advance must (re-)stamp the promotion
@@ -637,10 +652,10 @@ impl Governor {
         runtime.prev_is_leader = is_leader;
     }
 
-    fn update_lease_state(&self, is_leader: bool, has_quorum: bool, quorum_ack_age: Duration) {
+    fn update_lease_state(&self, is_leader: bool, quorum_acked_at: Option<Instant>) {
         self.lease
             .write()
-            .update_from_raft(is_leader, has_quorum, quorum_ack_age);
+            .update_from_raft(is_leader, quorum_acked_at);
         let (lease_valid, remaining_ms) = {
             let lease = self.lease.read();
             let lease_valid = lease.is_valid();
@@ -2225,6 +2240,19 @@ mod tests {
         }
     }
 
+    /// The lease runs from the ack, counted back from an instant read before
+    /// the ack's age was.
+    #[test]
+    fn a_quorum_ack_is_placed_by_its_age() {
+        let observed_at = Instant::now();
+        let acked_at = |voters, age| Governor::quorum_acked_at(observed_at, voters, age);
+        let age = Duration::from_millis(900);
+        assert_eq!(acked_at(3, Some(age)), observed_at.checked_sub(age));
+        assert_eq!(acked_at(3, Some(Duration::from_secs(1))), None);
+        assert_eq!(acked_at(3, None), None);
+        assert_eq!(acked_at(1, None), Some(observed_at));
+    }
+
     #[test]
     fn sole_voter_is_its_own_quorum() {
         // A single-voter cluster is always its own quorum regardless of ack age.
@@ -2781,7 +2809,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let governor = lone_governor(dir.path(), shutdown_rx).await;
-        governor.update_lease_state(true, true, Duration::ZERO);
+        let acked_at = Some(governor.lease.read().now());
+        governor.update_lease_state(true, acked_at);
         let exposures = governor.lease.read().exposures();
         governor.lease.write().saw_writes_open(exposures);
         governor.update_fencing_state(Some(1), true, 1);
@@ -2790,7 +2819,7 @@ mod tests {
         let _handing_over =
             super::super::lease::HandOver::begin(&governor.lease, &governor.fence_tx);
         assert!(governor.fence_tx.borrow().fenced);
-        governor.update_lease_state(true, true, Duration::ZERO);
+        governor.update_lease_state(true, acked_at);
         governor.update_fencing_state(Some(1), true, 1);
         assert!(
             governor.fence_tx.borrow().fenced,

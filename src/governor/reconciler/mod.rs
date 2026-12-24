@@ -1169,7 +1169,7 @@ mod tests {
 
     fn reconciler(disconnect_timeout: Duration) -> NodeReconciler {
         let mut lease = LeaseState::new();
-        lease.update_from_raft(true, true, Duration::ZERO);
+        lease.update_from_raft(true, Some(lease.now()));
         NodeReconciler::new(
             1,
             SocketAddr::from(([10, 0, 0, 1], 5_434)),

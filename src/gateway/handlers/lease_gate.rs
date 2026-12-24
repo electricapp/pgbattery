@@ -121,7 +121,8 @@ mod tests {
     async fn the_leaders_own_client_waits_for_its_writes_to_open() {
         let (mut handler, mut backend, _client, _backend_peer) = proxied(session()).await;
         let lease = handler.lease.clone();
-        lease.write().update_from_raft(true, true, Duration::ZERO);
+        let acked_at = Some(lease.read().now());
+        lease.write().update_from_raft(true, acked_at);
         let mut backend_buf = BytesMut::new();
         let mut held = Box::pin(handler.hold_for_lease(&mut backend, &mut backend_buf));
         let early = tokio::time::timeout(LEASE_CHECK_INTERVAL * 3, &mut held).await;
@@ -129,7 +130,8 @@ mod tests {
 
         {
             let mut lease = lease.write();
-            lease.update_from_raft(true, true, Duration::ZERO);
+            let now = lease.now();
+            lease.update_from_raft(true, Some(now));
             let exposures = lease.exposures();
             lease.saw_writes_open(exposures);
         }

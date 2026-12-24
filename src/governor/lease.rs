@@ -90,6 +90,11 @@ impl std::fmt::Debug for LeaseState {
     }
 }
 
+/// An instant already over at `now`.
+fn just_past(now: Instant) -> Instant {
+    now.checked_sub(Duration::from_nanos(1)).unwrap_or(now)
+}
+
 impl LeaseState {
     /// Create a new lease state with the system clock (expired by default).
     #[must_use]
@@ -153,57 +158,38 @@ impl LeaseState {
         self.clock.now()
     }
 
-    /// Renew the lease (called when Raft confirms leadership with quorum).
+    /// Renew a leader's lease on its latest quorum ack, or end it.
     ///
-    /// `quorum_ack_age` is how long ago the most recent quorum acknowledgment
-    /// actually arrived. The lease is anchored at that instant, NOT at `now` —
-    /// otherwise a leader whose last quorum contact is already `QUORUM_TIMEOUT_MS`
-    /// stale would be granted a *fresh full* `duration`, stacking the staleness
-    /// budget on top of the lease and widening the stale-leader write window
-    /// past `duration`. Anchoring on the ack instant caps worst-case authority
-    /// at exactly `duration` from real quorum contact.
-    pub fn renew(&mut self, quorum_ack_age: Duration) {
-        let now = self.clock.now();
-        let anchor = now.checked_sub(quorum_ack_age).unwrap_or(now);
-        self.expires_at = anchor + self.duration;
-
-        tracing::trace!(
-            is_leader = self.is_leader,
-            quorum_ack_age_ms = quorum_ack_age.as_millis(),
-            expires_in_ms = self.remaining().as_millis(),
-            "Lease renewed"
-        );
+    /// The lease runs from the ack, never from now: a late or suspended
+    /// renewal grants only what is left of it.
+    fn renew(&mut self, is_leader: bool, quorum_acked_at: Option<Instant>) {
+        self.is_leader = is_leader;
+        self.expires_at = match quorum_acked_at {
+            Some(acked_at) if is_leader && !self.handing_over => acked_at + self.duration,
+            _ => just_past(self.clock.now()),
+        };
     }
 
     /// Update lease state based on Raft metrics
     ///
     /// Called periodically by Governor when Raft state changes.
+    /// `quorum_acked_at` is when the request behind a leader's latest quorum
+    /// ack was sent, on this lease's clock; `None` when it holds no quorum.
+    ///
     /// The `pgbattery_has_lease` gauge tracks lease *validity*, not just
     /// leadership role — a node that is still `is_leader=true` per Raft
     /// but has lost quorum (and thus the lease) must show gauge=0, and
     /// gauge must return to 1 when quorum is restored without the role
     /// flipping. So we compare lease validity before/after and log only
     /// on the actual edge.
-    pub fn update_from_raft(
-        &mut self,
-        is_leader: bool,
-        has_quorum: bool,
-        quorum_ack_age: Duration,
-    ) {
+    pub fn update_from_raft(&mut self, is_leader: bool, quorum_acked_at: Option<Instant>) {
         let was_valid = self.is_valid();
         if !was_valid {
             // The fence may have acted on the lapse already, or be about to.
             self.expose();
         }
-        self.is_leader = is_leader;
-
-        if is_leader && has_quorum && !self.handing_over {
-            self.renew(quorum_ack_age);
-        } else {
-            let now = self.clock.now();
-            self.expires_at = now.checked_sub(Duration::from_nanos(1)).unwrap_or(now);
-        }
-
+        let has_quorum = quorum_acked_at.is_some();
+        self.renew(is_leader, quorum_acked_at);
         let is_valid_now = self.is_valid();
         if is_valid_now != was_valid {
             if is_valid_now {
@@ -225,8 +211,7 @@ impl LeaseState {
 
     /// Force lease expiry (for testing or emergency fence)
     pub fn expire(&mut self) {
-        let now = self.clock.now();
-        self.expires_at = now.checked_sub(Duration::from_nanos(1)).unwrap_or(now);
+        self.expires_at = just_past(self.clock.now());
         tracing::warn!("Lease forcibly expired");
     }
 
@@ -494,7 +479,7 @@ mod tests {
     #[test]
     fn test_lease_renewal() {
         let mut lease = LeaseState::new();
-        lease.update_from_raft(true, true, Duration::ZERO);
+        lease.update_from_raft(true, Some(lease.now()));
         assert!(lease.is_valid());
         assert!(lease.remaining() > Duration::from_millis(1900));
     }
@@ -505,7 +490,7 @@ mod tests {
         let mut lease =
             LeaseState::with_clock_and_duration(clock.clone(), Duration::from_millis(100));
 
-        lease.update_from_raft(true, true, Duration::ZERO);
+        lease.update_from_raft(true, Some(lease.now()));
         assert!(lease.is_valid());
 
         // Advance past expiry — no sleep, no flake.
@@ -521,7 +506,7 @@ mod tests {
         assert!(!lease.allows_relay(false), "nothing shown of its leader");
         assert!(lease.allows_relay(true));
 
-        lease.update_from_raft(true, true, Duration::ZERO);
+        lease.update_from_raft(true, Some(lease.now()));
         assert!(!lease.allows_relay(false), "its writes have yet to open");
         assert!(lease.allows_relay(true));
         lease.expire();
@@ -533,7 +518,7 @@ mod tests {
     fn a_leader_relays_only_once_writes_were_seen_open_since_its_lapse() {
         let clock = Arc::new(ManualClock::new());
         let mut lease = LeaseState::with_clock(clock.clone());
-        let granted = |lease: &mut LeaseState| lease.update_from_raft(true, true, Duration::ZERO);
+        let granted = |lease: &mut LeaseState| lease.update_from_raft(true, Some(lease.now()));
         let relays = |lease: &LeaseState| {
             assert_eq!(lease.relays(), lease.fence_free() > Duration::ZERO);
             lease.relays()
@@ -571,7 +556,7 @@ mod tests {
         let mut lease = LeaseState::with_clock_and_duration(clock.clone(), Duration::from_secs(2));
 
         // Quorum was last acknowledged 900ms ago.
-        lease.update_from_raft(true, true, Duration::from_millis(900));
+        lease.update_from_raft(true, lease.now().checked_sub(Duration::from_millis(900)));
         assert!(lease.is_valid());
 
         // Authority must end ~1100ms (2000 - 900) from now, NOT a full 2000ms.
@@ -584,6 +569,37 @@ mod tests {
         // Past the anchored expiry the lease must be invalid.
         clock.advance(Duration::from_millis(1101));
         assert!(!lease.is_valid());
+    }
+
+    /// A process suspended after it learned of the ack, and before it renewed
+    /// on it, holds no lease once it runs again.
+    #[test]
+    fn a_pause_between_reading_the_ack_and_renewing_grants_nothing() {
+        let clock = Arc::new(ManualClock::new());
+        let mut lease = LeaseState::with_clock_and_duration(clock.clone(), Duration::from_secs(2));
+
+        let acked_at = lease.now();
+        clock.advance(Duration::from_secs(10));
+        lease.update_from_raft(true, Some(acked_at));
+        assert!(!lease.is_valid(), "the ack is 10 seconds old");
+    }
+
+    /// A shorter pause, which the lease of the last pass outlives: a follower
+    /// is still told only what the ack leaves (contract L4).
+    #[test]
+    fn a_pause_before_renewing_promises_a_follower_nothing_more() {
+        let clock = Arc::new(ManualClock::new());
+        let mut lease = LeaseState::with_clock(clock.clone());
+        let acked_at = lease.now();
+        lease.update_from_raft(true, Some(acked_at));
+        lease.saw_writes_open(lease.exposures());
+        assert!(lease.fence_free() > Duration::ZERO);
+
+        // Its age read 900 ms after the ack, the lease renewed a second later.
+        clock.advance(Duration::from_millis(1_900));
+        lease.update_from_raft(true, Some(acked_at));
+        assert_eq!(lease.fence_free(), Duration::ZERO, "it may fence itself");
+        assert!(lease.relays_until() <= acked_at + DEFAULT_LEASE_DURATION);
     }
 
     /// The lease outlives the Raft election timeout, so a crash failover can
@@ -608,35 +624,36 @@ mod tests {
     #[test]
     fn a_leader_handing_over_holds_no_lease_until_it_stops() {
         let lease = new_shared_lease();
-        lease.write().update_from_raft(true, true, Duration::ZERO);
+        let acked_at = Some(lease.read().now());
+        lease.write().update_from_raft(true, acked_at);
 
         let handing_over = HandOver::begin(&lease, &watch::channel(FenceState::unfenced()).0);
         assert!(!lease.read().is_valid());
-        lease.write().update_from_raft(true, true, Duration::ZERO);
+        lease.write().update_from_raft(true, acked_at);
         assert!(!lease.read().is_valid(), "a quorum ack renewed it");
 
         drop(handing_over);
-        lease.write().update_from_raft(true, true, Duration::ZERO);
+        lease.write().update_from_raft(true, acked_at);
         assert!(lease.read().is_valid());
     }
 
     #[test]
     fn test_lose_quorum() {
         let mut lease = LeaseState::new();
-        lease.update_from_raft(true, true, Duration::ZERO);
+        lease.update_from_raft(true, Some(lease.now()));
         assert!(lease.is_valid());
 
-        lease.update_from_raft(true, false, Duration::ZERO);
+        lease.update_from_raft(true, None);
         assert!(!lease.is_valid());
     }
 
     #[test]
     fn test_lose_leadership() {
         let mut lease = LeaseState::new();
-        lease.update_from_raft(true, true, Duration::ZERO);
+        lease.update_from_raft(true, Some(lease.now()));
         assert!(lease.is_valid());
 
-        lease.update_from_raft(false, true, Duration::ZERO);
+        lease.update_from_raft(false, Some(lease.now()));
         assert!(!lease.is_valid());
     }
 }

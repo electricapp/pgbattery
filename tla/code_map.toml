@@ -10,7 +10,7 @@
   "expires_at",
   "is_valid",
   "promotion_anchor",
-  "quorum_ack_age",
+  "quorum_acked_at",
   "renew",
   "spend_failover_anchor",
 ]
