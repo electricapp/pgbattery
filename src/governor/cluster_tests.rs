@@ -397,7 +397,6 @@ async fn an_isolated_follower_forgets_its_leader_and_keeps_its_term() {
 
     followers.pop().unwrap().kill().await;
     leader.kill().await;
-    tokio::time::sleep(super::DEFAULT_LEASE_DURATION + Duration::from_millis(200)).await;
-    assert_eq!(isolated.known_leader(), None);
+    eventually(|| isolated.known_leader().is_none()).await;
     assert_eq!(isolated.term(), term);
 }

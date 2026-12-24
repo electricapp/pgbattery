@@ -191,7 +191,7 @@ async fn a_crash_under_many_subtransactions_leaves_a_server_that_answers() {
             "CREATE FUNCTION nest(n int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN \
              FOR i IN 1..n LOOP BEGIN INSERT INTO t VALUES (i); \
              EXCEPTION WHEN division_by_zero THEN NULL; END; END LOOP; \
-             PERFORM pg_sleep(60); END $$",
+             PERFORM pg_sleep(3600); END $$",
         )
         .await
         .unwrap();

@@ -1025,58 +1025,6 @@ mod tests {
         assert!(!reconnect_may_recover(&Error::ChannelClosed));
     }
 
-    #[tokio::test]
-    async fn test_fence_wait_resumes_when_lifted() {
-        let (fence_tx, mut fence_rx) = watch::channel(FenceState {
-            fenced: true,
-            ..FenceState::unfenced()
-        });
-
-        // Lift the fence after 50ms
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            fence_tx.send(FenceState::unfenced()).unwrap();
-        });
-
-        // Simulate fence waiting logic from proxy_loop
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while fence_rx.borrow().fenced {
-            if !matches!(
-                tokio::time::timeout_at(deadline, fence_rx.changed()).await,
-                Ok(Ok(()))
-            ) {
-                panic!("Should not timeout");
-            }
-        }
-
-        assert!(!fence_rx.borrow().fenced);
-    }
-
-    #[tokio::test]
-    async fn test_fence_wait_times_out() {
-        let (_fence_tx, mut fence_rx) = watch::channel(FenceState {
-            fenced: true,
-            has_quorum: false,
-            ..FenceState::unfenced()
-        });
-
-        // Short timeout - fence never lifts
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
-        let mut timed_out = false;
-
-        while fence_rx.borrow().fenced {
-            if !matches!(
-                tokio::time::timeout_at(deadline, fence_rx.changed()).await,
-                Ok(Ok(()))
-            ) {
-                timed_out = true;
-                break;
-            }
-        }
-
-        assert!(timed_out);
-    }
-
     /// M16: a replayed Parse or LISTEN the new backend refused read as
     /// replayed, and the client's next Bind hit 26000 with no warning.
     #[tokio::test]
@@ -1175,14 +1123,14 @@ mod tests {
         });
         let state = Arc::new(parking_lot::RwLock::new(ConnectionState::new(0)));
         let (mut handler, _client) = test_handler_with_watches(state, leader_rx, fence_rx).await;
-        let opens = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            fence_tx.send(FenceState::unfenced()).unwrap();
-            fence_tx
-        });
-        let routed = timeout(Duration::from_secs(2), handler.await_route()).await;
-        assert_eq!(routed.unwrap().unwrap(), leader);
-        drop(opens.await);
+        let mut route = std::pin::pin!(handler.await_route());
+        tokio::select! {
+            biased;
+            routed = &mut route => panic!("it did not wait: {routed:?}"),
+            () = std::future::ready(()) => {}
+        }
+        fence_tx.send(FenceState::unfenced()).unwrap();
+        assert_eq!(route.await.unwrap(), leader);
     }
 
     /// With no route and its backend intact, a session stays where it is:

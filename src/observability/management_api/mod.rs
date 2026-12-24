@@ -687,11 +687,15 @@ mod tests {
     #[tokio::test]
     async fn a_handler_outlives_the_client_that_asked_for_it() {
         use axum::routing::post;
+        use tokio::sync::Notify;
         use tower::ServiceExt as _;
 
         let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(1);
+        let (began, client_gone) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (begins, waits_for) = (Arc::clone(&began), Arc::clone(&client_gone));
         let restore = move || async move {
-            tokio::time::sleep(StdDuration::from_millis(50)).await;
+            begins.notify_one();
+            waits_for.notified().await;
             done_tx.send(()).await.unwrap();
         };
         let app = Router::<()>::new()
@@ -701,8 +705,12 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
 
-        let client = tokio::time::timeout(StdDuration::from_millis(10), app.oneshot(request));
-        assert!(client.await.is_err(), "the client should be gone first");
+        // The request is dropped with the handler in the middle of its work.
+        tokio::select! {
+            answer = app.oneshot(request) => panic!("answered early: {answer:?}"),
+            () = began.notified() => {}
+        }
+        client_gone.notify_one();
         assert_eq!(done_rx.recv().await, Some(()));
     }
 
@@ -711,7 +719,7 @@ mod tests {
     /// merged in afterwards. If this ever regresses (e.g. the timeout moves onto
     /// the combined router), a long restore could be cancelled between `stop()`
     /// and `start()` and self-shutdown the node mid-restore.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn timeout_scoped_before_merge_does_not_wrap_merged_routes() {
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
