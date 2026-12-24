@@ -43,6 +43,7 @@ use super::raft::{FenceState, Governor, MetricsView, Raft};
 use super::state_machine::{
     ClusterCommand, ClusterState, CutoverPhase, NodeId, PgUpgradeState, TimelineTerms,
 };
+use super::storage::RedbLogStorage;
 use super::wal_positions::SharedWalPositions;
 use crate::observability::spec_trace::{self, SpecEvent};
 use crate::supervisor::{FollowTerms, Followed, LineageTerm, PostmasterState, Supervisor};
@@ -229,6 +230,8 @@ struct View {
     /// The log records the leader of `term` with its primary open, so
     /// gateways route to it (`ClusterState::routes_to_leader`).
     primary_opened: bool,
+    /// Whether the log says sync is in force. `None` when it does not say, or
+    /// says async and may return to sync at any moment.
     committed_sync: Option<bool>,
     client_fence: WantedClientFence,
     timelines: TimelineTerms,
@@ -833,6 +836,7 @@ pub(crate) struct Driver<P, M> {
     pub reconciler: NodeReconciler,
     pub postgres: Arc<tokio::sync::Mutex<P>>,
     pub raft: Arc<Raft>,
+    pub log: RedbLogStorage,
     pub leader_rx: watch::Receiver<Option<SocketAddr>>,
     pub fence_rx: watch::Receiver<FenceState>,
     pub shutdown_rx: watch::Receiver<bool>,
@@ -877,12 +881,18 @@ impl<P: PgControl, M: Management> Driver<P, M> {
             let (outcome, probe_target) = {
                 let postgres = Arc::clone(&self.postgres);
                 let mut pg = postgres.lock().await;
-                let view = View::read(
+                let mut view = View::read(
                     self.reconciler.node_id,
                     &self.raft,
                     &self.reconciler.cluster_state,
                     &self.reconciler.client_fence,
                 );
+                if view.is_leader()
+                    && view.committed_sync == Some(false)
+                    && !self.async_stays_in_force().await
+                {
+                    view.committed_sync = None;
+                }
                 let outcome = self.reconciler.pass(&mut *pg, &view).await;
                 let target = outcome.running.then(|| pg.answers(PG_PROBE_TIMEOUT));
                 (outcome, target)
@@ -910,6 +920,23 @@ impl<P: PgControl, M: Management> Driver<P, M> {
                 }
             }
         }
+    }
+
+    /// Whether committed async lasts until this leader proposes sync again. A
+    /// proposal that missed its deadline is still on its way into the log.
+    ///
+    /// Raft takes requests in order, so the end it names is past every
+    /// proposal made before this one was asked.
+    async fn async_stays_in_force(&self) -> bool {
+        let log_end = self
+            .raft
+            .with_raft_state(|state| state.log_ids.last().map(|last| last.index));
+        let Ok(Ok(log_end)) = tokio::time::timeout(TICK_SQL_BUDGET, log_end).await else {
+            return false;
+        };
+        let state = &self.reconciler.cluster_state;
+        super::candidacy::unapplied(state, &self.log, log_end)
+            .is_some_and(|rest| state.read().async_in_force(&rest))
     }
 
     /// The command a commit effect proposes.

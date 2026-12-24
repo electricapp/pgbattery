@@ -1038,17 +1038,24 @@ impl ClusterState {
     /// acknowledged after it.
     #[must_use]
     pub fn candidate_may_lack_bytes(&self, unapplied: &[LogEntry]) -> u64 {
-        let returns_to_sync = unapplied.iter().any(|entry| {
-            matches!(
-                entry.payload,
-                LogEntryPayload::Normal(ClusterCommand::SetSyncMode { active: true })
-            )
-        });
-        if self.sync_replication_active == Some(false) && !returns_to_sync {
+        if self.async_in_force(unapplied) {
             crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC
         } else {
             0
         }
+    }
+
+    /// Whether async is committed and nothing in `unapplied`, the rest of this
+    /// node's log, returns to sync. Such an entry can commit at any moment.
+    #[must_use]
+    pub fn async_in_force(&self, unapplied: &[LogEntry]) -> bool {
+        self.sync_replication_active == Some(false)
+            && !unapplied.iter().any(|entry| {
+                matches!(
+                    entry.payload,
+                    LogEntryPayload::Normal(ClusterCommand::SetSyncMode { active: true })
+                )
+            })
     }
 }
 

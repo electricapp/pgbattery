@@ -99,6 +99,38 @@ const OLD_PRIMARY_RETURNS_AS_ITS_SUCCESSOR_GOES: Script = Script {
     then_loses_leader: true,
 };
 
+/// The leader gives up on returning to sync, and the return commits.
+///
+/// Node 1 is away as node 3 is promoted and opens under async. Node 2 streams
+/// from it, so it proposes sync, and node 2 dies before that commits. The
+/// proposal misses its deadline and stays in the log. Once node 1 is back there
+/// is a quorum and no standby, and async is still what was applied last. Every
+/// disk is slow, so the old proposal commits some time after the quorum returns.
+const AN_ABANDONED_RETURN_TO_SYNC_COMMITS: Script = Script {
+    timings: Timings {
+        election_ms: 1_000,
+        heartbeat_ms: 250,
+        disconnect_ms: 2_000,
+    },
+    faults: &[
+        (
+            390,
+            Fault::Cut {
+                node: 1,
+                inbound: true,
+                outbound: true,
+            },
+            11_485,
+        ),
+        (510, Fault::Crash(1), 600),
+        (2_590, Fault::SlowDisk(3), 12_890),
+        (2_590, Fault::SlowDisk(2), 5_600),
+        (8_280, Fault::Crash(2), 9_440),
+        (11_000, Fault::SlowDisk(1), 6_000),
+    ],
+    then_loses_leader: false,
+};
+
 /// What one seed came to.
 struct Verdict {
     seed: u64,
@@ -330,6 +362,15 @@ fn every_sabotage_is_caught() {
 fn a_write_acknowledged_as_sync_returns_survives_the_leader() {
     for seed in 0..20 {
         let plan = Plan::Scripted(&SYNC_RESTORED_UNKNOWN_TO_ITS_STANDBY);
+        let verdict = verdict(seed, World::new(seed, plan, None));
+        assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
+    }
+}
+
+#[test]
+fn a_leader_that_fell_back_to_async_is_not_overtaken_by_its_return_to_sync() {
+    for seed in 0..25 {
+        let plan = Plan::Scripted(&AN_ABANDONED_RETURN_TO_SYNC_COMMITS);
         let verdict = verdict(seed, World::new(seed, plan, None));
         assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
     }

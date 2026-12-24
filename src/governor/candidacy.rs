@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 use super::network::{LocalWal, VoteFrame};
 use super::raft::TypeConfig;
 use super::state_machine::ClusterState;
-use super::storage::RedbLogStorage;
+use super::storage::{LogEntry, RedbLogStorage};
 
 /// Where a candidate reads what its votes carry, live for each one.
 #[derive(Debug)]
@@ -45,15 +45,27 @@ impl Candidacy {
 /// How much of a voter's WAL a node may lack, its log ending at `log_end`:
 /// nothing if that log cannot be read.
 fn may_lack(state: &RwLock<ClusterState>, log: &RedbLogStorage, log_end: Option<u64>) -> u64 {
-    let applied = state.read().applied_index;
-    let (Some(applied), Some(log_end)) = (applied, log_end) else {
-        return 0;
-    };
-    match log.get_entries(applied + 1, log_end.max(applied) + 1) {
-        Ok(unapplied) => state.read().candidate_may_lack_bytes(&unapplied),
+    unapplied(state, log, log_end).map_or(0, |rest| state.read().candidate_may_lack_bytes(&rest))
+}
+
+/// What this node has yet to apply of its log, which ends at `log_end`: `None`
+/// unless every entry of it can be read.
+pub(super) fn unapplied(
+    state: &RwLock<ClusterState>,
+    log: &RedbLogStorage,
+    log_end: Option<u64>,
+) -> Option<Vec<LogEntry>> {
+    let applied = state.read().applied_index?;
+    let log_end = log_end?.max(applied);
+    match log.get_entries(applied + 1, log_end + 1) {
+        Ok(rest) if rest.len() as u64 == log_end - applied => Some(rest),
+        Ok(rest) => {
+            tracing::warn!(applied, log_end, read = rest.len(), "The log has a gap");
+            None
+        }
         Err(e) => {
-            tracing::warn!(error = %e, "Asking for a vote without reading the log's end");
-            0
+            tracing::warn!(error = %e, "Could not read the end of the log");
+            None
         }
     }
 }
@@ -64,7 +76,7 @@ mod tests {
     use super::*;
     use crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
     use crate::governor::state_machine::ClusterCommand;
-    use crate::governor::storage::{LogEntry, LogEntryPayload};
+    use crate::governor::storage::LogEntryPayload;
 
     const SYNC: Option<bool> = Some(true);
     const ASYNC: Option<bool> = Some(false);
@@ -114,6 +126,18 @@ mod tests {
         assert_eq!(with_log(&[ASYNC, SYNC], 1), 0);
         assert_eq!(with_log(&[ASYNC, SYNC, ASYNC], 1), 0);
         assert_eq!(with_log(&[SYNC, ASYNC], 1), 0);
+    }
+
+    /// An entry this node cannot read may be a return to sync.
+    #[test]
+    fn a_log_that_ends_further_on_than_it_reads_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RedbLogStorage::new(dir.path().join("raft.db")).unwrap();
+        let mut state = ClusterState::new();
+        state.apply_entry(1, ClusterCommand::SetSyncMode { active: false });
+        let state = RwLock::new(state);
+        assert_eq!(unapplied(&state, &log, Some(1)).unwrap().len(), 0);
+        assert!(unapplied(&state, &log, Some(2)).is_none());
     }
 
     /// Only a leader commits what a dead one left, so a candidate that had to

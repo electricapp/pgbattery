@@ -102,6 +102,7 @@ struct RuntimeChannels {
 struct DataNodeSpawnInputs {
     governor: Governor,
     raft: Arc<Raft>,
+    log: RedbLogStorage,
     cluster_state: Arc<parking_lot::RwLock<crate::governor::state_machine::ClusterState>>,
     postgres_manager: Arc<tokio::sync::Mutex<Supervisor>>,
     backup_manager: Option<Arc<BackupManager>>,
@@ -221,6 +222,7 @@ impl App {
             .spawn_data_node_tasks(DataNodeSpawnInputs {
                 governor,
                 raft: raft.clone(),
+                log: storage,
                 cluster_state: cluster_state.clone(),
                 postgres_manager: postgres_manager.clone(),
                 backup_manager: backup_manager.clone(),
@@ -646,6 +648,7 @@ impl App {
         let DataNodeSpawnInputs {
             governor,
             raft,
+            log,
             cluster_state,
             postgres_manager,
             backup_manager,
@@ -664,7 +667,7 @@ impl App {
         let observer_fence_rx = fence_rx.clone();
         let wal_positions: SharedWalPositions = Arc::default();
         let reconciler = self.build_reconciler(
-            &raft,
+            (&raft, log),
             &cluster_state,
             &postgres_manager,
             &lease_state,
@@ -739,7 +742,7 @@ impl App {
     )]
     fn build_reconciler(
         &self,
-        raft: &Arc<Raft>,
+        (raft, log): (&Arc<Raft>, RedbLogStorage),
         cluster_state: &Arc<parking_lot::RwLock<crate::governor::state_machine::ClusterState>>,
         postgres: &Arc<tokio::sync::Mutex<Supervisor>>,
         lease: &crate::governor::SharedLeaseState,
@@ -782,6 +785,7 @@ impl App {
             ),
             postgres: Arc::clone(postgres),
             raft: Arc::clone(raft),
+            log,
             leader_rx: leader_rx.clone(),
             fence_rx: fence_rx.clone(),
             shutdown_rx: shutdown_rx.clone(),

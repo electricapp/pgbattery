@@ -338,7 +338,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
             .filter(|id| **id != node)
             .map(|id| peer(*id))
             .collect(),
-        store,
+        store.clone(),
         leader_tx,
         fence_tx.clone(),
         shutdown_rx.clone(),
@@ -394,6 +394,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
             ),
             postgres: Arc::new(tokio::sync::Mutex::new(pg.clone())),
             raft: Arc::clone(&raft),
+            log: store,
             leader_rx,
             fence_rx,
             shutdown_rx: shutdown_rx.clone(),
