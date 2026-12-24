@@ -229,6 +229,7 @@ pub async fn run_remove(
     node_id: Option<u64>,
     self_remove: bool,
     leader: Option<String>,
+    accept_write_loss: bool,
     yes: bool,
     config_path: Option<String>,
 ) -> Result<()> {
@@ -330,7 +331,8 @@ pub async fn run_remove(
 
     ceprintln!("Removing node {actual_node_id} from cluster via leader {leader_addr}");
 
-    let response = client.remove_node(&leader_addr, actual_node_id).await?;
+    let removal = client.remove_node(&leader_addr, actual_node_id, accept_write_loss);
+    let response = removal.await?;
 
     if response.success {
         cprintln!("+ {}", response.message);

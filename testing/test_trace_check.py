@@ -62,8 +62,11 @@ class Run:
     def vote(self, node: int, at: int, term: int, candidate: int, granted: bool = True) -> int:
         return self.add(node, at, kind="vote", term=term, candidate=candidate, granted=granted)
 
-    def settled(self, node: int, at: int, term: int, timeline: int, lsn: int) -> int:
-        return self.add(node, at, kind="settled", term=term, wal={"timeline": timeline, "lsn": lsn})
+    def settled(
+        self, node: int, at: int, term: int, timeline: int, lsn: int, *, gone: bool = False
+    ) -> int:
+        end = {"timeline": timeline, "lsn": lsn}
+        return self.add(node, at, kind="settled", term=term, wal=end, gone=gone)
 
     def cleared(
         self,
@@ -309,6 +312,20 @@ class ClearanceTest(unittest.TestCase):
                 run.raft(4, 0, term=1, leader=None)
                 run.settled(3, 10, term=2, timeline=2, lsn=500)
                 run.cleared(2, 20, term=2, timeline=2, lsn=500, voter_sets=voter_sets)
+                violated = checked(run).violated(tc.CLEARED_BY_A_MAJORITY)
+                self.assertEqual(violated == [], holds)
+
+    def test_what_is_gone_counts_once_every_voter_has_said_so(self) -> None:
+        for voters, gone, holds in (
+            ((2, 3), True, True),
+            ((2, 3), False, False),
+            ((1, 2, 3), True, False),
+        ):
+            with self.subTest(voters=voters, gone=gone):
+                run = Run()
+                run.raft(1, 0, term=1, leader=None)
+                run.settled(3, 10, term=2, timeline=2, lsn=501, gone=gone)
+                run.cleared(2, 20, term=2, timeline=2, lsn=500, voter_sets=(voters,))
                 violated = checked(run).violated(tc.CLEARED_BY_A_MAJORITY)
                 self.assertEqual(violated == [], holds)
 

@@ -432,6 +432,8 @@ pub struct ModelPg {
     pub leader_not_ready: bool,
     /// What it has on record as given up.
     pub given_up: Option<WalEnd>,
+    /// It is between two databases, with nothing on record.
+    pub no_database: bool,
     // Behind a `Mutex` because the commands that change them take `&self`,
     // like their real counterparts. `pub(crate)` only so `..Default::default()`
     // works at the call sites; construct them through the builders below.
@@ -469,6 +471,7 @@ impl Default for ModelPg {
             exited: false,
             leader_not_ready: false,
             given_up: None,
+            no_database: false,
             readonly: std::sync::Mutex::new(false),
             sync_names: std::sync::Mutex::new(None),
             slots: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -693,6 +696,9 @@ impl PgControl for ModelPg {
 
     async fn settled_wal(&self, _leader: SocketAddr) -> Result<SettledWal> {
         self.note("settled_wal");
+        if self.no_database {
+            return Ok(SettledWal::Gone(None));
+        }
         let settled = SettledWal::Ends(MODEL_WAL_END);
         Ok(self.given_up.map_or(settled, SettledWal::GaveUp))
     }
@@ -707,7 +713,7 @@ impl PgControl for ModelPg {
             timeline: self.current_timeline(),
             ..MODEL_WAL_END
         };
-        Ok(self.given_up.is_none().then_some(end))
+        Ok((self.given_up.is_none() && !self.no_database).then_some(end))
     }
 
     async fn set_readonly(&self, readonly: bool) -> Result<()> {

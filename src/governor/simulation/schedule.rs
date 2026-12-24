@@ -56,6 +56,10 @@ pub(super) enum Fault {
     /// Queries read a table for the first time since it was written, for as
     /// long as this lasts: that is WAL, on a fenced primary too.
     HintBits(NodeId),
+    /// A crash that nothing ends.
+    Lose(NodeId),
+    /// An operator removes a lost node, and accepts to lose what only it holds.
+    Remove(NodeId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -471,6 +475,17 @@ impl World {
                 }
                 return;
             }
+            Fault::Lose(node) => self.host(node).crash(now),
+            Fault::Remove(lost) => {
+                let Some(leader) = self.hosts.iter().find(|host| host.leads()) else {
+                    return;
+                };
+                leader.remove(lost);
+                let others = MEMBERS.iter().zip(&self.hosts);
+                let others = others.filter(|(node, _)| **node != lost);
+                let kept = others.flat_map(|(_, host)| host.data().writes());
+                self.history.let_go_of_all_but(&kept.collect());
+            }
         }
         self.history
             .fault(now, format_args!("{fault:?} for {lasts:?}"));
@@ -496,7 +511,11 @@ impl World {
             Fault::Suspend(node) => self.host(node).resume(now),
             Fault::Storm => self.net.set_weather(Weather::CALM),
             Fault::SlowDisk(node) => self.host(node).set_slowest_fsync(Host::ORDINARY_FSYNC),
-            Fault::Reset(..) | Fault::Transfer { .. } | Fault::HintBits(_) => return,
+            Fault::Reset(..)
+            | Fault::Transfer { .. }
+            | Fault::HintBits(_)
+            | Fault::Lose(_)
+            | Fault::Remove(_) => return,
         }
         self.history.fault(now, format_args!("{fault:?} ends"));
     }

@@ -45,10 +45,16 @@ pub enum SpecEvent {
         granted: bool,
     },
     /// This node takes WAL from no leader before `term`'s, and its own ends
-    /// here (`None` with no data directory).
-    Settled { term: u64, wal: Option<WalEnd> },
-    /// This node leads `term`, and a majority of each voter set in force has
-    /// settled on WAL it has.
+    /// here (`None` with no data directory). It may be `gone`, and `None` if
+    /// this node cannot say how much it was.
+    Settled {
+        term: u64,
+        wal: Option<WalEnd>,
+        gone: bool,
+    },
+    /// This node leads `term`, and of each voter set in force, less those an
+    /// operator let go of, a majority has settled on WAL it has, or nobody has
+    /// more.
     Cleared {
         term: u64,
         wal: WalEnd,
@@ -141,10 +147,12 @@ mod tests {
         let settled = SpecEvent::Settled {
             term: 4,
             wal: Some(wal),
+            gone: false,
         };
         assert_eq!(
             serde_json::to_value(settled).unwrap(),
-            serde_json::json!({"kind": "settled", "term": 4, "wal": {"timeline": 2, "lsn": 100}})
+            serde_json::json!({"kind": "settled", "term": 4,
+                "wal": {"timeline": 2, "lsn": 100}, "gone": false})
         );
         let cleared = SpecEvent::Cleared {
             term: 4,

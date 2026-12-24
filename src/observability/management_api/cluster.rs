@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
@@ -409,7 +409,7 @@ pub(super) async fn join_cluster(
     let held = if standing == Standing::Voter {
         let (_, membership) = state.leader_and_membership();
         let stay = membership.voter_ids().filter(|id| *id != req.node_id);
-        match hold_voter_change(&state, stay.collect()).await {
+        match hold_voter_change(&state, stay.collect(), false).await {
             Ok(held) => Some(held),
             Err(refusal) => return refusal,
         }
@@ -439,13 +439,16 @@ pub(super) async fn join_cluster(
 }
 
 /// Wait until the voters may become `voters` at the cost of no acknowledged
-/// write. Keep what this returns until the change has been applied.
+/// write, but for those an operator accepts to lose. Keep what this returns
+/// until the change has been applied.
 async fn hold_voter_change(
     state: &ManagementApiState,
     voters: BTreeSet<NodeId>,
+    accept_write_loss: bool,
 ) -> Result<Held<'_>, MembershipHttpResponse> {
     let by = *state.raft.metrics().borrow_watched().vote.leader_id();
-    state.voter_change.hold(by, voters).await.map_err(|why| {
+    let held = state.voter_change.hold(by, voters, accept_write_loss).await;
+    held.map_err(|why| {
         warn!(%why, "Refusing a change of voters");
         membership_response(
             StatusCode::CONFLICT,
@@ -609,7 +612,7 @@ async fn promote(
         }
     }
     let voters = membership_config.voter_ids().chain(ids.iter().copied());
-    let held = match hold_voter_change(state, voters.collect()).await {
+    let held = match hold_voter_change(state, voters.collect(), false).await {
         Ok(held) => held,
         Err(refusal) => return refusal,
     };
@@ -756,10 +759,18 @@ async fn forget_removed_node(state: &Arc<ManagementApiState>, node_id: NodeId) {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct RemoveQuery {
+    /// The node is lost for good. Only a leader that has not opened goes by it.
+    #[serde(default)]
+    accept_write_loss: bool,
+}
+
 /// Remove node from cluster
 pub(super) async fn remove_node(
     State(state): State<Arc<ManagementApiState>>,
     Path(node_id): Path<u64>,
+    Query(query): Query<RemoveQuery>,
 ) -> impl IntoResponse {
     info!(node_id = node_id, "Processing remove request");
 
@@ -811,7 +822,7 @@ pub(super) async fn remove_node(
             return refusal;
         }
         let stay = membership.voter_ids().filter(|id| *id != node_id);
-        match hold_voter_change(&state, stay.collect()).await {
+        match hold_voter_change(&state, stay.collect(), query.accept_write_loss).await {
             Ok(held) => Some(held),
             Err(refusal) => return refusal,
         }

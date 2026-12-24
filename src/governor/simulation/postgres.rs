@@ -395,7 +395,11 @@ impl Pg {
             .extract_if(.., |commit| commit.end <= lsn)
             .collect();
         let log = self.log_state.get();
-        let by_async = log.is_some_and(|log| log.read().sync_replication_active == Some(false));
+        // Two voters promise a write to no standby, whatever the log says yet.
+        let by_async = log.is_some_and(|log| {
+            let log = log.read();
+            log.sync_replication_active == Some(false) || log.voter_ids.len() == 2
+        });
         for commit in done {
             let at = self.clock.elapsed();
             if pg.said.is_some() {
@@ -975,7 +979,10 @@ impl PgControl for Pg {
 
     async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
         if let Some(end) = self.given_up().await? {
-            return Ok(SettledWal::GaveUp(end));
+            return Ok(SettledWal::Gone(Some(end)));
+        }
+        if self.sabotage == Some(Sabotage::LiveNodeTakenForLost) {
+            return self.query(|pg| SettledWal::Gone(Some(pg.wal.end()))).await;
         }
         if self.sabotage == Some(Sabotage::SettlesWhileStreaming) {
             return self

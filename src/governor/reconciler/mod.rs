@@ -46,7 +46,7 @@ use super::promotion_watchdog::{
     LeadershipObservation, PromotionWatchdog, WedgeVerdict, YieldCandidate, choose_yield_target,
 };
 use super::raft::{FenceState, Governor, MetricsView, Raft};
-use super::settlement::{AskSettled, Judgement, Settled, SharedFollowing};
+use super::settlement::{Answer, AskSettled, Judgement, SharedFollowing};
 use super::state_machine::{
     ClusterCommand, ClusterState, CutoverPhase, NodeId, PgUpgradeState, TimelineTerms,
 };
@@ -581,11 +581,7 @@ impl NodeReconciler {
             pg.has_postmaster(),
         ) {
             // The upgraded primary's data supersedes this node's in the log.
-            self.clearance.has_settled(Settled {
-                term,
-                wal: None,
-                given_up: false,
-            });
+            self.clearance.has_settled(term, Answer::Settled(None));
             return Followed::Settled;
         }
         if !gave_up && !follow::leave_older_leaders(pg, leader).await {
@@ -679,9 +675,16 @@ impl NodeReconciler {
         view: &View,
         out: &mut Outcome,
     ) -> bool {
-        let judgement = self.clearance.judge(pg, self.node_id, view).await;
+        let (node, addr) = (self.node_id, self.self_pg_addr);
+        let judgement = self.clearance.judge(pg, node, addr, view).await;
         if judgement == Some(Judgement::Cleared) {
             return true;
+        }
+        if let Some((change, asked)) = self.voter_watch.asked_in(view.term) {
+            let own = pg.wal_end().await.ok().flatten();
+            let voters = view.raft_voters.iter().copied();
+            let others: Vec<NodeId> = voters.filter(|id| *id != node).collect();
+            self.clearance.stay_closed(change, &asked, own, &others);
         }
         self.closed_for.note(Some(StaysClosed::NotCleared));
         out.again_in = Some(OPENING_INTERVAL);
@@ -1353,8 +1356,9 @@ mod tests {
     use super::*;
     use crate::governor::lease::LeaseState;
     use crate::governor::pg_control::{MODEL_WAL_END, ModelOp, ModelPg};
-    use crate::governor::settlement::Answer;
+    use crate::governor::settlement::Unsettled;
     use crate::governor::state_machine::FEATURE_LEVEL;
+    use openraft::impls::leader_id_adv::LeaderId;
     use pgbattery_core::WalEnd;
 
     fn reconciler(disconnect_timeout: Duration) -> NodeReconciler {
@@ -1846,18 +1850,15 @@ mod tests {
             node.clearance.following.write().answer(ask)
         };
 
-        assert!(answer(&node, false).is_err(), "answered before it left");
+        let not_yet = Answer::NotYet(Unsettled::Unseen);
+        assert_eq!(answer(&node, false), not_yet, "answered before it left");
         node.pass(&mut pg, &view).await;
-        let settled = Settled {
-            term: 3,
-            wal: Some(MODEL_WAL_END),
-            given_up: false,
-        };
-        assert_eq!(answer(&node, false), Ok(settled));
+        let settled = Answer::Settled(Some(MODEL_WAL_END));
+        assert_eq!(answer(&node, false), settled);
         node.pass(&mut pg, &view).await;
         assert!(!demoted(&pg), "{:?}", pg.calls());
 
-        assert_eq!(answer(&node, true), Ok(settled));
+        assert_eq!(answer(&node, true), settled);
         node.pass(&mut pg, &view).await;
         assert!(demoted(&pg), "{:?}", pg.calls());
     }
@@ -1889,13 +1890,8 @@ mod tests {
             term: 3,
             cleared: false,
         };
-        let settled = Settled {
-            term: 3,
-            wal: Some(MODEL_WAL_END),
-            given_up: true,
-        };
         let answer = node.clearance.following.write().answer(ask);
-        assert_eq!(answer, Ok(settled), "{:?}", pg.calls());
+        assert_eq!(answer, Answer::GaveUp(MODEL_WAL_END), "{:?}", pg.calls());
 
         // It is elected all the same.
         view.role = Role::Leader;
@@ -1908,6 +1904,28 @@ mod tests {
         let out = node.pass(&mut pg, &view).await;
         let asks = Effect::AskSettled(ask);
         assert_eq!(out.effects, vec![Effect::HandOver(2), asks]);
+    }
+
+    /// Its clone was cut short, and nothing says how much it had.
+    #[tokio::test]
+    async fn a_leader_with_no_database_leaves_the_lead_to_another() {
+        let mut pg = ModelPg {
+            has_postmaster: false,
+            no_database: true,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        node.clearance.hear(3, 2, Answer::Silent);
+        node.clearance
+            .hear(3, 3, Answer::Settled(Some(MODEL_WAL_END)));
+        let out = node.pass(&mut pg, &view).await;
+        assert!(
+            out.effects.contains(&Effect::HandOver(3)),
+            "{:?}",
+            out.effects
+        );
     }
 
     /// The clone never began, so once its server runs it has what it gave up,
@@ -1934,6 +1952,122 @@ mod tests {
             let out = node.pass(&mut pg, &view).await;
             let handed = out.effects.contains(&Effect::HandOver(2));
             assert_eq!(handed, hands_over, "{answer:?}: {:?}", out.effects);
+        }
+    }
+
+    /// Leads term 3 over a standby, and is asked to take node 3 out. Node 2 was
+    /// cloning when the last leader was lost, and cannot say what it had.
+    fn closed(accept_write_loss: bool) -> (NodeReconciler, SharedVoterChange, ModelPg, View) {
+        let change = SharedVoterChange::default();
+        let mut node = reconciler(Duration::from_secs(5));
+        node.voter_watch = VoterWatch::new(Arc::clone(&change));
+        let spent = {
+            let now = node.lease.read().now();
+            now.checked_sub(crate::governor::DEFAULT_LEASE_DURATION)
+        };
+        node.lease.write().set_failover_anchor(spent);
+        node.clearance.hear(3, 2, Answer::Gone(None));
+        change.ask(crate::governor::voter_change::Asked {
+            by: LeaderId {
+                term: 3,
+                node_id: 1,
+            },
+            voters: [1, 2].into(),
+            accept_write_loss,
+        });
+        let pg = ModelPg {
+            in_recovery: true,
+            ..ModelPg::default()
+        };
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        (node, change, pg, view)
+    }
+
+    fn clears(out: &Outcome) -> bool {
+        let told = AskSettled {
+            term: 3,
+            cleared: true,
+        };
+        out.effects.contains(&Effect::AskSettled(told))
+    }
+
+    /// The node to go may be the last to hold an acknowledged write. An operator
+    /// learns what is known and how to keep it before how to give it up.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_leader_says_what_it_knows_and_changes_nothing() {
+        let (mut node, change, mut pg, view) = closed(false);
+        node.clearance.hear(3, 3, Answer::Silent);
+        let by = change.asked().unwrap().by;
+        let asks = change.hold(by, [1, 2].into(), false);
+        let (refused, out) = tokio::join!(asks, node.pass(&mut pg, &view));
+        assert!(!clears(&out), "{:?}", out.effects);
+        let refused = refused.unwrap_err().to_string();
+        let told = [
+            "Nothing was changed",
+            "Its own WAL ends at 0/1000000 on timeline 1.",
+            "Node 2 gave up its data and cannot say what it had confirmed.",
+            "Node 3 does not answer.",
+            "bring it back if its disk is intact",
+            "--accept-write-loss",
+        ];
+        let told = told.map(|told| refused.find(told));
+        assert!(told.is_sorted() && told[0].is_some(), "{refused}");
+    }
+
+    /// The change itself waits until the leader has a primary, whose WAL the
+    /// voters that stay can be held to.
+    #[tokio::test]
+    async fn a_leader_opens_without_a_node_an_operator_lets_go_of() {
+        let (mut node, change, mut pg, mut view) = closed(true);
+        for _ in 0..2 {
+            let out = node.pass(&mut pg, &view).await;
+            assert!(!clears(&out), "nobody has shown that node 3 is lost");
+        }
+        node.clearance.hear(3, 3, Answer::Silent);
+        assert!(!clears(&node.pass(&mut pg, &view).await));
+        let out = node.pass(&mut pg, &view).await;
+        assert!(clears(&out), "{:?}", out.effects);
+        assert!(!change.is_allowed(), "changed voters before it opened");
+
+        view.timelines.newest = Some(crate::governor::state_machine::TimelineClaim {
+            term: 3,
+            timeline: 2,
+        });
+        node.pass(&mut pg, &view).await;
+        assert!(change.is_allowed(), "{:?}", pg.calls());
+
+        // The next leader was told nothing.
+        view.term = 4;
+        node.clearance.hear(4, 2, Answer::Gone(None));
+        node.clearance.hear(4, 3, Answer::Silent);
+        node.pass(&mut pg, &view).await;
+        let ask = AskSettled {
+            term: 4,
+            cleared: false,
+        };
+        let out = node.pass(&mut pg, &view).await;
+        assert!(out.effects.contains(&Effect::AskSettled(ask)));
+    }
+
+    /// Lost for good, an operator said, and it answers: with what the leader
+    /// lacks, it is to lead.
+    #[tokio::test]
+    async fn a_node_that_answers_is_not_let_go_of() {
+        let more = Answer::Settled(Some(WalEnd {
+            lsn: MODEL_WAL_END.lsn + 1,
+            ..MODEL_WAL_END
+        }));
+        for answers in [vec![more], vec![Answer::Silent, more]] {
+            let (mut node, _, mut pg, view) = closed(true);
+            for answer in &answers {
+                node.clearance.hear(3, 3, *answer);
+                node.pass(&mut pg, &view).await;
+            }
+            let out = node.pass(&mut pg, &view).await;
+            assert!(!clears(&out), "{answers:?}");
+            let hands_over = out.effects.contains(&Effect::HandOver(3));
+            assert!(hands_over, "{answers:?}: {:?}", out.effects);
         }
     }
 

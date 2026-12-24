@@ -218,7 +218,7 @@ What it models instead of running, so cannot find a bug in:
   primary and says nothing about parking or migrating a session.
 - **Joining, membership changes and node start-up**, which go through the
   management API's HTTP server and the data directory's files. The founding
-  three members never change.
+  three members change only where an operator removes a lost one.
 
 ## Tier 5 — Connect the specs to the binary
 
@@ -375,6 +375,15 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** it writes that end down in the Raft store before it starts,
       settles and leads by it until it is promoted or follows a leader, and a
       test on a real server shows both.
+
+- [ ] **Clone a node whose rewind needs WAL the leader has recycled.** A rewound
+      node takes no session before it has the leader's WAL from the fork on. If
+      that is recycled already, it waits for as long as that leader leads
+      (`await_consistency` in `process/follow.rs` clones it only for another one):
+      the cluster is a copy short, and with a second node lost it does not serve.
+      Found by reading, not demonstrated.
+      **Done when** a test on a real server recycles that WAL during the rewind,
+      shows the node waiting, and then sees it cloned.
 
 - [ ] **Search with random seeds every night**, with random mixes of faults and a
       liveness phase that heals a quorum and requires progress.

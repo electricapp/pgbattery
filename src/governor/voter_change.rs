@@ -32,6 +32,9 @@ pub(super) struct Asked {
     pub by: LeaderId<u64, NodeId>,
     /// The voters there are to be.
     pub voters: BTreeSet<NodeId>,
+    /// An operator lets go of what only a voter to go holds, which is lost for
+    /// good. Counts with a leader that is not cleared, and with no other.
+    pub accept_write_loss: bool,
 }
 
 /// A voter to be that lacks what the leader has flushed.
@@ -55,12 +58,38 @@ impl std::fmt::Display for Behind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     voters: BTreeSet<NodeId>,
-    behind: Vec<Behind>,
+    why: Answer,
 }
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { voters, behind } = self;
+        let Self { voters, why } = self;
+        let behind = match why {
+            Answer::Closed {
+                known,
+                let_go: false,
+            } => {
+                return write!(
+                    f,
+                    "Nothing was changed: this leader has not opened, because it may lack \
+                     acknowledged writes. {known} A lost node may be the last to hold them: bring \
+                     it back if its disk is intact. Only if it is gone for good, remove it with \
+                     --accept-write-loss."
+                );
+            }
+            Answer::Closed {
+                known,
+                let_go: true,
+            } => {
+                return write!(
+                    f,
+                    "No node was removed yet. The loss is accepted, and this leader opens once \
+                     every other voter has said what it holds: ask again then. {known}"
+                );
+            }
+            Answer::Waits(behind) => behind.as_slice(),
+            Answer::None | Answer::Allowed => &[],
+        };
         write!(
             f,
             "Nothing was changed: voters {voters:?} could elect a leader without writes this one \
@@ -89,6 +118,12 @@ enum Answer {
     #[default]
     None,
     Waits(Vec<Behind>),
+    /// The leader is not cleared, and `known` is what it can say of the writes
+    /// it may lack. An operator may have `let_go` of those already.
+    Closed {
+        known: String,
+        let_go: bool,
+    },
     Allowed,
 }
 
@@ -121,12 +156,14 @@ impl VoterChange {
         &self,
         by: LeaderId<u64, NodeId>,
         voters: BTreeSet<NodeId>,
+        accept_write_loss: bool,
     ) -> Result<Held<'_>, Refused> {
         let mut answers = self.answer.subscribe();
         let held = Held { change: self, by };
         self.ask(Asked {
             by,
             voters: voters.clone(),
+            accept_write_loss,
         });
         let allowed = async {
             let allowed = answers.wait_for(|answer| *answer == Answer::Allowed);
@@ -138,11 +175,8 @@ impl VoterChange {
         {
             return Ok(held);
         }
-        let behind = match &*self.answer.borrow() {
-            Answer::Waits(behind) => behind.clone(),
-            Answer::None | Answer::Allowed => Vec::new(),
-        };
-        Err(Refused { voters, behind })
+        let why = self.answer.borrow().clone();
+        Err(Refused { voters, why })
     }
 
     pub(super) fn ask(&self, asked: Asked) {
@@ -168,6 +202,11 @@ impl VoterChange {
         if !self.is_allowed() {
             self.answer(asked, Answer::Waits(behind));
         }
+    }
+
+    /// Say what a leader that is not cleared knows of the writes it may lack.
+    pub(super) fn stay_closed(&self, asked: &Asked, known: String, let_go: bool) {
+        self.answer(asked, Answer::Closed { known, let_go });
     }
 
     fn answer(&self, asked: &Asked, answer: Answer) {
@@ -216,7 +255,7 @@ mod tests {
             let asked = change.asked().unwrap();
             change.wait_for(&asked, vec![behind(4, Some(1_234)), behind(5, None)]);
         };
-        let (held, ()) = tokio::join!(change.hold(LEADER, [1, 4, 5].into()), answer);
+        let (held, ()) = tokio::join!(change.hold(LEADER, [1, 4, 5].into(), false), answer);
         let refused = held.unwrap_err().to_string();
         assert!(refused.contains("node 4 is 1234 bytes behind"), "{refused}");
         assert!(refused.contains("node 5 does not stream"), "{refused}");
@@ -241,7 +280,7 @@ mod tests {
             // Nor does an allowed change wait again.
             change.wait_for(&asked, Vec::new());
         };
-        let (held, ()) = tokio::join!(change.hold(LEADER, [1, 4, 5].into()), answer);
+        let (held, ()) = tokio::join!(change.hold(LEADER, [1, 4, 5].into(), false), answer);
         let held = held.unwrap();
         assert!(change.asked().is_some());
         drop(held);

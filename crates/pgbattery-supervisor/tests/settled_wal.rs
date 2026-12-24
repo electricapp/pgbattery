@@ -434,7 +434,7 @@ async fn a_node_rewound_onto_a_lost_leader_answers_the_next_and_is_cloned_from_i
     session.expect_err("it had all the WAL it needs");
 
     let settled = pair.primary.settled_wal(next).await.unwrap();
-    let SettledWal::GaveUp(end) = settled else {
+    let SettledWal::Gone(Some(end)) = settled else {
         panic!("{settled:?}");
     };
     assert!(end.lsn >= acked, "{end:?} lacks {acked}");

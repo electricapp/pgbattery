@@ -135,7 +135,7 @@ impl Node {
 /// Allow a change as the reconciler does: there is no `PostgreSQL` to ask here.
 async fn weighed(change: &VoterChange, by: Leadership) -> Held<'_> {
     let allow = async { change.allow(&change.asked().unwrap()) };
-    let (held, ()) = tokio::join!(change.hold(by, BTreeSet::new()), allow);
+    let (held, ()) = tokio::join!(change.hold(by, BTreeSet::new(), false), allow);
     held.unwrap()
 }
 

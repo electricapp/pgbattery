@@ -15,6 +15,35 @@ Symptoms: `pgbattery status` shows no leader or clients see `FENCED`.
 If the cluster is still leaderless after quorum is restored, restart one follower
 at a time. Avoid restarting all nodes simultaneously.
 
+If two of three nodes run and one of them leads, but writes stay blocked and the
+leader logs `Not cleared to open`, the lost node may be the last to hold
+acknowledged writes. In the answers of that line, `Gone(..)` is a node that gave
+up its data directory to copy the lost leader's: how far its WAL went, or `None`
+if it cannot say.
+
+1. Bring the lost node back, if its disk is intact. Once it answers, the cluster
+   opens with every acknowledged write, and nothing below is needed.
+2. Only if it is gone for good, remove it:
+   `pgbattery cluster remove <lost-node> --leader <leader>`. After 10 s the leader
+   refuses, and nothing has changed. It says where its own WAL ends, and what each
+   other node had confirmed or that it cannot say.
+3. Repeat that with `--accept-write-loss`. The leader opens with the WAL it has,
+   and the node that gave up its data is cloned from it. Nothing is left to do on
+   either machine. If the answer is an error, ask again, and ask the new leader if
+   there is one.
+
+This gives up the acknowledged writes that only the lost node holds. Nobody can
+list them. A node that still answers the leader is not let go of, and what the
+other nodes have is kept: if one has more than the leader, it leads. With two of
+five nodes lost, name each of them, and then the first one again.
+
+If the lost node turns up after all, do not start it: `pgbattery join` discards
+its data directory for a copy of the leader's. Read what is missing from a
+PostgreSQL started on a copy of that directory.
+
+A node that answers `NotYet(NoServer)` has a database that PostgreSQL does not
+open, which may hold such writes too. Its own log says why.
+
 ## 2. Add or Replace a Node
 
 ```bash

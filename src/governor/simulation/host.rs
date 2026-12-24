@@ -31,6 +31,7 @@ use crate::config::PeerConfig;
 use crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
 use crate::governor::core::Core;
 use crate::governor::lease::LeaseState;
+use crate::governor::membership;
 use crate::governor::network::{RaftRpcClient, RpcService, serve_peer};
 use crate::governor::propose::finalize_feature_level;
 use crate::governor::raft::{FenceState, Raft, known_leader};
@@ -39,6 +40,7 @@ use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::{ClusterState, FEATURE_LEVEL, NodeId};
 use crate::governor::storage::{Disk, RedbLogStorage};
 use crate::governor::transfer::hand_leadership_to;
+use crate::governor::voter_change::SharedVoterChange;
 use crate::governor::wal_positions::{SharedWalPositions, WalPositions};
 use crate::governor::{DEFAULT_LEASE_DURATION, Governor, SharedLeaseState};
 
@@ -86,6 +88,7 @@ struct Parts {
     fence_tx: watch::Sender<FenceState>,
     drain: Pg,
     wal_positions: SharedWalPositions,
+    voter_change: SharedVoterChange,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -247,17 +250,18 @@ impl Host {
             .is_some_and(|parts| *parts.shutdown_tx.borrow())
     }
 
-    /// Whether this node leads a primary that takes writes under sync, with
-    /// every other member streaming from it.
+    /// Whether this node leads a primary that takes writes under sync, which
+    /// two voters do without, with every other voter streaming from it.
     pub(super) fn serves_whole_cluster(&self) -> bool {
         let Some(parts) = self.parts() else {
             return false;
         };
         let state = parts.cluster_state.read();
+        let voters = state.voter_ids.len();
         self.serves()
             && state.feature_level == FEATURE_LEVEL
-            && state.sync_replication_active == Some(true)
-            && self.data.standbys() + 1 == self.seat.members.len()
+            && state.sync_replication_active == Some(voters > 2)
+            && self.data.standbys() + 1 == voters
     }
 
     /// What an election weighs: where this node's Raft log ends, as `(term,
@@ -273,6 +277,14 @@ impl Host {
         self.leads() && self.data.client_writable()
     }
 
+    /// An operator asks this node to remove `lost`, which is gone for good.
+    pub(super) fn remove(&self, lost: NodeId) {
+        if let (Some(up), Some(parts)) = (&self.running, self.parts()) {
+            let (raft, change) = (Arc::clone(&parts.raft), Arc::clone(&parts.voter_change));
+            up.runtime.spawn(remove(lost, raft, change));
+        }
+    }
+
     /// An operator asks this node to hand leadership to `target`.
     pub(super) fn transfer(&self, target: NodeId) {
         if let (Some(up), Some(parts)) = (&self.running, self.parts()) {
@@ -285,6 +297,20 @@ impl Host {
                 Arc::clone(&parts.wal_positions),
             ));
         }
+    }
+}
+
+/// The endpoint's part of `cluster remove --accept-write-loss`.
+async fn remove(lost: NodeId, raft: Arc<Raft>, change: SharedVoterChange) {
+    let (by, seen) = {
+        let metrics = raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let seen = Arc::clone(&metrics.membership_config);
+        (*metrics.vote.leader_id(), seen)
+    };
+    let stay = seen.voter_ids().filter(|id| *id != lost).collect();
+    if let Ok(held) = change.hold(by, stay, true).await {
+        drop(membership::remove(&raft, lost, &seen, Some(&held)).await);
     }
 }
 
@@ -388,6 +414,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
     };
     drop(tokio::spawn(management.clone().serve()));
     let following: SharedFollowing = Arc::default();
+    let voter_change = SharedVoterChange::default();
     let core = Core {
         governor,
         reconciler: Driver {
@@ -403,7 +430,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
                 },
                 Duration::from_millis(seat.timings.disconnect_ms),
                 Arc::clone(&wal_positions),
-                Arc::default(),
+                Arc::clone(&voter_change),
                 Arc::clone(&following),
             ),
             postgres: Arc::new(tokio::sync::Mutex::new(pg.clone())),
@@ -442,6 +469,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
         fence_tx,
         drain: pg,
         wal_positions,
+        voter_change,
         shutdown_tx,
     };
     assert!(started.set(parts).is_ok(), "a node starts once");

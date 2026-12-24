@@ -29,7 +29,7 @@ use tokio_rustls::TlsConnector;
 use super::SharedLeaseState;
 use super::leader_lease::LeaseLeft;
 use super::raft::{Raft, TypeConfig};
-use super::settlement::{Answer, AskSettled, Reply, Settled, SharedFollowing};
+use super::settlement::{Answer, AskSettled, SharedFollowing};
 use super::tls::RaftTlsConfig;
 use crate::error::{Error, Result};
 use crate::observability::spec_trace::{self, SpecEvent};
@@ -940,15 +940,9 @@ impl RaftRpcClient {
         /// How long a leader waits on one member before it asks again.
         const BUDGET: Duration = Duration::from_millis(500);
         let mut conn = None;
-        let answer = self.call::<_, Reply>(&mut conn, addr, RpcType::AskSettled, &ask);
+        let answer = self.call(&mut conn, addr, RpcType::AskSettled, &ask);
         match tokio::time::timeout(BUDGET, answer).await {
-            Ok(Ok(Ok(Settled {
-                wal: Some(wal),
-                given_up: true,
-                ..
-            }))) => Answer::GaveUp(wal),
-            Ok(Ok(Ok(settled))) => Answer::Settled(settled.wal),
-            Ok(Ok(Err(why))) => Answer::NotYet(why),
+            Ok(Ok(answer)) => answer,
             Ok(Err(_)) | Err(_) => Answer::Silent,
         }
     }

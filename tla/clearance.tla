@@ -44,7 +44,10 @@
  * 5. No node loses its WAL. One that gives its directory up has it on record
  *    first how far that went (process/given_up.rs), settles on that for as
  *    long as it confirms nothing, and so says what it would say here. That
- *    nobody may have the WAL it names costs V1, not W1.
+ *    nobody may have the WAL it names costs V1, not W1. The binary also clears
+ *    a leader that no voter's directory holds more than, short of a majority,
+ *    and an operator may let go of a lost voter. The model has neither:
+ *    settlement.rs gives the argument, and the simulation runs both.
  * 6. A write waits for a majority. In an even cluster the binary waits for one
  *    node less, which still meets every majority (required_sync_standbys).
  *)

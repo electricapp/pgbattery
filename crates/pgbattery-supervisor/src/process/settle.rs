@@ -26,8 +26,12 @@ pub enum SettledWal {
     /// The data directory is empty, which no clone cut short leaves it.
     Nothing,
     Ends(WalEnd),
-    /// It gave up a directory that held this much, and does not hold it again.
+    /// It gave up a directory that held this much, and its server has yet to
+    /// show whether it holds that again.
     GaveUp(WalEnd),
+    /// What it held is gone, this much if it can say: its directory is between
+    /// two databases, or lacks WAL of a leader that leads no longer.
+    Gone(Option<WalEnd>),
     /// An older leader may still add to it.
     Attached,
     /// It holds more than it can place before it has replayed it.
@@ -47,20 +51,21 @@ impl Supervisor {
     /// seen [`NO_STANDBY`].
     ///
     /// # Errors
-    /// The server, its configuration or the record could not be read, or a
-    /// clone into the data directory has not finished and nothing is on record.
+    /// The server, its configuration, the data directory or the record could
+    /// not be read.
     pub async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
-        if let Some(end) = self.given_up().await? {
-            return Ok(SettledWal::GaveUp(end));
-        }
-        if data_dir::is_empty(&self.config.pg_data_dir) {
+        let given_up = self.given_up().await?;
+        if given_up.is_none() && data_dir::is_empty(&self.config.pg_data_dir) {
             return Ok(SettledWal::Nothing);
         }
         // It may have held the last copy of an acknowledged write.
-        if !data_dir::holds_database(&self.config.pg_data_dir)? {
-            return Err(Error::Postgres(
-                "this data directory is between two databases".to_string(),
-            ));
+        if !data_dir::holds_database(&self.config.pg_data_dir)?
+            || self.lost_its_source(leader).await?
+        {
+            return Ok(SettledWal::Gone(given_up));
+        }
+        if let Some(end) = given_up {
+            return Ok(SettledWal::GaveUp(end));
         }
         // The postmaster forks a session with the configuration it has itself,
         // and signals every process before it forks again. So a new session
@@ -164,7 +169,7 @@ mod tests {
 
     /// The clone may be replacing the last copy of an acknowledged write.
     #[tokio::test]
-    async fn a_node_whose_clone_is_unfinished_does_not_say_it_holds_nothing() {
+    async fn a_node_whose_clone_is_unfinished_says_that_what_it_held_is_gone() {
         let dir = tempfile::tempdir().unwrap();
         let supervisor = supervisor_running(dir.path(), &[]);
         let leader = SocketAddr::from(([172, 28, 0, 12], 5_434));
@@ -174,15 +179,38 @@ mod tests {
         let data = &supervisor.config.pg_data_dir;
         std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
         data_dir::give_up(data).unwrap();
-        supervisor.settled_wal(leader).await.unwrap_err();
+        let settled = supervisor.settled_wal(leader).await.unwrap();
+        assert_eq!(settled, SettledWal::Gone(None));
         data_dir::begin(data).await.unwrap();
-        supervisor.settled_wal(leader).await.unwrap_err();
+        let settled = supervisor.settled_wal(leader).await.unwrap();
+        assert_eq!(settled, SettledWal::Gone(None));
 
         // Nor does it keep the others waiting if it knows what it held.
         let (timeline, lsn) = (3, 700);
         let end = WalEnd { timeline, lsn };
         supervisor.give_up(end, Rewind::None).await.unwrap();
         let settled = supervisor.settled_wal(leader).await.unwrap();
-        assert_eq!(settled, SettledWal::GaveUp(end));
+        assert_eq!(settled, SettledWal::Gone(Some(end)));
+    }
+
+    /// Its clone may never have begun, or is whole, and then all of it is there
+    /// once the server runs. Rewound, it waits for WAL that only one leader has.
+    #[tokio::test]
+    async fn a_directory_that_may_hold_it_after_all_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = supervisor_running(dir.path(), &[]);
+        let leader = SocketAddr::from(([172, 28, 0, 12], 5_434));
+        let another = SocketAddr::from(([172, 28, 0, 13], 5_434));
+        std::fs::write(supervisor.config.pg_data_dir.join("PG_VERSION"), "18\n").unwrap();
+        let (timeline, lsn) = (3, 700);
+        let end = WalEnd { timeline, lsn };
+        for (rewind, settled) in [
+            (Rewind::None, SettledWal::GaveUp(end)),
+            (Rewind::Onto(leader), SettledWal::GaveUp(end)),
+            (Rewind::Onto(another), SettledWal::Gone(Some(end))),
+        ] {
+            supervisor.give_up(end, rewind).await.unwrap();
+            assert_eq!(supervisor.settled_wal(leader).await.unwrap(), settled);
+        }
     }
 }

@@ -72,6 +72,8 @@ enum Sabotage {
     PaddingTakenForWal,
     /// A voter that gave up its directory answers from what it has by now.
     ForgetsWhatItGaveUp,
+    /// What a live voter has goes with the lost node an operator lets go of.
+    LiveNodeTakenForLost,
 }
 
 /// The leader returns to sync, and dies before its standby has heard.
@@ -223,6 +225,54 @@ const LOSES_ITS_SOURCE_IN_A_REWIND: Script = Script {
     ],
     then_loses_leader: false,
     archiving: false,
+};
+
+const CUT_OFF_NODE_3: Fault = Fault::Cut {
+    node: 3,
+    inbound: true,
+    outbound: true,
+};
+
+/// The same, but node 2 is lost for good, and an operator lets go of it.
+const LOST_WITH_WHAT_A_REWIND_GAVE_UP: Script = Script {
+    faults: &[
+        (2_000, Fault::Reset(1, 3), 1),
+        (2_000, CUT_OFF_NODE_3, 8_000),
+        (5_000, Fault::Transfer { to: 2 }, 1),
+        (8_000, Fault::Crash(1), 1_000),
+        (8_000, Fault::Lose(2), 1),
+        (20_000, Fault::Remove(2), 1),
+    ],
+    ..LOSES_ITS_SOURCE_IN_A_REWIND
+};
+
+/// The leader, which is node 3, dies as it opens. The operator asks again: the
+/// removal may not have been made.
+const DIES_AS_IT_LETS_GO: Script = Script {
+    faults: &[
+        (2_000, Fault::Reset(1, 3), 1),
+        (2_000, CUT_OFF_NODE_3, 8_000),
+        (5_000, Fault::Transfer { to: 2 }, 1),
+        (8_000, Fault::Crash(1), 1_000),
+        (8_000, Fault::Lose(2), 1),
+        (20_000, Fault::Remove(2), 1),
+        (20_450, Fault::Crash(3), 1_000),
+        (35_000, Fault::Remove(2), 1),
+    ],
+    ..LOSES_ITS_SOURCE_IN_A_REWIND
+};
+
+/// Node 3 is cut off, so only 1 and 2 have the last writes. Node 1 is lost, and
+/// an operator lets go of it: as soon as there is a leader, and again.
+const LOST_WITH_ITS_STANDBY_ALIVE: Script = Script {
+    faults: &[
+        (2_000, Fault::Reset(1, 3), 1),
+        (2_000, CUT_OFF_NODE_3, 8_000),
+        (5_000, Fault::Lose(1), 1),
+        (11_500, Fault::Remove(1), 1),
+        (25_000, Fault::Remove(1), 1),
+    ],
+    ..LOSES_ITS_SOURCE_IN_A_REWIND
 };
 
 /// What one seed came to.
@@ -517,6 +567,39 @@ fn what_a_node_gave_up_still_counts() {
         let verdict = run(seed, None);
         assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
     }
+}
+
+/// The cluster opens with what the others have, and all of that.
+#[test]
+fn an_operator_lets_go_of_what_only_the_lost_node_has() {
+    let run = |script, seed, sabotage| {
+        let plan = Plan::Scripted(script);
+        verdict(seed, World::new(seed, plan, sabotage))
+    };
+    let mut let_go = 0;
+    for seed in 0..20 {
+        let gave_up = run(&LOST_WITH_WHAT_A_REWIND_GAVE_UP, seed, None);
+        let_go += gave_up.tally.let_go;
+        let alive = run(&LOST_WITH_ITS_STANDBY_ALIVE, seed, None);
+        let dies = run(&DIES_AS_IT_LETS_GO, seed, None);
+        for verdict in [gave_up, alive, dies] {
+            assert_eq!(verdict.violation, None, "seed {seed}\n{}", verdict.history);
+        }
+    }
+    assert!(let_go > 0, "node 2 took nothing along");
+
+    let sabotage = Some(Sabotage::LiveNodeTakenForLost);
+    let dropped = (0..20).map(|seed| run(&LOST_WITH_ITS_STANDBY_ALIVE, seed, sabotage));
+    let dropped: Vec<Verdict> = dropped.filter(|verdict| verdict.breaks("L3")).collect();
+    let Some(caught) = dropped.first() else {
+        panic!("node 3 never leads");
+    };
+    println!(
+        "{let_go} writes let go of. LiveNodeTakenForLost: {} of 20 seeds, the first {}, {:?}",
+        dropped.len(),
+        caught.seed,
+        caught.violation
+    );
 }
 
 #[test]

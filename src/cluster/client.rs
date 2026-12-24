@@ -387,8 +387,16 @@ impl ClusterClient {
     ///
     /// # Errors
     /// Returns an error if the leader is unreachable or the remove request fails.
-    pub async fn remove_node(&self, leader_addr: &str, node_id: u64) -> Result<MembershipResponse> {
-        let url = format!("http://{leader_addr}/api/v1/cluster/remove/{node_id}");
+    pub async fn remove_node(
+        &self,
+        leader_addr: &str,
+        node_id: u64,
+        accept_write_loss: bool,
+    ) -> Result<MembershipResponse> {
+        let url = format!(
+            "http://{leader_addr}/api/v1/cluster/remove/{node_id}\
+             ?accept_write_loss={accept_write_loss}"
+        );
         let resp = self
             .add_management_token(self.client.post(&url))
             .send()

@@ -75,6 +75,7 @@ class _Settled(BaseModel):
     kind: Literal["settled"]
     term: int
     wal: _WalEnd | None
+    gone: bool
 
 
 class _Cleared(BaseModel):
@@ -214,7 +215,11 @@ class SettledStep:
     at_ms: int
     term: int
     wal: WalPos | None
-    """`None` for a node with no data directory."""
+    """`None` for a node with no data directory, or that cannot say what is gone."""
+    gone: bool = False
+
+    def covered_by(self, leader: WalPos) -> bool:
+        return not self.gone if self.wal is None else self.wal <= leader
 
 
 @dataclass(frozen=True)
@@ -360,9 +365,9 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
                 writes.append(WriteStep(*at, writable, valid, leader))
             case _Vote(term=term, candidate=candidate, granted=granted):
                 votes.append(VoteStep(*at, term=term, candidate=candidate, granted=granted))
-            case _Settled(term=term, wal=wal):
+            case _Settled(term=term, wal=wal, gone=gone):
                 held = None if wal is None else _pos(wal)
-                settled.append(SettledStep(*at, term=term, wal=held))
+                settled.append(SettledStep(*at, term=term, wal=held, gone=gone))
             case _Cleared(term=term, wal=end, voter_sets=sets):
                 cleared.append(ClearedStep(*at, term=term, wal=_pos(end), voter_sets=sets))
             case _Promotion(left=left, onto=onto):
@@ -476,7 +481,7 @@ CLEARED_BY_A_MAJORITY: Final[Rule] = Rule(
     "cleared-by-a-majority",
     ("clearance.Clear", "clearance.Covers"),
     "a leader is cleared once a majority of each voter set, itself included, has settled in its "
-    "term on WAL it has",
+    "term on WAL it has, or none of the set has more",
 )
 ONE_VOTE_PER_TERM: Final[Rule] = Rule(
     "one-vote-per-term",
@@ -798,12 +803,14 @@ def _check_votes(trace: Trace, report: Report) -> None:
 def _check_clearance(trace: Trace, report: Report) -> None:
     for leader in trace.nodes.values():
         for step in leader.cleared:
-            covered = {
-                node.node
+            answers = [
+                settled
                 for node in trace.nodes.values()
                 for settled in node.settled
-                if settled.term == step.term and (settled.wal is None or settled.wal <= step.wal)
-            } | {leader.node}
+                if settled.term == step.term
+            ]
+            covered = {a.node for a in answers if a.covered_by(step.wal)} | {leader.node}
+            has_no_more = covered | {a.node for a in answers if a.gone}
             finding = Finding(
                 CLEARED_BY_A_MAJORITY.name,
                 leader.node,
@@ -812,7 +819,10 @@ def _check_clearance(trace: Trace, report: Report) -> None:
             voters = frozenset().union(*step.voter_sets)
             known = [trace.nodes[voter] for voter in voters if voter in trace.nodes]
             whole = len(known) == len(voters) and not any(node.missing for node in known)
-            holds = all(2 * len(covered & voters) > len(voters) for voters in step.voter_sets)
+            holds = all(
+                2 * len(covered & voters) > len(voters) or voters <= has_no_more
+                for voters in step.voter_sets
+            )
             if holds or whole:
                 report.checked[CLEARED_BY_A_MAJORITY.name] += 1
             if not holds:

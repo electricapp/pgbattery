@@ -1,11 +1,12 @@
 //! Clearing a primary to open: what this node answers the leader it follows,
 //! and what the members answered this node when it leads.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use pgbattery_core::WalEnd;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -14,9 +15,10 @@ use super::View;
 use crate::governor::network::RaftRpcClient;
 use crate::governor::pg_control::PgControl;
 use crate::governor::settlement::{
-    Answer, AskSettled, Judgement, Settled, SharedFollowing, Unsettled, judge,
+    Answer, AskSettled, Judgement, SharedFollowing, Unsettled, judge,
 };
 use crate::governor::state_machine::NodeId;
+use crate::governor::voter_change::{Asked, VoterChange};
 use crate::observability::spec_trace::{self, SpecEvent};
 use crate::supervisor::SettledWal;
 
@@ -27,6 +29,10 @@ use crate::supervisor::SettledWal;
 struct Heard {
     term: u64,
     answers: BTreeMap<NodeId, Answer>,
+    /// Who left the last question unanswered, whatever it said before.
+    silent: BTreeSet<NodeId>,
+    /// Those of them an operator said are lost for good.
+    let_go: BTreeSet<NodeId>,
     cleared: bool,
     /// The log says who this leader waits for, as they last answered.
     told: bool,
@@ -45,14 +51,53 @@ impl Heard {
 
     /// Take a voter's answer to the question of `term`; whether it is news.
     fn hear(&mut self, term: u64, voter: NodeId, answer: Answer) -> bool {
+        if self.term != term {
+            return false;
+        }
+        if answer == Answer::Silent {
+            self.silent.insert(voter);
+        } else {
+            // It is not lost.
+            self.silent.remove(&voter);
+            self.let_go.remove(&voter);
+        }
         let before = self.answers.get(&voter).copied();
         let settled = matches!(before, Some(Answer::Settled(_)));
-        let news = self.term == term && !settled && before != Some(answer);
+        let news = !settled && before != Some(answer);
         if news {
             self.answers.insert(voter, answer);
             self.told = false;
         }
         news
+    }
+
+    /// What a leader whose WAL ends at `own` can tell an operator of the writes
+    /// it may lack.
+    fn known(&self, own: Option<WalEnd>, others: &[NodeId]) -> Vec<String> {
+        let at = |WalEnd { timeline, lsn }| {
+            let (high, low) = (lsn >> 32, lsn & 0xFFFF_FFFF);
+            format!("{high:X}/{low:X} on timeline {timeline}")
+        };
+        let own = own.map_or_else(
+            || "It cannot say where its own WAL ends.".to_string(),
+            |end| format!("Its own WAL ends at {}.", at(end)),
+        );
+        let others = others.iter().map(|id| {
+            let said = match self.answers.get(id) {
+                Some(Answer::Settled(Some(end))) => format!("holds WAL up to {}", at(*end)),
+                Some(Answer::Settled(None)) => "holds nothing".to_string(),
+                Some(Answer::GaveUp(end) | Answer::Gone(Some(end))) => {
+                    format!("gave up its data and had confirmed WAL up to {}", at(*end))
+                }
+                Some(Answer::Gone(None)) => {
+                    "gave up its data and cannot say what it had confirmed".to_string()
+                }
+                Some(Answer::NotYet(why)) => format!("has yet to say what it holds ({why:?})"),
+                Some(Answer::Silent) | None => "does not answer".to_string(),
+            };
+            format!("Node {id} {said}.")
+        });
+        std::iter::once(own).chain(others).collect()
     }
 }
 
@@ -97,17 +142,12 @@ impl Clearance {
     /// and reads the term it acts on under the supervisor lock, so no later
     /// pass follows an older leader.
     pub(super) async fn settle<P: PgControl>(&self, pg: &P, leader: SocketAddr, term: u64) {
-        let settled = |wal, given_up| {
-            self.has_settled(Settled {
-                term,
-                wal,
-                given_up,
-            });
-        };
+        let settled = |answer| self.has_settled(term, answer);
         let unsettled = match pg.settled_wal(leader).await {
-            Ok(SettledWal::Nothing) => return settled(None, false),
-            Ok(SettledWal::Ends(end)) => return settled(Some(end), false),
-            Ok(SettledWal::GaveUp(end)) => return settled(Some(end), true),
+            Ok(SettledWal::Nothing) => return settled(Answer::Settled(None)),
+            Ok(SettledWal::Ends(end)) => return settled(Answer::Settled(Some(end))),
+            Ok(SettledWal::GaveUp(end)) => return settled(Answer::GaveUp(end)),
+            Ok(SettledWal::Gone(end)) => return settled(Answer::Gone(end)),
             Ok(SettledWal::Attached) => Unsettled::Attached,
             Ok(SettledWal::Replaying) => Unsettled::Replaying,
             Err(e) => {
@@ -118,46 +158,88 @@ impl Clearance {
         self.following.write().unsettled = unsettled;
     }
 
-    pub(super) fn has_settled(&self, settled: Settled) {
+    pub(super) fn has_settled(&self, term: u64, answer: Answer) {
         let mut following = self.following.write();
-        if following.settled.is_none_or(|old| old.term != settled.term) {
-            info!(term = settled.term, wal = ?settled.wal, "Takes WAL from no older leader");
-            spec_trace::record(SpecEvent::Settled {
-                term: settled.term,
-                wal: settled.wal,
-            });
+        if following.settled.is_none_or(|(old, _)| old != term) {
+            info!(term, ?answer, "Takes WAL from no older leader");
+            let (wal, gone) = match answer {
+                Answer::Settled(wal) => (wal, false),
+                Answer::GaveUp(wal) => (Some(wal), false),
+                Answer::Gone(wal) => (wal, true),
+                Answer::NotYet(_) | Answer::Silent => return,
+            };
+            spec_trace::record(SpecEvent::Settled { term, wal, gone });
         }
-        following.settled = Some(settled);
+        following.settled = Some((term, answer));
         following.unsettled = Unsettled::default();
     }
 
-    /// Judge this leader by what its voters have answered; `None` while it
-    /// cannot place its own WAL.
+    /// Answer a change of voters asked of this leader, which is not cleared and
+    /// whose WAL ends at `own`. If an operator accepts that what a voter to go
+    /// holds is lost, let go of that voter. One that still answers is not lost.
+    pub(super) fn stay_closed(
+        &self,
+        change: &VoterChange,
+        asked: &Asked,
+        own: Option<WalEnd>,
+        others: &[NodeId],
+    ) {
+        let mut heard = self.heard.lock();
+        let mut known = heard.known(own, others);
+        let going = others.iter().filter(|id| !asked.voters.contains(id));
+        let (lost, there): (Vec<NodeId>, Vec<NodeId>) =
+            going.partition(|id| heard.silent.contains(id));
+        if asked.accept_write_loss {
+            let answer = there.iter().map(|id| format!("But node {id} answers."));
+            known.extend(answer);
+        }
+        let known = known.join(" ");
+        let let_go = asked.accept_write_loss && own.is_some() && there.is_empty();
+        for node in lost.into_iter().filter(|_| let_go) {
+            if heard.let_go.insert(node) {
+                warn!(node, %known, "An operator lets go of the writes only this node holds");
+                metrics::counter!("pgbattery_write_loss_accepted").increment(1);
+            }
+        }
+        drop(heard);
+        change.stay_closed(asked, known, let_go);
+    }
+
+    /// Judge this leader, whose own `PostgreSQL` is at `addr`, by what its
+    /// voters have answered; `None` while it cannot place its own WAL.
     pub(super) async fn judge<P: PgControl>(
         &self,
         pg: &P,
         node_id: NodeId,
+        addr: SocketAddr,
         view: &View,
     ) -> Option<Judgement> {
         let term = view.term;
         let wal = pg.wal_end().await.ok().flatten();
-        let gave_up = wal.is_none() && pg.given_up().await.is_ok_and(|end| end.is_some());
+        let holds_none = wal.is_none()
+            && matches!(
+                pg.settled_wal(addr).await,
+                Ok(SettledWal::Nothing | SettledWal::GaveUp(_) | SettledWal::Gone(_))
+            );
         let mut heard = self.heard.lock();
         heard.enter(term);
-        let judgement = (wal.is_some() || gave_up)
-            .then(|| judge(node_id, wal, &view.voter_sets, &heard.answers));
+        let judgement = (wal.is_some() || holds_none).then(|| {
+            let (sets, answers) = (&view.voter_sets, &heard.answers);
+            judge(node_id, wal, sets, answers, &heard.let_go)
+        });
         let cleared = judgement == Some(Judgement::Cleared);
         let before = std::mem::replace(&mut heard.cleared, cleared);
         let told = std::mem::replace(&mut heard.told, true);
         let news = !cleared && !told && !heard.answers.is_empty();
         let answers = news.then(|| format!("{:?}", heard.answers));
+        let still_there = view.voter_sets.iter().map(|set| set - &heard.let_go);
+        let voter_sets = still_there.collect();
         drop(heard);
         if let Some(answers) = answers {
             info!(term, ?wal, %answers, "Not cleared to open: waits for all the WAL of a majority");
         }
         if let Some(wal) = wal.filter(|_| cleared && !before) {
-            info!(term, ?wal, "Has all the WAL of a majority");
-            let voter_sets = view.voter_sets.clone();
+            info!(term, ?wal, "Cleared to open");
             spec_trace::record(SpecEvent::Cleared {
                 term,
                 wal,

@@ -61,12 +61,20 @@ Never remove so many voters that the cluster loses majority (N/2+1).
 
 **A removal can be refused.** An acknowledged write is on two servers of three or
 four voters and on three of five or six. Out of three or five one copy may leave,
-so a dead node can always be taken out of those, whatever state the others are
-in. Out of four it may not, unless one of the other two standbys holds
-everything: if none does within 10 s, the answer is a 409 that names each node
-that is behind and by how many bytes, and nothing has changed. Bring one of the
-named nodes back, or wait for it to catch up, and remove again. Promoting a fifth
-voter waits in the same way until three servers hold everything.
+so a leader that has opened can always take a dead node out of those, whatever
+state the others are in. Out of four it may not, unless one of the other two
+standbys holds everything: if none does within 10 s, the answer is a 409 that
+names each node that is behind and by how many bytes, and nothing has changed.
+Bring one of the named nodes back, or wait for it to catch up, and remove again.
+Promoting a fifth voter waits in the same way until three servers hold
+everything.
+
+**A leader that has not opened refuses every change of voters.** It stays closed
+while a voter may hold acknowledged writes that it lacks, and the node to go may
+be that one. If that node is gone for good, `cluster remove <node-id>
+--accept-write-loss` lets go of what only it holds (`docs/RUNBOOK.md` §1): the
+leader opens, and then takes the node out by the rules above. A leader that has
+opened ignores the flag.
 
 **Async fallback lets the change through, and can lose acknowledged writes.**
 Once no standby has streamed for `replica_disconnect_timeout_ms` the leader falls

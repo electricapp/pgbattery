@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use super::replication::{application_names, first, parse_replica_node_id, required_sync_standbys};
 use crate::governor::state_machine::NodeId;
-use crate::governor::voter_change::{Asked, Behind, SharedVoterChange};
+use crate::governor::voter_change::{Asked, Behind, SharedVoterChange, VoterChange};
 use crate::supervisor::{ReplicationStat, ReplicationState};
 
 /// Commits wait for `required` of `standbys`.
@@ -120,6 +120,12 @@ impl VoterWatch {
         self.change.asked().is_some()
     }
 
+    /// What is asked of the leader of `term`, and where its answer goes.
+    pub(super) fn asked_in(&self, term: u64) -> Option<(&VoterChange, Asked)> {
+        let asked = self.change.asked().filter(|asked| asked.by.term == term)?;
+        Some((self.change.as_ref(), asked))
+    }
+
     /// Start over: this node leads no primary.
     pub(super) fn reset(&mut self) {
         self.proving = None;
@@ -146,7 +152,7 @@ impl VoterWatch {
             stays_async: false,
             change,
         };
-        let Some(asked) = self.change.asked().filter(|asked| asked.by.term == term) else {
+        let Some((_, asked)) = self.asked_in(term) else {
             return plan(now, None);
         };
         if now.serves(leader, &asked.voters) {
@@ -341,6 +347,8 @@ mod tests {
                     node_id: 1,
                 },
                 voters: to.iter().copied().collect(),
+                // Means nothing to a leader that is cleared, as this one is.
+                accept_write_loss: true,
             });
             Self {
                 watch,

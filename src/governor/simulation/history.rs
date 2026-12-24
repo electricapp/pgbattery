@@ -38,6 +38,8 @@ pub(super) struct Tally {
     pub lost_async: usize,
     /// Nodes lost for good once the other faults were over.
     pub losses: usize,
+    /// Writes an operator accepted to lose with a node.
+    pub let_go: usize,
 }
 
 /// One host as a step left it. A paused or crashed host runs nothing, so it is
@@ -171,6 +173,15 @@ impl History {
             record.async_writes.insert(write);
             record.tally.acked_async += 1;
         }
+    }
+
+    /// An operator accepts to lose the writes that are not `kept`: those no
+    /// node has that is still there.
+    pub(super) fn let_go_of_all_but(&self, kept: &BTreeSet<u64>) {
+        let mut record = self.0.lock();
+        let before = record.durable.len();
+        record.durable.retain(|write| kept.contains(write));
+        record.tally.let_go += before - record.durable.len();
     }
 
     /// L3: a leader that promoted holds every write a standby confirmed.

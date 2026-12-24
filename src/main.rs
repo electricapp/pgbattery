@@ -129,8 +129,12 @@ async fn main() -> Result<()> {
                 node_id,
                 self_remove,
                 leader,
+                accept_write_loss,
                 yes,
-            } => run_remove(node_id, self_remove, leader, yes, cli.config).await,
+            } => {
+                let config = cli.config;
+                run_remove(node_id, self_remove, leader, accept_write_loss, yes, config).await
+            }
             ClusterCommands::Members { node, json } => run_members(node, json, cli.config).await,
         },
         Commands::Backup(backup_cmd) => match backup_cmd {

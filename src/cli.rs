@@ -505,6 +505,11 @@ pub enum ClusterCommands {
         #[arg(long)]
         leader: Option<String>,
 
+        /// Proceed when the leader stays closed because the node, gone for good,
+        /// may be the last to hold acknowledged writes: they are lost
+        #[arg(long, conflicts_with = "self_remove")]
+        accept_write_loss: bool,
+
         /// Skip the confirmation prompt (required for non-interactive use)
         #[arg(short = 'y', long)]
         yes: bool,
