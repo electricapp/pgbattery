@@ -10,6 +10,8 @@
 #
 # Usage:
 #   scripts/dev-image.sh                     build the images
+#   PG_MAJOR=19 PG_OLD_MAJOR=18 scripts/dev-image.sh
+#                                            ... on another PostgreSQL
 #   scripts/dev-image.sh && ./testing/ci_runner.py --suite ha-parallel \
 #       --case <id> --no-build               ... and run a case against them
 #
@@ -38,7 +40,7 @@ done
 
 # Pinned to the runtime image's glibc floor rather than the host's: zig targets
 # whatever version is named, and naming none produces a binary that may not load
-# in postgres:18.
+# there.
 glibc=2.36
 
 echo "dev-image: cross-building for $target (glibc $glibc)"
@@ -48,7 +50,9 @@ mkdir -p .devbin
 cp "target/$target/ci/pgbattery" .devbin/pgbattery
 
 echo "dev-image: building runtime-prebuilt from .devbin/pgbattery"
-docker build --target runtime-prebuilt -t pgbattery-dev-prebuilt .
+# Taken from the environment, as compose does.
+majors=(--build-arg PG_MAJOR --build-arg PG_OLD_MAJOR)
+docker build --target runtime-prebuilt "${majors[@]}" -t pgbattery-dev-prebuilt .
 
 # Every service in the compose file runs the same image; compose names a built
 # image `<project>-<service>` and does not write the name into its config, so
@@ -70,7 +74,7 @@ while read -r image target; do
   if [ "$target" = runtime-lazyfs ]; then
     # That stage builds on `runtime`, so the prebuilt image stands in for it.
     built=pgbattery-dev-lazyfs
-    docker build -q --target runtime-lazyfs -t "$built" \
+    docker build -q --target runtime-lazyfs "${majors[@]}" -t "$built" \
       --build-context runtime=docker-image://pgbattery-dev-prebuilt . >/dev/null
   fi
   docker tag "$built" "$image"

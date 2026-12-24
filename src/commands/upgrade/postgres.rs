@@ -1189,6 +1189,16 @@ pub fn data_dir_major(data_dir: &Path) -> Result<u32> {
     Ok(major)
 }
 
+/// The major `data_dir` is on, if `to_major` is newer. `pg_upgrade` goes from
+/// any older major to its own in one step.
+fn major_to_upgrade_from(data_dir: &Path, to_major: u32) -> Result<u32> {
+    let from_major = data_dir_major(data_dir)?;
+    if to_major <= from_major {
+        bail!("Refusing upgrade to major {to_major}: data directory is already major {from_major}");
+    }
+    Ok(from_major)
+}
+
 /// The bin dir matching the major that is actually on disk.
 ///
 /// `pg_bin_dir` is the configured default and outlives the data directory it
@@ -1440,16 +1450,7 @@ pub async fn run_local_preflight(
     req: &PostgresUpgradePreflightRequest,
 ) -> Result<PreflightReport> {
     let to_major = req.to_major;
-    let from_major = data_dir_major(data_dir)?;
-    if to_major <= from_major {
-        bail!("Refusing upgrade to major {to_major}: data directory is already major {from_major}");
-    }
-    if to_major != from_major + 1 {
-        bail!(
-            "Refusing jump {from_major} → {to_major}: PostgreSQL major upgrades \
-             must be adjacent (N → N+1)"
-        );
-    }
+    let from_major = major_to_upgrade_from(data_dir, to_major)?;
 
     let old_bindir = bin_dirs
         .get(&from_major.to_string())
@@ -2229,10 +2230,7 @@ pub async fn run_primary_pg_upgrade_apply(
     transfer_mode: TransferMode,
 ) -> Result<PreflightReport> {
     let old_data = supervisor.data_dir().to_path_buf();
-    let from_major = data_dir_major(&old_data)?;
-    if to_major != from_major + 1 {
-        bail!("Refusing apply {from_major} → {to_major}: majors must be adjacent");
-    }
+    let from_major = major_to_upgrade_from(&old_data, to_major)?;
     let old_bindir = bin_dirs
         .get(&from_major.to_string())
         .cloned()
@@ -3434,6 +3432,18 @@ backup_dir = \"/var/backups/pgbattery\"
             parse_postgres_major("pg_config (PostgreSQL) 19.0").unwrap(),
             19
         );
+    }
+
+    #[test]
+    fn an_upgrade_may_skip_majors_and_never_goes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = fake_datadir(dir.path(), "data", 17, true);
+        for newer in [18, 19] {
+            assert_eq!(major_to_upgrade_from(&data, newer).unwrap(), 17);
+        }
+        for refused in [17, 16] {
+            assert!(major_to_upgrade_from(&data, refused).is_err());
+        }
     }
 
     /// A failed apply step must restart the old cluster instead of leaving

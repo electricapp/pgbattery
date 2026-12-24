@@ -359,7 +359,7 @@ pub enum Commands {
 pub enum UpgradeSubcommand {
     /// PostgreSQL major upgrade via pg_upgrade (Track B)
     Postgres {
-        /// Target PostgreSQL major (must be N+1 from the running data directory)
+        /// Target PostgreSQL major (any newer than the running data directory's)
         #[arg(long)]
         to: u32,
 
