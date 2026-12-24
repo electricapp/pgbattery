@@ -1,0 +1,144 @@
+Two faults of LazyFS at the commit the Dockerfile pins, both met by a base
+backup.
+
+lfs_readdir hands the kernel each listed file's inode and mode as if they were
+all its attributes, so listing a directory sets every file in it to size 0
+until the next stat, and a read in between returns nothing. A base backup lists
+pg_wal while the WAL senders read it. Listing without attributes is correct.
+
+An item's lock is released, and its content looked up, in hash tables that
+another thread may be growing: only the lock itself was guarded. Creating files
+while another thread writes killed the process with SIGSEGV in
+Cache::unlockItem, and every file on the mount with it.
+
+diff --git a/lazyfs/src/lazyfs.cpp b/lazyfs/src/lazyfs.cpp
+index 4709ff3..4c45772 100644
+--- a/lazyfs/src/lazyfs.cpp
++++ b/lazyfs/src/lazyfs.cpp
+@@ -799,7 +799,7 @@ int LazyFS::lfs_readdir (const char* path,
+         memset (&st, 0, sizeof (st));
+         st.st_ino  = de->d_ino;
+         st.st_mode = de->d_type << 12;
+-        if (filler (buf, de->d_name, &st, 0, FUSE_FILL_DIR_PLUS))
++        if (filler (buf, de->d_name, &st, 0, (enum fuse_fill_dir_flags)0))
+             break;
+     }
+ 
+diff --git a/libs/libpcache/include/cache/cache.hpp b/libs/libpcache/include/cache/cache.hpp
+index 68dce2d..016a1d9 100644
+--- a/libs/libpcache/include/cache/cache.hpp
++++ b/libs/libpcache/include/cache/cache.hpp
+@@ -65,6 +65,19 @@ class Cache {
+      *
+      */
+     unordered_map<string, std::shared_mutex*> item_locks;
++    /**
++     * @brief Guards `contents` and `item_locks` themselves. An item's lock is
++     *        released, and its content reached, without lock_cache_mtx, while
++     *        another thread's insert may be moving either map's buckets.
++     *        Innermost: nothing else is locked while it is held.
++     *
++     */
++    std::mutex index_mtx;
++    /**
++     * @brief Gets a content's lock
++     *
++     */
++    std::shared_mutex* _get_item_lock (string cid);
+     /**
+      * @brief Cache engine abstraction object
+      *
+diff --git a/libs/libpcache/src/cache.cpp b/libs/libpcache/src/cache.cpp
+index 08d79e3..1479e26 100644
+--- a/libs/libpcache/src/cache.cpp
++++ b/libs/libpcache/src/cache.cpp
+@@ -95,17 +95,20 @@ void Cache::insert_inode_mapping (string path, string inode, bool increase) {
+ 
+ bool Cache::has_content_cached (string cid) {
+ 
+-    if (not this->contents.empty ())
+-        return this->contents.find (cid) != this->contents.end ();
+-    return false;
++    return _get_content_ptr (cid) != nullptr;
+ }
+ 
+ Item* Cache::_get_content_ptr (string cid) {
+ 
+-    if (has_content_cached (cid))
+-        return this->contents.at (cid);
++    std::lock_guard<std::mutex> index (index_mtx);
++    auto found = this->contents.find (cid);
++    return found == this->contents.end () ? nullptr : found->second;
++}
++
++std::shared_mutex* Cache::_get_item_lock (string cid) {
+ 
+-    return nullptr;
++    std::lock_guard<std::mutex> index (index_mtx);
++    return this->item_locks.at (cid);
+ }
+ 
+ bool Cache::is_block_cached (string cid, int blk_id) {
+@@ -152,15 +155,16 @@ Item* Cache::_create_item (string cid) {
+ 
+     Item* cid_item = new Item ();
+ 
++    std::lock_guard<std::mutex> index (index_mtx);
+     this->item_locks.insert (make_pair (cid, new std::shared_mutex ()));
+     this->contents.insert (make_pair (cid, cid_item));
+ 
+     return cid_item;
+ }
+ 
+-void Cache::lockItem (string cid) { item_locks[cid]->lock (); }
++void Cache::lockItem (string cid) { _get_item_lock (cid)->lock (); }
+ 
+-void Cache::unlockItem (string cid) { item_locks[cid]->unlock (); }
++void Cache::unlockItem (string cid) { _get_item_lock (cid)->unlock (); }
+ 
+ pair<int, int> Cache::_get_readable_offsets (string cid, Item* item, int blk_id) {
+ 
+@@ -302,6 +306,7 @@ bool Cache::_delete_item (string cid) {
+     if (item != nullptr) {
+         delete item;
+ 
++        std::lock_guard<std::mutex> index (index_mtx);
+         this->contents.erase (cid);
+     }
+ 
+@@ -437,10 +442,8 @@ bool Cache::rename_item (string old_cid, string new_cid) {
+ 
+                 unlockItem (to_remove_inode);
+ 
+-                if (!this->item_locks.empty () &&
+-                    (this->item_locks.find (to_remove_inode) != this->item_locks.end ())) {
+-                    this->item_locks.erase (to_remove_inode);
+-                }
++                std::lock_guard<std::mutex> index (index_mtx);
++                this->item_locks.erase (to_remove_inode);
+             }
+         }
+     }
+@@ -483,7 +486,8 @@ bool Cache::remove_cached_item (string owner, const char* path, bool is_from_cac
+ 
+     unlockItem (owner);
+ 
+-    if (!this->item_locks.empty () && (this->item_locks.find (owner) != this->item_locks.end ())) {
++    {
++        std::lock_guard<std::mutex> index (index_mtx);
+         this->item_locks.erase (owner);
+     }
+ 
+@@ -527,10 +531,8 @@ void Cache::clear_all_cache () {
+ 
+             unlockItem (it);
+ 
+-            if (!this->item_locks.empty () &&
+-                (this->item_locks.find (it) != this->item_locks.end ())) {
+-                this->item_locks.erase (it);
+-            }
++            std::lock_guard<std::mutex> index (index_mtx);
++            this->item_locks.erase (it);
+         }
+ 
+         lock.unlock ();

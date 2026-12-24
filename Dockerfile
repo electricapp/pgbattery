@@ -180,19 +180,16 @@ RUN for attempt in 1 2 3 4 5; do \
     && git -C /build/lazyfs checkout --detach "${LAZYFS_COMMIT}" \
     && test "$(git -C /build/lazyfs rev-parse HEAD)" = "${LAZYFS_COMMIT}"
 
+# The patch says what it repairs. A part that no longer fits fails the build.
+COPY testing/lazyfs/lazyfs.patch /build/lazyfs.patch
+RUN git -C /build/lazyfs apply /build/lazyfs.patch
+
 RUN cd /build/lazyfs/libs/libpcache && for attempt in 1 2 3 4 5; do \
         rm -rf build; \
         ./build.sh && break; \
         [ "$attempt" -lt 5 ] || exit 1; sleep $((attempt * 15)); \
     done
-# LazyFS hands the kernel each listed file's inode and mode as if they were all
-# its attributes, so listing a directory sets every file in it to size 0 until
-# the next stat, and a read in between returns nothing. A base backup lists
-# pg_wal while the WAL senders read it. Listing without attributes is correct.
-RUN cd /build/lazyfs/lazyfs \
-    && sed -i 's/&st, 0, FUSE_FILL_DIR_PLUS)/\&st, 0, (enum fuse_fill_dir_flags)0)/' src/lazyfs.cpp \
-    && [ "$(git diff --numstat | cut -f1,2 | tr '\t' ' ')" = "1 1" ] \
-    && ./build.sh
+RUN cd /build/lazyfs/lazyfs && ./build.sh
 
 # The build scripts emit into build/ without an install step, so the binary
 # path is asserted here rather than assumed by a later COPY that would happily
