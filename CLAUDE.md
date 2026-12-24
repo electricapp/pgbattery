@@ -132,7 +132,7 @@ Python harnesses use `#!/usr/bin/env -S uv run --project testing python` (`testi
 | Workflow                                               | On PR / push                                                                                                      | Nightly                             |
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
 | `ha-ci.yml`                                            | harness lint + self-tests, `ha-sequential`, `ha-parallel`, `ha-controlplane-pr`, `ha-assert-sanity`, `join-edges` | `ha-controlplane-nightly` 04:15 UTC |
-| `elle.yml`                                             | `kill` smoke (~90 s)                                                                                              | full attack matrix, 03:00 UTC       |
+| `elle.yml`                                             | `kill` smoke                                                                                                      | full attack matrix, 03:00 UTC       |
 | `tla.yml`                                              | every spec                                                                                                        | larger bounds, 03:40 UTC            |
 | `correctness-lite.yml`, `fuzz.yml`, `supply-chain.yml` | see workflow                                                                                                      | —                                   |
 
@@ -146,7 +146,7 @@ Local: `./testing/ci_runner.py --suite <suite> [--case <id>]`, `testing/run_elle
 
 Skeletons that raise rather than silently pass:
 
-- `testing/five_node_suite.py` — phases 1–2 green on `docker-compose.5node.yml` (quorum, partition shapes, RW-1 asymmetric). Not implemented: membership chaos, 2-sync/2-async, Elle at five nodes. Promotes learners before asserts (joins that race can leave the losers as learners).
+- `testing/five_node_suite.py` — phases 1–2 green on `docker-compose.5node.yml` (quorum, partition shapes, RW-1 asymmetric). Not implemented: membership chaos, 2-sync/2-async, Elle at five nodes.
 - `fsync_drop` / `bit_flip` in `linearizability_register.py` — need LazyFS / dm-flakey image work; excluded from `ALL_ATTACKS` / `chaos_storm`.
 
 Default-matrix faults are **clean** (SIGKILL, stop, disconnect, SIGSTOP) — host page cache intact. Dirty-crash / torn-write suites use `docker-compose.lazyfs.yml` (separate LazyFS for PGDATA and Raft). Details and fault-effect rules: `HARDENING.md`.
@@ -157,7 +157,7 @@ Full incident list and exit criteria live in `HARDENING.md`. Short version:
 
 - Assert the fault's **effect**, never that you requested it.
 - Derive container/network names from the compose project (`testing/topology.py` + `COMPOSE_FILE`); never hardcode.
-- A matrix step never sleeps for seconds: `hold` a fault for a span of the system's own timers (`testing/fault_timing.py`, `"2 x election_max"`), or repeat a look at the condition `within` one.
+- Nothing waits for time to pass: wait for the state (`eventually` in a matrix step, `await_until` in a script; the timeout only ends a hang), and before a fault for `settle.healthy_leader()`. Where the length of a fault is the input, `hold` it for a span of the system's own timers (`testing/fault_timing.py`, `"2 x election_max"`). `lint_sleeps.py` finds the rest.
 - Prefer a loud `NotImplementedError` over a vacuous pass.
 
 ## Testing Philosophy

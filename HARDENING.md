@@ -131,11 +131,10 @@ torn-write suites are the separate answer to that, and they run against
 
 The silent kind, and the one worth worrying about most.
 
-Split-brain detection in `correctness_lite.py` is _control-plane_: it samples
-what nodes **say** about Raft leadership. A deposed leader whose fence has not
-landed yet is Raft-consistent and PostgreSQL-writable at the same time, which no
-leader-ID-agreement check can see, and a detector sampling at 500 ms cannot
-resolve a sub-500 ms window even in principle.
+Split-brain detection in `correctness_lite.py` is _control-plane_: it asks what
+nodes **say** about Raft leadership once a fault is over. A deposed leader whose
+fence has not landed yet is Raft-consistent and PostgreSQL-writable at the same
+time, which no leader-ID-agreement check can see.
 
 `dual_writability_prober.py` closes that hole for L1 specifically, and only for
 L1. It is data-plane: it races real writes at every internal PostgreSQL port —
@@ -145,21 +144,18 @@ a dual-write window shorter than 50 ms is still invisible — and it measures on
 property, so **every other contract remains control-plane-observed.**
 
 A sampler has two ways to report nothing, and they look identical. It can watch
-a healthy system, or it can fail to watch: sample too coarsely to resolve the
-window it is measuring, or run over a stretch in which the transition never
-happened at all. Both give a clean zero. **A sampling harness has to assert its
-own resolution and its own preconditions** — the series must be fine-grained
-enough to fit inside the budget it judges against, and must contain the
-transition it exists to observe — or a green from it says only that it looked
-away. The corollary is that a window seen in a single sample spans zero seconds
-by construction, so the verdict belongs on the upper bound rather than the
-measured span.
+a healthy system, or it can fail to watch: run over a stretch in which the
+transition never happened at all. Both give a clean zero. **A sampling harness
+has to see the transition it exists to observe**, or a green from it says only
+that it looked away. `prober.run_across` therefore goes on until another node
+takes the writes, however long that takes.
 
-What remains here is timing. A matrix step holds or waits for a span of the
-system's own timers (`fault_timing.py`), never for a number of seconds. The
-Python harnesses and the commands inside matrix steps still pause for literal
-seconds, which stop straddling anything the day a constant moves. Landing faults
-on the timers' boundaries is the simulation's work (Tier 4).
+Time decides nothing either. A step or a script waits for a state, and its
+timeout only ends a hang; a pause for a number of seconds is a guess that a slow
+machine turns into a red, or into a green that tested nothing. The one length
+that is an input is that of a fault, which is held for a span of the system's
+own timers (`fault_timing.py`). `lint_sleeps.py` fails on any other sleep.
+Landing faults on the timers' boundaries is the simulation's work (Tier 4).
 
 ### Class C — the schedule cannot be explored
 
@@ -171,7 +167,7 @@ There, each integration case takes minutes and explores exactly one OS-chosen
 interleaving, chosen for it rather than by it, and a failure is only half
 replayable: every harness that draws randomly records its seed and prints the
 command that repeats it, so the harness's own choices come back, while the
-cluster's timing does not — the same faults land at the same offsets against a
+cluster's timing does not — the same faults land in the same order against a
 system free to schedule them differently.
 
 ## Risk-window register
@@ -193,7 +189,7 @@ itself stops existing.
 | RW-8  | Failover-anchor lifecycle under coalesced watch transitions: a missed clear or missed re-stamp makes the hold-down read an ancient anchor                       | L1       | `failover_anchor.py` (`failover-anchor-lifecycle`, nightly) drives the live lifecycle and asserts on the anchor's age from `/debug/state`; `trace-validation` checks every write-gate open against its anchor and against the instant its node first saw the term                                      |
 | RW-9  | `demote()` holding the supervisor mutex across stop, rewind and recovery, stalling the lease tick, health watchdog and LSN reporting behind it                  | L1       | The lease fence runs on its own PostgreSQL session; `governor::fence::run` is handed that session and the lease, never the supervisor mutex                                                                                                                                                            |
 | RW-10 | Join and rejoin edges: a clone source deposed mid-copy, orphan slots pinning WAL, a learner dying mid-join, a wiped bootstrap node impersonating the cluster    | R1, V2   | `join_edges.py`, six cases, run in CI                                                                                                                                                                                                                                                                  |
-| RW-11 | `SetSyncMode` state disagreeing with the mode in force, on the leader or on a voter yet to apply it, so async's allowance stands while sync acknowledges writes | W1, L3   | The mode is in no rule for who may lead (`tla/clearance.tla`, and a standing schedule in the simulation). It still sets how much a rewind may discard; `sync_mode_agreement.py` bounds how long the flag runs looser than the leader's live GUC                                                        |
+| RW-11 | `SetSyncMode` state disagreeing with the mode in force, on the leader or on a voter yet to apply it, so async's allowance stands while sync acknowledges writes | W1, L3   | The mode is in no rule for who may lead (`tla/clearance.tla`, and a standing schedule in the simulation). It still sets how much a rewind may discard; `sync_mode_agreement.py` sees the flag follow the leader's live GUC back out of fallback                                                        |
 
 ## Tier 4 — Deterministic simulation
 
@@ -416,13 +412,11 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** a deliberately failed scheduled run opens the issue and
       the following green run closes it.
 
-- [ ] **Derive the Python harnesses' fault timing from the lease and election
-      constants** (Class B), and the pauses inside matrix commands. A voter
-      campaigns 3 to 4 s after it last heard its leader, so some holds fall
-      short of what they aim at: `freeze` lasts 3 s, and `cascade` kills again
-      after 1.5 s, before there is a next leader to kill.
-      **Done when** no fault offset in the harnesses, `run_elle_matrix.sh` or a
-      matrix command is a literal.
+- [ ] **Delete `overnight_test.py`** (Class B). No workflow runs it, and it
+      pauses for literal seconds throughout. Its read-only Raft directory and
+      its rotation of the TLS certificates need a case each first, unless one
+      has them already.
+      **Done when** it is gone, and `SLEEPS_UNREAD` in `lint_matrix.py` with it.
 
 - [ ] **Implement the `fsync_drop` and `bit_flip` attacks** in
       `linearizability_register.py` on the LazyFS or dm-flakey image, and add

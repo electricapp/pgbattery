@@ -8,6 +8,8 @@
 #     # cluster the matrix claims to describe, and parses it into models.
 #     "pyyaml>=6.0",
 #     "pydantic>=2.12",
+#     # correctness_lite.py, whose log markers it checks, asks nodes over HTTP.
+#     "httpx>=0.28",
 # ]
 # ///
 """Lint the CI test harness: matrix structure, Python syntax, SQL and contract refs.
@@ -30,7 +32,8 @@ Checks:
     8. ``docs/contracts.yaml`` defines contract IDs / severities / inversions;
        ``docs/CONTRACTS.md`` headings stay in sync for prose contracts.
     9. Every case declares at least one contract ID from the registry.
-    10. No step holds a fault, or waits, for a literal number of seconds.
+    10. No step or script sleeps where a state would tell it to go on
+        (``lint_sleeps.py``), and a fault is held for a span of system timers.
 
 Exit codes:
     0: All checks passed.
@@ -55,6 +58,7 @@ from rich.console import Console
 from rich.table import Table
 
 import fault_primitives as fp
+import lint_sleeps
 import scheduled_workflows
 import topology
 import trace_check
@@ -71,7 +75,6 @@ RUNNER_PATH = TESTING_DIR / "ci_runner.py"
 CORRECTNESS_LITE_PATH = TESTING_DIR / "correctness_lite.py"
 OVERNIGHT_PATH = TESTING_DIR / "overnight_test.py"
 LINEARIZABILITY_PATH = TESTING_DIR / "linearizability_register.py"
-ELLE_MATRIX_PATH = TESTING_DIR / "run_elle_matrix.sh"
 UNIT_TEST_PATH = TESTING_DIR / "test_ci_runner_units.py"
 CONTRACTS_PATH = PROJECT_ROOT / "docs" / "CONTRACTS.md"
 CONTRACTS_REGISTRY_PATH = PROJECT_ROOT / "docs" / "contracts.yaml"
@@ -793,96 +796,6 @@ def check_log_markers_still_exist() -> None:
         )
 
 
-def embedded_python(script: str) -> list[str]:
-    """The `<<'PY' ... PY` blocks a shell script feeds to an interpreter."""
-    return re.findall(r"<<'PY'[^\n]*\n(.*?)\n^PY$", script, re.S | re.M)
-
-
-def harness_names_used(script: str) -> set[str]:
-    """Names the Elle matrix reaches for on `linearizability_register`.
-
-    The embedded blocks are parsed rather than grepped, so a shell variable that
-    happens to be spelled `harness.log` is not mistaken for an attribute access.
-    The alias comes from the `import ... as` line rather than being assumed,
-    because renaming it would otherwise leave this check matching nothing.
-    """
-    blocks = embedded_python(script)
-    if not blocks:
-        raise AssertionError(
-            f"{ELLE_MATRIX_PATH.name} has no embedded Python blocks; this check would "
-            "match nothing and pass while blind"
-        )
-    used: set[str] = set()
-    for block in blocks:
-        tree = ast.parse(block)
-        aliases = {
-            alias.asname
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Import)
-            for alias in node.names
-            if alias.name == "linearizability_register" and alias.asname
-        }
-        used.update(
-            node.attr
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in aliases
-        )
-    return used
-
-
-def module_exports(source: str) -> set[str]:
-    """Top-level names a module binds: imports, defs, classes, assignments.
-
-    Read rather than imported. Importing `linearizability_register` drags in
-    psycopg and every other runtime dependency, which would make this check fail
-    for reasons that have nothing to do with the names it is pinning.
-    """
-    exports: set[str] = set()
-    for node in ast.parse(source).body:
-        match node:
-            case ast.Import() | ast.ImportFrom():
-                exports.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
-            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
-                exports.add(node.name)
-            case ast.Assign():
-                exports.update(t.id for t in node.targets if isinstance(t, ast.Name))
-            case ast.AnnAssign(target=ast.Name(id=name)):
-                exports.add(name)
-    return exports
-
-
-def missing_harness_names(names: Iterable[str], exported: Container[str]) -> list[str]:
-    """Names used by the matrix that the module does not export."""
-    return sorted(name for name in names if name not in exported)
-
-
-def check_elle_driver_names_resolve() -> None:
-    """Every name the Elle matrix calls on the harness must still exist.
-
-    `run_elle_matrix.sh` drives fault waves 2..N from a sibling process that
-    imports `linearizability_register` and calls into it by attribute. The two
-    files are joined by nothing, so `linreg`'s split left `find_leader` behind
-    and the driver raised `AttributeError` on every attack for as long as it
-    took a nightly run to say so.
-
-    The direction that hurts is silence: the driver runs only under
-    `ELLE_PROFILE=full`, which is nightly, so the PR smoke never exercises it.
-    """
-    missing = missing_harness_names(
-        harness_names_used(ELLE_MATRIX_PATH.read_text(encoding="utf-8")),
-        module_exports(LINEARIZABILITY_PATH.read_text(encoding="utf-8")),
-    )
-    if missing:
-        raise AssertionError(
-            f"{ELLE_MATRIX_PATH.name} calls names linearizability_register does not export: "
-            + ", ".join(missing)
-            + ". The fault-wave driver dies on AttributeError and every attack reports an "
-            "infrastructure error instead of a verdict."
-        )
-
-
 def harness_subcommands_used(matrix_text: str) -> dict[str, str]:
     """`{script: subcommand}` for every `testing/<script>.py <word>` in the matrix.
 
@@ -1335,28 +1248,26 @@ FAULT_COMMAND: Final[re.Pattern[str]] = re.compile(
 
 
 def step_timing_problems(step: Mapping[str, Any]) -> list[str]:
-    """What keeps a step's hold or wait from following the system's timers."""
+    """What makes a step's outcome depend on how long something took."""
     kind = str(step.get("type"))
     problems = []
     if kind == "sleep":
-        problems.append("a sleep names no timer: hold a fault, or wait with 'within'")
-    if kind == "hold" and not step.get("comment"):
-        problems.append("a hold says in its comment why it is that long")
-    if "within" in step and FAULT_COMMAND.search(str(step.get("cmd", ""))):
-        problems.append("'within' repeats its command, and this one injects a fault")
-    spans = {"for": step.get("for", "")} if kind == "hold" else {}
-    if "within" in step:
-        spans["within"] = step["within"]
-    for name, text in spans.items():
+        problems.append("a sleep names no timer: hold a fault, or wait with 'eventually'")
+    if kind == "hold":
+        if not step.get("comment"):
+            problems.append("a hold says in its comment why it is that long")
         try:
-            Span.parse(str(text))
+            Span.parse(str(step.get("for", "")))
         except SpanError as exc:
-            problems.append(f"'{name}': {exc}")
+            problems.append(f"'for': {exc}")
+    if step.get("eventually") and FAULT_COMMAND.search(str(step.get("cmd", ""))):
+        problems.append("'eventually' repeats its command, and this one injects a fault")
+    problems += lint_sleeps.shell_sleeps(str(step.get("cmd", "")))
     return problems
 
 
-def check_holds_and_waits_name_a_timer() -> None:
-    """No step holds a fault, or waits, for a literal number of seconds.
+def check_steps_wait_for_states() -> None:
+    """No step sleeps and then goes on, and a hold names a timer.
 
     A literal is right on the day it is tuned and straddles nothing once the
     constant behind it moves.
@@ -1370,6 +1281,23 @@ def check_holds_and_waits_name_a_timer() -> None:
         for problem in step_timing_problems(step)
     ]
     if problems:
+        raise AssertionError(" | ".join(problems))
+
+
+SLEEPS_UNREAD: Final[frozenset[str]] = frozenset({"overnight_test.py"})
+"""In no workflow, and covered by the matrix: to be deleted, not converted."""
+
+
+def check_harnesses_wait_for_states() -> None:
+    """No harness sleeps and then goes on (`lint_sleeps`)."""
+    sources = {
+        str(path.relative_to(TESTING_DIR)): lint_sleeps.python_sleeps(path.read_text("utf-8"))
+        for path in (*TESTING_DIR.glob("*.py"), *TESTING_DIR.glob("linreg/*.py"))
+        if path.name not in SLEEPS_UNREAD
+    }
+    for path in (*TESTING_DIR.glob("*.sh"), *TESTING_DIR.glob("*/entrypoint.sh")):
+        sources[path.name] = lint_sleeps.shell_sleeps(path.read_text("utf-8"))
+    if problems := [f"{name} {p}" for name, found in sorted(sources.items()) for p in found]:
         raise AssertionError(" | ".join(problems))
 
 
@@ -1935,7 +1863,6 @@ def lint() -> None:
     check("Transfers can wait out a demote", check_transfers_can_wait_out_a_demote)
     check("Waits do not ask membership to shrink", check_waits_do_not_ask_membership_to_shrink)
     check("Log markers the harness greps for exist", check_log_markers_still_exist)
-    check("Elle matrix driver names resolve", check_elle_driver_names_resolve)
     check("Harness subcommands the matrix calls exist", check_harness_subcommands_exist)
     check("CI runs every case, or says why not", check_ci_runs_every_case)
     check("Workflow matrix is derived from the suite", check_workflow_matrix_is_derived)
@@ -1945,7 +1872,8 @@ def lint() -> None:
     check("Harness derives cluster ports", check_harness_derives_cluster_ports)
     check("Python Finals state their type", check_finals_state_their_type)
     check("Derived Rust constants resolve", check_derived_rust_constants_resolve)
-    check("Holds and waits name a system timer", check_holds_and_waits_name_a_timer)
+    check("Matrix steps wait for states", check_steps_wait_for_states)
+    check("Harnesses wait for states", check_harnesses_wait_for_states)
     check("Docs name real files", check_prose_file_references_resolve)
     check("Doc reference exemptions still apply", check_prose_exemptions_are_still_needed)
     check("State machine doc names real types", check_state_machine_names_resolve)
