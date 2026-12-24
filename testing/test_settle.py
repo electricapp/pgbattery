@@ -19,10 +19,17 @@ from __future__ import annotations
 import unittest
 from collections.abc import Sequence
 from typing import Final
+from unittest import mock
 
 import api_models
+import fault_primitives as fp
 import settle
-from settle import ClusterNotSettled, SettleObservation, settle_problems
+from settle import (
+    ClusterNotSettled,
+    SettleObservation,
+    membership_problems,
+    settle_problems,
+)
 from topology import REPO_ROOT, Node
 
 EXPECTED: Final[frozenset[int]] = frozenset({1, 2, 3})
@@ -60,6 +67,8 @@ def observation(
     roles: dict[int, str] | None = None,
     confirmed: float | None = 1.0,
     required: float | None = 1.0,
+    commit_index: dict[int, float | None] | None = None,
+    silent: frozenset[int] = frozenset(),
 ) -> SettleObservation:
     """A settled three-voter cluster unless a field says otherwise."""
     return SettleObservation(
@@ -68,6 +77,8 @@ def observation(
         members=members({1: "voter", 2: "voter", 3: "voter"} if roles is None else roles),
         sync_confirmed=confirmed,
         sync_required=required,
+        commit_index={1: 15.0, 2: 15.0, 3: 16.0} if commit_index is None else commit_index,
+        silent=silent,
     )
 
 
@@ -106,15 +117,35 @@ class UnsettledMembershipFails(unittest.TestCase):
         roles = {1: "voter", 2: "voter", 3: "unknown"}
         self.assertIn("unknown roles", " ".join(settle_problems(observation(roles=roles))))
 
+    def test_learners_are_refused_even_with_all_else_in_order(self) -> None:
+        """Every node serves and agrees on the leader, and nobody could replace it."""
+        roles = {1: "voter", 2: "learner", 3: "learner"}
+        self.assertTrue(settle_problems(observation(roles=roles, required=0.0)))
+
+    def test_only_the_learners_a_case_brought_are_expected(self) -> None:
+        listed = members({1: "voter", 2: "voter", 3: "voter", 4: "learner"})
+        self.assertTrue(membership_problems(listed, EXPECTED))
+        self.assertEqual(membership_problems(listed, EXPECTED, frozenset({4})), [])
+
     def test_unread_membership(self) -> None:
-        unread = SettleObservation(
-            expected_voters=EXPECTED,
-            leader_views={1: 1, 2: 1, 3: 1},
-            members=None,
-            sync_confirmed=1.0,
-            sync_required=1.0,
+        self.assertTrue(membership_problems(None, EXPECTED))
+
+
+class UnsettledNodesFail(unittest.TestCase):
+    def test_a_voter_without_the_log(self) -> None:
+        indexes: tuple[dict[int, float | None], ...] = (
+            {1: 15.0, 2: 15.0, 3: 0.0},
+            {1: 15.0, 2: None, 3: 15.0},
+            {1: None, 2: 15.0, 3: 15.0},
         )
-        self.assertTrue(settle_problems(unread))
+        for index in indexes:
+            with self.subTest(index):
+                problems = settle_problems(observation(commit_index=index))
+                self.assertIn("Raft log", " ".join(problems))
+
+    def test_a_node_whose_postgresql_is_down(self) -> None:
+        problems = settle_problems(observation(silent=frozenset({3})))
+        self.assertIn("does not answer on nodes [3]", " ".join(problems))
 
 
 class UnsettledLeadershipFails(unittest.TestCase):
@@ -179,12 +210,44 @@ class BarrierPolls(unittest.TestCase):
             settle.await_settled(learner_only, budget=0.05, interval=0.01)
 
 
+class WhatStalled(unittest.TestCase):
+    """A bare timeout reads as a slow cluster. A node that shut down over a
+    catalog it could not open says so in its own log."""
+
+    def test_an_unsettled_cluster_names_what_stalled_its_nodes(self) -> None:
+        log = "noise\nERROR: index contains unexpected zero page at block 0\nmore noise"
+        state = fp.ContainerRunState(status="restarting", started_at="t", restart_count=7)
+        with (
+            mock.patch.object(settle, "await_settled", side_effect=ClusterNotSettled("no leader")),
+            mock.patch.object(fp, "read_container_runstate", return_value=state),
+            mock.patch.object(fp, "run", return_value=fp.CommandResult(0, log, "")),
+            self.assertRaises(ClusterNotSettled) as raised,
+        ):
+            settle.healthy_leader()
+        for part in ("no leader", "node3: status=restarting restarts=7", "unexpected zero page"):
+            self.assertIn(part, str(raised.exception))
+
+    def test_a_stall_with_no_known_signature_says_so(self) -> None:
+        """Silence would read as "nothing wrong with that node"."""
+        self.assertIsNone(fp.stall_reason("just some ordinary startup chatter"))
+
+    def test_the_most_recent_stall_line_wins(self) -> None:
+        """A restart-looping node repeats its complaint; the last one is the
+        state it is in now."""
+        log = "FATAL: first thing that went wrong\nFATAL: what it is doing now"
+        self.assertEqual(fp.stall_reason(log), "FATAL: what it is doing now")
+
+
 class EvidenceNamesMatchTheBinary(unittest.TestCase):
     """The gauges the barrier reads must be the ones the leader publishes."""
 
     def test_metric_names_appear_in_the_rust_source(self) -> None:
         source = (REPO_ROOT / "src/observability/metrics.rs").read_text(encoding="utf-8")
-        for name in (settle.SYNC_CONFIRMED_METRIC, settle.SYNC_REQUIRED_METRIC):
+        for name in (
+            settle.SYNC_CONFIRMED_METRIC,
+            settle.SYNC_REQUIRED_METRIC,
+            settle.COMMIT_INDEX_METRIC,
+        ):
             self.assertIn(f'"{name}"', source)
 
 

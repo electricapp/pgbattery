@@ -10,6 +10,7 @@ text: `"2 x election_max"`, or several joined by ` + `.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -94,3 +95,9 @@ class Span:
 
     def __str__(self) -> str:
         return " + ".join(f"{times:g} x {timer}" for times, timer in self.terms)
+
+
+def hold(span: str) -> None:
+    """Keep the fault in force around this call for `span`: how long it lasts is
+    the input. What it was held for is still to be shown, by what comes after."""
+    time.sleep(Span.parse(span).seconds())  # input: the span

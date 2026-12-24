@@ -1,16 +1,17 @@
-"""A bounded, loud barrier: one agreed leader, the full voter set, sync in force.
+"""What a healthy cluster is, decided here for every harness.
 
 `up -d` followed by "a leader exists" races the joins. The joining nodes are
 still learners mid-basebackup, the leader counts one voter, and no standby is
 `sync` yet. A phase started there fails for a reason the product did not cause
-(`doctor --strict` refusing on `replication:sync`), or passes against a smaller
-cluster than the one it claims to test ("blue has 1 voters").
+(a killed leader nobody can replace), or passes against a smaller cluster than
+the one it claims to test ("blue has 1 voters").
 
-Settled means all three at once, read from the cluster rather than assumed:
+Settled means all of these at once, read from the cluster rather than assumed:
 
 - every node's `/api/v1/cluster/leader` names the same leader;
 - that leader's `/api/v1/cluster/members` lists exactly the expected voters and
   no learners;
+- every node holds the leader's Raft log, and its own PostgreSQL answers;
 - that leader's write-gate evidence meets the requirement, by the same rule as
   `doctor`'s `replication:sync`: zero required passes, otherwise confirmed
   standbys must reach the required count.
@@ -25,8 +26,13 @@ from typing import Final
 import httpx
 
 import api_models
-from fault_primitives import parse_prometheus_metric
-from topology import Node
+from fault_primitives import (
+    FaultPreconditionError,
+    cluster_stall_report,
+    parse_prometheus_metric,
+    run,
+)
+from topology import NODES, PG_INTERNAL_PORT, TOPOLOGY, Node
 from waiting import WaitTimeout, await_until
 
 SYNC_CONFIRMED_METRIC: Final[str] = "pgbattery_sync_standbys_confirmed"
@@ -34,6 +40,8 @@ SYNC_CONFIRMED_METRIC: Final[str] = "pgbattery_sync_standbys_confirmed"
 
 SYNC_REQUIRED_METRIC: Final[str] = "pgbattery_sync_standbys_required"
 """Sync standbys the leader's voter set requires."""
+
+COMMIT_INDEX_METRIC: Final[str] = "pgbattery_raft_commit_index"
 
 VOTER_ROLE: Final[str] = "voter"
 LEARNER_ROLE: Final[str] = "learner"
@@ -45,7 +53,7 @@ lag for up to two minutes before giving up."""
 PROBE_TIMEOUT_SEC: Final[float] = 3.0
 
 
-class ClusterNotSettled(RuntimeError):
+class ClusterNotSettled(FaultPreconditionError):
     """The cluster did not settle within the budget. Carries what it said."""
 
 
@@ -62,6 +70,11 @@ class SettleObservation:
     or it did not answer."""
     sync_confirmed: float | None
     sync_required: float | None
+    commit_index: Mapping[int, float | None]
+    """How far each node's Raft log is committed. A voter can serve PostgreSQL
+    and be listed as a voter with no log at all."""
+    silent: frozenset[int]
+    """Nodes whose own PostgreSQL does not answer."""
 
     @property
     def agreed_leader(self) -> int | None:
@@ -87,9 +100,15 @@ def sync_problems(confirmed: float | None, required: float | None) -> list[str]:
 
 
 def membership_problems(
-    members: api_models.Members | None, expected_voters: frozenset[int]
+    members: api_models.Members | None,
+    expected_voters: frozenset[int],
+    expected_learners: frozenset[int] = frozenset(),
 ) -> list[str]:
-    """Reasons the leader's membership is not exactly the expected voter set."""
+    """Reasons the leader's membership is not exactly the expected voter set.
+
+    A learner cannot take over: a leader lost while the others still join
+    leaves nobody to elect.
+    """
     if members is None:
         return ["no membership read from an agreed leader"]
     voters = {m.node_id for m in members.members if m.role == VOTER_ROLE}
@@ -100,11 +119,19 @@ def membership_problems(
     problems: list[str] = []
     if voters != expected_voters:
         problems.append(f"voters {sorted(voters)}, expected exactly {sorted(expected_voters)}")
-    if learners:
-        problems.append(f"learners {sorted(learners)} have not been promoted")
+    if waiting := learners - expected_learners:
+        problems.append(f"learners {sorted(waiting)} have not been promoted")
     if unknown:
         problems.append(f"members with unknown roles {unknown}")
     return problems
+
+
+def hollow(commit_index: Mapping[int, float | None], leader: int) -> list[int]:
+    """Nodes whose Raft log is behind the leader's, or whose index is unread."""
+    held = commit_index.get(leader)
+    if held is None:
+        return [leader]
+    return sorted(n for n, index in commit_index.items() if index is None or index < held)
 
 
 def settle_problems(observation: SettleObservation) -> list[str]:
@@ -119,8 +146,12 @@ def settle_problems(observation: SettleObservation) -> list[str]:
         problems.append(
             f"agreed leader {leader} is not an expected voter {sorted(observation.expected_voters)}"
         )
+    elif behind := hollow(observation.commit_index, leader):
+        problems.append(f"nodes {behind} do not hold the leader's Raft log")
     problems.extend(membership_problems(observation.members, observation.expected_voters))
     problems.extend(sync_problems(observation.sync_confirmed, observation.sync_required))
+    if observation.silent:
+        problems.append(f"PostgreSQL does not answer on nodes {sorted(observation.silent)}")
     return problems
 
 
@@ -138,29 +169,37 @@ def _leader_view(node: Node) -> int | None:
     return None if info is None else info.leader_id
 
 
+def read_members(node: Node) -> api_models.Members | None:
+    """The membership as `node` lists it, or `None` if it does not answer."""
+    body = _get(f"http://127.0.0.1:{node.mgmt_port}/api/v1/cluster/members")
+    return None if body is None else api_models.parse_or_none(api_models.Members, body)
+
+
+def pg_answers(node: Node) -> bool:
+    """Whether `node`'s own PostgreSQL serves, behind its gateway."""
+    ask = f"psql -h 127.0.0.1 -p {PG_INTERNAL_PORT} -U postgres -tAc 'SELECT 1'"
+    answer = run(f"docker compose exec -T {node.service} {ask}")
+    return answer.ok and answer.stdout.strip() == "1"
+
+
 def observe(nodes: Sequence[Node]) -> SettleObservation:
     """Read one round from the cluster: every node's leader, then the leader's facts."""
     views = {n.node_id: _leader_view(n) for n in nodes}
-    expected = frozenset(n.node_id for n in nodes if n.is_voter)
+    metrics = {n.node_id: _get(f"http://127.0.0.1:{n.metrics_port}/metrics") or "" for n in nodes}
     named = set(views.values())
     by_id = {n.node_id: n for n in nodes}
-    members: api_models.Members | None = None
-    confirmed: float | None = None
-    required: float | None = None
-    if len(named) == 1 and (leader_id := next(iter(named))) in by_id:
-        leader = by_id[leader_id]
-        body = _get(f"http://127.0.0.1:{leader.mgmt_port}/api/v1/cluster/members")
-        members = None if body is None else api_models.parse_or_none(api_models.Members, body)
-        metrics = _get(f"http://127.0.0.1:{leader.metrics_port}/metrics")
-        if metrics is not None:
-            confirmed = parse_prometheus_metric(metrics, SYNC_CONFIRMED_METRIC)
-            required = parse_prometheus_metric(metrics, SYNC_REQUIRED_METRIC)
+    leader = by_id.get(next(iter(named)) or 0) if len(named) == 1 else None
+    of_leader = "" if leader is None else metrics[leader.node_id]
     return SettleObservation(
-        expected_voters=expected,
+        expected_voters=frozenset(n.node_id for n in nodes if n.is_voter),
         leader_views=views,
-        members=members,
-        sync_confirmed=confirmed,
-        sync_required=required,
+        members=None if leader is None else read_members(leader),
+        sync_confirmed=parse_prometheus_metric(of_leader, SYNC_CONFIRMED_METRIC),
+        sync_required=parse_prometheus_metric(of_leader, SYNC_REQUIRED_METRIC),
+        commit_index={
+            n: parse_prometheus_metric(text, COMMIT_INDEX_METRIC) for n, text in metrics.items()
+        },
+        silent=frozenset(n.node_id for n in nodes if not pg_answers(n)),
     )
 
 
@@ -180,6 +219,15 @@ def describe(observation: SettleObservation | None, nodes: Sequence[Node]) -> st
         f"leader membership={members}; sync confirmed={observation.sync_confirmed} "
         f"required={observation.sync_required}"
     )
+
+
+def healthy_leader(budget: float = DEFAULT_BUDGET_SEC) -> str:
+    """The leader's service, once the cluster under test has settled."""
+    try:
+        return await_settled(TOPOLOGY.voters, budget=budget).service
+    except ClusterNotSettled as exc:
+        # A node that cannot serve says why in its own log, and nowhere else.
+        raise ClusterNotSettled(f"{exc}; {cluster_stall_report(NODES)}") from exc
 
 
 def await_settled(

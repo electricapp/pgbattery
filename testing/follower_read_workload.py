@@ -28,6 +28,7 @@ from rich.console import Console
 from rich.table import Table
 
 import fault_primitives as fp
+import settle
 from linreg.follower_reads import (
     FollowerRead,
     LeaderWrite,
@@ -194,10 +195,11 @@ def run(
     rounds: int = typer.Option(40, "--rounds", help="Write/read rounds to drive."),
 ) -> None:
     """Drive follower and predicate reads, then check what they observed."""
-    leader = fp.find_raft_leader()
-    if leader is None:
-        console.print("[red]no leader[/]")
-        raise typer.Exit(code=2)
+    try:
+        leader = settle.healthy_leader()
+    except settle.ClusterNotSettled as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(code=2) from exc
     standbys = [n for n in fp.NODES if n != leader]
     console.print(f"[bold]follower reads[/] — leader {leader}, standbys {', '.join(standbys)}")
 
