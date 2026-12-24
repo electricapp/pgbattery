@@ -7,8 +7,8 @@ direction, since a timestamp recorded before the step reads as future-dated
 afterwards.
 
 Nothing that decides write authority should read the wall clock: the
-promotion hold-down is `Instant` with `checked_duration_since`, and votes
-compare WAL positions read at vote time. This sweep is the evidence.
+promotion hold-down is `Instant` with `checked_duration_since`, and a leader is
+cleared by WAL positions its voters read when asked. This sweep is the evidence.
 
 Each step runs inside a live failover with `dual_writability_prober` attached
 as the L1 oracle. A step that lands outside the window raises rather than

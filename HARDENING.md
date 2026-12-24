@@ -282,17 +282,10 @@ changes.
   disconnect timeout, the leader drops to asynchronous replication and the
   published RPO becomes non-zero. Measured rather than asserted: `rewind_loss.py`
   forces the fallback and counts the survivors.
-- **A stopped standby's WAL reads as its replay position.** With no server
-  running, a node reads where its WAL ends from the control file, which for a
-  standby is the replay position: WAL it received and had not replayed lies
-  past it, so as a voter it can grant a candidate missing that WAL. Only a
-  clean stop reaches this; a crashed or hung server reads as unknown and
-  refuses. Without it, a Track B freeze, which stops every standby, could not
-  elect the leader that moves the upgrade record on.
-- **A voter whose PostgreSQL neither answers nor stopped cleanly refuses every
-  vote**, since it may hold the acknowledged writes. Boot starts PostgreSQL
-  before Raft, so this is a hung or crashed server, and a cluster that has lost
-  a leader and has such a voter in every majority waits for it.
+- **A new leader waits for a voter that cannot say where its WAL ends**, since
+  that one may hold acknowledged writes. It opens once a majority has answered,
+  so of three nodes with one lost, both others have to: a PostgreSQL that hangs,
+  does not start or has yet to replay its WAL keeps the cluster closed (V1).
 - **A function body that leaves session state is migrated.** `SELECT my_func()`
   parses to a `SelectStmt`, which has its own `classify_statement` arm, so a
   function that creates a temp table or takes a session advisory lock is

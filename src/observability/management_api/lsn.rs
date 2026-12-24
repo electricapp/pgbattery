@@ -208,9 +208,9 @@ pub(super) async fn report_lsn(
                 }),
             );
         }
-        // Unknowable right now (PG slow, or still promoting): elections never
-        // read this book, so a report taken unchecked can mislead only the
-        // leader's own soft gates, which the voters' live check backs.
+        // Unknowable right now (PG slow, or still promoting): nothing that
+        // clears a leader reads this book, so a report taken unchecked can
+        // mislead only the leader's own soft gates.
         Some(_) | None => {}
     }
 

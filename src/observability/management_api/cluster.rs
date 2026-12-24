@@ -1003,8 +1003,8 @@ fn transfer_refused(
 /// Transfer leadership to `target_node_id`: stop this node's writes, let the
 /// target flush all of its WAL, then have openraft hand over.
 ///
-/// Voters compare WAL, so a target that still trails a writing primary would
-/// lose the election it is told to start.
+/// A target that still trails a writing primary could not be cleared, and would
+/// hand the leadership straight back.
 pub(super) async fn transfer_leadership(
     State(state): State<Arc<ManagementApiState>>,
     Path(target_node_id): Path<u64>,

@@ -3685,7 +3685,7 @@ def clock_skew_at_lease_boundary(
 
     libfaketime is ``LD_PRELOAD``ed into pgbattery, so the step reaches every
     wall-clock read the process makes. None of them decides write authority:
-    elections compare WAL positions read at vote time, not stamped reports.
+    a leader is cleared by positions its voters read when asked, not by stamps.
 
     ``skew_ms`` defaults to exactly one lease duration, the magnitude that used
     to be sufficient; sweep it — both signs — with

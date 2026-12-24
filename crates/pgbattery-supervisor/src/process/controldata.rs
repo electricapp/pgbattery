@@ -148,9 +148,8 @@ impl Supervisor {
     /// - We can extract a valid timeline ID, REDO LSN, and checkpoint LSN.
     ///
     /// What this **does not** verify:
-    /// - That the standby holds enough WAL to be safe to promote. The
-    ///   election decided that: each voter compared this node's position
-    ///   with its own before granting its vote.
+    /// - That the standby holds enough WAL to be safe to promote. The leader
+    ///   was cleared for that first, over what a majority answered.
     /// - That `pg_rewind` succeeded earlier in the demote path. If rewind
     ///   silently failed and `pg_basebackup` ran instead, timelines align
     ///   anyway (basebackup ships the leader's TLI), so the local TLI vs.

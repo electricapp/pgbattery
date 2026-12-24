@@ -368,7 +368,7 @@ impl Supervisor {
         Ok(result.trim().to_string())
     }
 
-    /// The WAL this node holds, for votes and the leader's book.
+    /// The WAL this node holds, for the leader's book.
     ///
     /// On a standby, what it has **received and flushed** (falling back to
     /// replay before the walreceiver starts): the data it could serve if

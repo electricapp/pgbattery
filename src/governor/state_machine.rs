@@ -35,7 +35,7 @@ pub struct ClusterState {
     /// Current learner IDs (from Raft membership)
     pub learner_ids: std::collections::HashSet<NodeId>,
 
-    /// Retired: WAL positions are soft state, and votes compare live ones.
+    /// Retired: WAL positions are soft state.
     /// Kept only so postcard decodes stored snapshots; never read.
     pub node_lsns: HashMap<NodeId, (u64, u64)>,
 
@@ -819,8 +819,8 @@ impl ClusterState {
                     node.role = role;
                 }
             }
-            // Retired telemetry: WAL positions are soft state and votes compare
-            // live ones. An old entry decodes and changes nothing.
+            // Retired telemetry: WAL positions are soft state. An old entry
+            // decodes and changes nothing.
             ClusterCommand::UpdateLsn { .. } => {}
             ClusterCommand::SetSyncMode { active } => {
                 self.sync_replication_active = Some(active);

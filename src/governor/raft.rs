@@ -239,7 +239,7 @@ impl Governor {
             heartbeat_interval: heartbeat_interval_ms,
             election_timeout_min: election_timeout_ms,
             election_timeout_max: election_timeout_ms * 2,
-            // A node that cannot win, isolated or behind a voter's WAL, asks
+            // A node that cannot win, isolated or with a shorter log, asks
             // first and so never moves the term.
             enable_pre_vote: Some(true),
             // A voter that hears a leader does not vote, so one that too few

@@ -26,8 +26,6 @@
 //!     again yields the identical encoding. An asymmetric `Serialize`/
 //!     `Deserialize` pair would break this, and for a positional format that
 //!     asymmetry is exactly what silently corrupts a `raft.db`.
-//!   - No snapshot loosens the vote: the WAL slack a voter allows is zero
-//!     unless the state commits async, whatever else the bytes say.
 //!
 //! Not asserted: that a decoded `ClusterState` is *semantically* coherent
 //! (voters disjoint from learners, and so on). Nothing enforces that on the
