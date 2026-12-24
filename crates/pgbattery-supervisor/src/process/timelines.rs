@@ -26,11 +26,15 @@ fn history_file_name(timeline: u32) -> String {
     format!("{timeline:08X}.history")
 }
 
+/// How a placeholder begins, and no history file of `PostgreSQL`'s does.
+const HELD: &str = "# pgbattery: timeline ";
+
 /// A history file for a number this directory never wrote on. Comment lines
-/// are all `PostgreSQL`'s parser skips, and nothing reads past existence.
+/// are all `PostgreSQL`'s parser skips, so to a server that reads it the
+/// timeline comes from nowhere (`release_held_timelines`).
 fn placeholder(timeline: u32, claimed: u32) -> String {
     format!(
-        "# pgbattery: timeline {timeline} is held so that this directory's next \
+        "{HELD}{timeline} is held so that this directory's next \
          promotion creates timeline {claimed}, which the cluster claimed for it. \
          Nothing was written on timeline {timeline} here.\n"
     )
@@ -74,6 +78,37 @@ impl Supervisor {
             }
             write_file_durably_in(&pg_wal, &path, placeholder(timeline, claimed).as_bytes())
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// Remove the placeholders of a promotion that never came: those past the
+    /// newest timeline whose history is known here.
+    ///
+    /// A standby starts towards the newest history file in its directory. On a
+    /// placeholder it finds none of its own WAL to belong there, and waits for
+    /// ever without taking a session. The ones further down stay: a standby of
+    /// this node fetches every file up to its timeline.
+    ///
+    /// # Errors
+    /// `pg_wal` could not be read, or a placeholder not removed.
+    pub(super) async fn release_held_timelines(&self) -> Result<()> {
+        let pg_wal = self.config.pg_data_dir.join("pg_wal");
+        if !fs::try_exists(&pg_wal).await? {
+            // `PostgreSQL` refuses the directory, which has it rebuilt.
+            return Ok(());
+        }
+        for timeline in (2..=self.newest_timeline_history().await?).rev() {
+            let path = pg_wal.join(history_file_name(timeline));
+            match fs::read_to_string(&path).await {
+                Ok(history) if history.starts_with(HELD) => {
+                    fs::remove_file(&path).await?;
+                    tracing::info!(timeline, "Released a timeline held for a promotion");
+                }
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(())
     }
@@ -131,5 +166,24 @@ mod tests {
     #[test]
     fn a_placeholder_is_comment_only() {
         assert!(placeholder(3, 5).lines().all(|line| line.starts_with('#')));
+    }
+
+    /// Timeline 3 is real, so a standby of this node needs 2 as well.
+    #[tokio::test]
+    async fn a_start_releases_only_what_no_timeline_came_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = super::super::fakes::supervisor_running(dir.path(), &[]);
+        let pg_wal = dir.path().join("data/pg_wal");
+        std::fs::create_dir(&pg_wal).unwrap();
+        supervisor.release_held_timelines().await.unwrap();
+        supervisor.prepare_promotion_onto(3).await.unwrap();
+        let real = "1\t0/3000148\tno recovery target specified\n";
+        std::fs::write(pg_wal.join("00000003.history"), real).unwrap();
+        supervisor.prepare_promotion_onto(6).await.unwrap();
+        assert_eq!(supervisor.newest_timeline_history().await.unwrap(), 5);
+
+        supervisor.release_held_timelines().await.unwrap();
+        assert_eq!(supervisor.newest_timeline_history().await.unwrap(), 3);
+        assert!(pg_wal.join("00000002.history").exists());
     }
 }

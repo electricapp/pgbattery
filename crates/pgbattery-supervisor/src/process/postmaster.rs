@@ -237,6 +237,7 @@ impl Supervisor {
         // Configure for replication
         self.configure_postgresql().await?;
         self.fence_writes_at_start().await?;
+        self.release_held_timelines().await?;
 
         // Ensure correct permissions on data directory (PostgreSQL requires 700)
         #[cfg(unix)]
