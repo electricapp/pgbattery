@@ -21,6 +21,7 @@ mod cut_short;
 )]
 mod fakes;
 mod follow;
+mod former_primary;
 mod locks;
 mod padding;
 mod postmaster;

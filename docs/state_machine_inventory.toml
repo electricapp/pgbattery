@@ -7,7 +7,7 @@
 #          in src/ or crates/, unless listed under [foreign].
 
 enums.StandbyAction = ["NoOp", "Defer", "Attach", "Repoint", "Rewind", "TurnBack", "Reprovision"]
-enums.WalStanding = ["On", "Past", "Unplaced", "Unknown"]
+enums.WalStanding = ["On", "Past", "Short", "Unplaced", "Unknown"]
 enums.ReplicaHealth = ["Healthy", "Lagging", "Unhealthy"]
 enums.ClusterCommand = [
   "AddNode",

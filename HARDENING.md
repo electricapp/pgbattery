@@ -367,6 +367,15 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** each fault is shown to have happened, no contract breaks while
       a quorum's disks are sound, and removing a protection is caught.
 
+- [ ] **Have a primary that recovers in place say where its WAL ended.** A crashed
+      primary starts as a standby, except under a transaction with more than 64
+      subtransactions (`process/former_primary.rs`). That one still writes its own
+      records past the WAL it held, and a leader can be cleared by them if a disk
+      fault took the end of it.
+      **Done when** it writes that end down in the Raft store before it starts,
+      settles and leads by it until it is promoted or follows a leader, and a
+      test on a real server shows both.
+
 - [ ] **Search with random seeds every night**, with random mixes of faults and a
       liveness phase that heals a quorum and requires progress.
       **Done when** a failure prints a one-line replay, and every seed that has

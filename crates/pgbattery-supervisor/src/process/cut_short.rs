@@ -122,6 +122,7 @@ mod tests {
     const REFUSAL: &str = "2026-12-24 03:44:37.852 UTC [7270] FATAL:  according to history file, \
         WAL location 0/835FEE8 belongs to timeline 6, but previous recovered WAL file came from \
         timeline 7";
+    const FOR_GOOD: &str = "FATAL:  could not locate a valid checkpoint record";
     const SEGMENT: u64 = 1 << 20;
     const FORK: u64 = 0x0838_E5F8;
 
@@ -137,6 +138,26 @@ mod tests {
             bytes.extend(written);
         }
         bytes
+    }
+
+    /// Timeline 7 in `data`, forked from 6 at `FORK`, with its own first
+    /// segment written up to `ours` and the parent's, if any, up to `parents`.
+    /// Returns the path of the former.
+    fn forked(data: &Path, ours: u64, parents: Option<u64>) -> std::path::PathBuf {
+        let pg_wal = data.join("pg_wal");
+        std::fs::create_dir(&pg_wal).unwrap();
+        std::fs::write(
+            pg_wal.join("00000007.history"),
+            "5\t0/7000000\tno recovery target specified\n\n\
+             6\t0/838E5F8\tno recovery target specified\n",
+        )
+        .unwrap();
+        if let Some(end) = parents {
+            std::fs::write(pg_wal.join("000000060000000000000083"), segment(end)).unwrap();
+        }
+        let file = pg_wal.join("000000070000000000000083");
+        std::fs::write(&file, segment(ours)).unwrap();
+        file
     }
 
     #[test]
@@ -164,19 +185,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let supervisor = super::super::fakes::supervisor_running(dir.path(), &[]);
-            let pg_wal = dir.path().join("data/pg_wal");
-            std::fs::create_dir(&pg_wal).unwrap();
-            std::fs::write(
-                pg_wal.join("00000007.history"),
-                "5\t0/7000000\tno recovery target specified\n\n\
-                 6\t0/838E5F8\tno recovery target specified\n",
-            )
-            .unwrap();
-            let file = pg_wal.join("000000070000000000000083");
-            std::fs::write(&file, segment(ours)).unwrap();
-            if let Some(end) = parents {
-                std::fs::write(pg_wal.join("000000060000000000000083"), segment(end)).unwrap();
-            }
+            let file = forked(&dir.path().join("data"), ours, parents);
 
             let done = supervisor.remove_timeline_cut_short(REFUSAL).await.unwrap();
             assert_eq!(done, removed, "{ours:X} {parents:X?}");
@@ -209,5 +218,55 @@ mod tests {
         };
         assert!(told.contains("came from timeline 7"), "{told}");
         assert!(told.contains("00000007.history"), "{told}");
+    }
+
+    /// Opened as a primary even once, the directory would have records of its
+    /// own past the WAL it held.
+    #[tokio::test]
+    async fn a_crashed_primary_is_a_standby_before_its_timeline_is_repaired_and_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let file = data.join("pg_wal/000000070000000000000083");
+        let (signal, starts) = (data.join("standby.signal"), dir.path().join("starts"));
+        // Each start says what it is started as, and is refused: for the file
+        // while that is there, and then for good.
+        let postgres = format!(
+            "case \"$*\" in *' -C '*) exit 0 ;; esac\n\
+             cat '{signal}' >> '{starts}' 2> /dev/null || echo 'a primary' >> '{starts}'\n\
+             if [ -e '{file}' ]; then echo '{REFUSAL}' >&2; else echo '{FOR_GOOD}' >&2; fi\n\
+             exit 1",
+            signal = signal.display(),
+            starts = starts.display(),
+            file = file.display(),
+        );
+        let mut supervisor = super::super::fakes::supervisor_running(
+            dir.path(),
+            &[
+                ("postgres", &postgres),
+                ("pg_isready", "exit 2"),
+                ("pg_ctl", "exit 0"),
+                (
+                    "pg_controldata",
+                    "printf 'Database cluster state:               in production\\n\
+                     Latest checkpoint'\\''s REDO location:    0/8300028\\n\
+                     Latest checkpoint'\\''s TimeLineID:       6\\n'",
+                ),
+            ],
+        );
+        assert_eq!(forked(&data, FORK - 100_000, Some(FORK)), file);
+        for name in ["postgresql.conf", "pg_hba.conf"] {
+            std::fs::write(data.join(name), "").unwrap();
+        }
+
+        let started = supervisor.start().await;
+        assert!(
+            matches!(&started, Err(Error::PostgresRefusedToOpen(over)) if over.contains(FOR_GOOD)),
+            "{started:?}"
+        );
+        assert!(!file.exists());
+        assert_eq!(
+            std::fs::read_to_string(&starts).unwrap(),
+            "crashed as a primary\n".repeat(2)
+        );
     }
 }

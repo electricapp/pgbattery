@@ -215,7 +215,8 @@ impl Supervisor {
         self.init_db().await
     }
 
-    /// Start `PostgreSQL` on an existing data directory.
+    /// Start `PostgreSQL` on an existing data directory. A primary that did not
+    /// stop cleanly comes up as a standby.
     ///
     /// Without the sync name, if it has an upstream: the leader at that
     /// address may have forked before the WAL here ends, and would take it for
@@ -263,6 +264,8 @@ impl Supervisor {
                 self.config.pg_data_dir.display()
             )));
         }
+
+        self.hold_crashed_primary_in_recovery().await?;
 
         // Configure for replication
         self.configure_postgresql().await?;

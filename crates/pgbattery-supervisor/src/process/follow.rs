@@ -161,8 +161,9 @@ enum StandbyAction {
     /// This standby is headed for a promotion that came to nothing — restart
     /// it without that one's history. See [`Supervisor::dead_branches`].
     TurnBack,
-    /// The leader no longer holds WAL this standby still needs — discard the
-    /// directory and clone the leader's. See [`streaming_gap_action`].
+    /// The leader no longer holds WAL this standby still needs, or this node
+    /// lost WAL as a primary — discard the directory and clone the leader's.
+    /// See [`streaming_gap_action`] and [`WalStanding::Short`].
     Reprovision,
 }
 
@@ -172,6 +173,7 @@ const fn action_to_follow(standing: WalStanding) -> StandbyAction {
     match standing {
         WalStanding::On => StandbyAction::Repoint,
         WalStanding::Past(divergence) => StandbyAction::Rewind(divergence),
+        WalStanding::Short => StandbyAction::Reprovision,
         WalStanding::Unplaced => StandbyAction::Attach,
         WalStanding::Unknown => StandbyAction::Defer,
     }
@@ -520,6 +522,7 @@ impl Supervisor {
                 match self.standing_against(new_leader_addr).await {
                     WalStanding::Past(divergence) => StandbyAction::Rewind(divergence),
                     WalStanding::On => self.classify_streaming_gap(new_leader_addr).await,
+                    WalStanding::Short => StandbyAction::Reprovision,
                     WalStanding::Unplaced | WalStanding::Unknown => StandbyAction::Defer,
                 }
             }
@@ -635,9 +638,9 @@ impl Supervisor {
     /// Truth table, by what the last says of this node's WAL:
     ///
     /// ```text
-    ///                  On                      Past       Unplaced  Unknown
-    /// config changes   repoint                 pg_rewind  attach    defer
-    /// it is the same   PG retries, or it is    pg_rewind  defer     defer
+    ///                  On                      Past       Short  Unplaced  Unknown
+    /// config changes   repoint                 pg_rewind  clone  attach    defer
+    /// it is the same   PG retries, or it is    pg_rewind  clone  defer     defer
     ///                  turned back or cloned
     /// ```
     ///
@@ -679,6 +682,8 @@ impl Supervisor {
                 // PostgreSQL 13: the walreceiver reconnects to the new leader
                 // with no restart.
                 tracing::info!(new_leader = %new_leader_addr, "Re-pointing standby to new primary");
+                // First: a primary that crashed is one no longer once it follows.
+                self.ensure_standby_signal().await?;
                 self.configure_standby(new_leader_addr).await?;
                 self.reload_config().await?;
             }
@@ -813,8 +818,11 @@ impl Supervisor {
         }
         // A clean stop says where a standby's replay ended and not what it had
         // received, and a crash not even that. `start` withholds the sync name
-        // until the running server can say.
-        self.configure_standby(new_leader_addr).await?;
+        // until the running server can say. A crashed primary follows nobody
+        // before it has shown that it lost nothing.
+        if !self.crashed_as_primary().await {
+            self.configure_standby(new_leader_addr).await?;
+        }
         match self.start().await {
             // At once and not a pass later: until it has its name, commits may
             // wait for this standby alone.
@@ -896,7 +904,7 @@ impl Supervisor {
             return Ok(Followed::Deferred);
         }
         match self.standing_against(new_leader_addr).await {
-            WalStanding::On => {}
+            WalStanding::On | WalStanding::Short => {}
             WalStanding::Past(Divergence { held, fork }) => {
                 if let Err(refused) = self
                     .judge_discard(held.lsn, fork, terms.async_through)
@@ -1315,6 +1323,10 @@ mod tests {
         assert_eq!(
             action_to_follow(WalStanding::Past(divergence)),
             StandbyAction::Rewind(divergence)
+        );
+        assert_eq!(
+            action_to_follow(WalStanding::Short),
+            StandbyAction::Reprovision
         );
         assert_eq!(
             action_to_follow(WalStanding::Unplaced),

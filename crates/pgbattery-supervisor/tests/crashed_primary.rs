@@ -1,0 +1,315 @@
+//! What a primary that crashed says it holds, and how it follows the next one,
+//! against a real `PostgreSQL`.
+//!
+//! `PGBATTERY_PG_BIN_DIR=/usr/lib/postgresql/18/bin \
+//!  cargo test -p pgbattery-supervisor --test crashed_primary -- --ignored`
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
+
+use std::net::{SocketAddr, TcpListener};
+use std::os::unix::fs::FileExt as _;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
+use pgbattery_supervisor::{FollowTerms, LineageTerm, Supervisor, SupervisorConfig};
+
+const TERMS: FollowTerms = FollowTerms {
+    async_through: 0,
+    lineage: LineageTerm::Unenforced,
+};
+
+fn config(dir: &Path, node_id: u64) -> SupervisorConfig {
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|free| free.local_addr())
+        .unwrap()
+        .port();
+    let pg_data_dir = dir.join(format!("node{node_id}"));
+    std::fs::create_dir(&pg_data_dir).unwrap();
+    SupervisorConfig {
+        pg_bin_dir: std::env::var("PGBATTERY_PG_BIN_DIR")
+            .expect("PGBATTERY_PG_BIN_DIR is not set")
+            .into(),
+        pg_data_dir,
+        pg_port: port,
+        pg_user: "postgres".to_string(),
+        wal_level: WalLevel::Replica,
+        node_id,
+        pg_auth_mode: PgAuthMode::Trust,
+        wal_archive_dir: None,
+    }
+}
+
+fn address(config: &SupervisorConfig) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], config.pg_port))
+}
+
+async fn count(server: &Supervisor, sql: &str) -> u32 {
+    let answer = server.execute_sql(sql).await.unwrap();
+    answer.trim().parse().unwrap()
+}
+
+async fn insert(server: &Supervisor, ids: std::ops::Range<u32>) {
+    for id in ids {
+        let insert = format!("INSERT INTO t VALUES ({id})");
+        server.execute_sql(&insert).await.unwrap();
+    }
+}
+
+/// Polls `probe`, a count, until it is one.
+async fn until_one(server: &Supervisor, probe: &str) {
+    let started = Instant::now();
+    while count(server, probe).await != 1 {
+        assert!(started.elapsed() < Duration::from_secs(30), "never {probe}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Where the WAL of a running server ends.
+async fn wal_end(server: &Supervisor) -> WalEnd {
+    server.wal_end().await.unwrap().unwrap()
+}
+
+/// A writable primary on a new cluster, with an empty table `t`.
+async fn primary(config: &SupervisorConfig) -> Supervisor {
+    let mut server = Supervisor::new(config.clone());
+    server.initialize().await.unwrap();
+    server.start().await.unwrap();
+    assert!(
+        !server.is_in_recovery().await.unwrap(),
+        "a new cluster has no crash to recover from"
+    );
+    server.set_readonly(false).await.unwrap();
+    server.execute_sql("CREATE TABLE t (id int)").await.unwrap();
+    server.execute_sql("CHECKPOINT").await.unwrap();
+    server
+}
+
+fn crash(server: Supervisor, config: &SupervisorConfig) {
+    let stopped = Command::new(config.pg_bin_dir.join("pg_ctl"))
+        .args(["stop", "-m", "immediate", "-D"])
+        .arg(&config.pg_data_dir)
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+    drop(server);
+}
+
+/// Changes a byte of the commit record that `later` others follow, and checks
+/// that nothing from there on can be read.
+fn damage_commit(config: &SupervisorConfig, segment: &str, later: usize) {
+    let path = config.pg_data_dir.join("pg_wal").join(segment);
+    let commits = || {
+        let dump = Command::new(config.pg_bin_dir.join("pg_waldump"))
+            .args(["-r", "Transaction"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let commits = String::from_utf8(dump.stdout).unwrap();
+        let at = |line: &str| Some(line.split("lsn: ").nth(1)?.split(',').next()?.to_owned());
+        commits.lines().filter_map(at).collect::<Vec<_>>()
+    };
+    let before = commits();
+    let kept = before.len() - 1 - later;
+    let low = before[kept].split_once('/').unwrap().1;
+    let low = u64::from_str_radix(low, 16).unwrap();
+    // Past the record's own header, in what its checksum covers.
+    let at = low % (16 * 1024 * 1024) + 26;
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all_at(&[0xff], at).unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(commits().len(), kept);
+}
+
+async fn segment(server: &Supervisor) -> String {
+    let sql = "SELECT pg_walfile_name(pg_current_wal_lsn())";
+    server.execute_sql(sql).await.unwrap().trim().to_owned()
+}
+
+/// Every write below is confirmed before the crash, as if to a standby that
+/// still holds it. The node may not claim as much.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_primary_that_lost_its_last_commit_does_not_claim_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), 1);
+    let server = primary(&config).await;
+    insert(&server, 0..3).await;
+    let confirmed = wal_end(&server).await;
+    let segment = segment(&server).await;
+    crash(server, &config);
+    damage_commit(&config, &segment, 0);
+
+    let mut server = Supervisor::new(config);
+    server.start().await.unwrap();
+    assert_eq!(count(&server, "SELECT count(*) FROM t").await, 2);
+    let held = wal_end(&server).await;
+    assert!(
+        held < confirmed,
+        "lost a commit, and says it ends at {held:?} where {confirmed:?} was confirmed"
+    );
+    assert!(server.is_in_recovery().await.unwrap());
+
+    // It leads again by a promotion, onto a timeline of its own.
+    server.promote("").await.unwrap();
+    assert_eq!(wal_end(&server).await.timeline, 2);
+    server.stop().await.unwrap();
+}
+
+/// Ordinary restarts cost no promotion.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_primary_that_shut_down_is_a_primary_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), 1);
+    let mut server = primary(&config).await;
+    server.stop().await.unwrap();
+    server.start().await.unwrap();
+    assert!(!server.is_in_recovery().await.unwrap());
+    server.stop().await.unwrap();
+}
+
+/// Started as a standby it would wait for a primary before it took a session.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_crash_under_many_subtransactions_leaves_a_server_that_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), 1);
+    let server = primary(&config).await;
+    server
+        .execute_sql(
+            "CREATE FUNCTION nest(n int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN \
+             FOR i IN 1..n LOOP BEGIN INSERT INTO t VALUES (i); \
+             EXCEPTION WHEN division_by_zero THEN NULL; END; END LOOP; \
+             PERFORM pg_sleep(60); END $$",
+        )
+        .await
+        .unwrap();
+    let writer = Supervisor::new(config.clone());
+    let open = tokio::spawn(async move { drop(writer.execute_sql("SELECT nest(100)").await) });
+    let asleep = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
+    until_one(&server, asleep).await;
+    server.execute_sql("CHECKPOINT").await.unwrap();
+    crash(server, &config);
+    open.abort();
+
+    let mut server = Supervisor::new(config);
+    let started = tokio::time::timeout(Duration::from_secs(60), server.start()).await;
+    started.expect("never took a session").unwrap();
+    assert!(!server.is_in_recovery().await.unwrap());
+    server.stop().await.unwrap();
+}
+
+/// How a primary goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Crash {
+    /// Its successor has all it wrote.
+    Level,
+    /// It wrote on after its successor took over, and the pages are on disk.
+    Ahead,
+    /// The same, and a record from before that is damaged.
+    AheadAndDamaged,
+}
+
+/// What a node is like once it follows its successor.
+#[derive(Debug, PartialEq, Eq)]
+struct Rejoined {
+    /// Its directory was neither rewound nor cloned.
+    kept: bool,
+    /// Of the rows both nodes took, and the successor alone.
+    rows: u32,
+    /// Of those only it ever had.
+    ghosts: u32,
+}
+
+/// Node 1 leads, node 2 takes over, node 1 goes as `crash` says and follows.
+async fn rejoins(crash_as: Crash) -> Rejoined {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, second] = [config(dir.path(), 1), config(dir.path(), 2)];
+    let server = primary(&first).await;
+    server.create_replication_slot(2).await.unwrap();
+    let mut successor = Supervisor::new(second.clone());
+    successor.demote(address(&first), TERMS).await.unwrap();
+    let streams = "SELECT count(*) FROM pg_stat_replication \
+                   WHERE state = 'streaming' AND flush_lsn >= pg_current_wal_lsn()";
+    for sql in ["CREATE EXTENSION pg_buffercache", "CREATE TABLE u (id int)"] {
+        server.execute_sql(sql).await.unwrap();
+    }
+    insert(&server, 0..3).await;
+    until_one(&server, streams).await;
+    successor.promote("").await.unwrap();
+    if crash_as != Crash::Level {
+        for _ in 0..3 {
+            server
+                .execute_sql("INSERT INTO u VALUES (0)")
+                .await
+                .unwrap();
+        }
+        let evict = "SELECT count(pg_buffercache_evict(bufferid)) FROM pg_buffercache \
+                     WHERE relfilenode = pg_relation_filenode('u')";
+        assert!(count(&server, evict).await > 0);
+    }
+    let segment = segment(&server).await;
+    crash(server, &first);
+    if crash_as == Crash::AheadAndDamaged {
+        // The last insert its successor has: three more came after.
+        damage_commit(&first, &segment, 3);
+    }
+
+    successor.set_readonly(false).await.unwrap();
+    successor.create_replication_slot(1).await.unwrap();
+    insert(&successor, 3..6).await;
+    // A clone starts from an empty directory, and a rewind removes it.
+    let kept = first.pg_data_dir.join("kept");
+    std::fs::write(&kept, "").unwrap();
+    let mut server = Supervisor::new(first);
+    server.start().await.unwrap();
+    server.demote(address(&second), TERMS).await.unwrap();
+    until_one(&successor, streams).await;
+    until_one(
+        &server,
+        "SELECT count(*) FROM (SELECT max(id) AS last FROM t) AS t WHERE last = 5",
+    )
+    .await;
+    let rejoined = Rejoined {
+        kept: kept.exists(),
+        rows: count(&server, "SELECT count(*) FROM t").await,
+        ghosts: count(&server, "SELECT count(*) FROM u").await,
+    };
+    server.stop().await.unwrap();
+    successor.stop().await.unwrap();
+    rejoined
+}
+
+/// It holds exactly what it sent, so it has nothing to undo.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_crashed_primary_that_is_level_follows_where_it_stands() {
+    let (kept, rows, ghosts) = (true, 6, 0);
+    assert_eq!(rejoins(Crash::Level).await, Rejoined { kept, rows, ghosts });
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_crashed_primary_that_is_ahead_is_rewound() {
+    let (kept, rows, ghosts) = (false, 6, 0);
+    assert_eq!(rejoins(Crash::Ahead).await, Rejoined { kept, rows, ghosts });
+}
+
+/// Its WAL ends before the fork, with the rest of it still in its files. Were it
+/// to follow from there, it would read that past the fork, find a "record with
+/// incorrect prev-link", and ask for the same place for ever.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_crashed_primary_that_lost_wal_is_rebuilt() {
+    let (kept, rows, ghosts) = (false, 6, 0);
+    assert_eq!(
+        rejoins(Crash::AheadAndDamaged).await,
+        Rejoined { kept, rows, ghosts }
+    );
+}

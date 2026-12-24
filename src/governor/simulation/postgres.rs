@@ -291,9 +291,15 @@ impl DataDirectory {
         }
     }
 
-    /// The host died: its server went with it.
+    /// The host died: its server went with it. The supervisor starts a primary
+    /// that did not stop cleanly as a standby of nobody.
     pub(super) fn lost_server(&self) {
-        self.0.lock().server = None;
+        let mut pg = self.0.lock();
+        if pg.is_primary() {
+            pg.standby = true;
+            pg.upstream = None;
+        }
+        pg.server = None;
     }
 }
 

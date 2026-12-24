@@ -90,6 +90,35 @@ fn stopped_wal_end(fields: &HashMap<&str, &str>) -> Option<WalEnd> {
     Some(replayed.map_or(checkpoint, |replayed| checkpoint.max(replayed)))
 }
 
+/// Where a recovery would begin, as `pg_waldump` takes it.
+pub(super) struct Checkpoint {
+    /// The server wrote it as it stopped, and nothing after it.
+    pub shut_down: bool,
+    pub redo: String,
+    pub timeline: String,
+}
+
+/// The last checkpoint in the control file.
+///
+/// # Errors
+/// `pg_controldata` failed, timed out, or left a field out.
+pub(super) async fn read_last_checkpoint(
+    pg_bin_dir: &Path,
+    pg_data_dir: &Path,
+) -> Result<Checkpoint> {
+    let stdout = run_pg_controldata(pg_bin_dir, pg_data_dir).await?;
+    let fields = parse_controldata_fields(&stdout);
+    let field = |name: &str| {
+        let value = fields.get(name).map(|value| (*value).to_owned());
+        value.ok_or_else(|| Error::Postgres(format!("pg_controldata names no {name}")))
+    };
+    Ok(Checkpoint {
+        shut_down: field("Database cluster state")? == "shut down",
+        redo: field("Latest checkpoint's REDO location")?,
+        timeline: field("Latest checkpoint's TimeLineID")?,
+    })
+}
+
 /// `pg_controldata`'s report on `pg_data_dir`, bounded: a pure read of the
 /// control file, so a timeout means the volume is frozen.
 async fn run_pg_controldata(pg_bin_dir: &Path, pg_data_dir: &Path) -> Result<String> {

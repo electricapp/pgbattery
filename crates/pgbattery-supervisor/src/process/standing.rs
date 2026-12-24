@@ -89,6 +89,13 @@ impl WalHistory {
             Some(ours.min(theirs))
         })
     }
+
+    /// Whether this ends before the point where `other` leaves its timeline.
+    #[must_use]
+    pub fn is_short_of(&self, other: &Self) -> bool {
+        let left = other.until(self.end.timeline);
+        left.is_some_and(|left| self.end < left)
+    }
 }
 
 /// WAL of this node's that the leader's history does not have.
@@ -105,9 +112,15 @@ pub(super) enum WalStanding {
     On,
     /// It runs past the point where the two part.
     Past(Divergence),
+    /// It crashed as a primary, and ends before the point where the leader left
+    /// its timeline. A standby is sent only what its primary has flushed, so
+    /// this node lost WAL, and what its files hold past there is not the
+    /// leader's.
+    Short,
     /// Where its own WAL ends is not known until it has replayed it.
     Unplaced,
-    /// The leader's history could not be read.
+    /// The leader's history could not be read, or a node that crashed as a
+    /// primary has yet to replay its own.
     Unknown,
 }
 
@@ -123,6 +136,15 @@ impl WalStanding {
             None => Self::Unknown,
         }
     }
+
+    /// The same of a node that crashed as a primary.
+    fn of_crashed_primary(ours: &WalHistory, leaders: &WalHistory) -> Self {
+        if ours.is_short_of(leaders) {
+            Self::Short
+        } else {
+            Self::of(ours, leaders)
+        }
+    }
 }
 
 impl Supervisor {
@@ -134,7 +156,11 @@ impl Supervisor {
         let Some(leaders) = self.history_of(leader).await else {
             return WalStanding::Unknown;
         };
+        let crashed_as_primary = self.crashed_as_primary().await;
         let Some(ours) = ours else {
+            if crashed_as_primary {
+                return WalStanding::Unknown;
+            }
             // Received and not replayed yet. Startup asks for a timeline only
             // when all it holds is on the way there, so nothing else does.
             let received = self.timeline_received_from(leader).await;
@@ -144,9 +170,17 @@ impl Supervisor {
                 WalStanding::Unplaced
             };
         };
-        let standing = WalStanding::of(&ours, &leaders);
+        let standing = if crashed_as_primary {
+            WalStanding::of_crashed_primary(&ours, &leaders)
+        } else {
+            WalStanding::of(&ours, &leaders)
+        };
         if let WalStanding::Past(Divergence { held, fork }) = standing {
             tracing::warn!(%leader, ?held, ?fork, "This node's WAL runs past the leader's history");
+        }
+        if standing == WalStanding::Short {
+            let end = ours.end;
+            tracing::error!(%leader, ?end, "This crashed primary lost WAL that it had sent");
         }
         standing
     }
@@ -327,6 +361,20 @@ mod tests {
         assert_eq!(supervisor.dead_branches(leader).await, [0; 0]);
         supervisor.prepare_promotion_onto(3).await.unwrap();
         assert_eq!(supervisor.dead_branches(leader).await, [0; 0]);
+    }
+
+    /// A crashed primary with everything it sent ends at the fork or past it. A
+    /// standby is often behind, and streams the rest.
+    #[test]
+    fn a_crashed_primary_short_of_the_fork_lost_wal() {
+        let leaders = history(&[at(1, 100)], at(2, 900));
+        let standing = |lsn| WalStanding::of_crashed_primary(&history(&[], at(1, lsn)), &leaders);
+        assert_eq!(standing(99), WalStanding::Short);
+        assert_eq!(standing(100), WalStanding::On);
+        let (held, fork) = (at(1, 101), at(1, 100));
+        assert_eq!(standing(101), WalStanding::Past(Divergence { held, fork }));
+        let standby = history(&[], at(1, 99));
+        assert_eq!(WalStanding::of(&standby, &leaders), WalStanding::On);
     }
 
     /// The same of a leader. It has nothing of timeline 1 past 80, whatever
