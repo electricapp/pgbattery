@@ -24,8 +24,9 @@ import topology
 from fault_timing import Span, hold
 from linreg.cluster import NODES
 from linreg.config import WorkloadConfig
+from linreg.effects import EFFECT_TIMEOUT_S, await_effect, current_leader
 from linreg.records import History
-from waiting import T, WaitTimeout, await_until
+from waiting import WaitTimeout, await_until
 
 
 @dataclass
@@ -51,25 +52,6 @@ def run_injector(inject: Callable[[], None], outcome: InjectorOutcome) -> None:
         outcome.finished = True
 
 
-EFFECT_TIMEOUT_S: Final[float] = 120.0
-"""Ends a hang. The longest failover takes a small part of it."""
-
-
-def _await(probe: Callable[[], T | None], what: str) -> T:
-    try:
-        return await_until(probe, budget=EFFECT_TIMEOUT_S, describe=what, interval=0.2)
-    except WaitTimeout as exc:
-        raise fp.FaultEffectNotObserved(f"no {exc}") from exc
-
-
-def _leader(*instead_of: str) -> str:
-    """Whoever may write, once that is none of `instead_of`. Each node is asked
-    of its own lease: the management API names a dead leader until there is a
-    new one, and a fault aimed at that one hits nothing."""
-    others = [node for node in NODES if node not in instead_of]
-    return _await(lambda: fp.find_lease_holder(others), f"lease held by one of {others}")
-
-
 def _must(cmd: str, timeout_s: float = 10.0) -> None:
     """Run the command a fault consists of; a refusal is no fault."""
     result = fp.run(cmd, timeout_s)
@@ -92,20 +74,20 @@ def _post(node: str) -> str:
 
 def kill_leader() -> None:
     """Kill the leader's container, and see it down."""
-    fp.kill_container(_leader())
+    fp.kill_container(current_leader())
 
 
 def partition_leader() -> None:
     """Detach the leader from the cluster network until another node leads."""
-    leader = _leader()
+    leader = current_leader()
     with fp.network_detached(leader):
-        _leader(leader)
+        current_leader(leader)
 
 
 def freeze_leader() -> None:
     """SIGSTOP pgbattery on the leader until another node leads. Its PostgreSQL
     runs on, and is a primary still when pgbattery wakes."""
-    leader = _leader()
+    leader = current_leader()
     pids = [p.pid for p in fp.read_processes(leader) if p.args.split()[:1] == ["pgbattery"]]
     if not pids:
         raise fp.FaultPreconditionError(f"{leader} runs no pgbattery to freeze")
@@ -113,7 +95,7 @@ def freeze_leader() -> None:
     _must(fp.compose_exec(leader, f"kill -STOP {signalled}"))
     try:
         fp.verify_processes_stopped(fp.read_processes(leader), target=leader, expected_pids=pids)
-        _leader(leader)
+        current_leader(leader)
     finally:
         _must(fp.compose_exec(leader, f"kill -CONT {signalled}"))
 
@@ -121,7 +103,7 @@ def freeze_leader() -> None:
 def transfer_leader() -> None:
     """Have the leader hand over to the next node. The endpoint answers with
     success only once somebody else leads."""
-    leader = _leader()
+    leader = current_leader()
     target = NODES[(NODES.index(leader) + 1) % len(NODES)]
     _must(f"{_post(leader)}/cluster/transfer-leadership/{fp.NODE_IDS[target]}", 35.0)
 
@@ -129,7 +111,7 @@ def transfer_leader() -> None:
 def cascade_kill() -> None:
     """Kill the leader and start it again, and kill whoever leads next."""
     for _ in range(2):
-        leader = _leader()
+        leader = current_leader()
         fp.kill_container(leader)
         fp.start_container(leader)
 
@@ -137,14 +119,14 @@ def cascade_kill() -> None:
 def quorum_loss() -> None:
     """Kill the followers that are up until the leader has given up its lease;
     restore one to regain quorum."""
-    leader = _leader()
+    leader = current_leader()
     states = {node: fp.read_container_runstate(node) for node in NODES if node != leader}
     followers = [node for node, state in states.items() if state and state.status == "running"]
     if not followers:
         raise fp.FaultPreconditionError(f"{leader} leads with no follower up to kill")
     for node in followers:
         fp.kill_container(node)
-    _await(
+    await_effect(
         lambda: True if fp.read_metric(leader, fp.LEASE_METRIC) == 0.0 else None,
         f"end to {leader}'s lease",
     )
@@ -160,7 +142,7 @@ def asymmetric_partition() -> None:
     while followers see no leader and start an election. Tests pre-vote +
     lease-step-down logic against bidirectional-reachability assumptions.
     """
-    leader = _leader()
+    leader = current_leader()
     # One window per peer, each verified: the primitive confirms the rule is
     # installed *and* matched packets, so a rule that exists but drops nothing
     # is a failure rather than a quiet pass.
@@ -169,7 +151,7 @@ def asymmetric_partition() -> None:
             stack.enter_context(
                 fp.partition_asymmetric(peer, leader, direction=fp.Direction.INBOUND)
             )
-        _leader(leader)
+        current_leader(leader)
 
 
 def network_slow() -> None:
@@ -180,7 +162,7 @@ def network_slow() -> None:
     arrive at a follower will be deposed even if nothing is actually
     broken.
     """
-    with fp.partition_lossy(_leader(), drop_pct=0.0, latency_ms=250):
+    with fp.partition_lossy(current_leader(), drop_pct=0.0, latency_ms=250):
         hold("2.5 x lease")
 
 
@@ -191,7 +173,7 @@ def network_loss() -> None:
     after retries, some don't. Exposes resends, idempotency, and
     duplicate-handling bugs that clean disconnects can't.
     """
-    with fp.partition_lossy(_leader(), drop_pct=30.0, latency_ms=0):
+    with fp.partition_lossy(current_leader(), drop_pct=30.0, latency_ms=0):
         hold("2.5 x lease")
 
 
@@ -206,7 +188,7 @@ def clock_skew() -> None:
     monotonic-clock immunity: even if wall time jumps, the lease's
     Instant-based math should still expire at the right monotonic moment.
     """
-    leader = _leader()
+    leader = current_leader()
 
     def ahead_of_host_ms() -> float:
         return fp.read_container_unix_ms(leader) - time.time() * 1_000
@@ -234,13 +216,13 @@ def pg_only_kill() -> None:
     leadership unnecessarily, or step down cleanly if restart fails.
     """
     # pkill fails when it finds none to kill.
-    _must(fp.compose_exec(_leader(), "pkill -KILL postgres"))
+    _must(fp.compose_exec(current_leader(), "pkill -KILL postgres"))
 
 
 def fsync_stall() -> None:
     """Stop the leader's checkpointer: its PostgreSQL is alive but unhealthy.
     Commits go on, since each backend flushes its own."""
-    with fp.sigstop_checkpointer(_leader()):
+    with fp.sigstop_checkpointer(current_leader()):
         hold("1.5 x lease")
 
 
@@ -253,7 +235,7 @@ def flap_partition() -> None:
     back.
     """
     for _ in range(8):
-        with fp.network_detached(_leader()):
+        with fp.network_detached(current_leader()):
             hold("1 x heartbeat")
         hold("1 x heartbeat")
 
@@ -275,19 +257,19 @@ def membership_change() -> None:
     """
     witness = topology.TOPOLOGY.by_service("witness")
     _must(f"{WITNESS} up -d witness", 60.0)
-    leader = _leader()
+    leader = current_leader()
     fp.kill_container(leader)
     fp.start_container(leader)
 
     def joined_under() -> str | None:
         # It gives up when the peer it asked is gone, and nothing restarts it.
         fp.run(f"{WITNESS} up -d witness", 60.0)
-        now = _leader()
+        now = current_leader()
         listed = fp.run(f"curl -sf --max-time 2 {_api(now)}/cluster/members")
         members = api_models.parse_or_none(api_models.Members, listed.stdout)
         return now if members and witness.node_id in members.node_ids else None
 
-    now = _await(joined_under, "end to the witness's join")
+    now = await_effect(joined_under, "end to the witness's join")
     _must(f"{_post(now)}/cluster/remove/{witness.node_id}", 35.0)
     _must(f"{WITNESS} stop witness", 60.0)
     _must(EMPTY_WITNESS, 60.0)
