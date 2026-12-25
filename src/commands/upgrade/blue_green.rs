@@ -1118,7 +1118,7 @@ fn quoted_role_literals(app_roles: &[String]) -> Result<String> {
         if !crate::config::is_valid_pg_role_name(role) {
             bail!("app role {role:?} is not a valid role name (^[a-zA-Z_][a-zA-Z0-9_$]*$)");
         }
-        quoted.push(format!("'{}'", role.replace('\'', "''")));
+        quoted.push(pgbattery_core::quote_literal(role));
     }
     Ok(quoted.join(","))
 }
@@ -1170,11 +1170,11 @@ async fn check_one_app_role(
     if !crate::config::is_valid_pg_role_name(role) {
         bail!("app role {role:?} is not a valid role name (^[a-zA-Z_][a-zA-Z0-9_$]*$)");
     }
-    let escaped = role.replace('\'', "''");
+    let named = pgbattery_core::quote_literal(role);
 
     let exists = sql_lines(
         supervisor,
-        &format!("SELECT 1 FROM pg_roles WHERE rolname = '{escaped}';"),
+        &format!("SELECT 1 FROM pg_roles WHERE rolname = {named};"),
     )
     .await?;
     if exists.is_empty() {
@@ -1184,7 +1184,7 @@ async fn check_one_app_role(
 
     let superuser = supervisor
         .execute_sql(&format!(
-            "SELECT rolsuper FROM pg_roles WHERE rolname = '{escaped}';"
+            "SELECT rolsuper FROM pg_roles WHERE rolname = {named};"
         ))
         .await?;
     if super::client_fence::parse_pg_bool(&superuser)? {
@@ -1200,7 +1200,7 @@ async fn check_one_app_role(
              FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              JOIN pg_roles r ON r.oid = c.relowner \
-             WHERE r.rolname = '{escaped}' \
+             WHERE r.rolname = {named} \
                AND c.relkind IN ('r', 'p') \
                AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
              ORDER BY 1;"
@@ -1223,8 +1223,8 @@ async fn check_one_app_role(
              JOIN pg_namespace n ON n.oid = p.pronamespace \
              JOIN pg_roles owner ON owner.oid = p.proowner \
              WHERE p.prosecdef \
-               AND owner.rolname IS DISTINCT FROM '{escaped}' \
-               AND has_function_privilege('{escaped}', p.oid, 'EXECUTE') \
+               AND owner.rolname IS DISTINCT FROM {named} \
+               AND has_function_privilege({named}, p.oid, 'EXECUTE') \
                AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
              ORDER BY 1;"
         ),
@@ -1241,7 +1241,7 @@ async fn check_one_app_role(
              FROM pg_proc p \
              JOIN pg_namespace n ON n.oid = p.pronamespace \
              JOIN pg_roles owner ON owner.oid = p.proowner \
-             WHERE p.prosecdef AND owner.rolname = '{escaped}' \
+             WHERE p.prosecdef AND owner.rolname = {named} \
              ORDER BY 1;"
         ),
     )

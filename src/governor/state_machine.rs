@@ -9,19 +9,6 @@ use super::storage::{LogEntry, LogEntryPayload};
 /// Node identifier type.
 pub type NodeId = u64;
 
-/// Parse a `PostgreSQL` LSN string (like "0/16B3C90") to bytes.
-///
-/// LSN format: "X/Y" where X is the upper 32 bits and Y is the lower 32 bits,
-/// both in hexadecimal.
-#[must_use]
-pub fn parse_lsn(lsn_str: &str) -> Option<u64> {
-    let (upper_hex, lower_hex) = lsn_str.trim().split_once('/')?;
-    let upper = u64::from_str_radix(upper_hex, 16).ok()?;
-    let lower = u64::from_str_radix(lower_hex, 16).ok()?;
-
-    Some((upper << 32) | lower)
-}
-
 /// Cluster state managed by Raft.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClusterState {
@@ -1911,25 +1898,6 @@ mod tests {
         assert_eq!(state.cutover.epoch, 1);
     }
 
-    #[test]
-    fn test_parse_lsn() {
-        // Standard PostgreSQL LSN format
-        assert_eq!(parse_lsn("0/16B3C90"), Some(0x016B_3C90));
-        assert_eq!(parse_lsn("0/0"), Some(0));
-        assert_eq!(parse_lsn("1/0"), Some(0x1_0000_0000));
-        assert_eq!(parse_lsn("FF/FFFFFFFF"), Some(0xFF_FFFF_FFFF));
-
-        // With whitespace
-        assert_eq!(parse_lsn("  0/16B3C90  "), Some(0x016B_3C90));
-
-        // Invalid formats
-        assert_eq!(parse_lsn("invalid"), None);
-        assert_eq!(parse_lsn("0"), None);
-        assert_eq!(parse_lsn("0/"), None);
-        assert_eq!(parse_lsn("/0"), None);
-        assert_eq!(parse_lsn(""), None);
-    }
-
     /// `ClusterCommand::SetSyncMode` correctly toggles the replicated
     /// flag. Followers will see this via normal Raft apply.
     #[test]
@@ -2006,25 +1974,5 @@ mod tests {
         state.apply(ClusterCommand::RemoveNode(1));
         assert!(!state.nodes.contains_key(&1));
         assert!(state.nodes.contains_key(&2));
-    }
-
-    mod props {
-        use super::*;
-        use proptest::prelude::*;
-
-        proptest! {
-            /// `parse_lsn` round-trips PostgreSQL's `upper/lower` hex encoding
-            /// for every 64-bit position, and never panics on arbitrary input.
-            #[test]
-            fn prop_parse_lsn_round_trips(lsn: u64) {
-                let rendered = format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF);
-                prop_assert_eq!(parse_lsn(&rendered), Some(lsn));
-            }
-
-            #[test]
-            fn prop_parse_lsn_never_panics(s in ".*") {
-                let _ = parse_lsn(&s);
-            }
-        }
     }
 }

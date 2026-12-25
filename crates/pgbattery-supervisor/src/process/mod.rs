@@ -185,18 +185,6 @@ impl std::fmt::Debug for Supervisor {
     }
 }
 
-/// Parse a `PostgreSQL` LSN string (e.g. "0/16B3C90") to a 64-bit value.
-///
-/// Same algorithm as `pgbattery::governor::state_machine::parse_lsn`; duplicated
-/// here because the supervisor crate is deliberately isolated from `governor`.
-/// Returns `None` on malformed input.
-pub(crate) fn parse_lsn_local(lsn_str: &str) -> Option<u64> {
-    let (upper_hex, lower_hex) = lsn_str.trim().split_once('/')?;
-    let upper = u64::from_str_radix(upper_hex, 16).ok()?;
-    let lower = u64::from_str_radix(lower_hex, 16).ok()?;
-    Some((upper << 32) | lower)
-}
-
 impl Supervisor {
     /// Create a new Supervisor.
     #[must_use]

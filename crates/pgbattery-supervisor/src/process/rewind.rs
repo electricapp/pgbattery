@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use pgbattery_core::constants::{
     PG_REWIND_DIVERGENCE_THRESHOLD_BYTES, PG_REWIND_MAX_RETRIES, PG_REWIND_RETRY_DELAY_MS,
 };
-use pgbattery_core::{Error, Result, Rewind, WalEnd};
+use pgbattery_core::{Error, Result, Rewind, WalEnd, parse_lsn};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::sleep;
 
-use super::{FollowTerms, Supervisor, bounded_peer_conninfo, parse_lsn_local};
+use super::{FollowTerms, Supervisor, bounded_peer_conninfo};
 
 /// Hard wall-clock budget for the *entire* rewind sequence (pre-flight wait +
 /// retry loop + each command). Without this an unreachable source can stretch
@@ -56,7 +56,7 @@ fn parse_rewind_plan(output: &str) -> Option<RewindPlan> {
     let (lsn, rest) = rest.split_once(" on timeline ")?;
     let fork = WalEnd {
         timeline: rest.split_whitespace().next()?.parse().ok()?,
-        lsn: parse_lsn_local(lsn)?,
+        lsn: parse_lsn(lsn)?,
     };
     Some(RewindPlan::Diverged { fork })
 }
@@ -334,7 +334,7 @@ impl Supervisor {
                 return None;
             }
         };
-        let parsed = parse_lsn_local(&lsn_str);
+        let parsed = parse_lsn(&lsn_str);
         if parsed.is_none() {
             tracing::warn!(
                 local_lsn = %lsn_str,
@@ -1425,44 +1425,6 @@ mod tests {
                     rewind_divergence_decision(local, fork, async_through),
                     RewindDecision::Safe
                 );
-            }
-
-            /// Fail-closed at the probe. Both LSN probes that feed the gate
-            /// (`capture_lsn_for_rewind_gate`, `get_remote_lsn`) funnel through
-            /// `parse_lsn_local` and hand the gate an `Option<u64>`; a `None`
-            /// becomes `Error::Postgres("failed to probe rewind source: …")`
-            /// before `rewind_divergence_decision` is consulted. So an
-            /// unreadable LSN can only be refused, never silently read as
-            /// position 0 — provided the parser itself never invents a value
-            /// for malformed input.
-            #[test]
-            fn prop_parse_lsn_local_fails_closed_on_malformed(
-                s in r"[0-9a-fA-FxXzZ/ +\-\n]{0,24}",
-            ) {
-                let trimmed = s.trim();
-                if parse_lsn_local(&s).is_some() {
-                    prop_assert!(trimmed.contains('/'), "accepted {s:?} with no field separator");
-                    prop_assert_eq!(
-                        trimmed.matches('/').count(),
-                        1,
-                        "accepted {:?} with multiple field separators",
-                        s
-                    );
-                    prop_assert!(
-                        trimmed
-                            .chars()
-                            .all(|c| c.is_ascii_hexdigit() || c == '/' || c == '+'),
-                        "accepted {s:?} containing a non-hex character"
-                    );
-                }
-            }
-
-            /// Round-trips PostgreSQL's `upper/lower` hex LSN encoding for every
-            /// 64-bit position.
-            #[test]
-            fn prop_parse_lsn_local_round_trips(lsn: u64) {
-                let rendered = format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF);
-                prop_assert_eq!(parse_lsn_local(&rendered), Some(lsn));
             }
         }
     }

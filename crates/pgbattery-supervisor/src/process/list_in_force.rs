@@ -13,9 +13,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pgbattery_core::{Error, Result};
+use pgbattery_core::{Error, Result, parse_lsn};
 
-use super::{Supervisor, parse_lsn_local};
+use super::Supervisor;
 use crate::session::SqlSession;
 
 /// The commit that is watched: a message nobody reads and its commit record,
@@ -115,7 +115,7 @@ impl Supervisor {
         let watch = async {
             loop {
                 let last = returned.load(Ordering::Acquire);
-                if let Some(end) = parse_lsn_local(&self.execute_sql(&look).await?) {
+                if let Some(end) = parse_lsn(&self.execute_sql(&look).await?) {
                     self.execute_sql(&format!("SELECT pg_cancel_backend({pid})"))
                         .await?;
                     return Ok(Some(end));

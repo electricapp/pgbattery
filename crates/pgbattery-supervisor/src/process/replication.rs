@@ -4,10 +4,10 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use pgbattery_core::{Error, NodeId, ReplicationSlot, Result};
+use pgbattery_core::{Error, NodeId, ReplicationSlot, Result, parse_lsn};
 use tokio::time::sleep;
 
-use super::{Supervisor, parse_lsn_local, validate_pg_identifier};
+use super::{Supervisor, validate_pg_identifier};
 
 /// Whether two `synchronous_standby_names` values are semantically equal.
 ///
@@ -378,7 +378,7 @@ impl Supervisor {
         if end.is_empty() {
             return Ok(None);
         }
-        parse_lsn_local(end)
+        parse_lsn(end)
             .map(Some)
             .ok_or_else(|| Error::Postgres(format!("Unexpected WAL position: {end:?}")))
     }

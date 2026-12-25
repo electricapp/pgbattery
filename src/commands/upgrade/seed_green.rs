@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use pgbattery_core::{quote_identifier, quote_literal};
 use tokio::process::Command;
 use tracing::{info, warn};
 
@@ -108,16 +109,11 @@ pub(crate) fn create_publication_sql(publication: &str, schemas: &[String]) -> R
         bail!("no user schemas to publish; a publication of nothing replicates nothing");
     }
     let publication = quote_ident(publication)?;
-    let quoted: Vec<String> = schemas.iter().map(|s| quote_schema_ident(s)).collect();
+    let quoted: Vec<String> = schemas.iter().map(|s| quote_identifier(s)).collect();
     Ok(format!(
         "CREATE PUBLICATION {publication} FOR TABLES IN SCHEMA {};",
         quoted.join(", ")
     ))
-}
-
-/// Double-quote a schema name from the catalog; embedded quotes doubled.
-fn quote_schema_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// Split `password` out of a libpq conninfo: (conninfo without it, password).
@@ -262,11 +258,11 @@ async fn ensure_donor_publication(
     donor_conninfo: &str,
     publication: &str,
 ) -> Result<()> {
-    let escaped = publication.replace('\'', "''");
+    let named = quote_literal(publication);
     let exists = donor_psql(
         supervisor,
         donor_conninfo,
-        &format!("SELECT 1 FROM pg_publication WHERE pubname = '{escaped}';"),
+        &format!("SELECT 1 FROM pg_publication WHERE pubname = {named};"),
     )
     .await?;
     if !exists.trim().is_empty() {
@@ -296,10 +292,7 @@ async fn require_roles_present(
     if required.is_empty() {
         return Ok(());
     }
-    let mut quoted = Vec::with_capacity(required.len());
-    for role in required {
-        quoted.push(format!("'{}'", role.replace('\'', "''")));
-    }
+    let quoted: Vec<String> = required.iter().map(|role| quote_literal(role)).collect();
     let present: Vec<String> = supervisor
         .execute_sql(&format!(
             "SELECT rolname FROM pg_roles WHERE rolname IN ({});",
@@ -440,10 +433,10 @@ pub(crate) async fn seed_from_donor(
     // authenticates with it at runtime, and it lives in pg_subscription, not
     // in any argv.
     let sql = format!(
-        "CREATE SUBSCRIPTION {} CONNECTION '{}' PUBLICATION {} \
+        "CREATE SUBSCRIPTION {} CONNECTION {} PUBLICATION {} \
          WITH (copy_data = true, streaming = true);",
         quote_ident(subscription)?,
-        donor_conninfo.replace('\'', "''"),
+        quote_literal(donor_conninfo),
         quote_ident(publication)?,
     );
     supervisor
@@ -726,12 +719,6 @@ mod tests {
     fn the_schema_listing_excludes_the_pgbattery_schema() {
         assert!(DONOR_USER_SCHEMAS_SQL.contains("'pgbattery'"));
         assert!(DONOR_USER_SCHEMAS_SQL.contains("pg_namespace"));
-    }
-
-    #[test]
-    fn schema_idents_are_double_quoted_with_embedded_quotes_doubled() {
-        assert_eq!(quote_schema_ident("public"), "\"public\"");
-        assert_eq!(quote_schema_ident("we\"ird"), "\"we\"\"ird\"");
     }
 
     /// Missing roles are named all at once, so the operator fixes the set in

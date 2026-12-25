@@ -12,6 +12,7 @@
 )]
 
 use anyhow::{Context, Result, bail};
+use pgbattery_core::{parse_lsn, quote_literal};
 use tracing::info;
 
 /// Relation privileges the fence takes away. Sequences are included because
@@ -43,17 +44,18 @@ fn exempt(statements: impl IntoIterator<Item = String>) -> Vec<String> {
 /// The snapshot INSERT for one role. Rows are keyed by `cluster_id` so a
 /// donor's snapshot rows and a recipient's can never collide, even under a
 /// hand-made FOR ALL TABLES publication that replicates this table.
-fn snapshot_insert_sql(escaped_cluster: &str, escaped_role: &str) -> String {
+fn snapshot_insert_sql(cluster: &str, role: &str) -> String {
+    let (cluster, role) = (quote_literal(cluster), quote_literal(role));
     // Snapshot direct grants only: `aclexplode` on relacl is what REVOKE
     // removes, unlike has_table_privilege, which also sees inherited ones.
     format!(
         "INSERT INTO {FENCE_TABLE} (cluster_id, role_name, schema_name, rel_name, rel_kind, privilege, grant_kind) \
-         SELECT '{escaped_cluster}', '{escaped_role}', n.nspname, c.relname, c.relkind, a.privilege_type, 'r' \
+         SELECT {cluster}, {role}, n.nspname, c.relname, c.relkind, a.privilege_type, 'r' \
          FROM pg_class c \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          CROSS JOIN LATERAL aclexplode(c.relacl) a \
          JOIN pg_roles g ON g.oid = a.grantee \
-         WHERE g.rolname = '{escaped_role}' \
+         WHERE g.rolname = {role} \
            AND c.relkind IN ('r','p','v','f','S') \
            AND a.privilege_type IN ({FENCED_PRIVILEGES}) \
            AND {USER_SCHEMAS} \
@@ -65,16 +67,17 @@ fn snapshot_insert_sql(escaped_cluster: &str, escaped_role: &str) -> String {
 /// revoke destroys them. `rel_name` carries the owning `defaclrole`,
 /// `rel_kind` the `defaclobjtype` ('r' tables / 'S' sequences), and
 /// `schema_name` is empty for database-wide defaults.
-fn default_snapshot_insert_sql(escaped_cluster: &str, escaped_role: &str) -> String {
+fn default_snapshot_insert_sql(cluster: &str, role: &str) -> String {
+    let (cluster, role) = (quote_literal(cluster), quote_literal(role));
     format!(
         "INSERT INTO {FENCE_TABLE} (cluster_id, role_name, schema_name, rel_name, rel_kind, privilege, grant_kind) \
-         SELECT '{escaped_cluster}', '{escaped_role}', COALESCE(n.nspname, ''), dr.rolname, d.defaclobjtype, a.privilege_type, 'd' \
+         SELECT {cluster}, {role}, COALESCE(n.nspname, ''), dr.rolname, d.defaclobjtype, a.privilege_type, 'd' \
          FROM pg_default_acl d \
          JOIN pg_roles dr ON dr.oid = d.defaclrole \
          LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace \
          CROSS JOIN LATERAL aclexplode(d.defaclacl) a \
          JOIN pg_roles g ON g.oid = a.grantee \
-         WHERE g.rolname = '{escaped_role}' \
+         WHERE g.rolname = {role} \
            AND d.defaclobjtype IN ('r','S') \
            AND a.privilege_type IN ({FENCED_PRIVILEGES}) \
          ON CONFLICT DO NOTHING;"
@@ -85,7 +88,8 @@ fn default_snapshot_insert_sql(escaped_cluster: &str, escaped_role: &str) -> Str
 /// them. A bare `ALTER DEFAULT PRIVILEGES` touches only the connecting role's
 /// own defaults, which leaves any other owner's future objects granting DML
 /// to the fenced role the moment they are created.
-fn default_revoke_sql(escaped_role: &str) -> String {
+fn default_revoke_sql(role: &str) -> String {
+    let role = quote_literal(role);
     format!(
         "DO $$ \
          DECLARE r record; \
@@ -97,7 +101,7 @@ fn default_revoke_sql(escaped_role: &str) -> String {
              LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace \
              CROSS JOIN LATERAL aclexplode(d.defaclacl) a \
              JOIN pg_roles g ON g.oid = a.grantee \
-             WHERE g.rolname = '{escaped_role}' AND d.defaclobjtype IN ('r','S') \
+             WHERE g.rolname = {role} AND d.defaclobjtype IN ('r','S') \
            LOOP \
              EXECUTE format( \
                'ALTER DEFAULT PRIVILEGES FOR ROLE %I %s REVOKE %s ON %s FROM %I', \
@@ -105,14 +109,15 @@ fn default_revoke_sql(escaped_role: &str) -> String {
                CASE WHEN r.schema IS NULL THEN '' ELSE format('IN SCHEMA %I', r.schema) END, \
                CASE WHEN r.objtype = 'S' THEN 'USAGE, UPDATE' ELSE 'INSERT, UPDATE, DELETE, TRUNCATE' END, \
                CASE WHEN r.objtype = 'S' THEN 'SEQUENCES' ELSE 'TABLES' END, \
-               '{escaped_role}' \
+               {role} \
              ); \
            END LOOP; \
          END $$;"
     )
 }
 
-fn revoke_sql(escaped_role: &str) -> String {
+fn revoke_sql(role: &str) -> String {
+    let role = quote_literal(role);
     format!(
         "DO $$ \
          DECLARE r record; \
@@ -121,11 +126,11 @@ fn revoke_sql(escaped_role: &str) -> String {
            LOOP \
              EXECUTE format( \
                'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA %I FROM %I', \
-               r.schema, '{escaped_role}' \
+               r.schema, {role} \
              ); \
              EXECUTE format( \
                'REVOKE USAGE, UPDATE ON ALL SEQUENCES IN SCHEMA %I FROM %I', \
-               r.schema, '{escaped_role}' \
+               r.schema, {role} \
              ); \
            END LOOP; \
          END $$;"
@@ -133,11 +138,11 @@ fn revoke_sql(escaped_role: &str) -> String {
 }
 
 /// Snapshot then revoke, every role, run as one transaction.
-fn apply_sql(escaped_cluster: &str, escaped_roles: &[String]) -> Vec<String> {
+fn apply_sql(cluster: &str, roles: &[String]) -> Vec<String> {
     let mut statements = Vec::from(fence_table_ddl());
-    for role in escaped_roles {
-        statements.push(snapshot_insert_sql(escaped_cluster, role));
-        statements.push(default_snapshot_insert_sql(escaped_cluster, role));
+    for role in roles {
+        statements.push(snapshot_insert_sql(cluster, role));
+        statements.push(default_snapshot_insert_sql(cluster, role));
         statements.push(revoke_sql(role));
         statements.push(default_revoke_sql(role));
     }
@@ -175,18 +180,17 @@ pub(crate) fn fence_statements(app_roles: &[String], cluster_id: &str) -> Result
     if app_roles.is_empty() {
         bail!("client-write fence requires at least one app role");
     }
-    let mut escaped = Vec::with_capacity(app_roles.len());
     for role in app_roles {
         validate_role_ident(role)?;
-        escaped.push(role.replace('\'', "''"));
     }
-    Ok(apply_sql(&cluster_id.replace('\'', "''"), &escaped))
+    Ok(apply_sql(cluster_id, app_roles))
 }
 
 /// Restore and forget every grant this cluster recorded, whichever role it
 /// was taken from. Filtered to this cluster's own snapshot rows: replicated
 /// rows from another cluster's fence must never grant anything here.
-fn lift_sql(escaped_cluster: &str) -> Vec<String> {
+fn lift_sql(cluster: &str) -> Vec<String> {
+    let cluster = quote_literal(cluster);
     exempt([format!(
         "DO $$ \
          DECLARE r record; \
@@ -194,7 +198,7 @@ fn lift_sql(escaped_cluster: &str) -> Vec<String> {
            FOR r IN \
              SELECT role_name, schema_name, rel_name, rel_kind, privilege, grant_kind \
              FROM {FENCE_TABLE} \
-             WHERE cluster_id = '{escaped_cluster}' \
+             WHERE cluster_id = {cluster} \
            LOOP \
              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r.role_name) THEN \
                RAISE NOTICE 'client fence lift: role % no longer exists; skipping', r.role_name; \
@@ -223,7 +227,7 @@ fn lift_sql(escaped_cluster: &str) -> Vec<String> {
                  r.schema_name, r.rel_name, r.privilege; \
              END IF; \
            END LOOP; \
-           DELETE FROM {FENCE_TABLE} WHERE cluster_id = '{escaped_cluster}'; \
+           DELETE FROM {FENCE_TABLE} WHERE cluster_id = {cluster}; \
          END $$;"
     )])
 }
@@ -238,7 +242,7 @@ pub async fn lift_client_write_fence(
     cluster_id: &str,
 ) -> Result<()> {
     supervisor
-        .execute_transaction(&lift_sql(&cluster_id.replace('\'', "''")))
+        .execute_transaction(&lift_sql(cluster_id))
         .await
         .context("restoring the grants the client fence recorded")?;
     info!("Client-write fence lifted");
@@ -256,7 +260,7 @@ fn quoted_role_list(app_roles: &[String]) -> Result<String> {
     let mut quoted = Vec::with_capacity(app_roles.len());
     for role in app_roles {
         validate_role_ident(role)?;
-        quoted.push(format!("'{}'", role.replace('\'', "''")));
+        quoted.push(quote_literal(role));
     }
     Ok(quoted.join(","))
 }
@@ -453,11 +457,10 @@ pub async fn observe(
         bail!("expected five fence facts, got {raw:?}");
     };
     let recorded = if parse_pg_bool(table)? {
-        let escaped_cluster = cluster_id.replace('\'', "''");
+        let cluster = quote_literal(cluster_id);
         let rows = supervisor
             .execute_sql(&format!(
-                "SELECT EXISTS(SELECT 1 FROM {FENCE_TABLE} \
-                 WHERE cluster_id = '{escaped_cluster}')::text;"
+                "SELECT EXISTS(SELECT 1 FROM {FENCE_TABLE} WHERE cluster_id = {cluster})::text;"
             ))
             .await
             .context("reading the client-fence snapshot")?;
@@ -547,14 +550,7 @@ pub async fn flush_lsn_bytes(supervisor: &crate::supervisor::Supervisor) -> Resu
 }
 
 fn parse_lsn_bytes(text: &str) -> Result<u64> {
-    let (upper, lower) = text
-        .split_once('/')
-        .ok_or_else(|| anyhow::anyhow!("LSN {text:?} is not in X/Y form"))?;
-    let hi = u64::from_str_radix(upper.trim(), 16)
-        .with_context(|| format!("LSN {text:?} high half is not hex"))?;
-    let lo = u64::from_str_radix(lower.trim(), 16)
-        .with_context(|| format!("LSN {text:?} low half is not hex"))?;
-    Ok((hi << 32) | lo)
+    parse_lsn(text).with_context(|| format!("{text:?} is not an LSN"))
 }
 
 /// The snapshot table DDL. `cluster_id` leads the primary key so donor and
@@ -710,14 +706,6 @@ mod tests {
     fn rejects_unsafe_role() {
         assert!(validate_role_ident("app;drop").is_err());
         assert!(validate_role_ident("app_role").is_ok());
-    }
-
-    #[test]
-    fn parses_postgres_lsn_text() {
-        assert_eq!(parse_lsn_bytes("0/16B3C90").unwrap(), 0x016B_3C90);
-        assert_eq!(parse_lsn_bytes("1/0").unwrap(), 1 << 32);
-        assert!(parse_lsn_bytes("16B3C90").is_err());
-        assert!(parse_lsn_bytes("zz/1").is_err());
     }
 
     /// The fence must take sequences too: `nextval` is a write.

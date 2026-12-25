@@ -55,5 +55,5 @@ pub use lease::{
     DEFAULT_LEASE_DURATION, LEASE_CHECK_INTERVAL, SharedLeaseState, new_shared_lease,
     new_shared_lease_with_duration,
 };
+pub use pgbattery_core::parse_lsn;
 pub use raft::Governor;
-pub use state_machine::parse_lsn;

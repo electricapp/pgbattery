@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::constants::PG_CTL_PROMOTE_TIMEOUT_MS;
-use pgbattery_core::{Error, ReplicationSlot, Result, Rewind};
+use pgbattery_core::{Error, ReplicationSlot, Result, Rewind, parse_hex32, parse_lsn};
 use tokio::fs;
 use tokio::process::Command;
 
@@ -15,9 +15,7 @@ use super::data_dir;
 use super::rewind::{RewindOutcome, RewindRecovery, former_primary_rewound, rewind_recovery};
 use super::settle::NO_STANDBY;
 use super::standing::{Divergence, WalStanding};
-use super::{
-    PostmasterState, Supervisor, SupervisorConfig, bounded_peer_conninfo, parse_lsn_local,
-};
+use super::{PostmasterState, Supervisor, SupervisorConfig, bounded_peer_conninfo};
 
 /// How long a standby just started gets to say where its WAL ends, before the
 /// next pass asks it, and how often it is asked.
@@ -108,11 +106,16 @@ const fn serves_cluster_lineage(term: LineageTerm, source: Option<u64>) -> bool 
 }
 
 /// The leader probe's reply: `<walfile>|<system identifier>`, where the
-/// walfile's first 8 hex digits are the leader's live write timeline.
+/// walfile names the leader's live write timeline.
 fn parse_leader_probe(reply: &str) -> Option<(u64, u64)> {
-    let (walfile, lineage) = reply.trim().split_once('|')?;
-    let timeline = u64::from_str_radix(walfile.get(..8)?, 16).ok()?;
-    Some((timeline, lineage.trim().parse().ok()?))
+    let (walfile, lineage) = reply.split_once('|')?;
+    let timeline = segment_timeline(walfile)?;
+    Some((u64::from(timeline), lineage.trim().parse().ok()?))
+}
+
+/// The timeline a WAL file belongs to: the first eight digits of its name.
+fn segment_timeline(walfile: &str) -> Option<u32> {
+    parse_hex32(walfile.get(..8)?)
 }
 
 /// What a former primary should do about a demote request.
@@ -568,7 +571,7 @@ impl Supervisor {
             .ok()?;
         // One past replay: on a boundary itself, PostgreSQL before 17 names the
         // segment that ends there.
-        let next = parse_lsn_local(&replay)? + 1;
+        let next = parse_lsn(&replay)? + 1;
         let next = format!("'{:X}/{:X}'::pg_lsn", next >> 32, next & 0xFFFF_FFFF);
         let answer = self
             .query_peer(

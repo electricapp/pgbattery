@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use pgbattery_core::{parse_lsn, quote_literal};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -774,7 +775,7 @@ fn parse_donor_retention_line(raw: &str) -> Option<DonorRetentionResponse> {
     let min_confirmed_flush_lsn = if slot_count == 0 || unconfirmed > 0 {
         None
     } else {
-        Some(parse_lsn_strict(min_confirmed_text)?)
+        Some(parse_lsn(min_confirmed_text)?)
     };
     let slot_names = if names.is_empty() {
         Vec::new()
@@ -964,7 +965,7 @@ fn parse_subscription_progress_line(raw: &str) -> Option<SubscriptionProgressRes
     let mut parts = raw.trim().splitn(5, '|');
     let subscription_count: usize = parts.next()?.trim().parse().ok()?;
     let enabled_subscription_count: usize = parts.next()?.trim().parse().ok()?;
-    let applied_lsn = parse_lsn_strict(parts.next()?.trim())?;
+    let applied_lsn = parse_lsn(parts.next()?)?;
     let tables_total: usize = parts.next()?.trim().parse().ok()?;
     let tables_ready: usize = parts.next()?.trim().parse().ok()?;
     Some(SubscriptionProgressResponse {
@@ -995,15 +996,6 @@ pub(super) async fn get_subscription_progress(
         || probe_failure("subscription progress reply unparseable", raw.trim()),
         |resp| (StatusCode::OK, Json(resp)).into_response(),
     )
-}
-
-/// Parse `X/Y` LSN text to bytes, refusing garbage rather than reading it
-/// as position 0 — 0 always passes a "below the target" gate.
-fn parse_lsn_strict(text: &str) -> Option<u64> {
-    let (hi, lo) = text.trim().split_once('/')?;
-    let hi = u64::from_str_radix(hi.trim(), 16).ok()?;
-    let lo = u64::from_str_radix(lo.trim(), 16).ok()?;
-    Some((hi << 32) | lo)
 }
 
 /// One user sequence and the last value the donor issued from it.
@@ -1079,9 +1071,8 @@ pub(crate) fn sequence_advance_target(last_value: i64, margin: i64) -> i64 {
 /// is banned here: a NULL from it turns the advance into a silent no-op, the
 /// exact vacuity a direct regclass cast cannot produce.
 fn setval_statement(schema: &str, name: &str, target: i64) -> String {
-    let schema = schema.replace('\'', "''");
-    let name = name.replace('\'', "''");
-    format!("SELECT setval(format('%I.%I', '{schema}', '{name}')::regclass, {target}, true);")
+    let (schema, name) = (quote_literal(schema), quote_literal(name));
+    format!("SELECT setval(format('%I.%I', {schema}, {name})::regclass, {target}, true);")
 }
 
 pub(super) async fn get_sequence_values(
@@ -1689,16 +1680,6 @@ mod tests {
     fn a_garbled_progress_reply_is_refused_not_zeroed() {
         assert!(parse_subscription_progress_line("").is_none());
         assert!(parse_subscription_progress_line("2|1|garbage|3|2").is_none());
-    }
-
-    /// Strict LSN parsing: garbage is `None`, because 0 always sits below
-    /// every drain target.
-    #[test]
-    fn lsn_parsing_refuses_garbage_instead_of_reading_zero() {
-        assert_eq!(parse_lsn_strict("1/0"), Some(1 << 32));
-        assert_eq!(parse_lsn_strict("0/16B3C90"), Some(0x016B_3C90));
-        assert_eq!(parse_lsn_strict("16B3C90"), None);
-        assert_eq!(parse_lsn_strict("zz/1"), None);
     }
 
     /// The advance must error on a sequence missing from the recipient: a

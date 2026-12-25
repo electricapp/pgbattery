@@ -9,12 +9,12 @@
 
 use std::net::SocketAddr;
 
-use pgbattery_core::WalEnd;
+use pgbattery_core::{WalEnd, parse_hex32, parse_lsn};
 use tokio::fs;
 
+use super::Supervisor;
 use super::controldata::read_stopped_wal_end;
 use super::timelines::history_file_name;
-use super::{Supervisor, parse_lsn_local};
 
 /// The way a server's WAL came: where it left each earlier timeline, oldest
 /// first, and where it ends now.
@@ -37,8 +37,8 @@ impl WalHistory {
         let (at, file) = reply.split_once('\n').unwrap_or((reply, ""));
         let (timeline, lsn) = at.split_once('|')?;
         let end = WalEnd {
-            timeline: u32::from_str_radix(timeline, 16).ok()?,
-            lsn: parse_lsn_local(lsn)?,
+            timeline: parse_hex32(timeline)?,
+            lsn: parse_lsn(lsn)?,
         };
         Self::ending_at(end, file)
     }
@@ -52,7 +52,7 @@ impl WalHistory {
             let mut fields = line.split_whitespace();
             Some(WalEnd {
                 timeline: fields.next()?.parse().ok()?,
-                lsn: parse_lsn_local(fields.next()?)?,
+                lsn: parse_lsn(fields.next()?)?,
             })
         });
         let left: Vec<WalEnd> = left.collect::<Option<_>>()?;

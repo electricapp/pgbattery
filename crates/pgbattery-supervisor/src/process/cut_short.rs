@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::io::{self, SeekFrom};
 use std::path::Path;
 
-use pgbattery_core::{Error, Result, WalEnd};
+use pgbattery_core::{Error, Result, WalEnd, parse_hex32};
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
@@ -63,7 +63,7 @@ async fn first_segments(pg_wal: &Path) -> io::Result<BTreeMap<u32, String>> {
         let Some((timeline, segment)) = parts.filter(|(_, segment)| segment.len() == 16) else {
             continue;
         };
-        if let Ok(timeline) = u32::from_str_radix(timeline, 16) {
+        if let Some(timeline) = parse_hex32(timeline) {
             let oldest = first.entry(timeline).or_insert_with(|| segment.to_owned());
             if segment < oldest.as_str() {
                 segment.clone_into(oldest);

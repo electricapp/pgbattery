@@ -10,14 +10,14 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use pgbattery_core::{Error, GivenUp, Result, Rewind, WalEnd};
+use pgbattery_core::{Error, GivenUp, Result, Rewind, WalEnd, parse_lsn};
 use tokio::fs;
 use tokio::process::Command;
 
+use super::Supervisor;
 use super::config_files::without_upstream;
 use super::controldata::{Checkpoint, read_last_checkpoint};
 use super::postmaster::data_directory_fault;
-use super::{Supervisor, parse_lsn_local};
 
 /// How long recovery may take, and whatever else reads the same WAL.
 const RECOVERY_BUDGET: Duration = Duration::from_mins(10);
@@ -208,7 +208,7 @@ async fn waldump_from(
 fn end_of_stats(line: &str) -> Option<u64> {
     let range = line.strip_prefix("WAL statistics between ")?;
     let (_, end) = range.strip_suffix(':')?.split_once(" and ")?;
-    parse_lsn_local(end)
+    parse_lsn(end)
 }
 
 /// Whether a line of `pg_waldump` lists every running transaction; `None` for

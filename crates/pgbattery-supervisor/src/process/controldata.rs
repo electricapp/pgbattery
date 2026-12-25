@@ -7,10 +7,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use pgbattery_core::constants::PG_CONTROLDATA_TIMEOUT_MS;
-use pgbattery_core::{Error, Result, WalEnd};
+use pgbattery_core::{Error, Result, WalEnd, parse_lsn};
 use tokio::process::Command;
 
-use super::{Supervisor, TimelineInfo, data_dir, parse_lsn_local};
+use super::{Supervisor, TimelineInfo, data_dir};
 
 /// The `pg_controldata` field naming the lineage a data directory belongs to.
 const CONTROLDATA_SYSTEM_IDENTIFIER: &str = "Database system identifier";
@@ -77,7 +77,7 @@ fn stopped_wal_end(fields: &HashMap<&str, &str>) -> Option<WalEnd> {
     let at = |timeline: &str, lsn: &str| {
         Some(WalEnd {
             timeline: fields.get(timeline)?.parse().ok()?,
-            lsn: parse_lsn_local(fields.get(lsn)?)?,
+            lsn: parse_lsn(fields.get(lsn)?)?,
         })
     };
     let checkpoint = at(

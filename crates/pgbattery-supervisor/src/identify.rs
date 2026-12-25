@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
-use pgbattery_core::{Error, Result, WalEnd};
+use pgbattery_core::{Error, Result, WalEnd, parse_lsn};
 use postgres_protocol::message::{backend, frontend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -141,7 +141,7 @@ fn parse_row(row: &backend::DataRowBody) -> Result<WalEnd> {
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
     };
     let timeline = text(1).and_then(|t| t.parse().ok());
-    let lsn = text(2).and_then(crate::process::parse_lsn_local);
+    let lsn = text(2).and_then(parse_lsn);
     match (timeline, lsn) {
         (Some(timeline), Some(lsn)) => Ok(WalEnd { timeline, lsn }),
         _ => Err(Error::Postgres(format!(

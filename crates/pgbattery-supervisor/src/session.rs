@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pgbattery_core::{Error, Result, WalEnd};
+use pgbattery_core::{Error, Result, WalEnd, parse_lsn, quote_literal};
 use tokio::time::sleep;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
@@ -268,8 +268,7 @@ impl SqlSession {
             )
             .await?;
         let end = self.identify_system().await?;
-        let received = crate::process::parse_lsn_local(&received);
-        Ok(received
+        Ok(parse_lsn(&received)
             .is_some_and(|received| received <= end.lsn)
             .then_some(end))
     }
@@ -327,8 +326,8 @@ impl SqlSession {
         let budget = Duration::from_millis(pgbattery_core::constants::SYNC_WAIT_TIMEOUT_MS);
         let alter = async {
             self.execute_sql(&format!(
-                "ALTER SYSTEM SET {name} = '{}';",
-                value.replace('\'', "''")
+                "ALTER SYSTEM SET {name} = {};",
+                quote_literal(value)
             ))
             .await?;
             self.execute_sql("SELECT pg_reload_conf();").await

@@ -8,18 +8,18 @@
 //! placeholder history file, which the probe only ever tests for existence,
 //! so the promotion lands on the claim.
 
-use pgbattery_core::{Error, Result};
+use pgbattery_core::{Error, Result, parse_hex32};
 use tokio::fs;
 
 use super::Supervisor;
 use super::config_files::{with_auto_conf_setting, write_file_durably_in};
 
-/// The timeline a `pg_wal` history file names, from `0000000A.history`.
+/// The timeline a `pg_wal` history file names, from `0000000A.history`: eight
+/// digits, and upper case only, as `PostgreSQL` has it.
 fn history_timeline(name: &str) -> Option<u32> {
     let hex = name.strip_suffix(".history")?;
-    (hex.len() == 8)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
+    let named = hex.len() == 8 && !hex.bytes().any(|b| b.is_ascii_lowercase());
+    named.then(|| parse_hex32(hex)).flatten()
 }
 
 pub(super) fn history_file_name(timeline: u32) -> String {
@@ -169,6 +169,9 @@ mod tests {
         assert_eq!(history_timeline("000000010000000000000003"), None);
         assert_eq!(history_timeline("0000000A.history.partial"), None);
         assert_eq!(history_timeline("A.history"), None);
+        // `PostgreSQL` neither writes these nor takes them for its own.
+        assert_eq!(history_timeline("0000000a.history"), None);
+        assert_eq!(history_timeline("+000000A.history"), None);
     }
 
     /// `PostgreSQL` reads a history file line by line and skips `#` lines.
