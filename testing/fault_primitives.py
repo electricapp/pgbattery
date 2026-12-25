@@ -3144,6 +3144,21 @@ def _await_lazyfs_received(
     )
 
 
+def _halt_servers(container: str) -> None:
+    """SIGSTOP all that runs as postgres, which LazyFS does not. The power goes
+    for the servers before it goes for the disk: one that runs on over a disk
+    that has rolled back answers clients and standbys with what it finds there."""
+
+    def halted() -> bool | None:
+        # Again until all are: a server may fork while pkill goes through the list.
+        states = exec_in(container, "pkill -STOP -u postgres && ps -u postgres -o stat=")
+        if not states.ok:
+            raise FaultInjectionError(f"{container}: no server to halt: {states.output}")
+        return True if all(s[0] in "TZ" for s in states.stdout.split()) else None
+
+    await_until(halted, budget=30.0, interval=0.1, describe=f"{container}'s servers to halt")
+
+
 @contextmanager
 def crash_losing_unsynced_writes(
     containers: Sequence[str], *, mount_dir: str = PG_DATA_DIR
@@ -3218,6 +3233,8 @@ def crash_losing_unsynced_writes(
             )
 
     try:
+        for target in targets:
+            _halt_servers(target)
         for target in targets:
             # Both instances. A power loss does not discard PGDATA's un-fsynced
             # writes and spare the Raft store's, and clearing only one would

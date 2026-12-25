@@ -2000,6 +2000,56 @@ class LazyfsFaultChannelTests(RunnerFixture):
         self.assertEqual(attempts["fifo"], len(undeliverable) + 1)
 
 
+class DirtyCrashTests(RunnerFixture):
+    """A server left running on a disk that has rolled back reads what it finds
+    there, and hands it to a client or a standby as its own."""
+
+    def crash(self, *states: str) -> list[str]:
+        """Crash two nodes whose servers `ps` shows in each of `states` in turn;
+        the last one stands. What was done to them, in order."""
+        self.no_waiting()
+        done: list[str] = []
+        looks = {node: iter(states[:-1]) for node in ("node1", "node2")}
+
+        def world(cmd: str, timeout_s: float) -> CommandResult:
+            node = "node2" if "node2" in cmd else "node1"
+            match cmd:
+                case _ if "/proc/mounts" in cmd:
+                    return ok(f"lazyfs {fp.PG_DATA_DIR} fuse.lazyfs rw 0 0")
+                case _ if "ps -aq" in cmd:
+                    return ok(f"id-of-{node}")
+                case _ if "pkill" in cmd:
+                    seen = next(looks[node], states[-1])
+                    done.append(f"{node} {seen}")
+                    return ok(seen) if seen else fail("")
+                case _ if "> /tmp/lazyfs" in cmd:
+                    done.append(f"{node} rolls back")
+                case _ if "cat /tmp/lazyfs" in cmd:
+                    return ok("received 'lazyfs::clear-cache'\n" * len(done))
+                case _ if "docker inspect" in cmd:
+                    return ok("exited")
+                case _:
+                    pass
+            return ok()
+
+        self.addCleanup(fp.set_command_runner, fp.set_command_runner(world))
+        self.addCleanup(fp.set_event_sink, fp.set_event_sink(lambda _event: None))
+        with fp.crash_losing_unsynced_writes(["node1", "node2"]):
+            return done
+
+    def test_every_server_is_halted_before_any_disk_rolls_back(self) -> None:
+        done = self.crash("T\nTs\nT")
+        self.assertEqual(done[:2], ["node1 T\nTs\nT", "node2 T\nTs\nT"])
+        self.assertEqual(done[2:], ["node1 rolls back"] * 2 + ["node2 rolls back"] * 2)
+
+    def test_a_server_forked_meanwhile_is_halted_too(self) -> None:
+        self.assertEqual(self.crash("T\nS", "T\nT")[:2], ["node1 T\nS", "node1 T\nT"])
+
+    def test_a_node_without_a_server_loses_nothing(self) -> None:
+        with self.assertRaises(FaultInjectionError):
+            self.crash("")
+
+
 class TornWriteTests(RunnerFixture):
     """Torn-write injection. Every guard here encodes something read out
     of the LazyFS source, because each one fails silently rather than loudly:
