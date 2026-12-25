@@ -1,8 +1,8 @@
 //! What happened in one run, and the contracts it is held to.
 //!
 //! The text is what a failing seed prints and what two runs of one seed must
-//! agree on byte for byte. Its last line digests every segment the network
-//! carried, so runs that differ anywhere differ there.
+//! agree on byte for byte. Its last line digests the rest and every segment the
+//! network carried, so runs that differ anywhere differ there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -11,44 +11,24 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+use super::coverage::{Claim, Coverage, Situation};
 use crate::governor::state_machine::NodeId;
 
 /// How long a server may stay writable once its lease has lapsed: the fence's
 /// tick, its two statements, and a tick that had just begun.
 const FENCE_BOUND: Duration = Duration::from_millis(500);
 
-/// What did happen, so a sweep can prove its faults bit.
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct Tally {
-    pub promotions: usize,
-    pub rewinds: usize,
-    pub crashes: usize,
-    pub pauses: usize,
-    pub cuts: usize,
-    /// Segments a cut link held until it healed.
-    pub held_segments: usize,
-    pub resets: usize,
-    pub transfers: usize,
-    pub fences: usize,
-    /// Writes acknowledged with a standby holding them.
-    pub acked: usize,
-    /// Writes acknowledged under the async fallback.
-    pub acked_async: usize,
-    /// Those of them the final primary lacks: what the fallback cost.
-    pub lost_async: usize,
-    /// Nodes lost for good once the other faults were over.
-    pub losses: usize,
-    /// Writes an operator accepted to lose with a node.
-    pub let_go: usize,
-    /// Crashed primaries whose recovery wrote past the end of their WAL.
-    pub recovered_in_place: usize,
-}
-
 /// One host as a step left it. A paused or crashed host runs nothing, so it is
 /// not observed.
 #[derive(Debug, Clone, Copy)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts, seen at one moment"
+)]
 pub(super) struct Observation {
     pub node: NodeId,
+    /// Whether Raft on this node says that it leads.
+    pub leads: bool,
     pub lease_valid: bool,
     pub client_writable: bool,
     /// Whether the log, as far as this node has applied it, says async.
@@ -90,7 +70,17 @@ struct Record {
     /// When each node's log last said async.
     async_seen: BTreeMap<NodeId, Duration>,
     violation: Option<String>,
-    tally: Tally,
+    /// When a client last heard that its write is committed.
+    last_acked: Duration,
+    /// How many writes an operator accepted to lose with a node.
+    let_go: usize,
+    /// Every `(term, leader)` seen.
+    elected: BTreeSet<(u64, NodeId)>,
+    /// The newest leader, until it opens writes.
+    unopened: Option<NodeId>,
+    /// What each node is in the middle of, by what its death would make of it.
+    under_way: BTreeSet<(NodeId, Situation)>,
+    coverage: Coverage,
 }
 
 #[derive(Clone, Default)]
@@ -106,35 +96,69 @@ impl History {
         self.0.lock().line(at, &format_args!("FAULT {what}"));
     }
 
-    pub(super) fn tally(&self, count: impl FnOnce(&mut Tally)) {
-        count(&mut self.0.lock().tally);
+    pub(super) fn reached(&self, claim: impl Into<Claim>) {
+        self.0.lock().coverage.reached(claim);
     }
 
-    pub(super) fn counts(&self) -> Tally {
-        self.0.lock().tally
+    /// `node` begins what would be `cut_short` if it died before the end.
+    pub(super) fn begins(&self, node: NodeId, cut_short: Situation) {
+        self.0.lock().under_way.insert((node, cut_short));
+    }
+
+    pub(super) fn ends(&self, node: NodeId, cut_short: Situation) {
+        self.0.lock().under_way.remove(&(node, cut_short));
+    }
+
+    pub(super) fn died(&self, node: NodeId) {
+        self.stopped_running(node);
+        let mut record = self.0.lock();
+        let cut_short = record.under_way.extract_if(.., |(on, _)| *on == node);
+        for (_, situation) in cut_short.collect::<Vec<_>>() {
+            record.coverage.reached(situation);
+        }
+    }
+
+    /// The healed quorum took this long to serve.
+    pub(super) fn served_after(&self, took: Duration) {
+        self.0.lock().coverage.slowest_service = took;
+    }
+
+    /// The healed quorum waits for a node outside it.
+    pub(super) fn stalemate(&self) {
+        self.0.lock().coverage.stalemates = 1;
+    }
+
+    pub(super) fn last_acked(&self) -> Duration {
+        self.0.lock().last_acked
+    }
+
+    pub(super) fn let_go(&self) -> usize {
+        self.0.lock().let_go
+    }
+
+    /// Where the run got in the `simulated` time it ran for.
+    pub(super) fn coverage(&self, simulated: Duration) -> Coverage {
+        let mut coverage = self.0.lock().coverage.clone();
+        coverage.simulated = simulated;
+        coverage
     }
 
     /// Fold one network segment into the digest.
     pub(super) fn segment(&self, pipe: u64, sent: Duration, due: Option<Duration>, len: usize) {
         let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap();
-        let mut record = self.0.lock();
-        let words = [
+        self.0.lock().digest([
             pipe,
             millis(sent),
             due.map_or(u64::MAX, millis),
             u64::try_from(len).unwrap(),
-        ];
-        // FNV-1a over whole words.
-        record.digest = words.iter().fold(record.digest, |digest, word| {
-            (digest ^ word).wrapping_mul(0x0100_0000_01b3)
-        });
+        ]);
     }
 
     /// A broken contract. The first one is the run's verdict.
     pub(super) fn violate(&self, at: Duration, contract: &str, what: impl Display) {
         let mut record = self.0.lock();
-        let text = format!("VIOLATION {contract}: {what}");
-        record.line(at, &text);
+        let text = format!("{contract}: {what}");
+        record.line(at, &format_args!("VIOLATION {text}"));
         record.violation.get_or_insert(text);
     }
 
@@ -153,7 +177,12 @@ impl History {
     pub(super) fn text(&self) -> String {
         let record = self.0.lock();
         let lines = record.lines.join("\n");
-        format!("{lines}\nsegments {:016x}\n", record.digest)
+        format!("{lines}\ndigest {:016x}\n", record.digest)
+    }
+
+    /// Every line and every segment, in one word.
+    pub(super) fn digest(&self) -> u64 {
+        self.0.lock().digest
     }
 
     /// `node` told a client that `write` is committed: `held` when a standby
@@ -169,13 +198,17 @@ impl History {
             );
         }
         let mut record = self.0.lock();
+        record.last_acked = at;
         if held {
             record.durable.insert(write);
-            record.tally.acked += 1;
         } else {
             record.async_writes.insert(write);
-            record.tally.acked_async += 1;
         }
+        record.coverage.reached(if by_async {
+            Situation::AckUnderAsync
+        } else {
+            Situation::AckUnderSync
+        });
     }
 
     /// An operator accepts to lose the writes that are not `kept`: those no
@@ -184,7 +217,25 @@ impl History {
         let mut record = self.0.lock();
         let before = record.durable.len();
         record.durable.retain(|write| kept.contains(write));
-        record.tally.let_go += before - record.durable.len();
+        record.let_go += before - record.durable.len();
+    }
+
+    /// Whether this is the first sight of `node` leading `term`, and nobody has
+    /// led a later one. A node suspended as it won wakes to a term long over.
+    pub(super) fn newly_elected(&self, term: u64, node: NodeId) -> bool {
+        let mut record = self.0.lock();
+        let won = (term, node);
+        let newest = record.elected.last().is_none_or(|last| *last < won);
+        if !(record.elected.insert(won) && newest) {
+            return false;
+        }
+        if record.elected.len() > 1 {
+            record.coverage.reached(Situation::Failover);
+        }
+        if record.unopened.replace(node).is_some() {
+            record.coverage.reached(Situation::DeposedBeforeOpening);
+        }
+        true
     }
 
     /// L3: a leader that promoted holds every write a standby confirmed.
@@ -204,7 +255,11 @@ impl History {
     /// not promote.
     pub(super) fn opened(&self, at: Duration, node: NodeId, holds: &[u64]) {
         self.event(at, node, "writes open");
-        self.0.lock().turned = true;
+        {
+            let mut record = self.0.lock();
+            record.turned = true;
+            record.unopened = None;
+        }
         if let Some(lost) = self.first_missing(holds) {
             self.violate(
                 at,
@@ -285,19 +340,17 @@ impl History {
                 format_args!("acknowledged write {lost} is not on node{node}, the final primary"),
             );
         }
-        let mut seen: BTreeSet<u64> = holds.iter().copied().collect();
-        let lost = {
-            let record = self.0.lock();
-            record.async_writes.difference(&seen).count()
-        };
-        self.tally(|t| t.lost_async = lost);
-        seen.clear();
+        let mut seen = BTreeSet::new();
         if let Some(twice) = holds.iter().find(|write| !seen.insert(**write)) {
             self.violate(
                 at,
                 "W2",
                 format_args!("write {twice} is on node{node} twice"),
             );
+        }
+        let mut record = self.0.lock();
+        if !record.async_writes.is_subset(&seen) {
+            record.coverage.reached(Situation::AsyncWriteLost);
         }
     }
 
@@ -319,6 +372,9 @@ impl History {
                 "L1",
                 format_args!("nodes {writers:?} each hold a valid lease over a writable primary"),
             );
+        }
+        if hosts.iter().filter(|host| host.leads).count() > 1 {
+            self.reached(Situation::TwoLeaders);
         }
         for host in hosts {
             self.follow_mode(at, host);
@@ -358,10 +414,12 @@ impl History {
         if !host.committed_async {
             if record.committed_async.remove(&node) {
                 record.turned = true;
+                record.coverage.reached(Situation::ReturnToSync);
                 record.line(at, &format_args!("node{node} applies sync"));
             }
         } else if record.committed_async.insert(node) {
             record.turned = true;
+            record.coverage.reached(Situation::AsyncFallback);
             record.line(at, &format_args!("node{node} applies async"));
         }
     }
@@ -376,6 +434,15 @@ impl History {
 
 impl Record {
     fn line(&mut self, at: Duration, what: &dyn Display) {
-        self.lines.push(format!("{:>7} ms  {what}", at.as_millis()));
+        let line = format!("{:>7} ms  {what}", at.as_millis());
+        self.digest(line.bytes().map(u64::from));
+        self.lines.push(line);
+    }
+
+    /// FNV-1a over whole words.
+    fn digest(&mut self, words: impl IntoIterator<Item = u64>) {
+        self.digest = words.into_iter().fold(self.digest, |digest, word| {
+            (digest ^ word).wrapping_mul(0x0100_0000_01b3)
+        });
     }
 }

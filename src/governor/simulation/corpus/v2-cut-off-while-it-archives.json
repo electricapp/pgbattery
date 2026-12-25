@@ -1,0 +1,5 @@
+{
+  "broke": "V2: under async, node 1 is deposed and stays cut off for two minutes and a half. It archives, so it switches segments every minute, and comes back two of them past the fork. Pages a switch left empty are not WAL that a rewind discards.",
+  "planted": ["PaddingTakenForWal", "V2"],
+  "schedule": {"timings":{"disconnect_ms":2000},"archiving":true,"strikes":[[100,{"Reset":[1,2]},0],[100,{"Reset":[1,3]},0],[4000,{"Cut":{"node":1,"inbound":true,"outbound":true}},150000]],"over_ms":154000,"quorum":[2,3]}
+}

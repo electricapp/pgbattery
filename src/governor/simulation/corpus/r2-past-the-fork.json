@@ -1,0 +1,5 @@
+{
+  "broke": "R2: leadership moves from node 1 to node 2, which node 3 votes for and is then cut off from. Still attached to node 1, it takes what that writes after the fork: a query sets hint bits there. Node 1 follows node 2, and its stream breaks. PostgreSQL opens it again only 5 s later, so commits wait on node 2, which writes on past node 3's position unasked. Then node 3 finds its new leader, and that one dies before anybody has what it told its clients. PostgreSQL takes a standby past the fork for one that has every commit up to its position, so it does not get the sync name.",
+  "planted": ["FollowsUnshown", "R2"],
+  "schedule": {"timings":{"disconnect_ms":60000},"strikes":[[7150,{"Transfer":{"to":2}},0],[8010,{"CutPair":[2,3]},6090],[10250,{"HintBits":1},350],[13500,{"Reset":[1,2]},0],[13520,{"HintBits":2},500],[16000,{"Crash":2},20000]],"over_ms":16001,"quorum":[1,3]}
+}

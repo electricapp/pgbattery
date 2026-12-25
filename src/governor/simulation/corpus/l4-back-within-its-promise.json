@@ -1,0 +1,5 @@
+{
+  "broke": "L4: the leader dies while a short cut holds back its last commits, and its node is back at once: the network is well again and has yet to deliver them, and the followers still relay to it on its promise. A server that starts shows every commit in its WAL, also those its last clients still waited on, so a leader that boots reckons with the promises it made.",
+  "planted": ["PromisesForgotten", "L4"],
+  "schedule": {"timings":{"disconnect_ms":60000},"strikes":[[8000,{"Cut":{"node":1,"inbound":true,"outbound":true}},200],[8100,{"Crash":1},5]],"over_ms":8200}
+}

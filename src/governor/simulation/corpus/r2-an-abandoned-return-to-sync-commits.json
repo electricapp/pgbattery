@@ -1,0 +1,4 @@
+{
+  "broke": "R2: node 1 is away as node 3 is promoted and opens under async. Node 2 streams from it, so it proposes sync, and node 2 dies before that commits. The proposal misses its deadline and stays in the log. Once node 1 is back there is a quorum and no standby, and async is still what was applied last. Every disk is slow, so the old proposal commits some time after the quorum returns. The mode is read from the whole log.",
+  "schedule": {"timings":{"disconnect_ms":2000},"strikes":[[390,{"Cut":{"node":1,"inbound":true,"outbound":true}},11485],[510,{"Crash":1},600],[2590,{"SlowDisk":3},12890],[2590,{"SlowDisk":2},5600],[8280,{"Crash":2},9440],[11000,{"SlowDisk":1},6000]],"over_ms":17720}
+}

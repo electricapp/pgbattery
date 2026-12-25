@@ -144,7 +144,8 @@ impl Wal {
         if lsn == self.end().lsn {
             return Some(&[]);
         }
-        let next = self.0.iter().position(|record| record.start == lsn)?;
+        // From the end, where a standby that streams always is.
+        let next = self.0.iter().rposition(|record| record.start == lsn)?;
         self.0.get(next..)
     }
 
@@ -198,6 +199,12 @@ impl Wal {
             timeline: ours.timeline,
             lsn,
         })
+    }
+
+    /// Whether a client's write lies past `lsn`.
+    pub(super) fn writes_past(&self, lsn: u64) -> bool {
+        let mut newest = self.0.iter().rev().take_while(|record| record.end > lsn);
+        newest.any(|record| record.write.is_some())
     }
 
     /// Discard what lies past `lsn`.

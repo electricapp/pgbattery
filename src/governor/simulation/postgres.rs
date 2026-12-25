@@ -24,6 +24,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout, timeout_at};
 
 use super::Sabotage;
+use super::boundary::Boundary;
+use super::coverage::Situation;
 use super::history::{History, Shown};
 use super::net::{Net, Stream, node_at, pg_addr};
 use super::runtime::HostClock;
@@ -36,11 +38,11 @@ use crate::supervisor::{
 };
 
 /// `wal_sender_timeout`, and how long a libpq client waits on a silent peer.
-const PEER_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(10);
 /// `wal_receiver_timeout`, left at its default.
 const RECEIVER_TIMEOUT: Duration = Duration::from_mins(1);
 /// `wal_retrieve_retry_interval`, left at its default.
-const RECEIVER_RETRY: Duration = Duration::from_secs(5);
+pub(super) const RECEIVER_RETRY: Duration = Duration::from_secs(5);
 /// `archive_timeout`, as pgbattery configures it.
 const ARCHIVE_TIMEOUT: Duration = Duration::from_mins(1);
 /// How long the leader probe of a demotion waits.
@@ -137,6 +139,10 @@ struct Server {
     receiver: Option<JoinHandle<()>>,
     postmaster: JoinHandle<()>,
     housekeeper: JoinHandle<()>,
+    /// Since when no standby has been connected, while none is.
+    alone_since: Duration,
+    /// When the reconciler last read `pg_stat_replication`.
+    sampled: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -147,6 +153,8 @@ struct Walsender {
     /// Its WAL is another history's from some point on. `PostgreSQL` cannot
     /// tell; the oracle can.
     diverged: bool,
+    /// When its standby last reported.
+    heard: Duration,
 }
 
 struct Commit {
@@ -347,6 +355,19 @@ impl DataDirectory {
         }
     }
 
+    /// What this primary's part of `boundary` counts from, while it does.
+    pub(super) fn counts_from(&self, boundary: Boundary) -> Option<Duration> {
+        let pg = self.0.lock();
+        let server = pg.server.as_ref().filter(|_| pg.is_primary())?;
+        let (alone, sync) = (server.standbys.is_empty(), !pg.sync_names.is_empty());
+        match boundary {
+            Boundary::PeerTimeout => server.standbys.values().map(|s| s.heard).min(),
+            Boundary::AsyncFallback => (alone && sync).then_some(server.alone_since),
+            Boundary::ReturnToSync => (!alone && !sync).then_some(server.sampled),
+            _ => None,
+        }
+    }
+
     /// The host died: its server went with it.
     pub(super) fn lost_server(&self) {
         self.0.lock().server = None;
@@ -490,7 +511,7 @@ impl Pg {
                 pg.wal.shutdown_checkpoint(self.archiving);
                 let unsaid = self.sabotage == Some(Sabotage::RecoversUnsaid);
                 pg.recovered_from = (!unsaid).then_some(end);
-                self.history.tally(|t| t.recovered_in_place += 1);
+                self.history.reached(Situation::RecoveredInPlace);
                 self.log(format_args!(
                     "recovered in place from {}/{:X}",
                     end.timeline, end.lsn
@@ -510,6 +531,8 @@ impl Pg {
             receiver: upstream.map(|upstream| tokio::spawn(self.clone().receive(upstream))),
             postmaster: tokio::spawn(self.clone().accept()),
             housekeeper: tokio::spawn(self.clone().keep_house()),
+            alone_since: self.clock.elapsed(),
+            sampled: self.clock.elapsed(),
         });
     }
 
@@ -554,6 +577,7 @@ impl Pg {
                 named,
                 flushed: from.lsn,
                 diverged: false,
+                heard: self.clock.elapsed(),
             };
             return self.send_wal(connection, stream, standby, from).await;
         }
@@ -595,6 +619,9 @@ impl Pg {
             }
             let timeline = pg.newest_history;
             let server = pg.server.as_mut().unwrap();
+            if server.standbys.values().any(|standby| standby.node == node) {
+                self.history.reached(Situation::StandbyListedTwice);
+            }
             let diverged = place == Place::Past;
             let standby = Walsender {
                 diverged,
@@ -615,6 +642,10 @@ impl Pg {
         stream.send(&Answer::Following { timeline });
         let mut sent = from.lsn;
         let mut heard = tokio::time::Instant::now();
+        let patience = match self.sabotage {
+            Some(Sabotage::SilentStandbyIsKept) => Duration::from_hours(1),
+            _ => PEER_TIMEOUT,
+        };
         let ended = loop {
             let moved = wal_moved.notified();
             let records = {
@@ -627,7 +658,7 @@ impl Pg {
             }
             tokio::select! {
                 biased;
-                flushed = timeout_at(heard + PEER_TIMEOUT, stream.recv::<Flushed>()) => {
+                flushed = timeout_at(heard + patience, stream.recv::<Flushed>()) => {
                     let Ok(Ok(Flushed(lsn))) = flushed else {
                         break flushed.map(drop);
                     };
@@ -637,6 +668,7 @@ impl Pg {
                     let server = pg.server.as_mut();
                     if let Some(standby) = server.and_then(|s| s.standbys.get_mut(&connection)) {
                         standby.flushed = lsn;
+                        standby.heard = self.clock.elapsed();
                     }
                     self.acknowledge(&mut pg);
                 }
@@ -654,6 +686,9 @@ impl Pg {
         let mut pg = self.data.0.lock();
         if let Some(server) = pg.server.as_mut() {
             server.standbys.remove(&connection);
+            if server.standbys.is_empty() {
+                server.alone_since = self.clock.elapsed();
+            }
             self.acknowledge(&mut pg);
         }
     }
@@ -849,6 +884,9 @@ impl Pg {
         let rewound = fork.map(|fork| {
             let mut pg = self.data.0.lock();
             let mut wal = std::mem::replace(&mut pg.wal, Wal::founding());
+            if wal.writes_past(fork.lsn) {
+                self.history.reached(Situation::WriteDiscarded);
+            }
             wal.truncate(fork.lsn);
             pg.standby = true;
             pg.upstream = None;
@@ -858,7 +896,9 @@ impl Pg {
             pg.recovered_from = None;
             wal
         });
+        self.history.begins(self.node, Situation::RewindCutShort);
         self.takes(300..1_500).await;
+        self.history.ends(self.node, Situation::RewindCutShort);
         {
             let mut pg = self.data.0.lock();
             if let Some(rewound) = rewound {
@@ -873,7 +913,7 @@ impl Pg {
         }
         if let Some(fork) = fork {
             let discarded = end.saturating_sub(fork.lsn);
-            self.history.tally(|t| t.rewinds += 1);
+            self.history.reached(Situation::Rewind);
             self.log(format_args!(
                 "rewound {discarded} bytes to {}/{:X}",
                 fork.timeline, fork.lsn
@@ -937,7 +977,9 @@ impl PgControl for Pg {
         if !standby {
             return Ok(());
         }
+        self.history.begins(self.node, Situation::PromotionCutShort);
         self.takes(50..300).await;
+        self.history.ends(self.node, Situation::PromotionCutShort);
         let mut pg = self.data.0.lock();
         pg.newest_history += 1;
         let timeline = pg.newest_history;
@@ -946,7 +988,6 @@ impl PgControl for Pg {
         pg.standby = false;
         pg.promotions += 1;
         drop(pg);
-        self.history.tally(|t| t.promotions += 1);
         self.log(format_args!("promoted onto timeline {timeline}"));
         Ok(())
     }
@@ -1093,6 +1134,10 @@ impl PgControl for Pg {
                 .await;
         }
         self.query(|pg| {
+            let orphan = pg.standby && pg.server.as_ref().is_some_and(|s| !s.streaming);
+            if orphan && self.sabotage == Some(Sabotage::OrphansDoNotSettle) {
+                return SettledWal::Attached;
+            }
             let settled = if pg.standby {
                 pg.upstream.is_none_or(|upstream| upstream == leader)
             } else {
@@ -1187,9 +1232,10 @@ impl PgControl for Pg {
             let sync = pg.sync_standbys();
             let listed = pg.sync_list().map_or_default(|(_, names)| names);
             let end = pg.wal.end().lsn;
-            let Some(server) = &pg.server else {
+            let Some(server) = &mut pg.server else {
                 return Vec::new();
             };
+            server.sampled = self.clock.elapsed();
             server
                 .standbys
                 .iter()
@@ -1219,6 +1265,11 @@ impl PgControl for Pg {
 
     async fn set_sync_standby_names(&self, names: &str) -> Result<()> {
         let lands = self.sabotage != Some(Sabotage::SyncListNeverLands);
+        let everybody = names.replacen("FIRST 1 ", "FIRST 2 ", 1);
+        let names = match self.sabotage {
+            Some(Sabotage::CommitWaitsForEverybody) => everybody.as_str(),
+            _ => names,
+        };
         self.query(|pg| {
             if lands && pg.sync_names != names {
                 self.log(format_args!("sync list becomes \"{names}\""));
@@ -1307,12 +1358,16 @@ impl PgFence for FenceSession {
         if self.0.sabotage == Some(Sabotage::FenceClosesNothing) {
             return Ok(());
         }
-        self.0.history.tally(|t| t.fences += 1);
+        self.0.history.reached(Situation::LapsedLeaseFenced);
         self.0.set_readonly(true).await
     }
 
     async fn terminate_client_backends(&self) -> Result<String> {
-        self.0.query(|pg| pg.end_sessions().to_string()).await
+        let ended = self.0.query(Postgres::end_sessions).await?;
+        if ended > 0 {
+            self.0.history.reached(Situation::OutcomeUnknown);
+        }
+        Ok(ended.to_string())
     }
 }
 

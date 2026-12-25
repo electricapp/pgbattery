@@ -1,0 +1,300 @@
+//! Every kind of fault, in the one place that has to know of it.
+//!
+//! To add one: a variant of [`Fault`], its line in [`Fault::describe`], its row
+//! in [`KINDS`], and its arms in [`World::begin`] and [`World::end`]. The rest
+//! follows from those: a run draws whether the kind is switched on at all, a
+//! sweep fails until the kind has bitten, and a failure prints, replays and
+//! shrinks with it. A kind without a row is not drawn: only a schedule that is
+//! written down has it.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::time::Duration;
+
+use rand::RngExt as _;
+use serde::{Deserialize, Serialize};
+
+use super::coverage::Situation;
+use super::host::Host;
+use super::net::Weather;
+use super::schedule::World;
+use crate::governor::state_machine::NodeId;
+
+/// What a fault does. It is written into schedules that are kept, so a variant
+/// is renamed with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Fault {
+    /// The link delivers nothing in these directions.
+    Cut {
+        node: NodeId,
+        inbound: bool,
+        outbound: bool,
+    },
+    CutPair(NodeId, NodeId),
+    Crash(NodeId),
+    /// A crash that is back at once, inside every lease it held or honoured.
+    Bounce(NodeId),
+    Suspend(NodeId),
+    Reset(NodeId, NodeId),
+    Storm,
+    SlowDisk(NodeId),
+    Transfer {
+        to: NodeId,
+    },
+    /// Queries read a table for the first time since it was written, for as
+    /// long as this lasts: that is WAL, on a fenced primary too.
+    HintBits(NodeId),
+    /// A crash that nothing ends.
+    Lose(NodeId),
+    /// An operator removes a lost node, and accepts to lose what only it holds.
+    Remove(NodeId),
+    /// The disk of a node that is down loses the end of its WAL, from the last
+    /// write that all others have.
+    LoseWal(NodeId),
+}
+
+/// What is broken for as long as a fault lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reach {
+    Node(NodeId),
+    Link(NodeId, NodeId),
+    Cluster,
+    /// Nothing: it is over as it lands.
+    Moment,
+}
+
+impl Fault {
+    /// The name of its kind, and its reach.
+    pub(super) const fn describe(self) -> (&'static str, Reach) {
+        match self {
+            Self::Cut { node, .. } => ("cut", Reach::Node(node)),
+            Self::CutPair(a, b) => ("cut-pair", Reach::Link(a, b)),
+            Self::Crash(node) => ("crash", Reach::Node(node)),
+            Self::Bounce(node) => ("bounce", Reach::Node(node)),
+            Self::Suspend(node) => ("suspend", Reach::Node(node)),
+            Self::Reset(..) => ("reset", Reach::Moment),
+            Self::Storm => ("storm", Reach::Cluster),
+            Self::SlowDisk(node) => ("slow-disk", Reach::Node(node)),
+            Self::Transfer { .. } => ("transfer", Reach::Moment),
+            Self::HintBits(node) => ("hint-bits", Reach::Node(node)),
+            Self::Lose(_) => ("lose", Reach::Moment),
+            Self::Remove(_) => ("remove", Reach::Moment),
+            Self::LoseWal(_) => ("lose-wal", Reach::Moment),
+        }
+    }
+}
+
+/// One kind of fault, and its switch.
+pub(super) struct Kind {
+    /// As [`Fault::describe`] names it.
+    pub name: &'static str,
+    /// How often it is drawn, against the others that are on.
+    pub weight: u32,
+    /// How long it lasts, in ms, for a kind that has a length of its own.
+    pub lasts: Option<Range<u64>>,
+    /// One of these against the cluster as it stands. The node is the drawn
+    /// victim, mostly the leader.
+    pub draw: fn(&mut World, NodeId) -> Fault,
+}
+
+pub(super) const KINDS: &[Kind] = &[
+    Kind {
+        name: "cut",
+        weight: 5,
+        lasts: None,
+        draw: |world, node| {
+            let (inbound, outbound) =
+                [(true, true), (true, false), (false, true)][world.pick(&[3, 1, 1])];
+            Fault::Cut {
+                node,
+                inbound,
+                outbound,
+            }
+        },
+    },
+    Kind {
+        name: "cut-pair",
+        weight: 1,
+        lasts: None,
+        draw: |world, node| Fault::CutPair(node, world.other_than(node)),
+    },
+    Kind {
+        name: "crash",
+        weight: 2,
+        lasts: None,
+        draw: |_, node| Fault::Crash(node),
+    },
+    Kind {
+        name: "bounce",
+        weight: 1,
+        lasts: Some(5..100),
+        draw: |world, node| Fault::Bounce(world.other_than(node)),
+    },
+    Kind {
+        name: "suspend",
+        weight: 1,
+        lasts: None,
+        draw: |_, node| Fault::Suspend(node),
+    },
+    Kind {
+        name: "reset",
+        weight: 1,
+        lasts: None,
+        draw: |world, node| Fault::Reset(node, world.other_than(node)),
+    },
+    Kind {
+        name: "storm",
+        weight: 1,
+        lasts: None,
+        draw: |_, _| Fault::Storm,
+    },
+    // A follower's: its Raft falls behind while its WAL keeps up.
+    Kind {
+        name: "slow-disk",
+        weight: 2,
+        lasts: None,
+        draw: |world, node| Fault::SlowDisk(world.other_than(node)),
+    },
+    Kind {
+        name: "transfer",
+        weight: 2,
+        lasts: None,
+        draw: |world, node| Fault::Transfer {
+            to: world.other_than(node),
+        },
+    },
+];
+
+impl World {
+    /// An index into `weights`, each as likely as its weight.
+    pub(super) fn pick(&mut self, weights: &[u32]) -> usize {
+        let mut drawn = self.rng.random_range(0..weights.iter().sum::<u32>());
+        let past = |weight: &u32| {
+            let within = drawn < *weight;
+            drawn = drawn.saturating_sub(*weight);
+            within
+        };
+        weights.iter().position(past).unwrap()
+    }
+
+    pub(super) fn other_than(&mut self, node: NodeId) -> NodeId {
+        let others: Vec<NodeId> = self.members().filter(|id| *id != node).collect();
+        others[self.rng.random_range(0..others.len())]
+    }
+
+    /// Do `fault` to the cluster. False when it found nothing to do it to.
+    pub(super) fn begin(&mut self, fault: Fault) -> bool {
+        let now = self.now;
+        if let (_, Reach::Node(node)) = fault.describe()
+            && !self.members().contains(&node)
+        {
+            return false;
+        }
+        match fault {
+            Fault::Cut { .. } | Fault::CutPair(..) => {
+                for (from, to) in self.links(fault) {
+                    self.net.cut(from, to);
+                }
+            }
+            Fault::Crash(node) | Fault::Bounce(node) => {
+                if !self.host(node).is_up() {
+                    return false;
+                }
+                self.host(node).crash(now);
+            }
+            Fault::Suspend(node) => {
+                if !self.host(node).is_running() {
+                    return false;
+                }
+                self.host(node).suspend(now);
+            }
+            Fault::Reset(a, b) => return self.net.reset(a, b) > 0,
+            Fault::Storm => self.net.set_weather(Weather {
+                max_latency: Duration::from_millis(250),
+                loss_per_mille: 50,
+            }),
+            Fault::SlowDisk(node) => {
+                self.host(node)
+                    .set_slowest_fsync(Duration::from_millis(600));
+            }
+            Fault::Transfer { to } => {
+                let Some(leader) = self.hosts.iter().find(|host| host.leads()) else {
+                    return false;
+                };
+                leader.transfer(to);
+            }
+            Fault::HintBits(node) => {
+                self.queried.insert(node);
+            }
+            Fault::Lose(node) => self.host(node).crash(now),
+            Fault::Remove(lost) => {
+                let Some(leader) = self.hosts.iter().find(|host| host.leads()) else {
+                    return false;
+                };
+                leader.remove(lost);
+                let kept = self.disks_but(lost).flatten().collect();
+                self.history.let_go_of_all_but(&kept);
+            }
+            Fault::LoseWal(node) => {
+                let held = self.disks_but(node).map(BTreeSet::from_iter);
+                let all = held.reduce(|one, other| &one & &other).unwrap_or_default();
+                self.host(node).data().lose_wal_from_the_last(&all);
+            }
+        }
+        true
+    }
+
+    /// The writes in the WAL of each node but `without`.
+    fn disks_but(&self, without: NodeId) -> impl Iterator<Item = Vec<u64>> {
+        let disks = self.members().zip(&self.hosts);
+        let others = disks.filter(move |(node, _)| *node != without);
+        others.map(|(_, host)| host.data().writes())
+    }
+
+    /// Undo `fault`. False when there was nothing left to undo.
+    pub(super) fn end(&mut self, fault: Fault) -> bool {
+        let now = self.now;
+        match fault {
+            Fault::Cut { .. } | Fault::CutPair(..) => {
+                for (from, to) in self.links(fault) {
+                    if self.net.heal(from, to, now) > 0 {
+                        self.history.reached(Situation::SegmentsHeld);
+                    }
+                }
+            }
+            Fault::Crash(node) | Fault::Bounce(node) => {
+                if self.host(node).is_up() {
+                    return false;
+                }
+                self.host(node).boot(now);
+            }
+            Fault::Suspend(node) => self.host(node).resume(now),
+            Fault::Storm => self.net.set_weather(Weather::CALM),
+            Fault::SlowDisk(node) => self.host(node).set_slowest_fsync(Host::ORDINARY_FSYNC),
+            Fault::HintBits(node) => return self.queried.remove(&node),
+            Fault::Reset(..)
+            | Fault::Transfer { .. }
+            | Fault::Lose(_)
+            | Fault::Remove(_)
+            | Fault::LoseWal(_) => return false,
+        }
+        true
+    }
+
+    fn links(&self, fault: Fault) -> Vec<(NodeId, NodeId)> {
+        match fault {
+            Fault::Cut {
+                node,
+                inbound,
+                outbound,
+            } => self
+                .members()
+                .filter(|other| *other != node)
+                .flat_map(|other| [(outbound, (node, other)), (inbound, (other, node))])
+                .filter_map(|(cut, link)| cut.then_some(link))
+                .collect(),
+            Fault::CutPair(a, b) => vec![(a, b), (b, a)],
+            _ => Vec::new(),
+        }
+    }
+}

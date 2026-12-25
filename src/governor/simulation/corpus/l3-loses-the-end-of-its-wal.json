@@ -1,0 +1,5 @@
+{
+  "broke": "L3: every node loses power, and node 1 its last commits with it, which both others have. Node 2 is the only one of those that is back soon. Node 1 recovers in place, and its own records are where the lost ones were, and may reach further. Where its WAL ended before that is on record.",
+  "planted": ["RecoversUnsaid", "L3"],
+  "schedule": {"timings":{"disconnect_ms":60000},"strikes":[[8000,{"Crash":1},1000],[8000,{"Crash":2},1000],[8000,{"Crash":3},20000],[8001,{"LoseWal":1},0]],"over_ms":28000}
+}

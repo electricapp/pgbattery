@@ -1,7 +1,8 @@
-//! One seed's run: form a cluster, break it in ways the seed chooses, heal
-//! it, and hold what is left to its promises.
+//! One run: form a cluster, break it as the schedule says, heal a quorum of
+//! it, then all of it, and hold what is left to its promises.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
@@ -10,160 +11,116 @@ use parking_lot::Mutex;
 use rand::rngs::SmallRng;
 use rand::{Rng as _, RngExt as _, SeedableRng as _};
 
+use super::boundary::{Aim, Boundary};
+use super::coverage::{Claim, Coverage, Situation};
+use super::faults::{Fault, KINDS, Reach};
 use super::history::{History, Observation};
 use super::host::{Host, Seat};
-use super::net::{Net, Weather};
+use super::net::Net;
+use super::postgres::{PEER_TIMEOUT, RECEIVER_RETRY};
 use super::runtime::SimulationThread;
-use super::{STEP, Sabotage, archiving};
-use crate::config::constants::{
-    DEFAULT_ELECTION_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, REPLICA_DISCONNECT_TIMEOUT_MS,
-};
+use super::swarm::{self, MAX_TIMED, Mix, Schedule, Timings};
+use super::{STEP, Sabotage, switched_on};
+use crate::governor::DEFAULT_LEASE_DURATION;
 use crate::governor::state_machine::NodeId;
 
-const MEMBERS: [NodeId; 3] = [1, 2, 3];
-
+/// Longer than the model takes to start a server.
+pub(super) const FOUNDER_LEADS_BY: Duration = Duration::from_millis(700);
 /// How long the founding cluster may take to serve every member.
 const FORMATION_BOUND: Duration = Duration::from_mins(1);
-/// V1: a writable leader this soon after the last fault heals.
-const RECOVERY_BOUND: Duration = Duration::from_secs(30);
-/// V2: every member streaming again this soon after it.
+/// V2: every member streaming again this soon after the last fault heals.
 const RESYNC_BOUND: Duration = Duration::from_mins(2);
 /// Docker's restart of a process that exited.
 const RESTART: Duration = Duration::from_secs(1);
 /// How often [`Fault::HintBits`] writes.
-const HINT_BITS_EVERY: Duration = Duration::from_millis(50);
-
-/// What a fault does, and what ends it.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Fault {
-    /// The link delivers nothing in these directions.
-    Cut {
-        node: NodeId,
-        inbound: bool,
-        outbound: bool,
-    },
-    CutPair(NodeId, NodeId),
-    Crash(NodeId),
-    /// A crash that is back at once, inside every lease it held or honoured.
-    Bounce(NodeId),
-    Suspend(NodeId),
-    Reset(NodeId, NodeId),
-    Storm,
-    SlowDisk(NodeId),
-    Transfer {
-        to: NodeId,
-    },
-    /// Queries read a table for the first time since it was written, for as
-    /// long as this lasts: that is WAL, on a fenced primary too.
-    HintBits(NodeId),
-    /// A crash that nothing ends.
-    Lose(NodeId),
-    /// An operator removes a lost node, and accepts to lose what only it holds.
-    Remove(NodeId),
-    /// The disk of a node that is down loses the end of its WAL, from the last
-    /// write that both others have.
-    LoseWal(NodeId),
-}
+const HINT_BITS_EVERY_MS: u128 = 50;
 
 #[derive(Debug, Clone, Copy)]
 enum Event {
     /// Draw a fault and apply it to the cluster as it is then.
-    Strike(u64),
+    Strike,
+    /// Do so around the moment a timer of this node runs out.
+    AimedStrike(Aim, NodeId),
+    /// Draw who is healed when the faults stop, and strike at the others.
+    PickQuorum,
     Apply(Fault, Duration),
     End(Fault),
 }
 
 /// What breaks the cluster.
+#[derive(Clone)]
 pub(super) enum Plan {
-    /// Faults and timings drawn from the seed, without the faults numbered.
-    Drawn { except: BTreeSet<u64> },
-    /// The seed decides only the delays. A drawn schedule is lost when the
-    /// draw changes; one worth keeping is written down.
-    Scripted(&'static Script),
+    /// Whatever the seed draws.
+    Drawn,
+    /// What is written, under the seed's delays.
+    Written(Schedule),
 }
 
-pub(super) struct Script {
-    pub timings: Timings,
-    /// When after the cluster first serves, what, and for how long, in ms.
-    pub faults: &'static [(u64, Fault, u64)],
-    /// Whoever leads once those are over is lost for good.
-    pub then_loses_leader: bool,
-    /// Servers that archive their WAL.
-    pub archiving: bool,
-}
-
-/// The configured timings schedules differ in.
-#[derive(Debug, Clone, Copy)]
-#[allow(
-    clippy::struct_field_names,
-    reason = "named for the config keys, whose unit is in the name"
-)]
-pub(super) struct Timings {
-    pub election_ms: u64,
-    pub heartbeat_ms: u64,
-    /// How long without a standby before the leader falls back to async.
-    pub disconnect_ms: u64,
-}
-
-impl Timings {
-    fn draw(rng: &mut SmallRng) -> Self {
-        // The default, whose election timeout makes voters wait out a whole
-        // lease, and one so short that only the hold-down does.
-        let (election_ms, heartbeat_ms) = [
-            (DEFAULT_ELECTION_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS),
-            (300, 100),
-        ][rng.random_range(0..2)];
-        Self {
-            election_ms,
-            heartbeat_ms,
-            // The default, and two that reach the fallback inside a fault.
-            disconnect_ms: [REPLICA_DISCONNECT_TIMEOUT_MS, 5_000, 2_000][rng.random_range(0..3)],
-        }
-    }
+pub(super) struct Ran {
+    pub history: History,
+    /// What it was given, with the strikes as they landed: under the same
+    /// seed, the same run again.
+    pub schedule: Schedule,
+    pub coverage: Coverage,
 }
 
 pub(super) struct World {
-    now: Duration,
-    rng: SmallRng,
-    net: Net,
-    hosts: Vec<Host>,
-    history: History,
-    /// By time, then in the order they were planned.
-    events: BTreeMap<(Duration, u64), Event>,
+    pub(super) now: Duration,
+    /// Draws the faults, and nothing in a run whose faults are written.
+    pub(super) rng: SmallRng,
+    pub(super) net: Net,
+    pub(super) hosts: Vec<Host>,
+    pub(super) history: History,
+    /// By time, what breaks before what heals, then as they were planned.
+    events: BTreeMap<(Duration, bool, u64), Event>,
     planned: u64,
-    /// Strikes that wait for the cluster to turn, and land just after: what
-    /// some nodes know by then and others do not is where a race would be.
-    ambushes: std::ops::Range<u64>,
-    plan: Plan,
+    /// What this run is given. The strikes a seed draws are added as they land.
+    schedule: Schedule,
+    mix: Option<Mix>,
+    /// When the founding cluster first served. Strikes are timed from then.
+    served: Option<Duration>,
+    /// The nodes whose tables are read for the first time.
+    pub(super) queried: BTreeSet<NodeId>,
     _thread: SimulationThread,
 }
 
-/// The most strikes one seed plans.
-pub(super) const MAX_STRIKES: u64 = 8;
+/// The generator of one thing the seed decides. Each has its own, so that one
+/// drawing more leaves the rest as they were.
+fn stream(seed: u64, of: &str) -> SmallRng {
+    // FNV-1a.
+    let named = of.bytes().fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    SmallRng::seed_from_u64(seed ^ named)
+}
 
 impl World {
     pub(super) fn new(seed: u64, plan: Plan, sabotage: Option<Sabotage>) -> Self {
-        let mut rng = SmallRng::seed_from_u64(seed);
-        let thread = SimulationThread::new(rng.next_u64());
-        let history = History::default();
-        let net = Net::new(rng.next_u64(), history.clone());
-        let writes = Arc::new(AtomicU64::new(1));
-        let (timings, archiving) = match &plan {
-            Plan::Drawn { .. } => (Timings::draw(&mut rng), archiving()),
-            Plan::Scripted(script) => (script.timings, script.archiving),
+        let mut rng = stream(seed, "faults");
+        let (schedule, mix) = match plan {
+            Plan::Drawn => {
+                let (schedule, mix) = swarm::draw(&mut rng);
+                (schedule, Some(mix))
+            }
+            Plan::Written(schedule) => (schedule, None),
         };
-        let hosts = MEMBERS
-            .into_iter()
+        let thread = SimulationThread::new(stream(seed, "raft").next_u64());
+        let history = History::default();
+        let net = Net::new(stream(seed, "net").next_u64(), history.clone());
+        let writes = Arc::new(AtomicU64::new(1));
+        let hosts = (1..=schedule.nodes)
             .map(|node| {
                 Host::new(Seat {
                     node,
-                    members: MEMBERS.to_vec(),
+                    members: (1..=schedule.nodes).collect(),
                     net: net.clone(),
                     history: history.clone(),
-                    rng: Arc::new(Mutex::new(SmallRng::seed_from_u64(rng.next_u64()))),
+                    rng: Arc::new(Mutex::new(stream(seed, &format!("node {node}")))),
                     writes: Arc::clone(&writes),
-                    timings,
-                    archiving,
+                    timings: schedule.timings,
+                    clients: schedule.clients,
+                    pause_ms: schedule.pause_ms,
+                    archiving: schedule.archiving,
                     sabotage,
                 })
             })
@@ -176,21 +133,38 @@ impl World {
             history,
             events: BTreeMap::new(),
             planned: 0,
-            ambushes: 0..0,
-            plan,
+            schedule,
+            mix,
+            served: None,
+            queried: BTreeSet::new(),
             _thread: thread,
         }
     }
 
-    pub(super) fn run(mut self) -> History {
-        for host in &mut self.hosts {
-            host.boot(Duration::ZERO);
+    pub(super) fn members(&self) -> RangeInclusive<NodeId> {
+        1..=self.schedule.nodes
+    }
+
+    pub(super) fn run(mut self) -> Ran {
+        // A standby that finds no primary waits seconds to ask again, so the
+        // founder comes first.
+        self.host(1).boot(Duration::ZERO);
+        while self.now < FOUNDER_LEADS_BY {
+            self.step();
+        }
+        for host in self.hosts.iter_mut().skip(1) {
+            host.boot(self.now);
         }
         self.live();
+        let coverage = self.history.coverage(self.now);
         for host in &mut self.hosts {
             host.crash(self.now);
         }
-        self.history
+        Ran {
+            history: self.history,
+            schedule: self.schedule,
+            coverage,
+        }
     }
 
     fn live(&mut self) {
@@ -198,68 +172,92 @@ impl World {
             self.verdict("V1", "the founding cluster never served");
             return;
         }
+        self.served = Some(self.now);
         self.plan_strikes();
-        while !self.events.is_empty() && self.history.violation().is_none() {
+        let over = self.now + Duration::from_millis(self.schedule.over_ms);
+        while self.now < over && self.history.violation().is_none() {
             self.step();
         }
-        self.ambushes = 0..0;
-        self.net.set_weather(Weather::CALM);
-        self.net.heal_all(self.now);
+        self.fire();
+        let broken = self.freeze();
+        self.quorum_serves();
+        for fault in broken {
+            self.end_now(fault);
+        }
         self.history.fault(self.now, "over");
-
-        // Whoever a node replaces its directory from may have the last copy of
-        // a write, and then two do not serve without it.
-        let replacing = self.hosts.iter().any(|host| host.data().gave_up());
-        if self.history.violation().is_none()
-            && let Some(lost) = self.last_loss()
-            && !replacing
-        {
-            self.lose_for_good(lost);
-        }
-        if !self.runs_until(RECOVERY_BOUND, |world| world.hosts.iter().any(Host::serves)) {
-            self.verdict("V1", "no writable leader within 30 s of the last fault");
-        }
         if !self.runs_until(RESYNC_BOUND, Self::serves_everyone) {
             self.verdict("V2", "a member is not streaming 2 min after the last fault");
         }
-        if let Some((host, node)) = self.hosts.iter().zip(MEMBERS).find(|(h, _)| h.serves()) {
+        let mut hosts = self.hosts.iter().zip(self.members());
+        if let Some((host, node)) = hosts.find(|(host, _)| host.serves()) {
             self.history.settled(self.now, node, &host.data().writes());
         }
     }
 
-    /// Which node the end of the schedule takes, if any.
-    fn last_loss(&mut self) -> Option<NodeId> {
-        match &self.plan {
-            Plan::Drawn { .. } => self.rng.random_bool(0.5).then(|| self.victim()),
-            Plan::Scripted(script) if script.then_loses_leader => self.leader(),
-            Plan::Scripted(_) => None,
+    /// No more faults. The quorum is healed; what else is broken stays so,
+    /// and is returned.
+    fn freeze(&mut self) -> Vec<Fault> {
+        self.mix = None;
+        let ends = std::mem::take(&mut self.events).into_values();
+        let lasting = ends.filter_map(|event| match event {
+            Event::End(fault) => Some(fault),
+            _ => None,
+        });
+        let quorum = self.schedule.quorum.clone();
+        let (stays, heals): (Vec<Fault>, Vec<Fault>) = lasting.partition(|fault| {
+            let (_, reach) = fault.describe();
+            match reach {
+                Reach::Node(node) => !quorum.contains(&node),
+                Reach::Link(a, b) => !quorum.contains(&a) || !quorum.contains(&b),
+                Reach::Cluster | Reach::Moment => false,
+            }
+        });
+        for fault in heals {
+            self.end_now(fault);
         }
+        self.history.fault(
+            self.now,
+            format_args!("frozen: {stays:?} but for {quorum:?}"),
+        );
+        if !stays.is_empty() {
+            self.history.reached(Situation::QuorumLeftAlone);
+        }
+        stays
     }
 
-    /// The last fault takes a node that does not come back, at whatever point
-    /// the two others are. One of them has to serve, whatever each holds that
-    /// the other lacks.
-    fn lose_for_good(&mut self, lost: NodeId) {
-        let now = self.now;
-        self.host(lost).crash(now);
-        self.history.tally(|t| t.losses += 1);
-        self.history
-            .fault(now, format_args!("node{lost} is lost for good"));
-        if !self.runs_until(RECOVERY_BOUND, |world| world.hosts.iter().any(Host::serves)) {
-            let held = self.hosts.iter().map(Host::holds).collect::<Vec<_>>();
-            self.verdict(
-                "V1",
-                &format!("two survivors do not serve, holding {held:?}"),
-            );
+    /// V1: a quorum that can talk elects, opens and serves, whatever has
+    /// become of the rest.
+    ///
+    /// Unless one of it was replacing its directory. What it gave up may be the
+    /// last copy of a write but for one outside, which the others wait for.
+    fn quorum_serves(&mut self) {
+        // A deposed leader acknowledges nothing past its lease.
+        let from = self.now + DEFAULT_LEASE_DURATION;
+        let bound = service_bound(self.schedule.timings);
+        let began = self.now;
+        if self.runs_until(bound, |world| world.history.last_acked() > from) {
+            self.history.served_after(self.now.saturating_sub(began));
             return;
         }
-        let now = self.now;
-        self.host(lost).boot(now);
-        self.history.fault(now, format_args!("node{lost} returns"));
+        let quorum = self.schedule.quorum.clone();
+        let held: Vec<_> = quorum.iter().map(|id| self.host(*id).holds()).collect();
+        if !quorum.iter().any(|id| self.host(*id).data().gave_up()) {
+            let bound = bound.as_secs();
+            self.verdict(
+                "V1",
+                format_args!(
+                    "a healed quorum acknowledged no write within {bound} s, holding {held:?}"
+                ),
+            );
+        } else if self.history.violation().is_none() {
+            self.history.stalemate();
+            self.history
+                .fault(self.now, format_args!("stalemate: {held:?}"));
+        }
     }
 
     /// A liveness verdict, unless a safety one already ended the run.
-    fn verdict(&self, contract: &str, what: &str) {
+    fn verdict(&self, contract: &str, what: impl std::fmt::Display) {
         if self.history.violation().is_none() {
             self.history.violate(self.now, contract, what);
         }
@@ -282,17 +280,41 @@ impl World {
         true
     }
 
-    fn step(&mut self) {
+    /// Everything planned for this moment or before it.
+    fn fire(&mut self) {
         while let Some(event) = self.events.first_entry() {
-            if event.key().0 > self.now {
+            let at = event.key().0;
+            if at > self.now {
                 break;
             }
             match event.remove() {
-                Event::Strike(number) => self.strike(number),
-                Event::Apply(fault, lasts) => self.apply(fault, lasts),
-                Event::End(fault) => self.end(fault),
+                Event::Strike => {
+                    let node = self.victim();
+                    self.strike(at, node);
+                }
+                Event::AimedStrike(aim, node) => {
+                    // Half at the node whose timer it is.
+                    let node = if self.rng.random_bool(0.5) {
+                        node
+                    } else {
+                        self.victim()
+                    };
+                    if self.strike(at, node) {
+                        let landing = Claim::Landing(aim.boundary, aim.side);
+                        self.history.reached(landing);
+                    }
+                }
+                Event::PickQuorum => self.pick_quorum(at),
+                Event::Apply(fault, lasts) => {
+                    self.apply(at, fault, lasts);
+                }
+                Event::End(fault) => self.end_now(fault),
             }
         }
+    }
+
+    fn step(&mut self) {
+        self.fire();
         self.now += STEP;
         let seen: Vec<Observation> = self
             .hosts
@@ -302,26 +324,32 @@ impl World {
         self.history.observe(self.now, &seen);
         self.notice_readers();
         self.history.hold_shown(self.now, || {
-            let disks = MEMBERS.into_iter().zip(&self.hosts);
+            let disks = self.members().zip(&self.hosts);
             disks
                 .map(|(node, host)| (node, host.data().writes()))
                 .collect()
         });
-        if self.history.turned()
-            && self.rng.random_bool(0.4)
-            && let Some(number) = self.ambushes.next()
-        {
-            let after = self.millis(1..600);
-            self.schedule(after, Event::Strike(number));
+        if self.now.as_millis().is_multiple_of(HINT_BITS_EVERY_MS) {
+            for node in self.queried.clone() {
+                self.host(node).data().write_hint_bits();
+            }
+        }
+        let turned = self.history.turned();
+        if self.served.is_some() {
+            if turned {
+                self.ambush();
+            }
+            self.take_aim();
         }
         if let Some(panic) = SimulationThread::panic() {
             self.history.violate(self.now, "no panic", panic);
         }
-        for (index, node) in (0..).zip(MEMBERS) {
-            if self.hosts[index].has_exited() {
+        for node in self.members() {
+            if self.host(node).has_exited() {
                 self.history
                     .fault(self.now, format_args!("node{node} exited"));
-                self.hosts[index].crash(self.now);
+                let now = self.now;
+                self.host(node).crash(now);
                 self.schedule(RESTART, Event::End(Fault::Crash(node)));
             }
         }
@@ -332,9 +360,9 @@ impl World {
     fn notice_readers(&self) {
         let relayed_to: Vec<Option<NodeId>> = self.hosts.iter().map(Host::relays_to).collect();
         let released: Vec<bool> = self.hosts.iter().map(|h| h.data().has_released()).collect();
-        for (reader, leader) in MEMBERS.into_iter().zip(&relayed_to) {
+        for (reader, leader) in self.members().zip(&relayed_to) {
             let begins = self.history.begins_to_relay(reader, *leader);
-            let shown = MEMBERS.into_iter().zip(&self.hosts).zip(&released);
+            let shown = self.members().zip(&self.hosts).zip(&released);
             for ((node, host), released) in shown {
                 if *leader == Some(node) && (begins || *released) {
                     self.history.showed(host.data().shows(node));
@@ -344,224 +372,191 @@ impl World {
     }
 
     fn schedule(&mut self, after: Duration, event: Event) {
-        self.events.insert((self.now + after, self.planned), event);
+        let heals = matches!(event, Event::End(_));
+        self.events
+            .insert((self.now + after, heals, self.planned), event);
         self.planned += 1;
     }
 
-    fn millis(&mut self, range: std::ops::Range<u64>) -> Duration {
+    fn millis(&mut self, range: Range<u64>) -> Duration {
         Duration::from_millis(self.rng.random_range(range))
     }
 
     fn plan_strikes(&mut self) {
-        if let Plan::Scripted(script) = self.plan {
-            for (after, fault, lasts) in script.faults {
-                let apply = Event::Apply(*fault, Duration::from_millis(*lasts));
-                self.schedule(Duration::from_millis(*after), apply);
+        let Some(mix) = self.mix.clone() else {
+            for (after, fault, lasts) in self.schedule.strikes.clone() {
+                let apply = Event::Apply(fault, Duration::from_millis(lasts));
+                self.schedule(Duration::from_millis(after), apply);
             }
             return;
+        };
+        let over = Duration::from_millis(self.schedule.over_ms);
+        let mut after = self.millis(0..mix.gap_ms);
+        for _ in 0..MAX_TIMED {
+            if after >= over {
+                break;
+            }
+            self.schedule(after, Event::Strike);
+            after += self.millis(1..mix.gap_ms);
         }
-        let strikes = self.rng.random_range(3..=MAX_STRIKES);
-        let timed = strikes - self.rng.random_range(0..=strikes / 2);
-        self.ambushes = timed..strikes;
-        let mut after = Duration::ZERO;
-        for number in 0..timed {
-            // Half land inside a lease of the one before: what one fault
-            // leaves half done is what the next one can break.
-            after += if self.rng.random_bool(0.5) {
-                self.millis(1..2_000)
-            } else {
-                self.millis(2_000..6_000)
-            };
-            self.schedule(after, Event::Strike(number));
+        self.schedule(over, Event::PickQuorum);
+        if switched_on().is_none()
+            && let Some(aim) = mix.aim
+        {
+            self.lead_to(aim.boundary);
         }
     }
 
-    fn host(&mut self, node: NodeId) -> &mut Host {
-        let index = MEMBERS.iter().position(|member| *member == node).unwrap();
-        &mut self.hosts[index]
+    /// Bring about what starts the timer behind `boundary`, if few runs would.
+    fn lead_to(&mut self, boundary: Boundary) {
+        let Some(leader) = self.leader() else {
+            return;
+        };
+        let silent = self.other_than(leader);
+        for other in self.members().filter(|node| *node != leader) {
+            let (fault, lasts) = match boundary {
+                // Every standby loses its stream, and asks again in a while.
+                Boundary::AsyncFallback | Boundary::ReturnToSync => {
+                    (Fault::Reset(leader, other), Duration::ZERO)
+                }
+                Boundary::PeerTimeout if other == silent => {
+                    (Fault::CutPair(leader, other), PEER_TIMEOUT * 2)
+                }
+                _ => continue,
+            };
+            let after = self.millis(0..200);
+            self.schedule(after, Event::Apply(fault, lasts));
+        }
+    }
+
+    /// Leave a bare majority to be healed. The others, the leader first if the
+    /// run is after leaders, are struck once more, half of them dead for good.
+    fn pick_quorum(&mut self, at: Duration) {
+        let mut quorum: Vec<NodeId> = self.members().collect();
+        let mut without = self.victim();
+        while 2 * quorum.len() > self.hosts.len() + 1 {
+            quorum.retain(|id| *id != without);
+            if self.rng.random_bool(0.5) {
+                self.apply(at, Fault::Crash(without), RESTART);
+            } else {
+                self.strike(at, without);
+            }
+            without = quorum[self.rng.random_range(0..quorum.len())];
+        }
+        self.schedule.quorum = quorum;
+    }
+
+    /// Strike just after the cluster turned: what some nodes know by then and
+    /// others do not is where a race would be.
+    fn ambush(&mut self) {
+        let Some(at_turn) = self.mix.as_ref().map(|mix| mix.at_turn) else {
+            return;
+        };
+        if !self.rng.random_bool(at_turn) {
+            return;
+        }
+        let after = self.millis(1..600);
+        if let Some(mix) = &mut self.mix
+            && mix.ambushes > 0
+        {
+            mix.ambushes -= 1;
+            self.schedule(after, Event::Strike);
+        }
+    }
+
+    /// Strike around the moment the timer this run aims at runs out.
+    fn take_aim(&mut self) {
+        let Some(aim) = self.mix.as_ref().and_then(|mix| mix.aim) else {
+            return;
+        };
+        let near = |host: &Host| {
+            let out = host.runs_out(aim.boundary, self.now);
+            out.is_some_and(|out| Aim::is_near(out, self.now))
+        };
+        let Some(index) = self.hosts.iter().position(near) else {
+            return;
+        };
+        if let Some(mix) = &mut self.mix {
+            let left = aim.left - 1;
+            mix.aim = (left > 0).then_some(Aim { left, ..aim });
+        }
+        let node = NodeId::try_from(index).unwrap() + 1;
+        self.schedule(aim.side.wait(), Event::AimedStrike(aim, node));
+    }
+
+    pub(super) fn host(&mut self, node: NodeId) -> &mut Host {
+        &mut self.hosts[usize::try_from(node).unwrap() - 1]
     }
 
     fn leader(&self) -> Option<NodeId> {
-        let mut hosts = self.hosts.iter().zip(MEMBERS);
+        let mut hosts = self.hosts.iter().zip(self.members());
         hosts.find(|(host, _)| host.leads()).map(|(_, node)| node)
     }
 
-    /// Mostly the leader, whose loss is what failover is about.
+    /// The leader, whose loss is what failover is about, or anyone.
     fn victim(&mut self) -> NodeId {
+        let at_leader = self.mix.as_ref().map_or(0.0, |mix| mix.at_leader);
         match self.leader() {
-            Some(leader) if self.rng.random_bool(0.6) => leader,
-            _ => MEMBERS[self.rng.random_range(0..MEMBERS.len())],
+            Some(leader) if self.rng.random_bool(at_leader) => leader,
+            _ => self.rng.random_range(1..=self.schedule.nodes),
         }
     }
 
-    fn other_than(&mut self, node: NodeId) -> NodeId {
-        let others: Vec<NodeId> = MEMBERS.into_iter().filter(|id| *id != node).collect();
-        others[self.rng.random_range(0..others.len())]
-    }
-
-    fn draw(&mut self) -> Fault {
-        let node = self.victim();
-        match self.rng.random_range(0..16) {
-            0..3 => Fault::Cut {
-                node,
-                inbound: true,
-                outbound: true,
-            },
-            3 => Fault::Cut {
-                node,
-                inbound: true,
-                outbound: false,
-            },
-            4 => Fault::Cut {
-                node,
-                inbound: false,
-                outbound: true,
-            },
-            5 => Fault::CutPair(node, self.other_than(node)),
-            6 | 7 => Fault::Crash(node),
-            8 => Fault::Suspend(node),
-            9 => Fault::Reset(node, self.other_than(node)),
-            10 => Fault::Storm,
-            // A follower's: its Raft falls behind while its WAL keeps up.
-            11 | 12 => Fault::SlowDisk(self.other_than(node)),
-            13 => Fault::Bounce(self.other_than(node)),
-            _ => Fault::Transfer {
-                to: self.other_than(node),
-            },
-        }
-    }
-
-    fn strike(&mut self, number: u64) {
-        let fault = self.draw();
-        // Around the constants that matter: a heartbeat, a lease, a timeout.
-        let lasts = match self.rng.random_range(0..4) {
-            _ if matches!(fault, Fault::Bounce(_)) => self.millis(5..100),
-            0 => self.millis(50..1_000),
-            1 | 2 => self.millis(1_000..4_000),
-            _ => self.millis(4_000..14_000),
+    /// Whether what was drawn found something to break.
+    fn strike(&mut self, at: Duration, node: NodeId) -> bool {
+        let Some(mix) = self.mix.clone() else {
+            return false;
         };
-        let skips = matches!(&self.plan, Plan::Drawn { except } if except.contains(&number));
-        if !skips {
-            self.apply(fault, lasts);
-        }
+        let kind = &KINDS[self.pick(&mix.weights)];
+        let fault = (kind.draw)(self, node);
+        let lasts = self.millis(kind.lasts.clone().unwrap_or(mix.lasts));
+        self.apply(at, fault, lasts)
     }
 
-    fn apply(&mut self, fault: Fault, lasts: Duration) {
-        let now = self.now;
-        match fault {
-            Fault::Cut { .. } | Fault::CutPair(..) => {
-                for (from, to) in Self::links(fault) {
-                    self.net.cut(from, to);
-                }
-                self.history.tally(|t| t.cuts += 1);
-            }
-            Fault::Crash(node) | Fault::Bounce(node) => {
-                if !self.host(node).is_up() {
-                    return;
-                }
-                self.host(node).crash(now);
-                self.history.tally(|t| t.crashes += 1);
-            }
-            Fault::Suspend(node) => {
-                if !self.host(node).is_running() {
-                    return;
-                }
-                self.host(node).suspend(now);
-                self.history.tally(|t| t.pauses += 1);
-            }
-            Fault::Reset(a, b) => {
-                let broken = self.net.reset(a, b);
-                self.history.tally(|t| t.resets += broken);
-            }
-            Fault::Storm => self.net.set_weather(Weather {
-                max_latency: Duration::from_millis(250),
-                loss_per_mille: 50,
-            }),
-            Fault::SlowDisk(node) => {
-                self.host(node)
-                    .set_slowest_fsync(Duration::from_millis(600));
-            }
-            Fault::Transfer { to } => {
-                let Some(leader) = self.hosts.iter().find(|host| host.leads()) else {
-                    return;
-                };
-                leader.transfer(to);
-                self.history.tally(|t| t.transfers += 1);
-            }
-            Fault::HintBits(node) => {
-                self.host(node).data().write_hint_bits();
-                if let Some(left) = lasts.checked_sub(HINT_BITS_EVERY) {
-                    self.schedule(HINT_BITS_EVERY, Event::Apply(fault, left));
-                }
-                return;
-            }
-            Fault::Lose(node) => self.host(node).crash(now),
-            Fault::Remove(lost) => {
-                let Some(leader) = self.hosts.iter().find(|host| host.leads()) else {
-                    return;
-                };
-                leader.remove(lost);
-                let others = MEMBERS.iter().zip(&self.hosts);
-                let others = others.filter(|(node, _)| **node != lost);
-                let kept = others.flat_map(|(_, host)| host.data().writes());
-                self.history.let_go_of_all_but(&kept.collect());
-            }
-            Fault::LoseWal(node) => {
-                let others = MEMBERS.iter().zip(&self.hosts);
-                let others = others.filter(|(other, _)| **other != node);
-                let held = others.map(|(_, host)| BTreeSet::from_iter(host.data().writes()));
-                let both = held.reduce(|one, other| &one & &other).unwrap_or_default();
-                self.host(node).data().lose_wal_from_the_last(&both);
-            }
+    /// Break the cluster at `at`, which is at most a step ago. False when the
+    /// fault found nothing to break.
+    fn apply(&mut self, at: Duration, fault: Fault, lasts: Duration) -> bool {
+        if !self.begin(fault) {
+            return false;
         }
-        self.history
-            .fault(now, format_args!("{fault:?} for {lasts:?}"));
-        self.schedule(lasts, Event::End(fault));
+        let (kind, reach) = fault.describe();
+        self.history.reached(Claim::Fault(kind));
+        let lasts = if reach == Reach::Moment {
+            self.history.fault(self.now, format_args!("{fault:?}"));
+            Duration::ZERO
+        } else {
+            self.history
+                .fault(self.now, format_args!("{fault:?} for {lasts:?}"));
+            self.schedule(lasts, Event::End(fault));
+            lasts
+        };
+        if self.mix.is_some()
+            && let Some(served) = self.served
+        {
+            let millis = |time: Duration| u64::try_from(time.as_millis()).unwrap();
+            let strike = (millis(at.saturating_sub(served)), fault, millis(lasts));
+            self.schedule.strikes.push(strike);
+        }
+        true
     }
 
-    fn end(&mut self, fault: Fault) {
-        let now = self.now;
-        match fault {
-            Fault::Cut { .. } | Fault::CutPair(..) => {
-                let held: usize = Self::links(fault)
-                    .into_iter()
-                    .map(|(from, to)| self.net.heal(from, to, now))
-                    .sum();
-                self.history.tally(|t| t.held_segments += held);
-            }
-            Fault::Crash(node) | Fault::Bounce(node) => {
-                if self.host(node).is_up() {
-                    return;
-                }
-                self.host(node).boot(now);
-            }
-            Fault::Suspend(node) => self.host(node).resume(now),
-            Fault::Storm => self.net.set_weather(Weather::CALM),
-            Fault::SlowDisk(node) => self.host(node).set_slowest_fsync(Host::ORDINARY_FSYNC),
-            Fault::Reset(..)
-            | Fault::Transfer { .. }
-            | Fault::HintBits(_)
-            | Fault::Lose(_)
-            | Fault::Remove(_)
-            | Fault::LoseWal(_) => return,
+    fn end_now(&mut self, fault: Fault) {
+        if self.end(fault) {
+            self.history.fault(self.now, format_args!("{fault:?} ends"));
         }
-        self.history.fault(now, format_args!("{fault:?} ends"));
     }
+}
 
-    fn links(fault: Fault) -> Vec<(NodeId, NodeId)> {
-        match fault {
-            Fault::Cut {
-                node,
-                inbound,
-                outbound,
-            } => MEMBERS
-                .into_iter()
-                .filter(|other| *other != node)
-                .flat_map(|other| [(outbound, (node, other)), (inbound, (other, node))])
-                .filter_map(|(cut, link)| cut.then_some(link))
-                .collect(),
-            Fault::CutPair(a, b) => vec![(a, b), (b, a)],
-            _ => Vec::new(),
-        }
-    }
+/// How soon a quorum that can talk has to serve, from the timers it waits for.
+fn service_bound(timings: Timings) -> Duration {
+    let election = Duration::from_millis(timings.election_ms);
+    // A connection the faults left dead is given up.
+    PEER_TIMEOUT
+        // The lost leader's lease runs out, and the winner's hold-down after it.
+        + DEFAULT_LEASE_DURATION * 2
+        // Openraft draws a timeout of one to two of these; two split votes.
+        + election * 2 * 3
+        // The standby that has to hold each write rewinds and streams.
+        + PEER_TIMEOUT
+        + RECEIVER_RETRY
 }

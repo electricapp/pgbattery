@@ -1,0 +1,127 @@
+name: Simulation
+
+# The search ci.yml's `simulation` job has no time for: seeds nobody has run,
+# on several machines at once. A machine that finds a failure shrinks it and
+# prints the commands that replay it, which red-nightly.yml puts in the issue.
+on:
+  schedule:
+    # 01:30 UTC, clear of the suites that need Docker.
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "How long each machine searches"
+        default: "50"
+        type: string
+
+concurrency:
+  group: simulation-${{ github.run_id }}
+  cancel-in-progress: false
+
+# Deny-all by default; each job re-grants only the scopes it needs.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  search:
+    name: Search (${{ matrix.machine }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      # Each has seeds of its own, so one failure says nothing of the others'.
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+
+      # The push job's, which has just built the same thing.
+      - name: Cache dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/
+          key: ${{ runner.os }}-simulation-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build
+        run: cargo test --profile ci --locked --lib --no-run
+
+      - name: Run seeds nobody has run
+        env:
+          PGBATTERY_SIM_MINUTES: ${{ inputs.minutes || '50' }}
+        run: |
+          set -o pipefail
+          cargo test --profile ci --locked --lib simulation::no_seed -- --nocapture 2>&1 |
+            tee search.log
+
+      - name: Record how many
+        if: always()
+        run: grep -hE "schedules from seed|^Replay:" search.log >> "$GITHUB_STEP_SUMMARY"
+
+  # A seed CI found is replayed on somebody's laptop, so the same seeds have to
+  # be the same runs on both.
+  same-runs:
+    name: Same runs (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-14]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Run the first seeds
+        env:
+          PGBATTERY_SIM_SEED: "0"
+          PGBATTERY_SIM_RUNS: "5000"
+        run: |
+          set -o pipefail
+          cargo test --profile ci --locked --lib simulation::no_seed -- --nocapture 2>&1 |
+            tee sweep.log
+          grep -oE "digest [0-9a-f]+" sweep.log > "digest-$RUNNER_OS"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.runner }}
+          path: digest-*
+          retention-days: 7
+
+  agree:
+    name: Same runs everywhere
+    needs: same-runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Compare
+        run: |
+          tail -n +1 digest-*
+          test "$(cat digest-* | sort -u | wc -l)" -eq 1

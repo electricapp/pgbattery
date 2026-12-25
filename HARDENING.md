@@ -197,10 +197,22 @@ The main test this project is moving to, in the style of TigerBeetle's
 simulator. The Docker suites remain as checks of the real servers and shrink as
 the simulation covers what they were written for.
 
-`src/governor/simulation/` runs three nodes from one seed: the production
-governor, reconciler, lease fence, RPC framing and hand-over, over a
+`src/governor/simulation/` runs three or five nodes from one seed: the
+production governor, reconciler, lease fence, RPC framing and hand-over, over a
 model network, Raft disk and PostgreSQL. It picks the orderings every other
 test fixes (Class C), and a failing seed replays byte for byte.
+
+A seed draws the mix as well as the timing: which kinds of fault are on, how
+often and how long, the timers, the workload. Half the runs also aim at one
+timer and strike a step before it runs out, as it does, or a step after. When
+the faults stop, a bare majority is healed and must serve while the rest stays
+broken; then all of it is. A failure shrinks to the smallest schedule that
+still fails and prints the one line that replays it on its commit, and that
+schedule joins `simulation/corpus/`, which every push runs. A schedule still
+means the same faults at the same times after the code changes; a seed means
+the same run only on its commit. A sweep fails when it never came to a
+situation, or never bracketed a timer, that it claims to test
+(`simulation/coverage.rs`). `simulation.yml` searches new seeds every night.
 
 What it models instead of running, so cannot find a bug in:
 
@@ -214,7 +226,7 @@ What it models instead of running, so cannot find a bug in:
   primary and says nothing about parking or migrating a session.
 - **Joining, membership changes and node start-up**, which go through the
   management API's HTTP server and the data directory's files. The founding
-  three members change only where an operator removes a lost one.
+  members change only where an operator removes a lost one.
 
 ## Tier 5 — Connect the specs to the binary
 
@@ -305,11 +317,12 @@ The roadmap is done when:
    `torn_write.py`, `torn_raft.py` and `wal_enospc.py` all run against
    `docker-compose.lazyfs.yml`, and each refuses a green until its inversion has
    gone red.
-3. Any failure found in CI can be replayed from a seed. **Half met.** The
-   simulation replays byte for byte. Every other harness that draws randomly
-   draws from one seeded generator and records the seed; what is not
-   reproducible there is the cluster's own timing, so a replay drives the same
-   faults against a system that may schedule them differently.
+3. Any failure found in CI can be replayed from a seed. **Met where orderings
+   are searched.** A failing simulation prints one line that runs it again byte
+   for byte, on any machine: `simulation.yml` compares the same seeds on two
+   every night. The suites over real servers print the command that repeats
+   their faults, and cannot repeat the cluster's timing: a failure there that
+   does not come back is reproduced by teaching the simulation the fault.
 4. Every risk window is either covered by a test, closed by design, or listed in
    Accepted risks with a rationale. **Met.**
 5. The specs are checked against traces from the running binary. **Met.**
@@ -320,7 +333,7 @@ The roadmap is done when:
    no rule cites a spec. An event the ring evicted makes an instance
    unverifiable, never violated.
 
-So the distance to zero is criterion 3, for the suites that run real servers.
+What is left is the tasks below, each of which widens what one of these covers.
 
 ## Execution plan
 
@@ -391,11 +404,6 @@ Tasks carry no size estimate: every one of them is in scope now.
       Found by reading, not demonstrated.
       **Done when** a test on a real server recycles that WAL during the rewind,
       shows the node waiting, and then sees it cloned.
-
-- [ ] **Search with random seeds every night**, with random mixes of faults and a
-      liveness phase that heals a quorum and requires progress.
-      **Done when** a failure prints a one-line replay, and every seed that has
-      failed runs on every push. _Closes_ exit criterion 3.
 
 - [ ] **Hold the model PostgreSQL to a real one.** Run the same operations against
       both and compare what the simulation relies on.

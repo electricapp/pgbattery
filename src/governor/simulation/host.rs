@@ -5,30 +5,36 @@
 //! Its clock is paused, so the host runs exactly as far as it is stepped, and
 //! a suspended host wakes to find the time gone.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver as _;
+use openraft::{BasicNode, Instant as _};
 use parking_lot::{Mutex, RwLock};
 use rand::RngExt as _;
 use rand::rngs::SmallRng;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, sleep_until, timeout};
 
 use super::Sabotage;
+use super::boundary::Boundary;
+use super::coverage::Situation;
 use super::history::{History, Observation};
 use super::net::{Net, mgmt_addr, node_at, pg_addr, raft_addr};
-use super::postgres::{DataDirectory, FenceSession, Pg};
+use super::postgres::{DataDirectory, FenceSession, PEER_TIMEOUT, Pg};
 use super::runtime::HostClock;
-use super::schedule::Timings;
+use super::schedule::FOUNDER_LEADS_BY;
+use super::swarm::Timings;
 use super::wal::RECORD;
 use crate::config::PeerConfig;
-use crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
+use crate::config::constants::{
+    LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, QUORUM_TIMEOUT_MS, REPLICA_CHECK_INTERVAL_MS,
+};
 use crate::governor::core::Core;
 use crate::governor::lease::LeaseState;
 use crate::governor::membership;
@@ -55,14 +61,16 @@ pub(super) struct Seat {
     /// The next client write, unique across the cluster.
     pub writes: Arc<AtomicU64>,
     pub timings: Timings,
+    /// Client sessions on this host, each writing straight to its own server:
+    /// a gateway would hide a second primary, which is what they are there to
+    /// find.
+    pub clients: usize,
+    /// The longest one waits between two writes.
+    pub pause_ms: u64,
     /// Whether `PostgreSQL` archives its WAL (`wal_archive_dir`).
     pub archiving: bool,
     pub sabotage: Option<Sabotage>,
 }
-
-/// Client sessions per host, each writing straight to its own server: a
-/// gateway would hide a second primary, which is what they are there to find.
-const CLIENTS: usize = 2;
 
 pub(super) struct Host {
     seat: Seat,
@@ -72,6 +80,8 @@ pub(super) struct Host {
     running: Option<Incarnation>,
     /// Since when the host has been suspended.
     suspended: Option<Duration>,
+    /// When it was last elected.
+    led_since: Cell<Duration>,
 }
 
 struct Incarnation {
@@ -108,6 +118,7 @@ impl Host {
             disk,
             running: None,
             suspended: None,
+            led_since: Cell::default(),
             seat,
         }
     }
@@ -166,7 +177,7 @@ impl Host {
         self.running = None;
         self.suspended = None;
         self.data.lost_server();
-        self.seat.history.stopped_running(self.seat.node);
+        self.seat.history.died(self.seat.node);
     }
 
     pub(super) fn suspend(&mut self, now: Duration) {
@@ -190,7 +201,7 @@ impl Host {
     pub(super) fn step(&self, until: Duration) -> Option<Observation> {
         let up = self.running.as_ref().filter(|_| self.is_running())?;
         up.runtime
-            .block_on(async { tokio::time::sleep_until(up.clock.instant(until)).await });
+            .block_on(async { sleep_until(up.clock.instant(until)).await });
         let _reads_its_clock = up.runtime.enter();
         assert_eq!(up.clock.elapsed(), until, "a host left its step");
         let parts = up.parts.get()?;
@@ -209,6 +220,11 @@ impl Host {
         };
         let lease_valid = parts.lease.read().is_valid();
         let history = &self.seat.history;
+        if let Some(term) = led_term
+            && history.newly_elected(term, self.seat.node)
+        {
+            self.led_since.set(until);
+        }
         // One deposed in the middle of a promotion ends up a fenced primary,
         // which its next pass rewinds.
         if self.data.take_promotion()
@@ -222,9 +238,54 @@ impl Host {
         }
         Some(Observation {
             node: self.seat.node,
+            leads: led_term.is_some(),
             lease_valid,
             client_writable: self.data.client_writable(),
             committed_async: committed_mode == Some(false),
+        })
+    }
+
+    /// When the timer behind `boundary` runs out on this node, which has run
+    /// until `now`, unless something renews it.
+    pub(super) fn runs_out(&self, boundary: Boundary, now: Duration) -> Option<Duration> {
+        let up = self.running.as_ref().filter(|_| self.is_running())?;
+        let parts = up.parts.get()?;
+        let _reads_its_clock = up.runtime.enter();
+        let (leads, acked, heard) = {
+            let metrics = parts.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            let leads = metrics.current_leader == Some(metrics.id);
+            let acked = metrics.last_quorum_acked.map(|at| at.elapsed());
+            (
+                leads,
+                acked,
+                metrics.last_leader_contact.map(|at| at.elapsed()),
+            )
+        };
+        let (acked, heard) = (acked.filter(|_| leads), heard.filter(|_| !leads));
+        let counted = |of: Boundary| self.data.counts_from(of).filter(|_| leads);
+        let election = Duration::from_millis(self.seat.timings.election_ms);
+        let ago = |age: Duration| now.saturating_sub(age);
+        Some(match boundary {
+            Boundary::LeaseGivenUp => ago(acked?) + Duration::from_millis(QUORUM_TIMEOUT_MS),
+            Boundary::LeaderForgotten => ago(heard?) + DEFAULT_LEASE_DURATION,
+            // Openraft holds to a leader for its longest election timeout, two
+            // of ours, and then waits one to two more.
+            Boundary::CampaignOpens => ago(heard?) + election * 3,
+            Boundary::CampaignCloses => ago(heard?) + election * 4,
+            Boundary::HoldDownEnds => {
+                let lease = parts.lease.read();
+                let anchor = lease.failover_anchor().filter(|_| leads)?;
+                ago(lease.now().saturating_duration_since(anchor)) + DEFAULT_LEASE_DURATION
+            }
+            Boundary::PeerTimeout => counted(boundary)? + PEER_TIMEOUT,
+            Boundary::AsyncFallback => {
+                counted(boundary)?.max(self.led_since.get())
+                    + Duration::from_millis(self.seat.timings.disconnect_ms)
+            }
+            Boundary::ReturnToSync => {
+                counted(boundary)? + Duration::from_millis(REPLICA_CHECK_INTERVAL_MS)
+            }
         })
     }
 
@@ -275,16 +336,25 @@ impl Host {
     }
 
     /// What an election weighs: where this node's Raft log ends, as `(term,
-    /// index)`, and where its WAL does, as `(timeline, lsn)`.
-    pub(super) fn holds(&self) -> ((u64, u64), (u32, u64)) {
+    /// leader, index)`, and where its WAL does, as `(timeline, lsn)`. Openraft
+    /// lets two nodes lead one term, the higher id after the lower.
+    pub(super) fn holds(&self) -> ((u64, NodeId, u64), (u32, u64)) {
         let last = self.store.last_entry().unwrap();
-        let log = last.map_or((0, 0), |entry| (entry.term, entry.index));
+        let log = last.map_or((0, 0, 0), |entry| {
+            (entry.term, entry.leader_node_id, entry.index)
+        });
         (log, self.data.wal_end())
     }
 
-    /// Whether this node leads a primary that takes writes.
+    /// Whether this node leads a primary that takes writes, on a lease that
+    /// holds: one that was suspended wakes to believe what it did before.
     pub(super) fn serves(&self) -> bool {
-        self.leads() && self.data.client_writable()
+        let Some(up) = self.running.as_ref().filter(|_| self.is_running()) else {
+            return false;
+        };
+        let _reads_its_clock = up.runtime.enter();
+        let holds = up.parts.get().map(|parts| parts.lease.read().is_valid());
+        holds == Some(true) && self.data.client_writable()
     }
 
     /// An operator asks this node to remove `lost`, which is gone for good.
@@ -299,6 +369,7 @@ impl Host {
     pub(super) fn transfer(&self, target: NodeId) {
         if let (Some(up), Some(parts)) = (&self.running, self.parts()) {
             up.runtime.spawn(transfer(
+                self.seat.history.clone(),
                 target,
                 Arc::clone(&parts.raft),
                 Arc::clone(&parts.lease),
@@ -370,8 +441,9 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
             .await
             .unwrap();
     }
-    for _ in 0..CLIENTS {
-        drop(tokio::spawn(client(pg.clone(), Arc::clone(&seat.writes))));
+    for _ in 0..seat.clients {
+        let writes = Arc::clone(&seat.writes);
+        drop(tokio::spawn(client(pg.clone(), writes, seat.pause_ms)));
     }
     let lease = Arc::new(RwLock::new(LeaseState::with_clock_and_duration(
         Arc::new(clock),
@@ -410,6 +482,8 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
             .iter()
             .map(|id| (*id, BasicNode::new(raft_addr(*id))))
             .collect();
+        // Once the others run: a second election waits out a hold-down.
+        sleep_until(clock.instant(FOUNDER_LEADS_BY * 2)).await;
         governor.initialize(founders).await.unwrap();
     }
 
@@ -419,6 +493,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
     let wal_positions: SharedWalPositions = Arc::new(WalPositions::default());
     let management = SimManagement {
         net: seat.net.clone(),
+        history: seat.history.clone(),
         node,
         clock,
         raft: Arc::clone(&raft),
@@ -492,9 +567,9 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
 }
 
 /// One session after another, each committing one write.
-async fn client(pg: Pg, writes: Arc<AtomicU64>) {
+async fn client(pg: Pg, writes: Arc<AtomicU64>, pause_ms: u64) {
     loop {
-        pg.takes(20..150).await;
+        pg.takes(pause_ms / 8..pause_ms).await;
         let write = writes.fetch_add(1, Ordering::Relaxed);
         // Of any size, so two histories do not line up by accident.
         let size = RECORD << pg.rng.lock().random_range(0..6);
@@ -564,6 +639,7 @@ async fn watch_raft(seat: Seat, clock: HostClock, raft: Arc<Raft>) {
 
 /// The endpoint's refusals, then the hand-over itself.
 async fn transfer(
+    history: History,
     target: NodeId,
     raft: Arc<Raft>,
     lease: SharedLeaseState,
@@ -578,8 +654,16 @@ async fn transfer(
     };
     let now = lease.read().now();
     let (caught_up, _) = wal_positions.caught_up(target, LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, now);
-    if leader.is_some() && caught_up {
-        drop(hand_leadership_to(target, term, &raft, &lease, &fence_tx, &drain).await);
+    if let Some(leader) = leader
+        && caught_up
+    {
+        history.begins(leader, Situation::HandOverCutShort);
+        let now_leads = hand_leadership_to(target, term, &raft, &lease, &fence_tx, &drain).await;
+        history.ends(leader, Situation::HandOverCutShort);
+        history.reached(match now_leads {
+            Ok(Some(leader)) if leader == target => Situation::HandOver,
+            _ => Situation::HandOverMissed,
+        });
     }
 }
 
@@ -587,6 +671,7 @@ async fn transfer(
 #[derive(Clone)]
 struct SimManagement {
     net: Net,
+    history: History,
     node: NodeId,
     clock: HostClock,
     raft: Arc<Raft>,
@@ -640,6 +725,7 @@ impl Management for SimManagement {
 
     fn yield_to(&self, target: NodeId) -> impl Future<Output = ()> + Send + 'static {
         transfer(
+            self.history.clone(),
             target,
             Arc::clone(&self.raft),
             Arc::clone(&self.lease),

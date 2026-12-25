@@ -134,9 +134,10 @@ Python harnesses use `#!/usr/bin/env -S uv run --project testing python` (`testi
 | `ha-ci.yml`                                            | harness lint + self-tests, `ha-sequential`, `ha-parallel`, `ha-controlplane-pr`, `ha-assert-sanity`, `join-edges` | `ha-controlplane-nightly` 04:15 UTC |
 | `elle.yml`                                             | `kill` smoke                                                                                                      | full attack matrix, 03:00 UTC       |
 | `tla.yml`                                              | every spec                                                                                                        | larger bounds, 03:40 UTC            |
+| `ci.yml` / `simulation.yml`                            | the simulation's corpus, its planted bugs, 5_000 new seeds                                                        | new seeds on 8 machines, 01:30 UTC  |
 | `correctness-lite.yml`, `fuzz.yml`, `supply-chain.yml` | see workflow                                                                                                      | —                                   |
 
-`ci.yml`'s `simulation` job sweeps seeds no run before it had; a failure prints the seed, the shortest schedule that still fails, and the command that replays each. Locally `PGBATTERY_SIM_SEED=<first> PGBATTERY_SIM_RUNS=<n> cargo test --lib simulation::no_seed -- --nocapture`; a single run prints its whole history. The other variables are in `src/governor/simulation/mod.rs`.
+`ci.yml`'s `simulation` job runs every failure kept in `src/governor/simulation/corpus/` and seeds no run before it had; `simulation.yml` searches for 50 minutes on eight machines. A failure prints the smallest schedule that still fails, the commands that replay it and the seed, and the corpus file to commit with the fix. Locally `PGBATTERY_SIM_SEED=<first> PGBATTERY_SIM_RUNS=<n> cargo test --lib simulation::no_seed -- --nocapture`; a seed alone prints its whole history. The other variables, and where to add a fault or a situation, are in `src/governor/simulation/mod.rs`.
 
 Local: `./testing/ci_runner.py --suite <suite> [--case <id>]`, `testing/run_elle_matrix.sh [attack...]`, `cd tla && make check` (`make check-large` for nightly models).
 

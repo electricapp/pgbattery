@@ -1,0 +1,6 @@
+{
+  "broke": "V1: node 1 leads five and only node 2 still hears it. A voter that hears a leader neither votes nor campaigns, so 2, 3 and 4, a quorum that can talk, elected nobody for as long as the partition lasted. A leader that no quorum answers falls silent for long enough to be replaced (quorum_loss_probe_interval).",
+  "commit": "601f065",
+  "seed": 512,
+  "schedule": {"nodes":5,"over_ms":10,"quorum":[2,3,4],"strikes":[[0,{"Crash":5},1000],[0,{"CutPair":[1,3]},1000],[0,{"CutPair":[1,4]},1000]]}
+}

@@ -172,13 +172,6 @@ impl Net {
         released
     }
 
-    pub(super) fn heal_all(&self, now: Duration) {
-        let cut: Vec<_> = self.0.lock().cut.iter().copied().collect();
-        for (from, to) in cut {
-            self.heal(from, to, now);
-        }
-    }
-
     /// Break every connection between two hosts. Returns how many there were.
     pub(super) fn reset(&self, a: NodeId, b: NodeId) -> usize {
         let mut links = self.0.lock();

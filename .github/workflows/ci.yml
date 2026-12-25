@@ -407,9 +407,10 @@ jobs:
       - name: Run the supervisor's tests against real servers
         run: scripts/real-postgres-tests.sh 17 18
 
-  # Whole failovers from a seed, thousands a minute. Every run takes seeds no
-  # run before it had; a failure prints the seed and the command that replays
-  # it on any machine.
+  # Whole failovers from a seed, thousands a minute: every failure ever kept,
+  # the bugs planted to prove the oracles, and seeds no run before had. One that
+  # fails is shrunk and prints the commands that replay it on any machine.
+  # simulation.yml searches for longer, every night.
   simulation:
     name: Deterministic Simulation
     runs-on: ubuntu-latest
@@ -435,11 +436,11 @@ jobs:
             target/
           key: ${{ runner.os }}-simulation-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Sweep new seeds
+      - name: Run the corpus and new seeds
         env:
           PGBATTERY_SIM_SEED: ${{ github.run_number }}000000
           PGBATTERY_SIM_RUNS: "5000"
-        run: cargo test --profile ci --locked --lib simulation::no_seed -- --nocapture
+        run: cargo test --profile ci --locked --lib governor::simulation -- --nocapture
 
   docker:
     name: Docker Build

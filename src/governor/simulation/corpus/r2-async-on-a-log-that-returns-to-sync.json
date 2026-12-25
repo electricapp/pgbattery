@@ -1,0 +1,6 @@
+{
+  "broke": "R2: node 2 leads, async is committed, and within its grace it proposes the return to sync; a cut keeps that entry from committing. When its quorum is back it falls to async again and empties the sync list on the mode it has applied, and then the entry commits: it acknowledged a write no standby held while the log said sync. The list is emptied only once all of the log is applied.",
+  "commit": "601f065",
+  "seed": 20,
+  "schedule": {"over_ms":19000,"strikes":[[0,{"Cut":{"inbound":true,"node":3,"outbound":true}},7000],[3943,{"Transfer":{"to":2}},0],[6820,{"Suspend":2},5000],[7990,{"Bounce":1},1],[8300,{"Suspend":1},4900],[12880,{"Cut":{"inbound":true,"node":1,"outbound":true}},3000],[13300,{"Cut":{"inbound":true,"node":2,"outbound":true}},3000]],"timings":{"disconnect_ms":2000,"election_ms":300,"heartbeat_ms":100}}
+}
