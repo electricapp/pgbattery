@@ -42,12 +42,12 @@ unless the node's config sets `accept_unverified_self_upgrade = true`: the API
 token alone does not choose what a node runs. A fork rolling a cluster sets the
 environment variables on its nodes instead.
 
-**Rekor transparency-log inclusion is now verified** (previously a known gap).
-When a release publishes no `.bundle` — older releases, or a publisher that
-opted out — the client falls back to the detached `.sig` + `.pem`
+**Rekor transparency-log inclusion is verified from the `.bundle`.** When a
+release publishes none — older releases, or a publisher that opted out — the
+client falls back to the detached `.sig` + `.pem`
 (`CosignVerifier::verify_blob`): it runs checks 2, 4, and 5, anchors the chain at
 the certificate's `notBefore`, and skips the Rekor check (the detached artifacts
-carry no SET, and sigstore-rs 0.14 exposes Rekor verification only via the bundle
+carry no SET, and sigstore-rs exposes Rekor verification only via the bundle
 path). The fallback logs a warning that Rekor inclusion was not verified, but
 still refuses an unverifiable binary.
 

@@ -39,7 +39,7 @@
 //! [`CosignVerifier::verify_blob`] is the detached-`.sig`/`.pem` fallback: it
 //! runs checks 2–4 but anchors the chain at the certificate's `notBefore` and
 //! does **not** verify Rekor inclusion (the detached artifacts carry no SET, and
-//! sigstore-rs 0.14 exposes Rekor verification only via the bundle path). See
+//! sigstore-rs exposes Rekor verification only via the bundle path). See
 //! `docs/RELEASING.md`.
 
 use std::collections::BTreeMap;
@@ -600,9 +600,7 @@ fn extract_oidc_issuer(leaf: &X509Certificate) -> Result<String> {
 
     let ext = extensions
         .iter()
-        // By encoded value, not by type: one OID has one DER encoding in every
-        // const-oid generation, and sigstore still carries const-oid 0.9.
-        .find(|e| e.extn_id.as_bytes() == SIGSTORE_OIDC_ISSUER_OID.as_bytes())
+        .find(|e| e.extn_id == SIGSTORE_OIDC_ISSUER_OID)
         .context("certificate is missing the Sigstore OIDC-issuer extension")?;
 
     // The original issuer extension (1.1) is a raw UTF-8 string (not DER-wrapped
@@ -624,8 +622,7 @@ fn extract_san_identity(leaf: &X509Certificate) -> Result<String> {
 
     let ext = extensions
         .iter()
-        // Compared by encoded value (see extract_oidc_issuer).
-        .find(|e| e.extn_id.as_bytes() == SUBJECT_ALT_NAME_OID.as_bytes())
+        .find(|e| e.extn_id == SUBJECT_ALT_NAME_OID)
         .context("certificate is missing a Subject Alternative Name")?;
 
     let san = SubjectAltName::from_der(ext.extn_value.as_bytes())
