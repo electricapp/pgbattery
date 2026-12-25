@@ -376,6 +376,112 @@ impl CutoverAuthorityState {
         self.fenced_app_roles.clear();
         CommandOutcome::Applied
     }
+
+    /// Track C cutover transitions. Every arm refuses out of phase.
+    fn apply(&mut self, cmd: ClusterCommand) -> CommandOutcome {
+        match cmd {
+            ClusterCommand::CutoverArmed {
+                target_cluster_id,
+                local_cluster_id,
+            } => {
+                let may_arm = match self.phase {
+                    // Arming records authority for the local cluster, so only
+                    // a holder may: a boot-fenced recipient may not elect
+                    // itself, and a donor that gave authority away (also
+                    // TRANSFERRED) may not take it back without a handoff.
+                    CutoverPhase::Idle | CutoverPhase::Aborted | CutoverPhase::Transferred => {
+                        self.holds_client_write_authority(&local_cluster_id)
+                    }
+                    CutoverPhase::Armed
+                    | CutoverPhase::Sealing
+                    | CutoverPhase::Sealed
+                    | CutoverPhase::Draining => false,
+                };
+                if !may_arm {
+                    return CommandOutcome::OutOfOrder;
+                }
+                self.phase = CutoverPhase::Armed;
+                self.authority_cluster_id = Some(local_cluster_id);
+                self.target_cluster_id = Some(target_cluster_id);
+                self.transfer_forced = false;
+            }
+            ClusterCommand::CutoverSealing { app_roles } => {
+                if self.phase != CutoverPhase::Armed {
+                    return CommandOutcome::OutOfOrder;
+                }
+                self.phase = CutoverPhase::Sealing;
+                self.fenced_app_roles = app_roles;
+            }
+            ClusterCommand::CutoverSeal { final_lsn } => {
+                if self.phase != CutoverPhase::Sealing {
+                    return CommandOutcome::OutOfOrder;
+                }
+                self.phase = CutoverPhase::Sealed;
+                self.sealed_final_lsn = Some(final_lsn);
+            }
+            ClusterCommand::CutoverDrainObserved => {
+                if self.phase != CutoverPhase::Sealed {
+                    return CommandOutcome::OutOfOrder;
+                }
+                self.phase = CutoverPhase::Draining;
+            }
+            ClusterCommand::CutoverTransfer {
+                target_cluster_id,
+                target_pg_addr,
+                forced,
+            } => {
+                // Forced is the break-glass with no drain proof, so it may
+                // leave SEALED directly.
+                let allowed = if forced {
+                    matches!(self.phase, CutoverPhase::Sealed | CutoverPhase::Draining)
+                } else {
+                    self.phase == CutoverPhase::Draining
+                };
+                if !allowed {
+                    return CommandOutcome::OutOfOrder;
+                }
+                self.epoch = self.epoch.saturating_add(1);
+                self.phase = CutoverPhase::Transferred;
+                self.authority_cluster_id = Some(target_cluster_id.clone());
+                self.target_cluster_id = Some(target_cluster_id);
+                self.target_pg_addr = Some(target_pg_addr);
+                self.transfer_forced = forced;
+            }
+            ClusterCommand::CutoverAbortUnseal { local_cluster_id } => {
+                return self.unseal(local_cluster_id);
+            }
+            ClusterCommand::CutoverAuthorityReceived {
+                epoch,
+                from_cluster_id,
+                local_cluster_id,
+            } => {
+                // Without the donor's log, monotonicity is the whole check: a
+                // replayed attestation must not lift a fence twice.
+                if epoch <= self.epoch {
+                    return CommandOutcome::OutOfOrder;
+                }
+                self.epoch = epoch;
+                self.phase = CutoverPhase::Transferred;
+                self.authority_cluster_id = Some(local_cluster_id);
+                self.target_cluster_id = Some(from_cluster_id);
+                self.target_pg_addr = None;
+                self.sealed_final_lsn = None;
+                self.transfer_forced = false;
+                self.fenced_app_roles.clear();
+            }
+            ClusterCommand::NameCluster {
+                cluster_id,
+                awaits_authority_from,
+            } => return self.name(cluster_id, awaits_authority_from),
+            // Every other command is `ClusterState::apply`'s, which routes only
+            // the cutover variants here.
+            other => {
+                debug_assert!(false, "a cutover record was handed {other:?}");
+                return CommandOutcome::OutOfOrder;
+            }
+        }
+        CommandOutcome::Applied
+    }
 }
 
 /// Track B major upgrade in flight: the orchestrator's intent, committed so
@@ -818,7 +924,7 @@ impl ClusterState {
             | ClusterCommand::PgUpgradeServe { .. }
             | ClusterCommand::PgUpgradeRejoined { .. }
             | ClusterCommand::PgUpgradeAbort) => return self.pg_upgrade.apply(upgrade),
-            cutover => return self.apply_cutover(cutover),
+            cutover => return self.cutover.apply(cutover),
         }
         CommandOutcome::Applied
     }
@@ -838,115 +944,6 @@ impl ClusterState {
             );
         }
         self.feature_level = level;
-        CommandOutcome::Applied
-    }
-
-    /// Track C cutover transitions. Every arm refuses out of phase.
-    fn apply_cutover(&mut self, cmd: ClusterCommand) -> CommandOutcome {
-        match cmd {
-            ClusterCommand::CutoverArmed {
-                target_cluster_id,
-                local_cluster_id,
-            } => {
-                let may_arm = match self.cutover.phase {
-                    // Arming records authority for the local cluster, so only
-                    // a holder may: a boot-fenced recipient may not elect
-                    // itself, and a donor that gave authority away (also
-                    // TRANSFERRED) may not take it back without a handoff.
-                    CutoverPhase::Idle | CutoverPhase::Aborted | CutoverPhase::Transferred => {
-                        self.cutover.holds_client_write_authority(&local_cluster_id)
-                    }
-                    CutoverPhase::Armed
-                    | CutoverPhase::Sealing
-                    | CutoverPhase::Sealed
-                    | CutoverPhase::Draining => false,
-                };
-                if !may_arm {
-                    return CommandOutcome::OutOfOrder;
-                }
-                self.cutover.phase = CutoverPhase::Armed;
-                self.cutover.authority_cluster_id = Some(local_cluster_id);
-                self.cutover.target_cluster_id = Some(target_cluster_id);
-                self.cutover.transfer_forced = false;
-            }
-            ClusterCommand::CutoverSealing { app_roles } => {
-                if self.cutover.phase != CutoverPhase::Armed {
-                    return CommandOutcome::OutOfOrder;
-                }
-                self.cutover.phase = CutoverPhase::Sealing;
-                self.cutover.fenced_app_roles = app_roles;
-            }
-            ClusterCommand::CutoverSeal { final_lsn } => {
-                if self.cutover.phase != CutoverPhase::Sealing {
-                    return CommandOutcome::OutOfOrder;
-                }
-                self.cutover.phase = CutoverPhase::Sealed;
-                self.cutover.sealed_final_lsn = Some(final_lsn);
-            }
-            ClusterCommand::CutoverDrainObserved => {
-                if self.cutover.phase != CutoverPhase::Sealed {
-                    return CommandOutcome::OutOfOrder;
-                }
-                self.cutover.phase = CutoverPhase::Draining;
-            }
-            ClusterCommand::CutoverTransfer {
-                target_cluster_id,
-                target_pg_addr,
-                forced,
-            } => {
-                // Forced is the break-glass with no drain proof, so it may
-                // leave SEALED directly.
-                let allowed = if forced {
-                    matches!(
-                        self.cutover.phase,
-                        CutoverPhase::Sealed | CutoverPhase::Draining
-                    )
-                } else {
-                    self.cutover.phase == CutoverPhase::Draining
-                };
-                if !allowed {
-                    return CommandOutcome::OutOfOrder;
-                }
-                self.cutover.epoch = self.cutover.epoch.saturating_add(1);
-                self.cutover.phase = CutoverPhase::Transferred;
-                self.cutover.authority_cluster_id = Some(target_cluster_id.clone());
-                self.cutover.target_cluster_id = Some(target_cluster_id);
-                self.cutover.target_pg_addr = Some(target_pg_addr);
-                self.cutover.transfer_forced = forced;
-            }
-            ClusterCommand::CutoverAbortUnseal { local_cluster_id } => {
-                return self.cutover.unseal(local_cluster_id);
-            }
-            ClusterCommand::CutoverAuthorityReceived {
-                epoch,
-                from_cluster_id,
-                local_cluster_id,
-            } => {
-                // Without the donor's log, monotonicity is the whole check: a
-                // replayed attestation must not lift a fence twice.
-                if epoch <= self.cutover.epoch {
-                    return CommandOutcome::OutOfOrder;
-                }
-                self.cutover.epoch = epoch;
-                self.cutover.phase = CutoverPhase::Transferred;
-                self.cutover.authority_cluster_id = Some(local_cluster_id);
-                self.cutover.target_cluster_id = Some(from_cluster_id);
-                self.cutover.target_pg_addr = None;
-                self.cutover.sealed_final_lsn = None;
-                self.cutover.transfer_forced = false;
-                self.cutover.fenced_app_roles.clear();
-            }
-            ClusterCommand::NameCluster {
-                cluster_id,
-                awaits_authority_from,
-            } => return self.cutover.name(cluster_id, awaits_authority_from),
-            // Non-cutover commands are handled by `apply`, which only routes
-            // the cutover variants here.
-            other => {
-                debug_assert!(false, "apply_cutover reached by {other:?}");
-                return CommandOutcome::OutOfOrder;
-            }
-        }
         CommandOutcome::Applied
     }
 

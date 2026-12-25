@@ -195,6 +195,14 @@ struct GovernorRunState {
     prev_term: u64,
 }
 
+/// What becomes of the promotion hold-down anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnchorChange {
+    Keep,
+    Stamp,
+    Clear,
+}
+
 impl GovernorRunState {
     const fn at_boot(term: u64) -> Self {
         Self {
@@ -412,19 +420,14 @@ impl Governor {
             }
         });
 
-        if runtime.prev_leader_id.is_some()
-            && leader_id.is_none()
-            && runtime.leader_lost_at.is_none()
-        {
-            // On the lease's clock, like everything the hold-down measures.
-            let mut lease = self.lease.write();
-            let lost_at = lease.now();
-            runtime.leader_lost_at = Some(lost_at);
-            lease.set_failover_anchor(Some(lost_at));
+        // On the lease's clock, like everything the hold-down measures, and
+        // after the metrics: no term in them began later than this.
+        let now = self.lease.read().now();
+        if runtime.prev_leader_id.is_some() && leader_id.is_none() {
+            runtime.leader_lost_at = Some(now);
         } else if leader_id.is_some()
             && let Some(lost_at) = runtime.leader_lost_at.take()
         {
-            let now = self.lease.read().now();
             let election_secs = now.duration_since(lost_at).as_secs_f64();
             metrics::histogram!("pgbattery_failover_election_seconds").record(election_secs);
             tracing::info!(
@@ -436,19 +439,16 @@ impl Governor {
 
         let is_leader = leader_id == Some(self.node_id);
 
-        if Self::should_clear_stale_failover_anchor(leader_id, is_leader) {
-            self.lease.write().set_failover_anchor(None);
-        }
-
-        if Self::should_anchor_term_advance(
+        match Self::anchor_change(
+            runtime.prev_leader_id,
             runtime.prev_term,
             metrics.current_term,
             leader_id,
             is_leader,
         ) {
-            let mut lease = self.lease.write();
-            let anchor = lease.now();
-            lease.set_failover_anchor(Some(anchor));
+            AnchorChange::Keep => {}
+            AnchorChange::Stamp => self.lease.write().set_failover_anchor(Some(now)),
+            AnchorChange::Clear => self.lease.write().set_failover_anchor(None),
         }
         runtime.prev_term = metrics.current_term;
 
@@ -510,6 +510,25 @@ impl Governor {
             return Some(observed_at);
         }
         observed_at.checked_sub(quorum_ack_age?)
+    }
+
+    /// What one metrics observation does to the promotion hold-down anchor.
+    const fn anchor_change(
+        prev_leader_id: Option<NodeId>,
+        prev_term: u64,
+        current_term: u64,
+        leader_id: Option<NodeId>,
+        is_leader: bool,
+    ) -> AnchorChange {
+        if Self::should_clear_stale_failover_anchor(leader_id, is_leader) {
+            AnchorChange::Clear
+        } else if (prev_leader_id.is_some() && leader_id.is_none())
+            || Self::should_anchor_term_advance(prev_term, current_term, leader_id, is_leader)
+        {
+            AnchorChange::Stamp
+        } else {
+            AnchorChange::Keep
+        }
     }
 
     /// Whether this tick's Raft term advance must (re-)stamp the promotion

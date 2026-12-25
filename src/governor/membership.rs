@@ -39,19 +39,26 @@ pub enum Standing {
 impl Standing {
     #[must_use]
     pub fn of(membership: &Membership<NodeId, BasicNode>, id: NodeId, raft_addr: &str) -> Self {
-        let Some(node) = membership.get_node(&id) else {
-            return Self::Newcomer;
-        };
-        if node.addr != raft_addr {
-            return Self::Elsewhere {
-                registered: node.addr.clone(),
-            };
-        }
+        let registered = membership.get_node(&id).map(|node| node.addr.as_str());
         let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
-        match (voters.contains(&id), voters.len()) {
-            (false, _) => Self::Learner,
-            (true, 2) => Self::OneOfTwo,
-            (true, _) => Self::Voter,
+        Self::from_record(registered, raft_addr, voters.contains(&id), voters.len())
+    }
+
+    /// `registered` is the address the membership has for the node, if any.
+    fn from_record(
+        registered: Option<&str>,
+        raft_addr: &str,
+        is_voter: bool,
+        voter_count: usize,
+    ) -> Self {
+        match (registered, is_voter, voter_count) {
+            (None, ..) => Self::Newcomer,
+            (Some(registered), ..) if registered != raft_addr => Self::Elsewhere {
+                registered: registered.to_string(),
+            },
+            (Some(_), false, _) => Self::Learner,
+            (Some(_), true, 2) => Self::OneOfTwo,
+            (Some(_), true, _) => Self::Voter,
         }
     }
 }
