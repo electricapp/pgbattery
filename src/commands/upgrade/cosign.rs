@@ -197,8 +197,8 @@ impl CosignVerifier {
     /// Verify a downloaded blob against the cosign keyless trust policy.
     ///
     /// `signature_b64` is the base64 signature (`cosign sign-blob
-    /// --output-signature`); `certificate_pem` is the Fulcio leaf certificate
-    /// (`--output-certificate`).
+    /// --output-signature`); `certificate` is the Fulcio leaf certificate as
+    /// `--output-certificate` writes it: PEM, in base64 unless told otherwise.
     ///
     /// # Errors
     /// Returns an error if any of the four checks fail: signature-over-blob,
@@ -207,10 +207,10 @@ impl CosignVerifier {
         &self,
         blob: &[u8],
         signature_b64: &str,
-        certificate_pem: &str,
+        certificate: &str,
     ) -> Result<()> {
         let trust = self.trust_material().await?;
-        self.verify_blob_with_roots(blob, signature_b64, certificate_pem, &trust.fulcio_roots)
+        self.verify_blob_with_roots(blob, signature_b64, certificate, &trust.fulcio_roots)
     }
 
     /// Verify a downloaded blob against the cosign keyless trust policy **using
@@ -298,17 +298,18 @@ impl CosignVerifier {
         &self,
         blob: &[u8],
         signature_b64: &str,
-        certificate_pem: &str,
+        certificate: &str,
         fulcio_roots: &[pki_types::CertificateDer<'static>],
     ) -> Result<()> {
         // (1) Signature over the blob, under the certificate's public key.
         // verify_blob ONLY checks this — not the chain, identity, expiry, or
         // Rekor. The remaining checks below are what make this trustworthy.
-        CosignClient::verify_blob(certificate_pem, signature_b64, blob)
+        let certificate_pem = normalize_cert_to_pem(certificate)?;
+        CosignClient::verify_blob(&certificate_pem, signature_b64, blob)
             .map_err(|e| anyhow::anyhow!("signature does not verify over the binary: {e}"))?;
 
         // Parse the leaf once for the chain + identity checks.
-        let leaf = parse_leaf_pem(certificate_pem)?;
+        let leaf = parse_leaf_pem(&certificate_pem)?;
 
         // (2) The leaf chains to a Fulcio root, checked at the leaf's notBefore
         // (cosign's "trusted forever, signed within window" model). A leaf that
@@ -390,10 +391,8 @@ fn build_rekor_keys<R: TrustRoot + ?Sized>(
     Ok(keys)
 }
 
-/// Normalise a bundle/`.pem` certificate field to a PEM string. The bundle's
-/// `cert` field is base64-of-PEM; a `.pem` file is already PEM. Mirrors
-/// [`parse_leaf_pem`]'s tolerance but returns the PEM text (needed by
-/// `Client::verify_blob`, which re-parses PEM internally).
+/// The PEM text of a certificate as cosign hands it out: base64 of PEM in a
+/// bundle's `cert` field and in a `.pem` file, or plain PEM with `--b64=false`.
 fn normalize_cert_to_pem(cert: &str) -> Result<String> {
     let trimmed = cert.trim();
     if trimmed.starts_with("-----BEGIN") {
@@ -401,8 +400,8 @@ fn normalize_cert_to_pem(cert: &str) -> Result<String> {
     }
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(trimmed.as_bytes())
-        .context("bundle certificate is neither PEM nor base64-encoded PEM")?;
-    String::from_utf8(decoded).context("base64-decoded bundle certificate is not valid UTF-8 PEM")
+        .context("certificate is neither PEM nor base64-encoded PEM")?;
+    String::from_utf8(decoded).context("base64-decoded certificate is not valid UTF-8 PEM")
 }
 
 /// The subset of a Rekor `hashedrekord` v0.0.1 entry body we bind to the
@@ -528,21 +527,9 @@ fn integrated_time_to_unix(integrated_time: i64) -> Result<pki_types::UnixTime> 
     ))
 }
 
-/// Parse a PEM-encoded leaf certificate. `cosign` sometimes emits a
-/// double-base64-encoded PEM; handle both the plain PEM and that wrapping.
 fn parse_leaf_pem(certificate_pem: &str) -> Result<X509Certificate> {
-    let trimmed = certificate_pem.trim();
-    // Plain PEM.
-    if trimmed.starts_with("-----BEGIN") {
-        return X509Certificate::from_pem(trimmed.as_bytes())
-            .context("failed to parse leaf certificate PEM");
-    }
-    // Some cosign outputs are base64-of-PEM; decode one layer then parse.
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(trimmed.as_bytes())
-        .context("certificate is neither PEM nor base64-encoded PEM")?;
-    X509Certificate::from_pem(&decoded)
-        .context("failed to parse base64-decoded leaf certificate PEM")
+    X509Certificate::from_pem(certificate_pem.trim().as_bytes())
+        .context("failed to parse leaf certificate PEM")
 }
 
 /// Verify the leaf chains to one of the Fulcio roots at an explicit
@@ -837,6 +824,10 @@ mod tests {
         .unwrap();
         v.verify_blob_with_roots(&blob, sig.trim(), &cert, &roots)
             .expect("valid fixture should verify (signature + chain + identity + issuer)");
+        // `cosign sign-blob --output-certificate` writes the PEM in base64.
+        let as_written = base64::engine::general_purpose::STANDARD.encode(&cert);
+        v.verify_blob_with_roots(&blob, sig.trim(), &as_written, &roots)
+            .expect("the certificate file as cosign writes it should verify");
     }
 
     #[test]
