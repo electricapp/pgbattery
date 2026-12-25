@@ -273,8 +273,14 @@ impl Governor {
             last_seen: 0,
         }));
 
-        // Add all known peers to the cluster state
-        for peer in &peers {
+        // Of the configured peers, those the log has not taken out: a removal
+        // the snapshot covers is not replayed.
+        let members = applied_membership(&storage)?;
+        let member = |peer: &&PeerConfig| {
+            let listed = |m: &LocalStoredMembership| m.nodes.iter().any(|(id, _)| *id == peer.id);
+            members.as_ref().is_none_or(listed)
+        };
+        for peer in peers.iter().filter(member) {
             restored.apply(ClusterCommand::AddNode(NodeInfo {
                 id: peer.id,
                 pg_addr: peer.pg_addr,
@@ -1066,12 +1072,9 @@ impl StateMachineStore {
 
         let log_id = last_applied_log_id(&last_applied);
 
-        let membership = if let Some(applied) = self.storage.load_applied_membership()? {
-            local_to_stored_membership(&applied)?
-        } else if let Some(meta) = self.storage.load_snapshot_meta()? {
-            local_to_stored_membership(&meta.membership)?
-        } else {
-            StoredMembershipOf::<TypeConfig>::default()
+        let membership = match applied_membership(&self.storage)? {
+            Some(applied) => local_to_stored_membership(&applied)?,
+            None => StoredMembershipOf::<TypeConfig>::default(),
         };
 
         tracing::debug!(
@@ -1860,6 +1863,15 @@ fn state_at_snapshot_position(
         Some(_) => {}
     }
     Ok(state)
+}
+
+/// The membership this node last applied, or the one its snapshot carries;
+/// `None` before it has either.
+fn applied_membership(storage: &RedbLogStorage) -> Result<Option<LocalStoredMembership>> {
+    if let Some(applied) = storage.load_applied_membership()? {
+        return Ok(Some(applied));
+    }
+    Ok(storage.load_snapshot_meta()?.map(|meta| meta.membership))
 }
 
 /// Load the persisted state-machine snapshot as the startup rebuild base.
@@ -2800,7 +2812,61 @@ mod tests {
         );
     }
 
+    /// The leader keeps a replication slot, and the WAL behind it, for every
+    /// node in this map. A peer the config still names was removed for good
+    /// once the removal is in the snapshot: no log entry after it says so.
+    #[tokio::test]
+    async fn a_restart_does_not_bring_back_a_removed_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = RedbLogStorage::new(dir.path().join("raft.db")).unwrap();
+        let mut snapshot = ClusterState::new();
+        snapshot.apply(ClusterCommand::AddNode(test_node_info(1)));
+        snapshot.apply(ClusterCommand::AddNode(test_node_info(2)));
+        let membership = LocalStoredMembership {
+            log_id_index: Some(5),
+            log_id_term: Some(1),
+            log_id_leader_node_id: 1,
+            configs: vec![vec![1, 2]],
+            nodes: vec![(1, "10.0.0.1:5433".into()), (2, "10.0.0.2:5433".into())],
+        };
+        let applied = LastAppliedState {
+            last_applied_term: Some(1),
+            last_applied_index: Some(5),
+            last_applied_leader_node_id: 1,
+        };
+        storage
+            .save_applied_membership_and_last_applied(&membership, &applied)
+            .unwrap();
+        let meta = SnapshotMeta {
+            last_applied: applied,
+            membership,
+        };
+        let data = postcard::to_allocvec(&snapshot).unwrap();
+        storage.save_snapshot(&meta, &data).unwrap();
+
+        let peer = |id| PeerConfig {
+            id,
+            raft_addr: test_node_info(id).raft_addr,
+            pg_addr: test_node_info(id).pg_addr,
+            mgmt_addr: None,
+            metrics_addr: None,
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let governor = governor_on(storage, vec![peer(2), peer(3)], shutdown_rx).await;
+        let known: BTreeSet<NodeId> = governor.state.read().nodes.keys().copied().collect();
+        assert_eq!(known, [1, 2].into(), "node 3 was removed");
+    }
+
     async fn lone_governor(dir: &std::path::Path, shutdown_rx: watch::Receiver<bool>) -> Governor {
+        let storage = RedbLogStorage::new(dir.join("raft.db")).unwrap();
+        governor_on(storage, Vec::new(), shutdown_rx).await
+    }
+
+    async fn governor_on(
+        storage: RedbLogStorage,
+        peers: Vec<PeerConfig>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Governor {
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
         Governor::new(
             1,
@@ -2808,8 +2874,8 @@ mod tests {
             addr,
             addr,
             addr,
-            Vec::new(),
-            RedbLogStorage::new(dir.join("raft.db")).unwrap(),
+            peers,
+            storage,
             watch::channel(None).0,
             watch::channel(FenceState::unfenced()).0,
             shutdown_rx,
