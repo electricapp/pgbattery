@@ -183,6 +183,14 @@ class TheRealComposeFilesAreUnderstood(unittest.TestCase):
         self.assertEqual(len(loaded.voters), 5)
         self.assertEqual([n.node_id for n in loaded.voters], [1, 2, 3, 4, 5])
 
+    def test_each_cluster_goes_by_its_own_name(self) -> None:
+        """A fault on the network of another project hits nothing."""
+        named = {"": "pgbattery", ".5node": "pgbattery5", ".lazyfs": "pgbatterylazyfs"}
+        for file, project in named.items():
+            with self.subTest(project):
+                loaded = topology.load(REPO_ROOT / f"docker-compose{file}.yml")
+                self.assertEqual(loaded.project, project)
+
     def test_the_two_clusters_do_not_share_addresses(self) -> None:
         """Both compose files can be up at once, so an overlap would make a
         peer-level fault in one land in the other."""

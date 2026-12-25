@@ -362,9 +362,9 @@ def exec_in(
 # network names — and those are the ones that silently no-op when a literal name
 # is wrong. Resolve them here and nowhere else.
 
-DEFAULT_COMPOSE_PROJECT: Final[str] = "pgbattery"
-"""What compose uses when the environment does not override it, from
-``docker-compose.yml``'s own ``name:``."""
+DEFAULT_COMPOSE_PROJECT: Final[str] = topology.TOPOLOGY.project
+"""What compose uses when the environment does not override it: the ``name:`` of
+the compose file in use."""
 
 RAFT_NETWORK_SUFFIX: Final[str] = "raft_net"
 """Compose prefixes network names with the project, so the full name is

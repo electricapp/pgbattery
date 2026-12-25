@@ -89,6 +89,9 @@ class Node:
 class Topology:
     """Every service in the deployment, in node-id order."""
 
+    project: str
+    """The file's own `name:`, which `COMPOSE_PROJECT_NAME` overrides."""
+
     nodes: tuple[Node, ...]
     network: str
     compose_file: Path
@@ -252,6 +255,7 @@ class NodeConfig(BaseModel):
 class ComposeDocument(BaseModel):
     """The compose file itself."""
 
+    name: str = ""
     services: dict[str, ComposeService] = {}
     networks: dict[str, object] = {}
 
@@ -315,6 +319,7 @@ def load(compose_file: Path | None = None) -> Topology:
             f"empty and every loop over them would pass without doing anything."
         )
     return Topology(
+        project=document.name,
         nodes=tuple(sorted(nodes, key=lambda n: n.node_id)),
         network=network,
         compose_file=path,
