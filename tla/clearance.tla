@@ -16,8 +16,8 @@
  * the WAL of a leader that has all of that. No clock is in the argument.
  *
  * An election weighs no WAL: Elect takes any node. A leader that lacks some
- * hands over to the voter with the most, which is another Elect here. Each hand
- * over goes to more WAL, and settled WAL does not grow, so it ends; that is a
+ * hands over to a voter with more, which is another Elect here. Each hand over
+ * that is won goes to more WAL, and settled WAL does not grow, so it ends; that is a
  * property test beside the code, `a_hand_over_always_goes_up`.
  *
  * === MAPPING TO IMPLEMENTATION ===

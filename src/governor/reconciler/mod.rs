@@ -682,7 +682,7 @@ impl NodeReconciler {
 
     /// Whether this leader's primary may open: a majority of voters take WAL
     /// from no older leader, and this node has all of theirs. While one holds
-    /// more, leadership goes to the one that holds the most.
+    /// more, leadership goes there, first to the one that holds the most.
     ///
     /// Only once nobody is left to hear from, or the hold-down is over: before
     /// that a deposed primary's own tail, which no other voter has, would take
@@ -712,11 +712,9 @@ impl NodeReconciler {
         };
         let lease = crate::governor::DEFAULT_LEASE_DURATION;
         let held = follow::promotion_lease_holddown(Some(anchor), now, lease).is_some();
-        if let Some(Judgement::Waiting {
-            ahead: Some(target),
-            to_hear,
-        }) = judgement
+        if let Some(Judgement::Waiting { ahead, to_hear }) = judgement
             && !(to_hear && held)
+            && let Some(target) = self.clearance.hands_to(view.term, &ahead)
         {
             warn!(target, "Voter holds WAL this leader lacks; handing over");
             metrics::counter!("pgbattery_leadership_handed_to_more_wal").increment(1);
@@ -2139,6 +2137,60 @@ mod tests {
             let handed = out.effects.contains(&Effect::HandOver(2));
             assert_eq!(handed, hands_over, "{answer:?}: {:?}", out.effects);
         }
+    }
+
+    /// Whoever holds the most may be cut off from the others, and never wins.
+    /// This leader is elected again each time, and tries the next one.
+    #[tokio::test]
+    async fn a_voter_that_cannot_win_is_not_handed_the_lead_again_and_again() {
+        let mut pg = ModelPg {
+            in_recovery: true,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let five = 1..=5;
+        let mut view = View {
+            raft_voters: five.clone().collect(),
+            voter_sets: vec![five.clone().collect()],
+            voters: five.clone().collect(),
+            members: five.collect(),
+            primary: PrimaryRecord::NotYet,
+            ..leading()
+        };
+        let holds = |more| {
+            Answer::Settled(Some(WalEnd {
+                lsn: MODEL_WAL_END.lsn + more,
+                ..MODEL_WAL_END
+            }))
+        };
+        for (term, target) in [(4, 5), (4, 5), (6, 3), (8, 4), (10, 5), (12, 3)] {
+            if view.term != term {
+                view.term = term;
+                for (voter, more) in [(3, 2), (4, 1), (5, 3)] {
+                    node.clearance.hear(term, voter, holds(more));
+                }
+                node.clearance.hear(term, 2, Answer::Silent);
+            }
+            let out = node.pass(&mut pg, &view).await;
+            assert!(
+                out.effects.contains(&Effect::HandOver(target)),
+                "term {term}: {:?}",
+                out.effects
+            );
+        }
+        // Another leader was cleared meanwhile: who can win is open again.
+        let ask = |term| AskSettled {
+            term,
+            cleared: true,
+        };
+        node.clearance.following.write().answer(ask(13));
+        view.term = 14;
+        for (voter, more) in [(3, 2), (4, 1), (5, 3)] {
+            node.clearance.hear(14, voter, holds(more));
+        }
+        node.clearance.hear(14, 2, Answer::Silent);
+        let out = node.pass(&mut pg, &view).await;
+        assert!(out.effects.contains(&Effect::HandOver(5)));
     }
 
     /// Leads term 3 over a standby, and is asked to take node 3 out. Node 2 was

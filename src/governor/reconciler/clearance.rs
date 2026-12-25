@@ -109,6 +109,10 @@ pub(super) struct Clearance {
     news: Arc<Notify>,
     /// One question at a time to each member: a dead one takes its budget.
     asking: HashMap<NodeId, JoinHandle<()>>,
+    /// Whom this node handed the leadership to, by the term it had it in, since
+    /// a leader was last cleared. Those of earlier terms could not win: it
+    /// leads again.
+    handed_to: BTreeMap<u64, NodeId>,
 }
 
 impl Clearance {
@@ -130,6 +134,26 @@ impl Clearance {
 
     pub(super) fn news(&self) -> Arc<Notify> {
         Arc::clone(&self.news)
+    }
+
+    /// Who of those `ahead` is handed the leadership of `term`: the first that
+    /// was not in vain already, and one after the other again once all were.
+    /// Whoever holds the most may reach this node and too few others to win.
+    pub(super) fn hands_to(&mut self, term: u64, ahead: &[NodeId]) -> Option<NodeId> {
+        let cleared = self.following.read().cleared;
+        self.handed_to.retain(|handed_in, _| *handed_in > cleared);
+        let begun = self.handed_to.get(&term).copied();
+        if let Some(begun) = begun.filter(|target| ahead.contains(target)) {
+            return Some(begun);
+        }
+        let tried: BTreeSet<NodeId> = self.handed_to.values().copied().collect();
+        let mut target = ahead.iter().find(|id| !tried.contains(id));
+        if target.is_none() {
+            self.handed_to.clear();
+            target = ahead.first();
+        }
+        self.handed_to.extend(target.map(|target| (term, *target)));
+        target.copied()
     }
 
     /// Whether the leader of `term` told this node it is cleared.
@@ -208,7 +232,7 @@ impl Clearance {
     /// Judge this leader, whose own `PostgreSQL` is at `addr`, by what its
     /// voters have answered; `None` while it cannot place its own WAL.
     pub(super) async fn judge<P: PgControl>(
-        &self,
+        &mut self,
         pg: &P,
         node_id: NodeId,
         addr: SocketAddr,
@@ -235,6 +259,9 @@ impl Clearance {
         let still_there = view.voter_sets.iter().map(|set| set - &heard.let_go);
         let voter_sets = still_there.collect();
         drop(heard);
+        if cleared {
+            self.handed_to.clear();
+        }
         if let Some(answers) = answers {
             info!(term, ?wal, %answers, "Not cleared to open: waits for all the WAL of a majority");
         }

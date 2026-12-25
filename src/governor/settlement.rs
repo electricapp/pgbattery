@@ -79,17 +79,14 @@ impl Following {
 }
 
 /// Whether a leader's primary may open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Judgement {
     /// It has all the WAL of a majority that has settled, or all that any voter
     /// still has.
     Cleared,
-    /// `ahead` holds the most WAL this leader lacks, and is who should lead
-    /// once nobody else is left `to_hear` from.
-    Waiting {
-        ahead: Option<NodeId>,
-        to_hear: bool,
-    },
+    /// `ahead` hold WAL this leader lacks, whoever has the most first. One of
+    /// them should lead once nobody else is left `to_hear` from.
+    Waiting { ahead: Vec<NodeId>, to_hear: bool },
 }
 
 /// Whether a leader whose WAL ends at `own` has all a voter holds.
@@ -147,15 +144,15 @@ pub fn judge(
         return Judgement::Cleared;
     }
     let voters: BTreeSet<NodeId> = configs.iter().flatten().copied().collect();
-    let ahead = voters
-        .iter()
-        .filter(|id| !covered(id))
+    let ahead = voters.iter().filter(|id| !covered(id));
+    let mut ahead: Vec<(WalEnd, NodeId)> = ahead
         .filter_map(|id| match answers.get(id) {
             Some(Answer::Settled(Some(wal))) => Some((*wal, *id)),
             _ => None,
         })
-        .max()
-        .map(|(_, id)| id);
+        .collect();
+    ahead.sort_unstable_by(|a, b| b.cmp(a));
+    let ahead = ahead.into_iter().map(|(_, id)| id).collect();
     let to_hear = voters
         .iter()
         .any(|id| *id != leader && matches!(answers.get(id), None | Some(Answer::NotYet(_))));
@@ -188,6 +185,11 @@ mod tests {
         judge(1, Some(at(2, 100)), &three, &answers, &NOBODY)
     }
 
+    fn waiting(ahead: &[NodeId], to_hear: bool) -> Judgement {
+        let ahead = ahead.to_vec();
+        Judgement::Waiting { ahead, to_hear }
+    }
+
     #[test]
     fn one_covered_voter_of_three_clears_the_leader() {
         let gave_up = Answer::GaveUp(at(2, 100));
@@ -206,13 +208,8 @@ mod tests {
             Answer::Gone(Some(at(2, 101))),
             Answer::Gone(None),
         ] {
-            for (node3, ahead) in [(Answer::Silent, None), (settled(3, 0), Some(3))] {
-                let to_hear = false;
-                assert_eq!(
-                    judged(gave_up, node3),
-                    Judgement::Waiting { ahead, to_hear }
-                );
-            }
+            assert_eq!(judged(gave_up, Answer::Silent), waiting(&[], false));
+            assert_eq!(judged(gave_up, settled(3, 0)), waiting(&[3], false));
         }
     }
 
@@ -258,16 +255,15 @@ mod tests {
             let answers = (2..).zip(answers).collect();
             judge(1, None, &configs, &answers, &NOBODY)
         };
-        let to_hear = false;
         for (answers, ahead) in [
-            ([settled(2, 7), Answer::Silent], Some(2)),
-            ([settled(2, 7), settled(2, 8)], Some(3)),
-            ([Answer::GaveUp(at(2, 9)), settled(2, 8)], Some(3)),
-            ([Answer::GaveUp(at(2, 9)), Answer::Settled(None)], None),
-            ([Answer::Gone(None), settled(2, 0)], Some(3)),
-            ([Answer::Gone(None), Answer::Gone(None)], None),
+            ([settled(2, 7), Answer::Silent], vec![2]),
+            ([settled(2, 7), settled(2, 8)], vec![3, 2]),
+            ([Answer::GaveUp(at(2, 9)), settled(2, 8)], vec![3]),
+            ([Answer::GaveUp(at(2, 9)), Answer::Settled(None)], vec![]),
+            ([Answer::Gone(None), settled(2, 0)], vec![3]),
+            ([Answer::Gone(None), Answer::Gone(None)], vec![]),
         ] {
-            assert_eq!(judged(answers), Judgement::Waiting { ahead, to_hear });
+            assert_eq!(judged(answers), waiting(&ahead, false));
         }
     }
 
@@ -288,30 +284,19 @@ mod tests {
     fn a_leader_one_byte_short_waits_for_the_others_and_then_hands_over() {
         let replaying = Answer::NotYet(Unsettled::Replaying);
         for (node3, to_hear) in [(replaying, true), (Answer::Silent, false)] {
-            let ahead = Some(2);
-            assert_eq!(
-                judged(settled(2, 101), node3),
-                Judgement::Waiting { ahead, to_hear }
-            );
+            assert_eq!(judged(settled(2, 101), node3), waiting(&[2], to_hear));
         }
     }
 
     #[test]
-    fn leadership_goes_to_whoever_holds_the_most() {
-        let (ahead, to_hear) = (Some(3), false);
-        assert_eq!(
-            judged(settled(2, 101), settled(3, 5)),
-            Judgement::Waiting { ahead, to_hear }
-        );
+    fn whoever_holds_the_most_comes_first() {
+        let judged = judged(settled(2, 101), settled(3, 5));
+        assert_eq!(judged, waiting(&[3, 2], false));
     }
 
     #[test]
     fn silence_clears_nobody_but_a_sole_voter() {
-        let (ahead, to_hear) = (None, false);
-        assert_eq!(
-            judged(Answer::Silent, Answer::Silent),
-            Judgement::Waiting { ahead, to_hear }
-        );
+        assert_eq!(judged(Answer::Silent, Answer::Silent), waiting(&[], false));
         assert_eq!(
             judge(1, Some(at(1, 0)), &[[1].into()], &BTreeMap::new(), &NOBODY),
             Judgement::Cleared
@@ -350,12 +335,14 @@ mod tests {
 
     proptest! {
         /// Leadership moves only to a node with more WAL than the one before,
-        /// and where theirs ends is settled, so it passes each node once.
+        /// whichever of them it is, and where theirs ends is settled, so it
+        /// passes each node once.
         #[test]
         fn a_hand_over_always_goes_up(
             ends in proptest::collection::vec((1u32..4, 0u64..50), 5),
             heard in proptest::collection::vec(any::<bool>(), 5),
             first in 0u64..5,
+            whom in any::<proptest::sample::Index>(),
         ) {
             let ends: BTreeMap<NodeId, WalEnd> =
                 (0..).zip(ends).map(|(id, (t, l))| (id, at(t, l))).collect();
@@ -368,11 +355,14 @@ mod tests {
                 });
                 let own = Some(ends[&leader]);
                 let judged = judge(leader, own, &configs, &answers.collect(), &NOBODY);
-                let Judgement::Waiting { ahead: Some(next), .. } = judged else {
+                let Judgement::Waiting { ahead, .. } = judged else {
                     return Ok(());
                 };
-                prop_assert!(ends[&next] > ends[&leader]);
-                leader = next;
+                if ahead.is_empty() {
+                    return Ok(());
+                }
+                prop_assert!(ahead.iter().all(|next| ends[next] > ends[&leader]));
+                leader = *whom.get(&ahead);
             }
             prop_assert!(false, "leadership went round");
         }
