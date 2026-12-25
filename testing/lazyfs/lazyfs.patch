@@ -1,4 +1,5 @@
-Three faults of LazyFS at the commit the Dockerfile pins.
+Repairs of three faults of LazyFS at the commit the Dockerfile pins, and one fault
+to inject.
 
 lfs_readdir hands the kernel each listed file's inode and mode as if they were
 all its attributes, so listing a directory sets every file in it to size 0
@@ -15,8 +16,12 @@ runs as, which is root, where a filesystem gives it to the user who asked.
 PostgreSQL refuses a data directory that is not its own, so initdb could not run
 in a directory it had made itself.
 
+lfs_fsync can lie, as a disk can: while /tmp/lazyfs-fsync-lies exists it
+reports success and leaves the data in LazyFS's cache, where clear-cache still
+drops it.
+
 diff --git a/lazyfs/src/lazyfs.cpp b/lazyfs/src/lazyfs.cpp
-index 4709ff3..6010bff 100644
+index 4709ff3..91734f5 100644
 --- a/lazyfs/src/lazyfs.cpp
 +++ b/lazyfs/src/lazyfs.cpp
 @@ -799,7 +799,7 @@ int LazyFS::lfs_readdir (const char* path,
@@ -41,7 +46,17 @@ index 4709ff3..6010bff 100644
      fi->fh = res;
  
      struct stat stbuf;
-@@ -1873,6 +1879,9 @@ int LazyFS::lfs_symlink (const char* from, const char* to) {
+@@ -1540,6 +1546,9 @@ int LazyFS::lfs_read (const char* path,
+ 
+ int LazyFS::lfs_fsync (const char* path, int isdatasync, struct fuse_file_info* fi) {
+ 
++    if (access ("/tmp/lazyfs-fsync-lies", F_OK) == 0)
++        return 0;
++
+     this_ ()->trigger_crash_fault ("fsync", "before", path, "", CLEAR);
+     this_ ()->trigger_configured_clear_fault ("fsync", "before", path, "");
+ 
+@@ -1873,6 +1882,9 @@ int LazyFS::lfs_symlink (const char* from, const char* to) {
      if (res == -1)
          return -errno;
  
@@ -51,7 +66,7 @@ index 4709ff3..6010bff 100644
      this_ ()->trigger_crash_fault ("symlink", "after", from, to, CLEAR);
      this_ ()->trigger_configured_clear_fault ("symlink", "after", from, to);
      return 0;
-@@ -1915,6 +1924,9 @@ int LazyFS::lfs_mkdir (const char* path, mode_t mode) {
+@@ -1915,6 +1927,9 @@ int LazyFS::lfs_mkdir (const char* path, mode_t mode) {
      if (res == -1)
          return -errno;
  

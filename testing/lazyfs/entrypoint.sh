@@ -142,6 +142,9 @@ mount_lazyfs() {
 [ "$(id -u)" = "0" ] || die "must start as root to mount FUSE; got uid $(id -u)"
 command -v lazyfs >/dev/null || die "lazyfs binary absent from the image"
 
+# A node that lied about an fsync comes back on a disk that tells the truth.
+rm -f /tmp/lazyfs-fsync-lies
+
 mount_lazyfs "$PG_MOUNT_DIR" "$PG_ROOT_DIR" "$PG_CONFIG" "$PG_FIFO" "$PG_LOGFILE" 0700
 
 # The Raft store. pgbattery derives this directory as a sibling of pg_data_dir
