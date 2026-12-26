@@ -210,8 +210,13 @@ impl Supervisor {
         else {
             return Vec::new();
         };
+        self.dead_after(ours.end.timeline, &leaders).await
+    }
+
+    /// The same of a node on timeline `own`.
+    async fn dead_after(&self, own: u32, leaders: &WalHistory) -> Vec<u32> {
         let mut dead = Vec::new();
-        for timeline in ours.end.timeline + 1..leaders.end.timeline {
+        for timeline in own + 1..leaders.end.timeline {
             let passed = leaders.left.iter().any(|left| left.timeline == timeline);
             if !passed && self.knows_history_of(timeline).await {
                 dead.push(timeline);
@@ -342,38 +347,21 @@ mod tests {
     #[tokio::test]
     async fn a_timeline_the_leader_went_past_without_is_a_dead_branch() {
         let dir = tempfile::tempdir().unwrap();
-        let supervisor = super::super::fakes::supervisor_running(
-            dir.path(),
-            &[
-                (
-                    "pg_controldata",
-                    "echo 'Database cluster state: shut down in recovery'\n\
-                     echo 'Latest checkpoint location: 0/3000028'\n\
-                     echo \"Latest checkpoint's TimeLineID: 1\"\n\
-                     echo 'Minimum recovery ending location: 0/30000A0'\n\
-                     echo \"Min recovery ending loc's timeline: 1\"",
-                ),
-                (
-                    "psql",
-                    "echo '00000004|0/5003A10'\n\
-                     printf '1\\t0/4001EF0\\treason\\n3\\t0/5000148\\treason\\n'",
-                ),
-            ],
-        );
-        let leader = "127.0.0.1:5434".parse().unwrap();
+        let supervisor = super::super::fakes::supervisor_running(dir.path(), &[]);
+        let forks = [at(1, 0x0400_1EF0), at(3, 0x0500_0148)];
+        let leaders = history(&forks, at(4, 0x0500_3A10));
         let pg_wal = dir.path().join("data/pg_wal");
         std::fs::create_dir(&pg_wal).unwrap();
-        std::fs::write(dir.path().join("data/PG_VERSION"), "").unwrap();
         for timeline in [2, 3] {
             let history = pg_wal.join(history_file_name(timeline));
             std::fs::write(history, "1\t0/4001EF0\treason\n").unwrap();
         }
-        assert_eq!(supervisor.dead_branches(leader).await, [2]);
+        assert_eq!(supervisor.dead_after(1, &leaders).await, [2]);
 
         supervisor.forget_history_of(2).await.unwrap();
-        assert_eq!(supervisor.dead_branches(leader).await, [0; 0]);
+        assert_eq!(supervisor.dead_after(1, &leaders).await, [0; 0]);
         supervisor.prepare_promotion_onto(3).await.unwrap();
-        assert_eq!(supervisor.dead_branches(leader).await, [0; 0]);
+        assert_eq!(supervisor.dead_after(1, &leaders).await, [0; 0]);
     }
 
     /// A crashed primary with everything it sent ends at the fork or past it. A
