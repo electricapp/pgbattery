@@ -65,6 +65,8 @@ struct Record {
     turned: bool,
     /// When each node was first seen writable without a lease.
     unfenced: BTreeMap<NodeId, Duration>,
+    /// The nodes that stopped running, until they are seen again.
+    away: BTreeSet<NodeId>,
     /// The leader each node's gateway relays to.
     relaying: BTreeMap<NodeId, NodeId>,
     /// What leaders showed their readers, not yet held to the disks.
@@ -257,12 +259,15 @@ impl History {
     /// not promote.
     pub(super) fn opened(&self, at: Duration, node: NodeId, holds: &[u64]) {
         self.event(at, node, "writes open");
-        {
+        let wakes = {
             let mut record = self.0.lock();
             record.turned = true;
             record.unopened = None;
-        }
-        if let Some(lost) = self.first_missing(holds) {
+            record.away.contains(&node)
+        };
+        // A statement under way as its machine stopped lands as it wakes, and
+        // the fence has its bound to close what that opened.
+        if !wakes && let Some(lost) = self.first_missing(holds) {
             self.violate(
                 at,
                 "L3",
@@ -294,9 +299,11 @@ impl History {
         let shown: Vec<Shown> = {
             let mut record = self.0.lock();
             let shown = std::mem::take(&mut record.shown);
+            // As it was last seen: a suspended node applies nothing.
             let by_async = |node| {
                 let seen = record.async_seen.get(&node);
-                seen.is_some_and(|seen| at.saturating_sub(*seen) < MODE_SETTLES)
+                record.committed_async.contains(&node)
+                    || seen.is_some_and(|seen| at.saturating_sub(*seen) < MODE_SETTLES)
             };
             shown.into_iter().filter(|s| !by_async(s.node)).collect()
         };
@@ -386,6 +393,7 @@ impl History {
             self.follow_mode(at, host);
             let since = {
                 let mut record = self.0.lock();
+                record.away.remove(&host.node);
                 if host.lease_valid || !host.client_writable {
                     record.unfenced.remove(&host.node);
                     continue;
@@ -433,6 +441,7 @@ impl History {
     /// Forget how long `node` has been writable: it did not run meanwhile.
     pub(super) fn stopped_running(&self, node: NodeId) {
         let mut record = self.0.lock();
+        record.away.insert(node);
         record.unfenced.remove(&node);
         record.relaying.remove(&node);
     }
@@ -455,4 +464,68 @@ pub(super) fn digest(digest: u64, words: impl IntoIterator<Item = u64>) -> u64 {
     words.into_iter().fold(digest, |digest, word| {
         (digest ^ word).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A leader that shows a write nobody else has, a second after its log was
+    /// last seen in this mode.
+    fn shows_alone(committed_async: bool) -> Option<String> {
+        let history = History::default();
+        let leader = Observation {
+            node: 1,
+            leads: true,
+            lease_valid: true,
+            client_writable: true,
+            committed_async,
+        };
+        history.observe(Duration::ZERO, &[leader]);
+        history.showed(Some(Shown {
+            node: 1,
+            writes: vec![7],
+            required: 1,
+        }));
+        history.hold_shown(Duration::from_secs(1), || vec![(1, vec![7]), (2, vec![])]);
+        history.violation()
+    }
+
+    /// Suspended, it is not seen, and applies nothing that would end async.
+    #[test]
+    fn a_leader_under_async_shows_what_it_likes_for_as_long_as_it_is_not_seen() {
+        assert_eq!(shows_alone(true), None);
+        assert!(shows_alone(false).is_some_and(|broken| broken.starts_with("L4")));
+    }
+
+    /// A node that lacks an acknowledged write opens, and stays open this long.
+    fn opens_without(wakes: bool, stays: Duration) -> Option<String> {
+        let history = History::default();
+        history.0.lock().durable.insert(7);
+        let mut open = Observation {
+            node: 1,
+            leads: true,
+            lease_valid: false,
+            client_writable: false,
+            committed_async: false,
+        };
+        history.observe(Duration::ZERO, &[open]);
+        if wakes {
+            history.stopped_running(1);
+        }
+        history.opened(Duration::from_secs(9), 1, &[]);
+        open.client_writable = true;
+        history.observe(Duration::from_secs(9), &[open]);
+        history.observe(Duration::from_secs(9) + stays, &[open]);
+        history.violation()
+    }
+
+    #[test]
+    fn a_leader_that_wakes_as_it_opens_has_the_fences_bound_to_close() {
+        assert_eq!(opens_without(true, FENCE_BOUND), None);
+        let late = opens_without(true, FENCE_BOUND + Duration::from_millis(5));
+        assert!(late.is_some_and(|broken| broken.starts_with("L2")));
+        let awake = opens_without(false, Duration::ZERO);
+        assert!(awake.is_some_and(|broken| broken.starts_with("L3")));
+    }
 }

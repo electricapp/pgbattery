@@ -134,7 +134,8 @@ impl Wal {
     /// How much WAL lies past `lsn`, without what a segment switch left empty.
     pub(super) fn bytes_past(&self, lsn: u64) -> u64 {
         let past = self.0.iter().filter(|record| record.end > lsn);
-        past.map(|record| record.end - record.start.max(lsn) - record.padding)
+        // The padding is a record's end, and `lsn` may lie within it.
+        past.map(|record| (record.end - record.padding).saturating_sub(record.start.max(lsn)))
             .sum()
     }
 
@@ -289,6 +290,8 @@ mod tests {
         assert!(deposed.end().lsn - fork > SEGMENT);
         assert_eq!(deposed.bytes_past(fork), 3 * RECORD);
         assert_eq!(deposed.bytes_past(deposed.end().lsn), 0);
+        // The leader left the timeline inside what this node padded.
+        assert_eq!(deposed.bytes_past(deposed.end().lsn - 2 * RECORD), RECORD);
     }
 
     /// Two writers on one timeline: a walsender goes by position, so only the
