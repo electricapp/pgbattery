@@ -38,9 +38,10 @@ pub(super) enum StaysClosed {
 /// `holders` of its sync standbys have every commit readable here. `waits` says
 /// that commits were shown to wait for them.
 ///
-/// Reads open with writes, so under sync the standbys must hold what they
-/// would show and not only the commits to come. Under committed async nothing
-/// is promised of a standby, and none is waited for.
+/// Reads open with writes, so the standbys must hold what they would show and
+/// not only the commits to come. Under committed async an empty list promises
+/// nothing of a standby, and none is waited for. One that is back does: sync is
+/// about to be committed, and by then all that is readable has to be held.
 pub(super) const fn undelivered(
     state: PgWriteState,
     waits: bool,
@@ -56,7 +57,7 @@ pub(super) const fn undelivered(
             StaysClosed::TooFewSync
         });
     }
-    if list_empty || committed_async {
+    if list_empty {
         None
     } else if !waits {
         Some(StaysClosed::CommitsDoNotWait)

@@ -1,0 +1,6 @@
+{
+  "broke": "L4: node 3 leads under async and is on its way back to sync, its list in place, when a cut ends its lease and the fence releases the commits that wait. Its lease comes back while the log still says async, so writes opened over them, and sync was committed on what the standbys held before.",
+  "commit": "e528b75",
+  "seed": 3938,
+  "schedule": {"over_ms":27994,"pause_ms":30,"strikes":[[182,{"Reset":[1,3]},0],[187,{"Reset":[1,2]},0],[3629,{"SlowDisk":1},12400],[7393,{"Cut":{"inbound":true,"node":1,"outbound":true}},7507],[11214,{"Cut":{"inbound":true,"node":3,"outbound":true}},12018],[12664,{"Cut":{"inbound":false,"node":3,"outbound":true}},12000],[15850,{"Bounce":2},17],[18600,{"SlowDisk":2},6000],[19380,{"Cut":{"inbound":true,"node":2,"outbound":true}},8351],[25374,{"Cut":{"inbound":false,"node":3,"outbound":true}},5035],[25891,"Storm",9846]],"timings":{"disconnect_ms":2000,"election_ms":300,"heartbeat_ms":100}}
+}

@@ -952,7 +952,6 @@ impl NodeReconciler {
             (exposures, shown) = (lease.exposures(), false);
             drop(lease);
         }
-        // Asked whatever the mode: async may end before the last look at it.
         let holders = if shown || state.sync_list_empty {
             0
         } else {
@@ -1742,33 +1741,23 @@ mod tests {
 
     /// Nothing is promised of a standby then, so none is waited for.
     #[tokio::test]
-    async fn a_returned_lease_waits_for_no_standby_under_committed_async() {
+    async fn a_returned_lease_waits_for_no_standby_while_async_has_no_list() {
         let mut view = leading();
         view.committed_sync = Some(false);
-        // One streams again, and sync is about to be committed.
-        let returning = ModelPg {
-            sync_standbys: 1,
-            wal_end: 20,
-            standbys_flushed: 10,
-            ..ModelPg::default().starting_readonly()
-        };
-        // None does.
-        let away = ModelPg {
+        let mut pg = ModelPg {
             wal_end: 20,
             ..ModelPg::default().starting_readonly()
         };
-        for (mut pg, grace) in [(returning, Duration::from_secs(5)), (away, Duration::ZERO)] {
-            let mut node = reconciler(grace);
-            node.pass(&mut pg, &view).await;
-            assert!(!pg.is_readonly());
-            assert!(node.lease.read().relays());
-        }
+        let mut node = reconciler(Duration::ZERO);
+        node.pass(&mut pg, &view).await;
+        assert!(!pg.is_readonly());
+        assert!(node.lease.read().relays());
     }
 
-    /// The pass began under async, and the return to sync was applied before it
-    /// came to open.
+    /// With the list back, sync is committed once the standbys hold what was
+    /// acknowledged alone. What the fence released after that is not in it.
     #[tokio::test]
-    async fn async_that_ended_during_the_pass_excuses_nothing() {
+    async fn a_lease_that_returns_on_the_way_to_sync_waits_for_what_was_released() {
         let mut view = leading();
         view.committed_sync = Some(false);
         let mut pg = ModelPg {
@@ -1778,6 +1767,24 @@ mod tests {
             ..ModelPg::default().starting_readonly()
         };
         let mut node = reconciler(Duration::from_secs(5));
+        node.pass(&mut pg, &view).await;
+        assert!(pg.is_readonly(), "opened over commits only this node holds");
+        assert!(!node.lease.read().relays(), "relayed reads of them");
+
+        pg.standbys_flushed = 20;
+        node.pass(&mut pg, &view).await;
+        assert!(!pg.is_readonly());
+        assert!(node.lease.read().relays());
+    }
+
+    /// The pass began under async, and the return to sync was applied before it
+    /// came to open.
+    #[tokio::test]
+    async fn async_that_ended_during_the_pass_excuses_nothing() {
+        let mut view = leading();
+        view.committed_sync = Some(false);
+        let mut pg = ModelPg::default().starting_readonly();
+        let mut node = reconciler(Duration::ZERO);
         node.cluster_state.write().sync_replication_active = Some(true);
         node.pass(&mut pg, &view).await;
         assert!(pg.is_readonly(), "opened on a mode no longer in force");

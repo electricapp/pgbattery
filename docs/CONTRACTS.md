@@ -165,9 +165,9 @@ covers no read until writes are open again, which takes standbys that hold
 every commit readable on the leader. A lease given up early, to a hand-over or a
 higher term, ends no session before the last answer given to a follower has run
 out, and a primary found at boot is not started before then. This is the rule by
-which gateways keep T1. Under a committed async fallback nothing is waited for:
-a value that was read can be lost with the leader, as an acknowledged write can
-(W1).
+which gateways keep T1. Under a committed async fallback, until the leader has
+its sync list back, nothing is waited for: a value that was read can be lost
+with the leader, as an acknowledged write can (W1).
 
 One commit escapes it, readable before a standby holds it with writes open
 throughout: one whose client cancels its wait, which PostgreSQL answers with a

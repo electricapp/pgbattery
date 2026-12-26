@@ -1,0 +1,6 @@
+{
+  "broke": "L4: node 1 has no standby and proposes async, and is suspended before that commits. It wakes to a lapsed lease: the fence ends its sessions, and their commits can be read here and nowhere else. Async commits, and writes opened under it. The list had been heeded all along, so a standby that had all from before that brought back sync.",
+  "commit": "c42b40a",
+  "seed": 135416,
+  "schedule": {"over_ms":8090,"strikes":[[40,{"Reset":[1,3]},0],[70,{"Reset":[1,2]},0],[2079,{"Suspend":1},9000],[3390,{"Cut":{"inbound":true,"node":2,"outbound":true}},6000],[7980,{"Cut":{"inbound":true,"node":3,"outbound":true}},190]],"timings":{"disconnect_ms":2000,"election_ms":1000,"heartbeat_ms":250}}
+}
