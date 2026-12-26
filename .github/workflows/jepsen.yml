@@ -108,7 +108,7 @@ jobs:
           sudo install -m 0755 ~/.lein/bin/lein /usr/local/bin/lein
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            incus qemu-system-x86 ovmf gnuplot-nox graphviz
+            incus qemu-system-x86 ovmf btrfs-progs gnuplot-nox graphviz
 
       - name: Test the checkers
         working-directory: jepsen

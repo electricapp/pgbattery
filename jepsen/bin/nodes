@@ -10,7 +10,8 @@
 #                         needs
 #   bin/nodes down        delete them
 #
-# Needs incus and passwordless sudo. Prints the SSH key to give Jepsen.
+# Needs incus and passwordless sudo, and with --vm QEMU, OVMF and btrfs-progs.
+# Prints the SSH key to give Jepsen.
 
 set -euo pipefail
 
@@ -91,7 +92,16 @@ up() {
 
   # `incus admin init --minimal` would also make a bridge of its own, and spends
   # minutes looking for a subnet nobody uses.
-  sudo incus storage show default >/dev/null 2>&1 || sudo incus storage create default dir
+  local pool=(dir) root=()
+  if [ "${1:-}" = --vm ]; then
+    # A `dir` pool copies a virtual machine with dd and direct I/O, which the dd
+    # of Ubuntu 26.04 fails at (Launchpad 2132150). Btrfs takes a snapshot, whose
+    # blocks are shared until they are written, so a disk may need twice its size.
+    pool=(btrfs size=30GiB)
+    root=(--device "root,size=8GiB" --device "root,size.state=16GiB")
+  fi
+  sudo incus storage show default >/dev/null 2>&1 ||
+    sudo incus storage create default "${pool[@]}"
   sudo incus profile device get default root pool >/dev/null 2>&1 ||
     sudo incus profile device add default root disk path=/ pool=default
   sudo incus network create "$bridge" \
@@ -109,7 +119,8 @@ up() {
   # Without nesting, a Debian 13 container on Ubuntu 26.04 stops in early boot,
   # before it has a journal or a network. A virtual machine has no such setting.
   [ "${1:-}" = --vm ] || set -- --config security.nesting=true "$@"
-  sudo timeout 240 incus launch images:debian/13 "$first" --network "$bridge" --quiet "$@" || {
+  sudo timeout 240 incus launch images:debian/13 "$first" --network "$bridge" --quiet \
+    "${root[@]}" "$@" || {
     echo "nodes: $first did not launch" >&2
     describe
     return 1
@@ -154,7 +165,7 @@ case "${1:-}" in
   up) up "${@:2}" ;;
   down) down ;;
   *)
-    sed -n '3,13p' "$0" >&2
+    sed -n '3,14p' "$0" >&2
     exit 2
     ;;
 esac
