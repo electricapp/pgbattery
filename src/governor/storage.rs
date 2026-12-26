@@ -1382,6 +1382,32 @@ mod tests {
         assert!(path.exists(), "corrupt file must be preserved in place");
     }
 
+    /// The node's votes are in it. On a fresh one it could vote again in a term
+    /// in which it has.
+    #[test]
+    fn a_store_that_cannot_be_written_is_refused_and_kept() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("raft.db");
+        drop(RedbLogStorage::new(&path).unwrap());
+        let bytes = std::fs::read(&path).unwrap();
+        let allow = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(&path, 0o400);
+        allow(dir.path(), 0o500);
+        let there = RedbLogStorage::new(&path);
+        let missing = RedbLogStorage::new(dir.path().join("new.db"));
+        allow(dir.path(), 0o700);
+
+        for refused in [there, missing] {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("Failed to open"), "{error}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
     /// When redb panics on a damaged store, the operator must be told what
     /// redb actually found. The panic payload is a `Box<dyn Any>`, whose
     /// `Debug` renders as `Any { .. }` — formatting it directly discards the

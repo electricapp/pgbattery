@@ -409,8 +409,3 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** a deliberately failed scheduled run opens the issue and
       the following green run closes it.
 
-- [ ] **Delete `overnight_test.py`** (Class B). No workflow runs it, and it
-      pauses for literal seconds throughout. Its read-only Raft directory and
-      its rotation of the TLS certificates need a case each first, unless one
-      has them already.
-      **Done when** it is gone, and `SLEEPS_UNREAD` in `lint_matrix.py` with it.

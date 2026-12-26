@@ -21,9 +21,8 @@ they hit the heavy integration tests.
 
 Checks:
     1. ``ci_matrix.yaml`` is valid JSON with expected top-level keys.
-    2. All Python test scripts (``ci_runner.py``, ``correctness_lite.py``,
-       ``overnight_test.py``, and the optional scripts that exist) parse without
-       syntax errors.
+    2. All Python test scripts (``ci_runner.py``, ``correctness_lite.py``, and
+       the optional scripts that exist) parse without syntax errors.
     3. Every ``sql`` step in the matrix references a file that exists in
        ``testing/sql/``, and every ``.sql`` file on disk is referenced.
     4. Every step ``type`` used in the matrix is defined in the ``StepType``
@@ -75,7 +74,6 @@ SQL_DIR = TESTING_DIR / "sql"
 MATRIX_PATH = TESTING_DIR / "ci_matrix.yaml"
 RUNNER_PATH = TESTING_DIR / "ci_runner.py"
 CORRECTNESS_LITE_PATH = TESTING_DIR / "correctness_lite.py"
-OVERNIGHT_PATH = TESTING_DIR / "overnight_test.py"
 LINEARIZABILITY_PATH = TESTING_DIR / "linearizability_register.py"
 UNIT_TEST_PATH = TESTING_DIR / "test_ci_runner_units.py"
 CONTRACTS_PATH = PROJECT_ROOT / "docs" / "CONTRACTS.md"
@@ -92,7 +90,7 @@ restarts into recovery, and the target refuses the transfer throughout."""
 
 # Optional scripts are checked only if they exist (skeletons during build-out).
 _OPTIONAL_SCRIPTS = [LINEARIZABILITY_PATH, UNIT_TEST_PATH]
-PYTHON_SCRIPTS = [RUNNER_PATH, CORRECTNESS_LITE_PATH, OVERNIGHT_PATH] + [
+PYTHON_SCRIPTS = [RUNNER_PATH, CORRECTNESS_LITE_PATH] + [
     p for p in _OPTIONAL_SCRIPTS if p.exists()
 ]
 
@@ -1286,16 +1284,11 @@ def check_steps_wait_for_states() -> None:
         raise AssertionError(" | ".join(problems))
 
 
-SLEEPS_UNREAD: Final[frozenset[str]] = frozenset({"overnight_test.py"})
-"""In no workflow, and covered by the matrix: to be deleted, not converted."""
-
-
 def check_harnesses_wait_for_states() -> None:
     """No harness sleeps and then goes on (`lint_sleeps`)."""
     sources = {
         str(path.relative_to(TESTING_DIR)): lint_sleeps.python_sleeps(path.read_text("utf-8"))
         for path in (*TESTING_DIR.glob("*.py"), *TESTING_DIR.glob("linreg/*.py"))
-        if path.name not in SLEEPS_UNREAD
     }
     for path in (*TESTING_DIR.glob("*.sh"), *TESTING_DIR.glob("*/entrypoint.sh")):
         sources[path.name] = lint_sleeps.shell_sleeps(path.read_text("utf-8"))
