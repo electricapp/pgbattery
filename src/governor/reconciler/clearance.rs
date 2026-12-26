@@ -91,7 +91,7 @@ impl Heard {
         let others = others.iter().map(|id| {
             let said = match self.answers.get(id) {
                 Some(Answer::Settled(Some(end))) => format!("holds WAL up to {}", at(*end)),
-                Some(Answer::Settled(None)) => "holds nothing".to_string(),
+                Some(Answer::Settled(None)) => "holds nothing that counts".to_string(),
                 Some(Answer::GaveUp(end) | Answer::Gone(Some(end))) => {
                     format!("gave up its data and had confirmed WAL up to {}", at(*end))
                 }
@@ -174,7 +174,6 @@ impl Clearance {
     pub(super) async fn settle<P: PgControl>(&self, pg: &P, leader: SocketAddr, term: u64) {
         let settled = |answer| self.has_settled(term, answer);
         let unsettled = match pg.settled_wal(leader).await {
-            Ok(SettledWal::Nothing) => return settled(Answer::Settled(None)),
             Ok(SettledWal::Ends(end)) => return settled(Answer::Settled(Some(end))),
             Ok(SettledWal::GaveUp(end)) => return settled(Answer::GaveUp(end)),
             Ok(SettledWal::Gone(end)) => return settled(Answer::Gone(end)),
@@ -249,7 +248,7 @@ impl Clearance {
         let holds_none = wal.is_none()
             && matches!(
                 pg.settled_wal(addr).await,
-                Ok(SettledWal::Nothing | SettledWal::GaveUp(_) | SettledWal::Gone(_))
+                Ok(SettledWal::GaveUp(_) | SettledWal::Gone(_))
             );
         let mut heard = self.heard.lock();
         heard.enter(term);

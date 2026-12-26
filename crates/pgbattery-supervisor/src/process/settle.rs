@@ -23,15 +23,14 @@ const STARTUP_LOOK_INTERVAL: Duration = Duration::from_millis(5);
 /// This node's WAL, as an older leader left it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettledWal {
-    /// The data directory is empty, which no clone cut short leaves it.
-    Nothing,
     Ends(WalEnd),
     /// It gave up a directory that held this much, and its server has yet to
     /// show whether it holds that again.
     GaveUp(WalEnd),
-    /// What it held is gone, this much if it can say: its directory is between
-    /// two databases, or lacks WAL of a leader that leads no longer, or its
-    /// server shows that it ends short of that.
+    /// What it held is gone, this much if it can say: its directory is empty or
+    /// between two databases, or lacks WAL of a leader that leads no longer, or
+    /// its server shows that it ends short of that. A voter has held WAL, or it
+    /// had not been made one.
     Gone(Option<WalEnd>),
     /// An older leader may still add to it.
     Attached,
@@ -69,9 +68,6 @@ impl Supervisor {
     /// not be read.
     pub async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
         let given_up = self.given_up().await?;
-        if given_up.is_none() && data_dir::is_empty(&self.config.pg_data_dir) {
-            return Ok(SettledWal::Nothing);
-        }
         // It may have held the last copy of an acknowledged write.
         if !data_dir::holds_database(&self.config.pg_data_dir)?
             || self.lost_its_source(leader).await?
@@ -191,14 +187,15 @@ mod tests {
     use super::super::fakes::supervisor_running;
     use super::*;
 
-    /// The clone may be replacing the last copy of an acknowledged write.
+    /// It may have held the last copy of an acknowledged write but one, whether
+    /// its volume was replaced by an empty one or a clone is under way.
     #[tokio::test]
-    async fn a_node_whose_clone_is_unfinished_says_that_what_it_held_is_gone() {
+    async fn a_node_without_a_database_says_that_what_it_held_is_gone() {
         let dir = tempfile::tempdir().unwrap();
         let supervisor = supervisor_running(dir.path(), &[]);
         let leader = SocketAddr::from(([172, 28, 0, 12], 5_434));
         let empty = supervisor.settled_wal(leader).await.unwrap();
-        assert_eq!(empty, SettledWal::Nothing);
+        assert_eq!(empty, SettledWal::Gone(None));
 
         let data = &supervisor.config.pg_data_dir;
         std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();

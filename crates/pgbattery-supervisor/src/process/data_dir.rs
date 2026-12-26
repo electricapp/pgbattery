@@ -28,8 +28,7 @@ pub fn holds_database(dir: &Path) -> io::Result<bool> {
 }
 
 /// Whether there is nothing in `dir`, or no `dir`. One between two databases
-/// is not empty: it may have held the last copy of an acknowledged write, and
-/// a voter must not answer as if it never had.
+/// is not empty.
 pub(crate) fn is_empty(dir: &Path) -> bool {
     match fs::read_dir(dir) {
         Ok(mut entries) => entries.next().is_none(),

@@ -46,7 +46,7 @@ enums.Standing = ["Newcomer", "Learner", "Voter", "OneOfTwo", "Elsewhere"]
 # it, and what a node's own PostgreSQL says of its WAL.
 enums.Answer = ["Settled", "GaveUp", "Gone", "NotYet", "Silent"]
 enums.Judgement = ["Cleared", "Waiting"]
-enums.SettledWal = ["Nothing", "Ends", "GaveUp", "Gone", "Attached", "Replaying"]
+enums.SettledWal = ["Ends", "GaveUp", "Gone", "Attached", "Replaying"]
 enums.Rewind = ["None", "Begun", "Onto", "InPlace"]
 enums.Unsettled = ["Unseen", "Attached", "Replaying", "NoServer"]
 # Modeled transitions recorded for trace validation (§8).

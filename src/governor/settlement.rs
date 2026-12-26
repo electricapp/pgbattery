@@ -44,7 +44,7 @@ pub enum Unsettled {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
     /// Its WAL ends here, and it takes none from an older leader. `None` for a
-    /// node with no data directory, which holds nothing.
+    /// node whose data the log says is superseded, by an upgrade.
     Settled(Option<WalEnd>),
     /// It gave this WAL up with its data directory, and has yet to show whether
     /// it holds it again: it cannot lead with it.

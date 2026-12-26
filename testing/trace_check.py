@@ -215,7 +215,7 @@ class SettledStep:
     at_ms: int
     term: int
     wal: WalPos | None
-    """`None` for a node with no data directory, or that cannot say what is gone."""
+    """`None` for a node an upgrade supersedes, or that cannot say what is gone."""
     gone: bool = False
 
     def covered_by(self, leader: WalPos) -> bool:

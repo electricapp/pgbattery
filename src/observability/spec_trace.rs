@@ -45,7 +45,7 @@ pub enum SpecEvent {
         granted: bool,
     },
     /// This node takes WAL from no leader before `term`'s, and its own ends
-    /// here (`None` with no data directory). It may be `gone`, and `None` if
+    /// here (`None` if an upgrade supersedes it). It may be `gone`, and `None` if
     /// this node cannot say how much it was.
     Settled {
         term: u64,
