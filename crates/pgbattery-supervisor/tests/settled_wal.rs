@@ -164,10 +164,49 @@ impl Pair {
         insert
     }
 
+    /// Has the standby follow, trying again what fails as the reconciler does.
+    async fn standby_follows_until(&mut self, probe: &str) {
+        let follows = async {
+            loop {
+                drop(self.standby.demote(self.primary_addr, TERMS).await);
+                if matches!(self.standby.execute_sql(probe).await, Ok(rows) if rows.trim() == "t") {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let follows = tokio::time::timeout(PATIENCE, follows).await;
+        follows.expect("it never follows the leader");
+    }
+
     async fn stop(mut self) {
         self.standby.stop().await.unwrap();
         self.primary.stop().await.unwrap();
     }
+}
+
+/// `PostgreSQL` speaks of a file that is missing before it has a log, and over
+/// an empty one it ends itself by a signal.
+async fn a_standby_is_rebuilt_after(damage: fn(&Path) -> std::io::Result<()>) {
+    let mut pair = Pair::start().await;
+    pair.acknowledged_write().await;
+    pair.standby.stop().await.unwrap();
+    damage(&pair.configs[1].pg_data_dir.join("global/pg_control")).unwrap();
+    let has = "SELECT count(*) = 1 FROM acked";
+    pair.standby_follows_until(has).await;
+    pair.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_standby_without_a_control_file_is_rebuilt() {
+    a_standby_is_rebuilt_after(|file| std::fs::remove_file(file)).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_standby_with_an_empty_control_file_is_rebuilt() {
+    a_standby_is_rebuilt_after(|file| std::fs::write(file, "")).await;
 }
 
 #[tokio::test]
@@ -533,19 +572,8 @@ async fn an_overtaken_standby_comes_back_after(stop: &str) {
         reserved.trim()
     );
     eventually(&pair.primary, &answered).await;
-    let follows = async {
-        loop {
-            // One that fails is tried again, as by the reconciler.
-            drop(pair.standby.demote(pair.primary_addr, TERMS).await);
-            let has = "SELECT string_agg(id::text, ',') = '3' FROM acked";
-            if matches!(pair.standby.execute_sql(has).await, Ok(rows) if rows.trim() == "t") {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let follows = tokio::time::timeout(PATIENCE, follows).await;
-    follows.expect("it never follows the leader");
+    let has = "SELECT string_agg(id::text, ',') = '3' FROM acked";
+    pair.standby_follows_until(has).await;
     pair.stop().await;
 }
 

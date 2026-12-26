@@ -43,9 +43,10 @@ pub enum PostmasterState {
 ///
 /// `code` is `None` when a signal killed it: a `SIGKILL` from outside — a
 /// test, an operator, the OOM killer — says nothing about the directory, and
-/// the answer decides whether it is discarded and cloned from the leader.
-const fn exit_was_a_refusal(code: Option<i32>, fault: Option<&str>) -> bool {
-    matches!(code, Some(code) if code != 0) && fault.is_some()
+/// the answer decides whether it is discarded and cloned from the leader. A
+/// postmaster that panics over the directory ends itself by one.
+fn exit_was_a_refusal(code: Option<i32>, fault: Option<&str>) -> bool {
+    fault.is_some_and(|fault| code.map_or_else(|| fault.contains("PANIC:  "), |code| code != 0))
 }
 
 /// Whether a line of the postmaster's stderr is it refusing the data
@@ -70,8 +71,11 @@ pub(super) fn data_directory_fault(line: &str) -> bool {
         // written, by a disk that lost a flush. A read error says why instead.
         "\": read ",
     ];
-    (line.contains("FATAL:  ") || line.contains("PANIC:  "))
-        && FAULTS.iter().any(|fault| line.contains(fault))
+    /// Said without a severity: it looks for this file before it has a log.
+    const NO_CONTROL_FILE: &str = "global/pg_control\": No such file or directory";
+    line.ends_with(NO_CONTROL_FILE)
+        || (line.contains("FATAL:  ") || line.contains("PANIC:  "))
+            && FAULTS.iter().any(|fault| line.contains(fault))
 }
 
 /// Whether a line is the walreceiver passing on that its leader has no more of
@@ -855,9 +859,21 @@ mod tests {
             "FATAL:  according to history file, WAL location 0/835FEE8 belongs to timeline 6, but previous recovered WAL file came from timeline 7",
             "PANIC:  could not read file \"pg_replslot/replica_2/state\": read 0 of 16",
             "PANIC:  could not read file \"pg_logical/replorigin_checkpoint\": read 0 of 4",
+            "but could not open file \"/data/global/pg_control\": No such file or directory",
         ] {
             assert!(data_directory_fault(refusal), "missed: {refusal}");
         }
+    }
+
+    #[test]
+    fn a_signal_is_a_refusal_only_from_a_postmaster_that_panicked() {
+        let emptied = "PANIC:  could not read file \"global/pg_control\": read 0 of 296";
+        assert!(data_directory_fault(emptied));
+        assert!(exit_was_a_refusal(None, Some(emptied)));
+        // A walreceiver said so once, and much later the server was killed.
+        let passed = "FATAL:  requested timeline 3 is not a child of this server's history";
+        assert!(!exit_was_a_refusal(None, Some(passed)));
+        assert!(!exit_was_a_refusal(None, None));
     }
 
     /// This node's own walsender says the same of itself to a standby.
