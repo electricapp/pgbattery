@@ -862,13 +862,15 @@ impl NodeReconciler {
         metrics::gauge!("pgbattery_replication_sync").set(if listed { 1.0 } else { 0.0 });
         #[allow(clippy::cast_precision_loss, reason = "small voter count")]
         metrics::gauge!("pgbattery_sync_standbys").set(if listed { streaming as f64 } else { 0.0 });
+        // Two voters are async too, and have given no standby up.
+        let fell_back = committed_async && plan == SyncPlan::AsyncFallback;
         self.voter_watch.answer(
             self.node_id,
             durability,
             &view.answering,
             &stats,
             delivered,
-            committed_async && !active,
+            fell_back,
         );
         self.open_writes(pg, view, required).await
     }
@@ -1411,6 +1413,7 @@ mod tests {
     use crate::governor::settlement::Unsettled;
     use crate::governor::state_machine::FEATURE_LEVEL;
     use crate::governor::voter_change::Asked;
+    use crate::supervisor::{ReplicationStat, ReplicationState, SyncState};
     use openraft::impls::leader_id_adv::LeaderId;
     use pgbattery_core::WalEnd;
 
@@ -1642,6 +1645,56 @@ mod tests {
         assert!(!change.is_allowed(), "over commits only this node has");
         pg.checkpointer_reads = true;
         node.pass(&mut pg, &view).await;
+        assert!(change.is_allowed());
+    }
+
+    /// Two voters acknowledge without a standby, since neither can elect without
+    /// the leader. With a third the two others can, and the stream of whoever
+    /// has the writes may have broken a moment ago.
+    #[tokio::test]
+    async fn a_third_voter_waits_for_the_wal_though_two_need_no_standby() {
+        let change = SharedVoterChange::default();
+        let asked = Asked {
+            by: LeaderId {
+                term: 3,
+                node_id: 1,
+            },
+            voters: [1, 2, 3].into(),
+            accept_write_loss: false,
+        };
+        let view = View {
+            raft_voters: vec![1, 2],
+            voter_sets: vec![[1, 2].into()],
+            voters: [1, 2].into(),
+            committed_sync: Some(false),
+            ..leading()
+        };
+        let mut pg = ModelPg::default();
+        let mut node = reconciler(Duration::from_secs(5));
+        node.voter_watch = VoterWatch::new(Arc::clone(&change));
+        change.ask(asked.clone());
+        node.pass(&mut pg, &view).await;
+        assert!(!change.is_allowed(), "with writes only this node has");
+        pg.sync_standbys = 1;
+        pg.replication_stats = vec![ReplicationStat {
+            application_name: "pgbattery_node_2".to_string(),
+            state: ReplicationState::Streaming,
+            lag_bytes: 0,
+            lag_seconds: 0.0,
+            sync_state: SyncState::Sync,
+            flushed: 100,
+            primary_flushed: 100,
+        }];
+        for _ in 0..2 {
+            node.pass(&mut pg, &view).await;
+        }
+        assert!(change.is_allowed());
+
+        // Nobody has streamed for so long that the leader gives its standbys up.
+        let mut node = reconciler(Duration::ZERO);
+        node.voter_watch = VoterWatch::new(Arc::clone(&change));
+        change.ask(asked);
+        node.pass(&mut ModelPg::default(), &view).await;
         assert!(change.is_allowed());
     }
 

@@ -89,7 +89,8 @@ that state only if none of the others can come back.
 **From three voters to two, synchronous replication ends.** Two voters need each
 other to elect a leader, so the leader acknowledges without waiting for the
 other: losing its disk loses what the other had yet to receive, and losing either
-node stops writes. The answer to the removal says so. A third voter restores both.
+node stops writes. The answer to the removal says so. A third voter restores both,
+and is promoted once it or the other one has everything the leader acknowledged.
 
 ## Bringing a Removed Node Back
 

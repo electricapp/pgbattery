@@ -188,7 +188,7 @@ impl VoterWatch {
 
     /// Answer who asked, once the list of `plan` is installed and has
     /// `delivered`: commits wait for it, and the standbys have those that did
-    /// not. A commit under `committed_async` is promised to no standby.
+    /// not. A leader that `fell_back` to async has no standby to ask.
     pub(super) fn answer(
         &mut self,
         leader: NodeId,
@@ -196,7 +196,7 @@ impl VoterWatch {
         answering: &BTreeSet<NodeId>,
         stats: &[ReplicationStat],
         delivered: bool,
-        committed_async: bool,
+        fell_back: bool,
     ) {
         let Some((asked, cost)) = plan.change else {
             self.proving = None;
@@ -210,7 +210,7 @@ impl VoterWatch {
             return;
         }
         let costless = cost == Cost::Nothing && (delivered || plan.quorum.required == 0);
-        if committed_async || costless {
+        if fell_back || costless {
             self.proving = None;
             self.change.allow(&asked);
             return;
