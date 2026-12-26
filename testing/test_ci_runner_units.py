@@ -18,7 +18,9 @@ Exit codes:
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -431,6 +433,26 @@ def test_run_shell_timeout_drains_output_a_grandchild_is_holding() -> None:
     """
     message = timed_out(f"printf 'wrote-this-before-hanging\\n'; {HANG} & touch $HUNG; {HANG}")
     assert "wrote-this-before-hanging" in message.split("--- partial stdout ---", 1)[1]
+
+
+def test_a_process_that_missed_the_kill_is_killed_too() -> None:
+    """One forked while the signal goes round its group does not get it. It
+    would run on after the step, and hold the pipe with the partial output."""
+    killpg = os.killpg
+    missed: list[int] = []
+
+    def reaches_only_the_shell(group: int, sig: int) -> None:
+        if missed:
+            killpg(group, sig)
+        else:
+            missed.append(group)
+            os.kill(group, sig)
+
+    with mock.patch.object(os, "killpg", reaches_only_the_shell):
+        message = timed_out(f"printf 'wrote-this\\n'; {HANG} & touch $HUNG; wait")
+    # Finds nobody, and ends whoever it does find.
+    assert_raises(ProcessLookupError, lambda: killpg(missed[0], signal.SIGKILL), "")
+    assert "wrote-this" in message.split("--- partial stdout ---", 1)[1]
 
 
 def test_run_shell_does_not_lose_buffered_output_from_a_python_child() -> None:

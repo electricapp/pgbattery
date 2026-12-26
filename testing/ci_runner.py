@@ -51,6 +51,7 @@ import api_models
 import fault_primitives as fp
 import settle
 from fault_timing import hold
+from waiting import WaitTimeout, await_until
 
 # ---------------------------------------------------------------------------
 # Step types
@@ -461,17 +462,29 @@ def tail_text(text: str | None, limit: int = TIMEOUT_OUTPUT_CHARS) -> str:
 
 
 def kill_process_group(handle: subprocess.Popen[str]) -> None:
-    """Kill the whole process group of a spawned step, then the child itself.
+    """Kill every process of a spawned step, until none is left.
 
-    Only the group kill closes the pipe a surviving grandchild still holds, so
-    the partial output can be drained.
+    One forked while the signal goes round its group does not get it. It would
+    run on after the step, and hold the pipe with the partial output.
 
     Args:
-        handle: Popen started with ``start_new_session=True``.
+        handle: Popen started with ``start_new_session=True``, whose pid names
+            its group for as long as anyone is in it.
     """
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(os.getpgid(handle.pid), signal.SIGKILL)
-    handle.kill()
+
+    def none_left() -> bool | None:
+        handle.poll()
+        try:
+            os.killpg(handle.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # What macOS says of a group that has ended and is yet to be reaped.
+            return None
+        return None
+
+    with contextlib.suppress(WaitTimeout):
+        await_until(none_left, budget=TIMEOUT_DRAIN_SEC, describe="the step's end", interval=0.01)
 
 
 def format_exit_failure(
