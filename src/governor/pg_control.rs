@@ -497,6 +497,7 @@ impl Default for ModelPg {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelOp {
+    Start,
     Promote,
     VerifyPromotionSafe,
     Demote,
@@ -604,6 +605,11 @@ impl PgControl for ModelPg {
 
     async fn start(&mut self) -> Result<()> {
         self.note("start");
+        if self.fails == Some(ModelOp::Start) {
+            return Err(pgbattery_core::Error::Postgres(
+                "model: no space left on device".to_string(),
+            ));
+        }
         self.has_postmaster = true;
         if let Ok(mut readonly) = self.readonly.lock() {
             *readonly = true;

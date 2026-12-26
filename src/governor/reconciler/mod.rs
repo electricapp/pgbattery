@@ -362,6 +362,8 @@ enum Effect {
 struct Outcome {
     /// The postmaster this node owns exited.
     died: bool,
+    /// This leader's `PostgreSQL` was down and did not start.
+    start_failed: bool,
     /// A postmaster is running that takes sessions if it is well, so the
     /// liveness probe has something to ask.
     running: bool,
@@ -633,6 +635,7 @@ impl NodeReconciler {
             self.lease.write().expose();
             if let Err(e) = pg.start().await {
                 warn!(error = %e, "Leader could not start its PostgreSQL");
+                out.start_failed = true;
             }
         }
         if view.naming == Naming::Due {
@@ -725,7 +728,7 @@ impl NodeReconciler {
     }
 
     /// Fold the pass into the promotion watchdog and ask for a yield when a
-    /// leader has gone too long without a primary.
+    /// leader has gone too long without a primary, or cannot start one.
     fn watch_leadership(
         &mut self,
         view: &View,
@@ -736,6 +739,7 @@ impl NodeReconciler {
         let observed = LeadershipObservation {
             is_raft_leader: view.is_leader(),
             pg_primary,
+            start_failed: out.start_failed,
         };
         if self.watchdog.observe(observed, now) != WedgeVerdict::Yield {
             return;
@@ -768,8 +772,9 @@ impl NodeReconciler {
         error!(
             target,
             leader_for_ms,
-            "Raft leader for longer than any promotion should take with PostgreSQL still not \
-             primary — yielding leadership"
+            start_failed = out.start_failed,
+            "Raft leader whose PostgreSQL does not start, or is still not primary after any \
+             promotion should be — yielding leadership"
         );
         metrics::counter!("pgbattery_leadership_yields_attempted").increment(1);
         out.effects.push(Effect::Yield { target });
@@ -2721,6 +2726,25 @@ mod tests {
         assert!(
             !pg.calls().contains(&"start".to_string()),
             "started under a frozen upgrade"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leader_whose_server_does_not_start_yields_at_once() {
+        let mut node = reconciler(Duration::from_secs(5));
+        let now = node.lease.read().now();
+        node.wal_positions.record(2, MODEL_WAL_END.lsn, now);
+        let mut pg = ModelPg {
+            has_postmaster: false,
+            in_recovery: true,
+            fails: Some(ModelOp::Start),
+            ..ModelPg::default()
+        };
+        let out = node.pass(&mut pg, &leading()).await;
+        assert!(
+            out.effects.contains(&Effect::Yield { target: 2 }),
+            "{:?}",
+            out.effects
         );
     }
 

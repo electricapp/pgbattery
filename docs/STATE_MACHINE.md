@@ -286,7 +286,7 @@ Transitions are driven by a definitive source of truth — not by a timer, sleep
 - **SoT**: `leader_since` from `RaftMetrics` each pass; the same tenure is §4's fallback grace. Not the hold-down anchor (spent when writes open, lost across restart).
 - **Clock**: lease clock (`SharedLeaseState::now`).
 - **Trigger**: same paths as §7; no extra probe.
-- **Rule**: yield after `LEADER_WITHOUT_PRIMARY_YIELD_MS` as Raft leader while PG is not primary. Bounds a **healthy standby stuck on promotion gates** (`verify_promotion_safe` / hold-down) — health tick still passes. A silent PG fails health (~9 s lose leadership / ~11 s restart) and never reaches this bound.
+- **Rule**: yield after `LEADER_WITHOUT_PRIMARY_YIELD_MS` as Raft leader while PG is not primary, and at once when it was down and the pass could not start it (a full disk): no promotion is under way then that could need the time. Bounds a **healthy standby stuck on promotion gates** (`verify_promotion_safe` / hold-down) — health tick still passes. A silent PG fails health (~9 s lose leadership / ~11 s restart) and never reaches this bound.
 - **Action**: `POST /api/v1/cluster/transfer-leadership/{target}` on self (§9). Client timeout pinned above API timeout.
 - **Target**: most-WAL peer the leader's book finds caught up (`WalPositions::caught_up`, fails closed on no fresh report); none → no yield. The target is cleared before it opens like any other leader (§1a).
 - **Flapping**: success clears `leader_since`; refusal retries after `LEADER_YIELD_COOLDOWN_MS`.

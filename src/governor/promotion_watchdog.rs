@@ -16,7 +16,8 @@
 //! does not need a cause: **this node has led for longer than any legitimate
 //! promotion could take and its `PostgreSQL` is still not primary.** A wedged
 //! recovery, a crashed postmaster and a hung start all want the same remedy,
-//! which is for a peer that can serve to lead instead.
+//! which is for a peer that can serve to lead instead. One that will not start
+//! at all is promoting nothing, and is given no time.
 
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,8 @@ pub struct LeadershipObservation {
     /// data plane is not serving writes, and the wedge's own signature is a
     /// probe that cannot complete.
     pub pg_primary: Option<bool>,
+    /// Whether `PostgreSQL` was down and did not start.
+    pub start_failed: bool,
 }
 
 impl LeadershipObservation {
@@ -42,6 +45,7 @@ impl LeadershipObservation {
         Self {
             is_raft_leader: false,
             pg_primary: None,
+            start_failed: false,
         }
     }
 }
@@ -140,10 +144,15 @@ impl PromotionWatchdog {
             return WedgeVerdict::Hold;
         }
         let since = *self.leader_since.get_or_insert(now);
+        let bound = if obs.start_failed {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(crate::config::constants::LEADER_WITHOUT_PRIMARY_YIELD_MS)
+        };
         let verdict = wedge_verdict(
             Some(now.saturating_duration_since(since)),
             obs.pg_primary,
-            Duration::from_millis(crate::config::constants::LEADER_WITHOUT_PRIMARY_YIELD_MS),
+            bound,
             self.last_yield
                 .map(|last| now.saturating_duration_since(last)),
             Duration::from_millis(crate::config::constants::LEADER_YIELD_COOLDOWN_MS),
@@ -232,6 +241,7 @@ mod tests {
         let leading = LeadershipObservation {
             is_raft_leader: true,
             pg_primary: Some(false),
+            start_failed: false,
         };
         assert_eq!(watchdog.observe(leading, start), WedgeVerdict::Hold);
         // Deposed, then leader again: the second reign is measured from itself,
@@ -256,6 +266,7 @@ mod tests {
                 LeadershipObservation {
                     is_raft_leader: true,
                     pg_primary: None,
+                    start_failed: false,
                 },
                 start,
             ),
@@ -266,6 +277,7 @@ mod tests {
                 LeadershipObservation {
                     is_raft_leader: true,
                     pg_primary: Some(true),
+                    start_failed: false,
                 },
                 start + BOUND + BOUND,
             ),
@@ -280,6 +292,7 @@ mod tests {
         let wedged = LeadershipObservation {
             is_raft_leader: true,
             pg_primary: None,
+            start_failed: false,
         };
         let bound =
             Duration::from_millis(crate::config::constants::LEADER_WITHOUT_PRIMARY_YIELD_MS);
