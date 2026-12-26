@@ -1,0 +1,5 @@
+{
+  "broke": "V2: nodes 1 and 3 have acknowledged writes that node 2 was cut off from. Node 1 is lost for good, and node 3 is restored from an older backup. An operator lets go of node 1, and the other two wait for what node 3 no longer has.",
+  "planted": ["ShortServerUnheard", "V2"],
+  "schedule": {"timings":{"disconnect_ms":60000},"strikes":[[2000,{"Reset":[1,2]},0],[2000,{"Cut":{"node":2,"inbound":true,"outbound":true}},6000],[8000,{"Lose":1},0],[8000,{"Crash":3},1000],[8001,{"Restore":3},0],[20000,{"Remove":1},0]],"over_ms":20001,"quorum":[2,3]}
+}

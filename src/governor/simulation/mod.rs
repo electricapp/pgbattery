@@ -109,6 +109,9 @@ enum Sabotage {
     PaddingTakenForWal,
     /// A voter that gave up its directory answers from what it has by now.
     ForgetsWhatItGaveUp,
+    /// A voter whose server holds less than it gave up says that it may hold all
+    /// of it.
+    ShortServerUnheard,
     /// What a live voter has goes with the lost node an operator lets go of.
     LiveNodeTakenForLost,
     /// A crashed primary that recovers in place does not put on record where its

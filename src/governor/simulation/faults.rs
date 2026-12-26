@@ -51,6 +51,9 @@ pub(super) enum Fault {
     /// The disk of a node that is down loses the end of its WAL, from the last
     /// write that all others have.
     LoseWal(NodeId),
+    /// An operator restores a node from a backup that lacks the last write all
+    /// others have, and what came after it.
+    Restore(NodeId),
 }
 
 /// What is broken for as long as a fault lasts.
@@ -80,6 +83,7 @@ impl Fault {
             Self::Lose(_) => ("lose", Reach::Moment),
             Self::Remove(_) => ("remove", Reach::Moment),
             Self::LoseWal(_) => ("lose-wal", Reach::Moment),
+            Self::Restore(_) => ("restore", Reach::Moment),
         }
     }
 }
@@ -236,12 +240,21 @@ impl World {
                 self.history.let_go_of_all_but(&kept);
             }
             Fault::LoseWal(node) => {
-                let held = self.disks_but(node).map(BTreeSet::from_iter);
-                let all = held.reduce(|one, other| &one & &other).unwrap_or_default();
+                let all = self.on_all_but(node);
                 self.host(node).data().lose_wal_from_the_last(&all);
+            }
+            Fault::Restore(node) => {
+                let all = self.on_all_but(node);
+                return self.host(node).data().restore_without_the_last(&all);
             }
         }
         true
+    }
+
+    /// The writes that every node but `without` has.
+    fn on_all_but(&self, without: NodeId) -> BTreeSet<u64> {
+        let held = self.disks_but(without).map(BTreeSet::from_iter);
+        held.reduce(|one, other| &one & &other).unwrap_or_default()
     }
 
     /// The writes in the WAL of each node but `without`.
@@ -276,7 +289,8 @@ impl World {
             | Fault::Transfer { .. }
             | Fault::Lose(_)
             | Fault::Remove(_)
-            | Fault::LoseWal(_) => return false,
+            | Fault::LoseWal(_)
+            | Fault::Restore(_) => return false,
         }
         true
     }

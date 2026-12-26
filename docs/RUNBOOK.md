@@ -18,8 +18,8 @@ at a time. Avoid restarting all nodes simultaneously.
 If two of three nodes run and one of them leads, but writes stay blocked and the
 leader logs `Not cleared to open`, the lost node may be the last to hold
 acknowledged writes. In the answers of that line, `Gone(..)` is a node that gave
-up its data directory to copy the lost leader's: how far its WAL went, or `None`
-if it cannot say.
+up its data directory to copy the lost leader's, or for a backup that ends before
+what it had confirmed: how far its WAL went, or `None` if it cannot say.
 
 1. Bring the lost node back, if its disk is intact. Once it answers, the cluster
    opens with every acknowledged write, and nothing below is needed.

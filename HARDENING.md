@@ -383,15 +383,6 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** each fault is shown to have happened, no contract breaks while
       a quorum's disks are sound, and removing a protection is caught.
 
-- [ ] **Open with a survivor whose restored backup is older than its record.** It
-      had confirmed more than its server holds, and says so (`GaveUp`). Once the
-      node that has the rest is lost for good, the two survivors stay closed, also
-      with `--accept-write-loss`: what was given up may still be in a directory
-      that holds a database. Emptying that one should help. Found by reading, not
-      demonstrated.
-      **Done when** a simulated schedule shows the survivors closed, and an
-      operator opens them by a step that `docs/RUNBOOK.md` names.
-
 - [ ] **Clone a node whose rewind needs WAL the leader has recycled.** A rewound
       node takes no session before it has the leader's WAL from the fork on. If
       that is recycled already, it waits for as long as that leader leads

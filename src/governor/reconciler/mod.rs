@@ -598,7 +598,9 @@ impl NodeReconciler {
             self.clearance.has_settled(term, Answer::Settled(None));
             return Followed::Settled;
         }
-        if !gave_up && !follow::leave_older_leaders(pg, leader, &mut self.commits_wait).await {
+        let takes_sessions = !gave_up || pg.is_in_recovery().await.is_ok();
+        if takes_sessions && !follow::leave_older_leaders(pg, leader, &mut self.commits_wait).await
+        {
             return Followed::Deferred;
         }
         // Attaching ends every session of a former leader, to which a follower

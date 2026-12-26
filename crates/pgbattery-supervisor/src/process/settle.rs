@@ -30,12 +30,26 @@ pub enum SettledWal {
     /// show whether it holds that again.
     GaveUp(WalEnd),
     /// What it held is gone, this much if it can say: its directory is between
-    /// two databases, or lacks WAL of a leader that leads no longer.
+    /// two databases, or lacks WAL of a leader that leads no longer, or its
+    /// server shows that it ends short of that.
     Gone(Option<WalEnd>),
     /// An older leader may still add to it.
     Attached,
     /// It holds more than it can place before it has replayed it.
     Replaying,
+}
+
+impl SettledWal {
+    /// The answer of a node that gave up `end` and has a database. `holds` is
+    /// where its server's WAL ends, if it says so and takes no more.
+    #[must_use]
+    pub fn having_given_up(end: WalEnd, holds: Option<WalEnd>) -> Self {
+        if holds.is_some_and(|holds| holds < end) {
+            Self::Gone(Some(end))
+        } else {
+            Self::GaveUp(end)
+        }
+    }
 }
 
 impl Supervisor {
@@ -65,8 +79,23 @@ impl Supervisor {
             return Ok(SettledWal::Gone(given_up));
         }
         if let Some(end) = given_up {
-            return Ok(SettledWal::GaveUp(end));
+            // Its server may take no session yet.
+            let holds = match self.takes_wal_only_from(leader).await {
+                Ok(true) => self.session.wal_end().await.ok().flatten(),
+                Ok(false) | Err(_) => None,
+            };
+            return Ok(SettledWal::having_given_up(end, holds));
         }
+        if !self.takes_wal_only_from(leader).await? {
+            return Ok(SettledWal::Attached);
+        }
+        let end = self.wal_end().await?;
+        Ok(end.map_or(SettledWal::Replaying, SettledWal::Ends))
+    }
+
+    /// Whether the running server takes no WAL but from `leader`, and has no
+    /// commit confirmed.
+    async fn takes_wal_only_from(&self, leader: SocketAddr) -> Result<bool> {
         // The postmaster forks a session with the configuration it has itself,
         // and signals every process before it forks again. So a new session
         // that sees a reload says all of them have been told.
@@ -91,22 +120,15 @@ impl Supervisor {
             .await?;
         // What a restart would attach it to.
         let stays = !follows_another(&self.read_auto_conf().await?, Some(leader));
-        let settled = match state.trim() {
-            "closed" => true,
-            "streams" => stays,
-            "detached" => stays && self.receives_nothing().await?,
-            "open" => false,
-            other => {
-                return Err(Error::Postgres(format!(
-                    "Unexpected settled-WAL probe: {other:?}"
-                )));
-            }
-        };
-        if !settled {
-            return Ok(SettledWal::Attached);
+        match state.trim() {
+            "closed" => Ok(true),
+            "streams" => Ok(stays),
+            "detached" => Ok(stays && self.receives_nothing().await?),
+            "open" => Ok(false),
+            other => Err(Error::Postgres(format!(
+                "Unexpected settled-WAL probe: {other:?}"
+            ))),
         }
-        let end = self.wal_end().await?;
-        Ok(end.map_or(SettledWal::Replaying, SettledWal::Ends))
     }
 
     /// Whether no walreceiver runs, and none will under a configuration from

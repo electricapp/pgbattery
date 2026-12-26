@@ -351,9 +351,16 @@ async fn a_standby_put_back_to_a_backup_answers_with_what_it_confirmed() {
     let leader = NEW_LEADER.into();
     let leaves = pair.standby.take_wal_only_from(Some(leader));
     leaves.await.unwrap();
-    let settled = pair.standby.settled_wal(leader).await.unwrap();
-    let SettledWal::GaveUp(end) = settled else {
-        panic!("{settled:?} of a backup");
+    // Once it has replayed the backup it is sure that it has no more.
+    let started = Instant::now();
+    let end = loop {
+        match pair.standby.settled_wal(leader).await.unwrap() {
+            SettledWal::Gone(Some(end)) => break end,
+            SettledWal::GaveUp(end) => assert!(end.lsn >= acked, "{end:?} lacks {acked}"),
+            settled => panic!("{settled:?} of a backup"),
+        }
+        assert!(started.elapsed() < PATIENCE, "never sure of what it has");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(end.lsn >= acked, "{end:?} lacks {acked}");
     let held = format!("SELECT pg_last_wal_replay_lsn() < '0/{acked:X}'::pg_lsn");

@@ -285,6 +285,24 @@ impl DataDirectory {
         self.0.lock().wal.lose_from_the_last(elsewhere);
     }
 
+    /// Put a backup in place of a stopped directory: one from before the last
+    /// write that is in `elsewhere`. What this one held is on record.
+    pub(super) fn restore_without_the_last(&self, elsewhere: &BTreeSet<u64>) -> bool {
+        let mut pg = self.0.lock();
+        let held = pg.wal_end();
+        if pg.server.is_some() || pg.given_up.is_some() {
+            return false;
+        }
+        pg.wal.lose_from_the_last(elsewhere);
+        pg.given_up = Some(held);
+        pg.recovered_from = None;
+        pg.standby = true;
+        pg.upstream = None;
+        pg.shut_down = true;
+        pg.said = None;
+        pg.wal_end() < held
+    }
+
     pub(super) fn gave_up(&self) -> bool {
         self.0.lock().given_up.is_some()
     }
@@ -1116,7 +1134,15 @@ impl PgControl for Pg {
 
     async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
         if let Some(end) = self.given_up().await? {
-            return Ok(SettledWal::Gone(Some(end)));
+            let pg = self.data.0.lock();
+            if pg.server.is_none() {
+                // The directory is between two databases.
+                return Ok(SettledWal::Gone(Some(end)));
+            }
+            let says = pg.upstream.is_none_or(|upstream| upstream == leader)
+                && self.sabotage != Some(Sabotage::ShortServerUnheard);
+            let holds = says.then(|| pg.wal_end());
+            return Ok(SettledWal::having_given_up(end, holds));
         }
         if self.sabotage == Some(Sabotage::LiveNodeTakenForLost) {
             return self.query(|pg| SettledWal::Gone(Some(pg.wal.end()))).await;
