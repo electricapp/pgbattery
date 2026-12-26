@@ -188,6 +188,17 @@ impl Net {
         broken / 2
     }
 
+    /// Forget what a cut held back of what `node` sent: once its power is gone
+    /// there is nobody to send it again. That a stream has ended still shows, in
+    /// the reset that answers whatever its peer sends next.
+    pub(super) fn lose_unsent(&self, node: NodeId) {
+        let mut links = self.0.lock();
+        for pipe in links.pipes.values_mut().filter(|pipe| pipe.from == node) {
+            let stays = |chunk: &Chunk| chunk.due.is_some() || chunk.data.is_empty();
+            pipe.chunks.retain(stays);
+        }
+    }
+
     /// Close everything `node` holds, as its kernel does when it dies.
     ///
     /// Before its tasks are dropped: tokio drops them in the order of ids it

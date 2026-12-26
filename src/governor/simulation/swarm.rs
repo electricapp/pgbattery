@@ -111,6 +111,8 @@ pub(super) struct Mix {
     pub at_turn: f64,
     pub ambushes: u64,
     pub aim: Option<Aim>,
+    /// How many Raft stores may be bad at once.
+    pub bad_stores: usize,
 }
 
 /// The most strikes planned by the clock.
@@ -163,6 +165,12 @@ pub(super) fn draw(rng: &mut SmallRng) -> (Schedule, Mix) {
             side: one_of(rng, &Side::ALL),
             left: rng.random_range(1..=3),
         }),
+        // Most runs keep a quorum's good, where every promise holds.
+        bad_stores: if rng.random_bool(0.85) {
+            schedule.quorum.len() - 1
+        } else {
+            MAX_TIMED
+        },
     };
     // A run has to last until the timer it aims at runs out.
     match mix.aim.map(|aim| aim.boundary) {
@@ -203,6 +211,7 @@ fn weights(rng: &mut SmallRng) -> Vec<u32> {
 mod tests {
     use rand::SeedableRng as _;
 
+    use super::super::storage_faults::StorageFault;
     use super::*;
 
     #[test]
@@ -213,6 +222,7 @@ mod tests {
                 (5, Fault::CutPair(1, 3), 70),
                 (9, Fault::Storm, 1),
                 (9, Fault::Transfer { to: 2 }, 1),
+                (9, Fault::Storage(1, StorageFault::SpoiltWal { lost: 3 }), 1),
             ];
             let text = schedule.to_string();
             assert_eq!(serde_json::from_str::<Schedule>(&text).unwrap(), schedule);

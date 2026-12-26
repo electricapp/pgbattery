@@ -128,6 +128,14 @@ contracts:
       - testing/torn_write.py
       - testing/torn_raft.py
 
+  R3:
+    severity: FATAL
+    title: Damaged Storage Costs No More Than a Quorum Tolerates
+    inversions:
+      - every_sabotage_is_caught
+      - no_kept_failure_comes_back
+      - a_store_that_opens_unchecked_is_caught
+
   # Covered by linearizability_register / Elle; no ### heading in CONTRACTS.md.
   LIN:
     severity: FATAL

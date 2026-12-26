@@ -7,6 +7,7 @@ use std::fmt::{Display, Formatter};
 use std::time::Duration;
 
 use super::boundary::{Boundary, Side};
+use super::drive::Harm;
 use super::faults::KINDS;
 
 /// What a sweep claims to test. It has to come to each of these.
@@ -14,6 +15,8 @@ use super::faults::KINDS;
 pub(super) enum Claim {
     /// A fault of this kind found something to break.
     Fault(&'static str),
+    /// A drive did this to the bytes of a Raft store.
+    Harm(Harm),
     /// A fault landed on this side of the moment a timer ran out.
     Landing(Boundary, Side),
     Situation(Situation),
@@ -82,6 +85,18 @@ situations! {
     RecoveredInPlace,
     /// A quorum had to serve while the rest stayed broken.
     QuorumLeftAlone,
+    /// A node did not start, for what had been done to its Raft store.
+    StoreRefused,
+    /// Recovery ended short of a write its node had acknowledged or confirmed.
+    ConfirmedWalLost,
+    /// XX001: a client's row was on a damaged page.
+    PageRefused,
+    /// A write waited for a disk that had stalled.
+    WriteStalled,
+    /// A write failed for want of room.
+    WriteFoundNoRoom,
+    /// More Raft stores went bad than a quorum does without.
+    QuorumsStoresBad,
 }
 
 impl Claim {
@@ -90,8 +105,15 @@ impl Claim {
             .into_iter()
             .flat_map(|boundary| Side::ALL.map(|side| Self::Landing(boundary, side)));
         let faults = KINDS.iter().map(|kind| Self::Fault(kind.name));
+        let harms = Harm::ALL.into_iter().map(Self::Harm);
         let situations = Situation::ALL.iter().copied().map(Self::Situation);
-        faults.chain(landings).chain(situations)
+        faults.chain(harms).chain(landings).chain(situations)
+    }
+}
+
+impl From<Harm> for Claim {
+    fn from(harm: Harm) -> Self {
+        Self::Harm(harm)
     }
 }
 
@@ -105,6 +127,7 @@ impl Display for Claim {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Fault(kind) => write!(f, "{kind}"),
+            Self::Harm(harm) => write!(f, "{harm:?}"),
             Self::Landing(boundary, side) => write!(f, "{side:?} {boundary:?}"),
             Self::Situation(situation) => write!(f, "{situation:?}"),
         }

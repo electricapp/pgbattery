@@ -109,6 +109,7 @@ impl Judge<'_> {
                 (Fate::Committed, _) if self.lost.contains(id) => Some(Situation::AsyncWriteLost),
                 (_, Some(Refusal::Serialization)) => Some(Situation::RefusedToSerialize),
                 (_, Some(Refusal::Deadlock)) => Some(Situation::Deadlock),
+                (_, Some(Refusal::DataCorrupted)) => Some(Situation::PageRefused),
                 _ => None,
             };
             self.reached.extend(came_to);

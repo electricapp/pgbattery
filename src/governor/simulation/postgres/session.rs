@@ -237,6 +237,18 @@ impl Pg {
 
     /// `None` when the backend was terminated and has nobody to answer.
     async fn execute(&self, backend: &mut Backend, statement: Statement) -> Option<Reply> {
+        let from_a_bad_page = self.on_server(backend, |pg| {
+            let reply = self.on_a_bad_page(pg, statement)?;
+            if matches!(reply, Reply::Refused(_)) {
+                let clients = &mut pg.server.as_mut().unwrap().clients;
+                clients.database.abort(backend.session);
+                clients.ended.notify_waiters();
+            }
+            Some(reply)
+        })?;
+        if from_a_bad_page.is_some() {
+            return from_a_bad_page;
+        }
         match statement {
             Statement::Begin {
                 id,
@@ -314,6 +326,10 @@ impl Pg {
     /// A5, whose wait is the only part a termination can cut short.
     async fn commit(&self, backend: &Backend) -> Option<Reply> {
         let session = backend.session;
+        self.disk.writes().await;
+        if !self.on_server(backend, |pg| self.has_room(pg))? {
+            return None;
+        }
         let acknowledged = self.on_server(backend, |pg| {
             let clients = &mut pg.server.as_mut().unwrap().clients;
             let writes = clients.database.prepare(session)?;

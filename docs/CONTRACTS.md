@@ -363,6 +363,47 @@ matrix's `fsync_drop`.
 
 ---
 
+### R3 — Damaged Storage Costs No More Than a Quorum Tolerates (FATAL)
+
+A disk may lose what was never synced, and it may also be wrong: a changed bit,
+a write that never landed or landed in another's place, a read that fails or
+answers with something else, a sync that fails, no space, no progress.
+
+- **While a quorum of nodes has disks that kept what they were given, and can be
+  reached**, no acknowledged write is lost, no vote is taken back, and that
+  quorum serves (V1). The node with the bad disk may refuse to start, stop, or
+  be rebuilt from the leader. It never answers from data it cannot vouch for.
+- **Past that** the cluster may stop, and may need an operator. It still
+  answers nothing it cannot vouch for: L1, L2 and the vote hold whatever is
+  damaged. One limit: at three nodes a write is acknowledged on two. If one of
+  them loses it with its disk while the other is away, the two that are left can
+  elect a leader without it. That is two faults, and no node can tell: recovery
+  does not say that WAL is gone. A third node that is being rewound counts for
+  nothing until that is done.
+
+What each store vouches with:
+
+- The Raft store is read from the disk once and checked whole as it opens, and
+  every write is in both of redb's commit slots before it is acknowledged. It
+  opens with exactly what it acknowledged, or not at all.
+- PostgreSQL reads a page whose checksum fails as an error. Its WAL carries a
+  CRC, but crash recovery ends at a damaged record as it does at the end of the
+  log, so only another copy shows that WAL is gone. A crashed primary therefore
+  comes back as a standby, which writes nothing in that place and says no more
+  than it holds.
+
+**Violation**: a store that opens with another vote or log than it acknowledged;
+an acknowledged write gone with a quorum's disks good and in reach; a primary
+that goes on without WAL it had acknowledged.
+
+**Tests**: `src/governor/simulation/`: `storage_faults.rs` damages both stores
+from the seed and knows which of the two rules a run is under, and
+`store_trials.rs` holds the Raft store to it fault by fault. On real servers,
+`testing/torn_raft.py`, `storage-fault-recovery` and the Elle matrix's
+`bit_flip`.
+
+---
+
 ## Upgrade / cutover contracts (Track C)
 
 Clusters are named by `Config::cluster_id`; "blue" and "green" below are the
@@ -474,3 +515,4 @@ oracle data it must reject, proving the oracle can fail.
 | T2                                | FATAL    | `src/governor/simulation/` over every schedule                                                                                                                                                                             | unit: `every_sabotage_is_caught`, `a_standby_may_lag_and_not_go_back`                                                                                                                                                                                                                 |
 | R1                                | FATAL    | `replication-slot-no-leak`                                                                                                                                                                                                 | `assert-sanity-slot-leak`                                                                                                                                                                                                                                                             |
 | R2                                | FATAL    | `acked-write-durability` (sync path), `testing/durability_crash.py` cluster-crash, `testing/torn_write.py`, `testing/torn_raft.py`                                                                                         | `assert-sanity-acked-dup`, `testing/durability_crash.py` weakened under cluster-crash, `testing/torn_write.py` with full_page_writes off, `testing/torn_raft.py` mangled                                                                                                              |
+| R3                                | FATAL    | `src/governor/simulation/`: `a_store_that_opens_answers_with_what_it_acknowledged`, `no_seed_breaks_a_contract`                                                                                                            | `a_store_that_opens_unchecked_is_caught`; `every_sabotage_is_caught`: a store that answers before it syncs, a primary that recovers in place, pages without checksums; `no_kept_failure_comes_back`: a leader kept on a hung disk                                                     |

@@ -1,0 +1,6 @@
+{
+  "broke": "V1: node 3 is elected as it restarts its server to follow another, and its disk is full, so the server does not start. It led on without one, until the watchdog's minute for a promotion was over, while the two others could serve. A leader whose server does not start yields at once (governor/promotion_watchdog.rs).",
+  "commit": "8a5eb14",
+  "seed": 41032687,
+  "schedule": {"over_ms":23800,"strikes":[[400,{"Cut":{"inbound":true,"node":1,"outbound":true}},2302],[3000,{"Storage":[1,"Full"]},2600],[6300,{"Cut":{"inbound":true,"node":1,"outbound":true}},2000],[10000,{"Cut":{"inbound":true,"node":3,"outbound":false}},3292],[19370,{"Storage":[2,"Full"]},180],[20600,{"Cut":{"inbound":true,"node":2,"outbound":true}},2400],[23800,{"Storage":[3,"Full"]},1]]}
+}

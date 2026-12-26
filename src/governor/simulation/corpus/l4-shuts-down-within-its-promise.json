@@ -1,0 +1,6 @@
+{
+  "broke": "L4: a new leader is cut off for a moment, so its last commits wait for a standby. Then its disk is full, its Raft store fails, and the node shuts down. That stopped PostgreSQL at once, and with it ended the sessions whose commits waited: others could read them through gateways that still relayed there on its promise. It stops once that has run out (stop_postgres in governor/reconciler).",
+  "commit": "86cce5f",
+  "seed": 67,
+  "schedule": {"clients":3,"over_ms":10773,"pause_ms":1000,"strikes":[[3980,{"Storage":[2,{"LostBackend":{"lost":9}}]},0],[4340,"Storm",5000],[6770,{"Transfer":{"to":3}},0],[6770,{"SlowDisk":3},4000],[10440,{"Cut":{"inbound":true,"node":3,"outbound":true}},300],[10773,{"Storage":[3,"Full"]},1]],"timings":{"disconnect_ms":30000,"election_ms":260,"heartbeat_ms":65}}
+}

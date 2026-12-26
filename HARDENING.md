@@ -198,9 +198,15 @@ simulator. The Docker suites remain as checks of the real servers and shrink as
 the simulation covers what they were written for.
 
 `src/governor/simulation/` runs three or five nodes from one seed: the
-production governor, reconciler, lease fence, RPC framing and hand-over, over a
-model network, Raft disk and PostgreSQL. It picks the orderings every other
-test fixes (Class C), and a failing seed replays byte for byte.
+production governor, reconciler, lease fence, Raft store, RPC framing and
+hand-over, over a model network and PostgreSQL. It picks the orderings every
+other test fixes (Class C), and a failing seed replays byte for byte.
+
+The Raft store runs over a drive simulated byte by byte: a power loss keeps any
+part of what was not synced, and the seed adds changed bits, lost, torn and
+misdirected writes, reads that fail or answer with something else, failed syncs,
+and disks that stall or fill up. The WAL and the pages of PostgreSQL are damaged
+by the record and by the row. R3 in `docs/CONTRACTS.md` says what each may cost.
 
 A seed draws the mix as well as the timing: which kinds of fault are on, how
 often and how long, the timers, the workload. Half the runs also aim at one
@@ -379,11 +385,6 @@ Tasks carry no size estimate: every one of them is in scope now.
 - [ ] **Simulate the gateway, joining and membership**, at three and five nodes.
       **Done when** clients go through the gateway, nodes join, leave and return
       emptied in a sweep, and a planted bug in each is caught.
-
-- [ ] **Inject storage faults from the seed** into Raft's store and the WAL: lost,
-      torn and misdirected writes, flipped bits, slow and full disks.
-      **Done when** each fault is shown to have happened, no contract breaks while
-      a quorum's disks are sound, and removing a protection is caught.
 
 - [ ] **Hold the model PostgreSQL to a real one.** Run the same operations against
       both and compare what the simulation relies on.

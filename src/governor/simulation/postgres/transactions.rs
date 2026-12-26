@@ -72,6 +72,8 @@ pub(crate) enum Refusal {
     ReadOnly,
     /// 0A000.
     SerializableOnStandby,
+    /// XX001: the row's page fails its checksum.
+    DataCorrupted,
 }
 
 /// What `UPDATE` does to a row.

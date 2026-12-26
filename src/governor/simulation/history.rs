@@ -367,6 +367,11 @@ impl History {
         }
     }
 
+    /// The writes no failover may lose.
+    pub(super) fn owed(&self) -> BTreeSet<u64> {
+        self.0.lock().durable.clone()
+    }
+
     fn first_missing(&self, holds: &[u64]) -> Option<u64> {
         let holds: BTreeSet<u64> = holds.iter().copied().collect();
         self.0.lock().durable.difference(&holds).next().copied()

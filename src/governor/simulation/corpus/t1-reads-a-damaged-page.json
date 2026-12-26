@@ -1,0 +1,5 @@
+{
+  "broke": "T1: pages of the leader's are damaged under rows its clients use. Their checksums make that an error to whoever reads them, and not rows that nobody wrote.",
+  "planted": ["PagesUnchecked", "T1"],
+  "schedule": {"strikes":[[4000,{"Storage":[1,{"SpoiltPage":{"back":1}}]},0],[4000,{"Storage":[1,{"SpoiltPage":{"back":3}}]},0]],"over_ms":5000}
+}

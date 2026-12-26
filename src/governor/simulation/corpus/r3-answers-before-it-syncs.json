@@ -1,0 +1,5 @@
+{
+  "broke": "R3: the leader loses power. Every write its Raft store answered for was on the disk by then.",
+  "planted": ["AnswersBeforeSync", "R3"],
+  "schedule": {"strikes":[[1000,{"Crash":1},1000]],"over_ms":2001}
+}

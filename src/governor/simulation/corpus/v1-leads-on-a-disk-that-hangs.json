@@ -1,0 +1,5 @@
+{
+  "broke": "V1: the leader's disk takes no more writes. Heartbeats need none and SELECT 1 answers, so it led on for as long as that lasted, and no commit ended, while the two others could serve. A leader writes to its disk once a second, and shuts down when one such write hangs (governor/disk_watch.rs).",
+  "planted": ["HungDiskIsKept", "V1"],
+  "schedule": {"strikes":[[1000,{"Storage":[1,"Stall"]},1]],"over_ms":1000,"quorum":[2,3]}
+}

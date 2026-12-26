@@ -25,9 +25,12 @@ use super::Sabotage;
 use super::boundary::Boundary;
 use super::clients::{Client, Routing};
 use super::coverage::Situation;
+use super::drive::{Drive, Ending};
 use super::history::{History, Observation};
 use super::net::{Net, mgmt_addr, node_at, pg_addr, raft_addr};
+use super::pg_disk::{DiskHealth, Watched};
 use super::postgres::{DataDirectory, FenceSession, PEER_TIMEOUT, Pg};
+use super::raft_disk::RaftDisk;
 use super::runtime::HostClock;
 use super::schedule::FOUNDER_LEADS_BY;
 use super::swarm::Timings;
@@ -37,16 +40,16 @@ use crate::config::constants::{
     LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, QUORUM_TIMEOUT_MS, REPLICA_CHECK_INTERVAL_MS,
 };
 use crate::governor::core::Core;
-use crate::governor::disk_watch::Disks;
 use crate::governor::lease::LeaseState;
 use crate::governor::membership;
 use crate::governor::network::{RaftRpcClient, RpcService, serve_peer};
+use crate::governor::pg_control::PgControl as _;
 use crate::governor::propose::finalize_feature_level;
 use crate::governor::raft::{FenceState, Raft, known_leader};
 use crate::governor::reconciler::{ClientFenceConfig, Driver, Management, NodeReconciler};
 use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::{ClusterState, FEATURE_LEVEL, NodeId};
-use crate::governor::storage::{Disk, RedbLogStorage};
+use crate::governor::storage::RedbLogStorage;
 use crate::governor::transfer::hand_leadership_to;
 use crate::governor::voter_change::SharedVoterChange;
 use crate::governor::wal_positions::{SharedWalPositions, WalPositions};
@@ -70,25 +73,38 @@ pub(super) struct Seat {
     pub pause_ms: u64,
     /// Whether `PostgreSQL` archives its WAL (`wal_archive_dir`).
     pub archiving: bool,
+    pub disk: DiskHealth,
     pub sabotage: Option<Sabotage>,
 }
 
 pub(super) struct Host {
     seat: Seat,
     data: DataDirectory,
-    store: RedbLogStorage,
-    disk: SimDisk,
+    raft_disk: RaftDisk,
     running: Option<Incarnation>,
     /// Since when the host has been suspended.
     suspended: Option<Duration>,
     /// When it was last elected.
     led_since: Cell<Duration>,
+    start: Start,
+}
+
+/// How the last start went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Up,
+    /// The Raft store did not open, for something that passes.
+    Failed,
+    /// It did not and never will: an operator has to rebuild the node.
+    Refused,
 }
 
 struct Incarnation {
     runtime: tokio::runtime::Runtime,
     clock: HostClock,
-    parts: Arc<OnceLock<Parts>>,
+    pg: Pg,
+    /// An error is a node that gave up while it started.
+    parts: Arc<OnceLock<crate::error::Result<Parts>>>,
 }
 
 /// The handles of a node that has finished starting.
@@ -104,22 +120,14 @@ struct Parts {
 }
 
 impl Host {
-    /// The longest a healthy disk takes over an fsync.
-    pub(super) const ORDINARY_FSYNC: Duration = Duration::from_millis(8);
-
     pub(super) fn new(seat: Seat) -> Self {
-        let disk = SimDisk {
-            rng: Arc::clone(&seat.rng),
-            slowest: Arc::new(Mutex::new(Self::ORDINARY_FSYNC)),
-        };
-        let file = redb::backends::InMemoryBackend::new();
         Self {
             data: DataDirectory::founding(seat.node),
-            store: RedbLogStorage::on(disk.clone(), &RedbLogStorage::builder(), file).unwrap(),
-            disk,
+            raft_disk: RaftDisk::new(&seat),
             running: None,
             suspended: None,
             led_since: Cell::default(),
+            start: Start::Up,
             seat,
         }
     }
@@ -132,12 +140,55 @@ impl Host {
         self.running.is_some() && self.suspended.is_none()
     }
 
+    /// Whether its Raft store is refused, so that no restart brings it back.
+    pub(super) fn is_refused(&self) -> bool {
+        self.start == Start::Refused
+    }
+
     pub(super) const fn data(&self) -> &DataDirectory {
         &self.data
     }
 
+    pub(super) const fn drive(&self) -> &Drive {
+        self.raft_disk.drive()
+    }
+
+    pub(super) const fn disk(&self) -> &DiskHealth {
+        &self.seat.disk
+    }
+
+    /// Open the Raft store as a starting node does, and hold it to what it
+    /// acknowledged before.
+    fn open_store(&mut self, now: Duration) -> Option<RedbLogStorage> {
+        let (node, history) = (self.seat.node, &self.seat.history);
+        match self.raft_disk.open() {
+            Ok(store) => {
+                self.start = Start::Up;
+                if let Some(lie) = self.raft_disk.lie() {
+                    history.violate(now, "R3", format_args!("node{node} restarts and {lie}"));
+                }
+                Some(store)
+            }
+            Err(e) => {
+                let why = e.to_string();
+                let why = why.split(". ").next().unwrap_or_default();
+                history.event(now, node, format_args!("does not start: {why}"));
+                self.start = if self.raft_disk.went_wrong() {
+                    Start::Failed
+                } else {
+                    history.reached(Situation::StoreRefused);
+                    Start::Refused
+                };
+                None
+            }
+        }
+    }
+
     /// Power on, `now` into the simulation.
     pub(super) fn boot(&mut self, now: Duration) {
+        let Some(store) = self.open_store(now) else {
+            return;
+        };
         // Neither IO nor blocking threads: production code that reached for
         // a socket or the blocking pool here would panic, not go unseeded.
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -156,27 +207,48 @@ impl Host {
             history: self.seat.history.clone(),
             transcript: self.seat.transcript.clone(),
             rng: Arc::clone(&self.seat.rng),
+            disk: self.seat.disk.clone(),
             archiving: self.seat.archiving,
             log_state: Arc::default(),
             sabotage: self.seat.sabotage,
         };
-        runtime.spawn(run(
-            self.seat.clone(),
-            pg,
-            self.store.clone(),
-            self.disk.clone(),
-            Arc::clone(&parts),
-        ));
+        let started = Arc::clone(&parts);
+        let starting = run(self.seat.clone(), pg.clone(), store);
+        runtime.spawn(async move {
+            assert!(started.set(starting.await).is_ok(), "a node starts once");
+        });
         self.running = Some(Incarnation {
             runtime,
             clock,
+            pg,
             parts,
         });
     }
 
     /// Lose power: every task stops where it is.
     pub(super) fn crash(&mut self, now: Duration) {
+        self.stop(now, Ending::PowerLoss);
+    }
+
+    /// The process is gone while its machine runs on, one way or the other.
+    pub(super) fn exit(&mut self, now: Duration) {
+        let killed = self.seat.rng.lock().random_bool(0.5);
+        self.stop(
+            now,
+            [Ending::CleanStop, Ending::Killed][usize::from(killed)],
+        );
+    }
+
+    /// End the process, and what it was doing.
+    pub(super) fn stop(&mut self, now: Duration, ending: Ending) {
+        if ending == Ending::PowerLoss {
+            self.seat.net.lose_unsent(self.seat.node);
+        }
         self.seat.net.lose_host(self.seat.node, now);
+        self.raft_disk.end(ending);
+        if self.start == Start::Failed {
+            self.start = Start::Up;
+        }
         self.running = None;
         self.suspended = None;
         self.data.lost_server();
@@ -197,7 +269,19 @@ impl Host {
     }
 
     pub(super) fn set_slowest_fsync(&self, slowest: Duration) {
-        *self.disk.slowest.lock() = slowest;
+        self.raft_disk.set_slowest_fsync(slowest);
+    }
+
+    /// A backend of this node's `PostgreSQL` dies. False without a server.
+    pub(super) fn lose_backend(&self) -> bool {
+        let Some(up) = self.running.as_ref() else {
+            return false;
+        };
+        let _reads_its_clock = up.runtime.enter();
+        let mut pg = self.data.0.lock();
+        let runs = pg.server.is_some();
+        up.pg.lose_backend(&mut pg);
+        runs
     }
 
     /// Run this host until the simulation is `until` old.
@@ -207,7 +291,7 @@ impl Host {
             .block_on(async { sleep_until(up.clock.instant(until)).await });
         let _reads_its_clock = up.runtime.enter();
         assert_eq!(up.clock.elapsed(), until, "a host left its step");
-        let parts = up.parts.get()?;
+        let parts = self.parts()?;
         if self.seat.sabotage == Some(Sabotage::LeaseIgnoresQuorum) {
             let mut lease = parts.lease.write();
             if lease.is_leader() {
@@ -250,7 +334,8 @@ impl Host {
             node: self.seat.node,
             leads: led_term.is_some(),
             lease_valid,
-            client_writable: self.data.client_writable(),
+            // On a stalled disk no commit completes, and no fence closes.
+            client_writable: self.data.client_writable() && !self.seat.disk.is_stalled(),
             committed_async: committed_mode == Some(false),
         })
     }
@@ -259,7 +344,7 @@ impl Host {
     /// until `now`, unless something renews it.
     pub(super) fn runs_out(&self, boundary: Boundary, now: Duration) -> Option<Duration> {
         let up = self.running.as_ref().filter(|_| self.is_running())?;
-        let parts = up.parts.get()?;
+        let parts = self.parts()?;
         let _reads_its_clock = up.runtime.enter();
         let (leads, acked, heard) = {
             let metrics = parts.raft.metrics();
@@ -300,14 +385,14 @@ impl Host {
     }
 
     fn parts(&self) -> Option<&Parts> {
-        self.running.as_ref()?.parts.get()
+        self.running.as_ref()?.parts.get()?.as_ref().ok()
     }
 
     /// The leader whose `PostgreSQL` this node's gateway relays to now.
     pub(super) fn relays_to(&self) -> Option<NodeId> {
         let up = self.running.as_ref().filter(|_| self.is_running())?;
         let _reads_its_clock = up.runtime.enter();
-        let lease = up.parts.get()?.lease.read();
+        let lease = self.parts()?.lease.read();
         if !lease.relays() {
             None
         } else if lease.is_leader() {
@@ -325,15 +410,21 @@ impl Host {
                 .is_some_and(|parts| parts.lease.read().is_leader())
     }
 
-    /// Whether a component ended and took the process with it.
+    /// Whether the process ended by itself: it did not start, or a component
+    /// ended and took it along.
     pub(super) fn has_exited(&self) -> bool {
-        self.parts()
-            .is_some_and(|parts| *parts.shutdown_tx.borrow())
+        let started = self.running.as_ref().and_then(|up| up.parts.get());
+        self.start == Start::Failed
+            || started.is_some_and(|started| {
+                let parts = started.as_ref().ok();
+                parts.is_none_or(|parts| *parts.shutdown_tx.borrow())
+            })
     }
 
     /// Whether this node leads a primary that takes writes under sync, which
-    /// two voters do without, with every other voter streaming from it.
-    pub(super) fn serves_whole_cluster(&self) -> bool {
+    /// two voters do without, with every other voter streaming from it but the
+    /// `refused`.
+    pub(super) fn serves_whole_cluster(&self, refused: usize) -> bool {
         let Some(parts) = self.parts() else {
             return false;
         };
@@ -342,18 +433,14 @@ impl Host {
         self.serves()
             && state.feature_level == FEATURE_LEVEL
             && state.sync_replication_active == Some(voters > 2)
-            && self.data.standbys() + 1 == voters
+            && self.data.standbys() + 1 + refused == voters
     }
 
     /// What an election weighs: where this node's Raft log ends, as `(term,
     /// leader, index)`, and where its WAL does, as `(timeline, lsn)`. Openraft
     /// lets two nodes lead one term, the higher id after the lower.
     pub(super) fn holds(&self) -> ((u64, NodeId, u64), (u32, u64)) {
-        let last = self.store.last_entry().unwrap();
-        let log = last.map_or((0, 0, 0), |entry| {
-            (entry.term, entry.leader_node_id, entry.index)
-        });
-        (log, self.data.wal_end())
+        (self.raft_disk.log_end(), self.data.wal_end())
     }
 
     /// Whether this node leads a primary that takes writes, on a lease that
@@ -363,7 +450,7 @@ impl Host {
             return false;
         };
         let _reads_its_clock = up.runtime.enter();
-        let holds = up.parts.get().map(|parts| parts.lease.read().is_valid());
+        let holds = self.parts().map(|parts| parts.lease.read().is_valid());
         holds == Some(true) && self.data.client_writable()
     }
 
@@ -405,32 +492,6 @@ async fn remove(lost: NodeId, raft: Arc<Raft>, change: SharedVoterChange) {
     }
 }
 
-/// Runs redb transactions on the host's own thread, after as long as the
-/// seed says an fsync takes. A crash before then loses the transaction.
-#[derive(Debug, Clone)]
-struct SimDisk {
-    rng: Arc<Mutex<SmallRng>>,
-    slowest: Arc<Mutex<Duration>>,
-}
-
-impl Disk for SimDisk {
-    fn run(&self, transaction: Box<dyn FnOnce() + Send>) {
-        let slowest = u64::try_from(self.slowest.lock().as_millis()).unwrap();
-        let fsync = Duration::from_millis(self.rng.lock().random_range(1..=slowest));
-        drop(tokio::spawn(async move {
-            sleep(fsync).await;
-            transaction();
-        }));
-    }
-}
-
-/// None of these disks hangs.
-impl Disks for SimDisk {
-    fn write(&self) -> impl Future<Output = std::io::Result<()>> + Send {
-        std::future::ready(Ok(()))
-    }
-}
-
 fn peer(node: NodeId) -> PeerConfig {
     PeerConfig {
         id: node,
@@ -448,21 +509,14 @@ fn peer(node: NodeId) -> PeerConfig {
     clippy::too_many_lines,
     reason = "one node's wiring, in the order it happens"
 )]
-async fn run(
-    seat: Seat,
-    pg: Pg,
-    store: RedbLogStorage,
-    disks: SimDisk,
-    started: Arc<OnceLock<Parts>>,
-) {
+async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<Parts> {
     let clock = pg.clock;
     let node = seat.node;
     let forgets = seat.sabotage == Some(Sabotage::PromisesForgotten);
     let found_primary = pg.data.is_a_primarys() && !forgets;
-    if !found_primary {
-        crate::governor::pg_control::PgControl::start(&mut pg.clone())
-            .await
-            .unwrap();
+    if !found_primary && let Err(e) = pg.clone().start().await {
+        // Its reconciler starts it, or follows the leader without.
+        pg.log(format_args!("PostgreSQL did not start: {e}"));
     }
     let lease = Arc::new(RwLock::new(LeaseState::with_clock_and_duration(
         Arc::new(clock),
@@ -506,8 +560,7 @@ async fn run(
         "blue",
         None,
     )
-    .await
-    .unwrap();
+    .await?;
     if node == 1 && !governor.has_membership() {
         let founders: BTreeMap<_, _> = seat
             .members
@@ -516,7 +569,7 @@ async fn run(
             .collect();
         // Once the others run: a second election waits out a hold-down.
         sleep_until(clock.instant(FOUNDER_LEADS_BY * 2)).await;
-        governor.initialize(founders).await.unwrap();
+        governor.initialize(founders).await?;
     }
 
     let raft = Arc::new(governor.raft().clone());
@@ -576,7 +629,10 @@ async fn run(
                 lease: Arc::clone(&lease),
             },
         ),
-        disks,
+        disks: Watched {
+            disk: seat.disk.clone(),
+            sabotage: seat.sabotage,
+        },
     };
     drop(core.spawn(&shutdown_tx, shutdown_rx));
     drop(tokio::spawn(raise_feature_level(
@@ -586,7 +642,7 @@ async fn run(
     )));
     drop(tokio::spawn(watch_raft(seat, clock, Arc::clone(&raft))));
 
-    let parts = Parts {
+    Ok(Parts {
         raft,
         cluster_state,
         lease,
@@ -595,8 +651,7 @@ async fn run(
         wal_positions,
         voter_change,
         shutdown_tx,
-    };
-    assert!(started.set(parts).is_ok(), "a node starts once");
+    })
 }
 
 /// The Raft RPC server without its socket.

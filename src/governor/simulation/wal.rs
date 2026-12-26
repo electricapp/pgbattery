@@ -221,6 +221,14 @@ impl Wal {
         }
     }
 
+    /// The commits past `lsn`, oldest first: where the record of each starts, and
+    /// its write.
+    pub(super) fn commits_past(&self, lsn: u64) -> Vec<(u64, u64)> {
+        let past = self.0.iter().filter(|record| record.start >= lsn);
+        past.filter_map(|record| Some((record.start, record.write?)))
+            .collect()
+    }
+
     fn spans(&self) -> Vec<Span> {
         let mut spans: Vec<Span> = Vec::new();
         for record in &self.0 {

@@ -17,8 +17,10 @@ use super::faults::{Fault, KINDS, Reach};
 use super::history::{History, Observation};
 use super::host::{Host, Seat};
 use super::net::Net;
+use super::pg_disk::DiskHealth;
 use super::postgres::{PEER_TIMEOUT, RECEIVER_RETRY};
 use super::runtime::SimulationThread;
+use super::storage_faults::Atlas;
 use super::swarm::{self, MAX_TIMED, Mix, Schedule, Timings};
 use super::transcript::Transcript;
 use super::{STEP, Sabotage, switched_on};
@@ -72,13 +74,14 @@ pub(super) struct World {
     pub(super) net: Net,
     pub(super) hosts: Vec<Host>,
     pub(super) history: History,
-    transcript: Transcript,
+    pub(super) transcript: Transcript,
     /// By time, what breaks before what heals, then as they were planned.
     events: BTreeMap<(Duration, bool, u64), Event>,
     planned: u64,
     /// What this run is given. The strikes a seed draws are added as they land.
     schedule: Schedule,
-    mix: Option<Mix>,
+    pub(super) mix: Option<Mix>,
+    pub(super) atlas: Atlas,
     /// When the founding cluster first served. Strikes are timed from then.
     served: Option<Duration>,
     /// The nodes whose tables are read for the first time.
@@ -125,6 +128,7 @@ impl World {
                     clients: schedule.clients,
                     pause_ms: schedule.pause_ms,
                     archiving: schedule.archiving,
+                    disk: DiskHealth::sound(history.clone()),
                     sabotage,
                 })
             })
@@ -140,6 +144,7 @@ impl World {
             planned: 0,
             schedule,
             mix,
+            atlas: Atlas::default(),
             served: None,
             queried: BTreeSet::new(),
             _thread: thread,
@@ -190,13 +195,21 @@ impl World {
             self.end_now(fault);
         }
         self.history.fault(self.now, "over");
-        if !self.runs_until(RESYNC_BOUND, Self::serves_everyone) {
-            self.verdict("V2", "a member is not streaming 2 min after the last fault");
+        let mut owed = self.kept_a_quorums_stores();
+        if owed && !self.runs_until(RESYNC_BOUND, Self::serves_everyone) {
+            owed = !self.waits_for_a_refused();
+            if owed {
+                self.verdict("V2", "a member is not streaming 2 min after the last fault");
+            } else {
+                self.history.stalemate();
+            }
         }
-        // No run passes without being judged: this panics for want of a primary.
-        if self.history.violation().is_none() {
-            let primary = self.hosts.iter().find(|host| host.serves()).unwrap();
-            let (wal, rows) = (primary.data().wal(), primary.data().rows());
+        // No run passes without being judged, but for one whose cluster owes
+        // nobody a primary: this panics for want of one.
+        let primary = self.hosts.iter().find(|host| host.serves());
+        if self.history.violation().is_none() && (primary.is_some() || owed) {
+            let data = primary.unwrap().data();
+            let (wal, rows) = (data.wal(), data.rows());
             self.transcript
                 .read(|book| self.history.judge(self.now, book, &wal, &rows));
         }
@@ -206,6 +219,9 @@ impl World {
     /// and is returned.
     fn freeze(&mut self) -> Vec<Fault> {
         self.mix = None;
+        for host in &self.hosts {
+            host.drive().disarm();
+        }
         let ends = std::mem::take(&mut self.events).into_values();
         let lasting = ends.filter_map(|event| match event {
             Event::End(fault) => Some(fault),
@@ -237,8 +253,10 @@ impl World {
     /// become of the rest.
     ///
     /// Unless one of it was replacing its directory. What it gave up may be the
-    /// last copy of a write but for one outside, which the others wait for.
+    /// last copy of a write but for one outside, which the others wait for. Nor
+    /// is it owed by a quorum one of whose Raft stores is bad.
     fn quorum_serves(&mut self) {
+        let bad = self.spoilt();
         // A deposed leader acknowledges nothing past its lease.
         let from = self.now + DEFAULT_LEASE_DURATION;
         let bound = service_bound(self.schedule.timings);
@@ -248,6 +266,9 @@ impl World {
             return;
         }
         let quorum = self.schedule.quorum.clone();
+        if quorum.iter().any(|id| bad.contains(id)) {
+            return;
+        }
         let held: Vec<_> = quorum.iter().map(|id| self.host(*id).holds()).collect();
         if !quorum.iter().any(|id| self.host(*id).data().gave_up()) {
             let bound = bound.as_secs();
@@ -272,7 +293,9 @@ impl World {
     }
 
     fn serves_everyone(&self) -> bool {
-        self.hosts.iter().any(Host::serves_whole_cluster)
+        let refused = self.refused();
+        let mut hosts = self.hosts.iter();
+        hosts.any(|host| host.serves_whole_cluster(refused))
     }
 
     /// Step until `done`, for at most `bound`. True once it is; a violation
@@ -330,6 +353,7 @@ impl World {
             .filter_map(|host| host.step(self.now))
             .collect();
         self.history.observe(self.now, &seen);
+        self.survey();
         self.notice_readers();
         self.history.hold_shown(self.now, || {
             let disks = self.members().zip(&self.hosts);
@@ -357,7 +381,7 @@ impl World {
                 self.history
                     .fault(self.now, format_args!("node{node} exited"));
                 let now = self.now;
-                self.host(node).crash(now);
+                self.host(node).exit(now);
                 self.schedule(RESTART, Event::End(Fault::Crash(node)));
             }
         }
@@ -437,12 +461,18 @@ impl World {
         }
     }
 
-    /// Leave a bare majority to be healed. The others, the leader first if the
-    /// run is after leaders, are struck once more, half of them dead for good.
+    /// Leave a bare majority to be healed. The others, those with a bad Raft
+    /// store and then the leader first if the run is after leaders, are struck
+    /// once more, half of them dead for good.
     fn pick_quorum(&mut self, at: Duration) {
         let mut quorum: Vec<NodeId> = self.members().collect();
         let mut without = self.victim();
         while 2 * quorum.len() > self.hosts.len() + 1 {
+            let bad = self.spoilt();
+            without = *quorum
+                .iter()
+                .find(|id| bad.contains(id))
+                .unwrap_or(&without);
             quorum.retain(|id| *id != without);
             if self.rng.random_bool(0.5) {
                 self.apply(at, Fault::Crash(without), RESTART);

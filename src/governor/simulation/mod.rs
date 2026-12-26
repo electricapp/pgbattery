@@ -1,8 +1,8 @@
 //! Deterministic simulation of a cluster.
 //!
-//! Each host runs the production governor, reconciler, lease fence and RPC
-//! framing on a runtime of its own with a paused clock. The network,
-//! the disk under the Raft store and `PostgreSQL` are models, and one seed
+//! Each host runs the production governor, reconciler, lease fence, Raft store
+//! and RPC framing on a runtime of its own with a paused clock. The network,
+//! the drive under the Raft store and `PostgreSQL` are models, and one seed
 //! decides everything they do: every delay, which kinds of fault there are,
 //! and when each lands.
 //!
@@ -12,12 +12,13 @@
 //! Every step is held to the contracts of `docs/CONTRACTS.md`: L1 (one node
 //! with a valid lease over a writable primary), L2 (a lapsed lease closes
 //! writes), L3 (a primary that opens holds every acknowledged write), L4 (its
-//! sync standbys hold all it shows) and R2 (a standby holds what is
-//! acknowledged under sync). When the faults stop, a quorum is healed and has
-//! to serve within its timers, whatever is left of the rest (V1). Then all of
-//! it is (V2), and everything its clients did and saw is judged: T1, strict
-//! serializability, with a last read of every row, T2, what standbys showed,
-//! and W1.
+//! sync standbys hold all it shows), R2 (a standby holds what is acknowledged
+//! under sync) and R3 (a Raft store opens with what it acknowledged, or not at
+//! all). When the faults stop, a quorum is healed and has to serve within its
+//! timers, whatever is left of the rest (V1). Then all of it is (V2), but for a
+//! node whose Raft store is bad for good, and everything its clients did and saw
+//! is judged: T1, strict serializability, with a last read of every row, T2, what
+//! standbys showed, and W1.
 //!
 //! What to run, from the environment:
 //!
@@ -44,16 +45,22 @@ mod boundary;
 mod clients;
 mod corpus;
 mod coverage;
+mod drive;
 mod faults;
 mod history;
 mod host;
 mod judgement;
 mod net;
+mod pg_disk;
 mod postgres;
+mod raft_disk;
+mod raft_store;
 mod runtime;
 mod schedule;
 mod serializability;
 mod shrink;
+mod storage_faults;
+mod store_trials;
 mod swarm;
 mod sweep;
 mod transcript;
@@ -136,10 +143,19 @@ enum Sabotage {
     ReadsTakeNoLocks,
     /// A standby replays a part of a transaction.
     ReplayTearsTransactions,
+    /// The Raft store answers for a write it has not synced.
+    AnswersBeforeSync,
+    /// `PostgreSQL` recovers from a lost backend in place, and its node leads
+    /// on without the WAL that recovery did not reach.
+    RecoversInPlace,
+    /// `PostgreSQL` has no page checksums.
+    PagesUnchecked,
+    /// A leader whose disk takes no writes leads on.
+    HungDiskIsKept,
 }
 
 /// Those that drawn schedules catch. A kept failure names each of the others.
-const SABOTAGES: [(Sabotage, &str); 16] = [
+const SABOTAGES: [(Sabotage, &str); 19] = [
     (Sabotage::LeaseIgnoresQuorum, "L1"),
     (Sabotage::FenceClosesNothing, "L2"),
     (Sabotage::OpensWithoutAsking, "L3"),
@@ -153,6 +169,9 @@ const SABOTAGES: [(Sabotage, &str); 16] = [
     (Sabotage::LastUpdaterWins, "T1"),
     (Sabotage::ReadsTakeNoLocks, "T1"),
     (Sabotage::ReplayTearsTransactions, "T2"),
+    (Sabotage::AnswersBeforeSync, "R3"),
+    (Sabotage::RecoversInPlace, "L3"),
+    (Sabotage::PagesUnchecked, "T1"),
     // These three heal with the last fault: only a quorum left alone shows them.
     (Sabotage::CommitWaitsForEverybody, "V1"),
     (Sabotage::SilentStandbyIsKept, "V1"),

@@ -1,0 +1,5 @@
+{
+  "broke": "L3: the leader loses its last commit, which both others have, and crashes again as soon as it is back. Each start of a crashed primary wrote records of its own where that commit was, so its WAL came to end past theirs, and it led. It comes back as a standby, which writes nothing, and one that has to recover in place says where its WAL ended before.",
+  "planted": ["RecoversUnsaid", "L3"],
+  "schedule": {"timings":{"disconnect_ms":5000},"strikes":[[2000,{"Storage":[1,{"LostBackend":{"lost":1}}]},0],[4200,{"Bounce":1},20]],"over_ms":4221}
+}

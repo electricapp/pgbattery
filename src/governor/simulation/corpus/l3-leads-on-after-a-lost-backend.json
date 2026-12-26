@@ -1,0 +1,5 @@
+{
+  "broke": "L3: a backend of the leader's PostgreSQL dies over WAL whose last commit is damaged, and both others have that commit. Recovered in place, it would lead on without. The postmaster exits instead (restart_after_crash = off), and the node says what it still holds.",
+  "planted": ["RecoversInPlace", "L3"],
+  "schedule": {"strikes":[[4000,{"Storage":[1,{"LostBackend":{"lost":1}}]},0]],"over_ms":5000}
+}

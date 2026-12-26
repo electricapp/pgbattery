@@ -31,6 +31,7 @@ use super::boundary::Boundary;
 use super::coverage::Situation;
 use super::history::{History, Shown};
 use super::net::{Net, Stream, node_at, pg_addr};
+use super::pg_disk::DiskHealth;
 use super::runtime::HostClock;
 use super::transcript::Transcript;
 use super::wal::{Place, RECORD, Record, Wal};
@@ -103,21 +104,27 @@ struct Flushed(u64);
     clippy::struct_excessive_bools,
     reason = "each is a fact a data directory holds by itself"
 )]
-struct Postgres {
-    wal: Wal,
+pub(super) struct Postgres {
+    pub(super) wal: Wal,
     /// The newest timeline a history file here names.
     newest_history: u32,
-    standby: bool,
+    pub(super) standby: bool,
     upstream: Option<SocketAddr>,
     /// Whether it follows under the name a sync list counts it by.
     named: bool,
     readonly: bool,
     sync_names: String,
     slots: HashSet<String>,
-    server: Option<Server>,
+    /// Where crash recovery begins. What comes before is in the pages.
+    pub(super) redo: u64,
+    /// The rows on damaged pages.
+    pub(super) bad_pages: BTreeSet<Key>,
+    pub(super) server: Option<Server>,
     /// Whether its last server shut down. A primary that did not comes up as a
     /// standby of nobody.
-    shut_down: bool,
+    pub(super) shut_down: bool,
+    /// Whether its last server exited by itself, under a node that still runs.
+    pub(super) exited: bool,
     /// How often it has come to show commits it never acknowledged since the
     /// oracle last looked.
     releases: u32,
@@ -133,7 +140,7 @@ struct Postgres {
     recovered_from: Option<WalEnd>,
 }
 
-struct Server {
+pub(super) struct Server {
     /// One walsender per connection, as `pg_stat_replication` lists them: a
     /// standby that reconnected is there twice until the old one times out.
     standbys: BTreeMap<u64, Walsender>,
@@ -174,6 +181,16 @@ struct Commit {
     committed: oneshot::Sender<()>,
 }
 
+impl Server {
+    /// End all it runs. Its sessions go with the postmaster's task.
+    pub(super) fn abort(self) {
+        let receiver = self.receiver.into_iter();
+        for task in receiver.chain([self.postmaster, self.housekeeper]) {
+            task.abort();
+        }
+    }
+}
+
 impl Postgres {
     fn is_primary(&self) -> bool {
         self.server.is_some() && !self.standby
@@ -184,7 +201,7 @@ impl Postgres {
         self.recovered_from.unwrap_or_else(|| self.wal.end())
     }
 
-    fn client_writable(&self) -> bool {
+    pub(super) fn client_writable(&self) -> bool {
         self.is_primary() && !self.readonly
     }
 
@@ -263,7 +280,7 @@ impl Postgres {
 
 /// The disk one node's `PostgreSQL` lives on; outlives every incarnation.
 #[derive(Clone)]
-pub(super) struct DataDirectory(Arc<Mutex<Postgres>>);
+pub(super) struct DataDirectory(pub(super) Arc<Mutex<Postgres>>);
 
 impl DataDirectory {
     /// The founding cluster: node 1 is the primary the others were cloned from.
@@ -278,20 +295,17 @@ impl DataDirectory {
             readonly: true,
             sync_names: if node == primary { "" } else { NO_STANDBY }.to_string(),
             slots: HashSet::new(),
+            redo: 0,
+            bad_pages: BTreeSet::new(),
             server: None,
             shut_down: true,
+            exited: false,
             releases: 0,
             promotions: 0,
             said: None,
             given_up: None,
             recovered_from: None,
         })))
-    }
-
-    /// The disk loses the last write that is in `elsewhere`, and all WAL after
-    /// it.
-    pub(super) fn lose_wal_from_the_last(&self, elsewhere: &BTreeSet<u64>) {
-        self.0.lock().wal.lose_from_the_last(elsewhere);
     }
 
     /// Put a backup in place of a stopped directory: one from before the last
@@ -309,6 +323,7 @@ impl DataDirectory {
         pg.upstream = None;
         pg.shut_down = true;
         pg.said = None;
+        pg.bad_pages.clear();
         pg.wal_end() < held
     }
 
@@ -397,7 +412,9 @@ impl DataDirectory {
 
     /// The host died: its server went with it.
     pub(super) fn lost_server(&self) {
-        self.0.lock().server = None;
+        let mut pg = self.0.lock();
+        pg.server = None;
+        pg.exited = false;
     }
 }
 
@@ -411,6 +428,7 @@ pub(super) struct Pg {
     pub history: History,
     pub transcript: Transcript,
     pub rng: Arc<Mutex<SmallRng>>,
+    pub disk: DiskHealth,
     pub archiving: bool,
     /// What this node has applied of the log, once its Raft runs: the oracle's
     /// view of which mode an acknowledgement was given under.
@@ -431,7 +449,7 @@ fn not_running() -> Error {
 }
 
 impl Pg {
-    fn log(&self, what: impl std::fmt::Display) {
+    pub(super) fn log(&self, what: impl std::fmt::Display) {
         self.history.event(self.clock.elapsed(), self.node, what);
     }
 
@@ -506,7 +524,7 @@ impl Pg {
     }
 
     /// Bring a server up on the directory as it stands.
-    fn launch(&self, pg: &mut Postgres) {
+    pub(super) fn launch(&self, pg: &mut Postgres) {
         if !pg.standby && !pg.shut_down {
             pg.standby = true;
             pg.upstream = None;
@@ -527,6 +545,7 @@ impl Pg {
             }
         }
         pg.shut_down = false;
+        pg.redo = pg.wal.end().lsn;
         pg.releases += 1;
         let upstream = pg.upstream.filter(|_| pg.standby);
         pg.server = Some(Server {
@@ -748,8 +767,9 @@ impl Pg {
             match timeout(RECEIVER_TIMEOUT, stream.recv()).await?? {
                 Answer::Wal(records) => {
                     self.takes(1..3).await;
+                    self.disk.writes().await;
                     let mut pg = self.data.0.lock();
-                    let appended = pg.wal.append(&records);
+                    let appended = self.has_room(&mut pg) && pg.wal.append(&records);
                     let end = pg.wal.end().lsn;
                     if let Some(server) = pg.server.as_mut() {
                         self.replay_later(server, end);
@@ -846,8 +866,9 @@ impl Pg {
     }
 
     /// Start fenced, and without the sync name unless `named`.
-    async fn start_up(&self, named: bool) {
+    async fn start_up(&self, named: bool) -> Result<()> {
         self.takes(200..600).await;
+        self.disk.takes_writes().await?;
         let mut pg = self.data.0.lock();
         pg.readonly = true;
         pg.named = named;
@@ -855,6 +876,7 @@ impl Pg {
         let role = if pg.standby { "standby" } else { "primary" };
         drop(pg);
         self.log(format_args!("PostgreSQL started, a fenced {role}"));
+        Ok(())
     }
 
     /// Whether a standby gets its sync name only once its WAL is shown to be
@@ -864,14 +886,14 @@ impl Pg {
     }
 
     /// Follow nobody: where a node ends that may not be rewound.
-    async fn follow_nobody(&self) {
+    async fn follow_nobody(&self) -> Result<()> {
         self.shut_down().await;
         {
             let mut pg = self.data.0.lock();
             pg.standby = true;
             pg.upstream = None;
         }
-        self.start_up(false).await;
+        self.start_up(false).await
     }
 
     /// Stop, discard what the leader does not have, and come back following it.
@@ -888,7 +910,7 @@ impl Pg {
                 // A former primary comes back as it was.
                 pg.upstream = pg.standby.then_some(leader);
             }
-            self.start_up(!self.shows_history()).await;
+            self.start_up(!self.shows_history()).await?;
             return Err(Error::Postgres("model: rewind source gone".to_string()));
         };
         let fork = {
@@ -916,7 +938,9 @@ impl Pg {
         });
         self.history.begins(self.node, Situation::RewindCutShort);
         self.takes(300..1_500).await;
+        let copied = self.disk.takes_writes().await;
         self.history.ends(self.node, Situation::RewindCutShort);
+        copied?;
         {
             let mut pg = self.data.0.lock();
             if let Some(rewound) = rewound {
@@ -937,8 +961,7 @@ impl Pg {
                 fork.timeline, fork.lsn
             ));
         }
-        self.start_up(fork.is_some() || !self.shows_history()).await;
-        Ok(())
+        self.start_up(fork.is_some() || !self.shows_history()).await
     }
 }
 
@@ -954,16 +977,18 @@ impl PgControl for Pg {
     fn postmaster_state(&mut self) -> Result<PostmasterState> {
         Ok(if self.has_postmaster() {
             PostmasterState::Running
+        } else if self.data.0.lock().exited {
+            PostmasterState::Exited { code: Some(1) }
         } else {
             PostmasterState::NotRunning
         })
     }
 
     async fn start(&mut self) -> Result<()> {
-        if !self.has_postmaster() {
-            self.start_up(!self.shows_history()).await;
+        if self.has_postmaster() {
+            return Ok(());
         }
-        Ok(())
+        self.start_up(!self.shows_history()).await
     }
 
     async fn is_in_recovery(&self) -> Result<bool> {
@@ -997,10 +1022,15 @@ impl PgControl for Pg {
         }
         self.history.begins(self.node, Situation::PromotionCutShort);
         self.takes(50..300).await;
+        self.disk.writes().await;
         self.history.ends(self.node, Situation::PromotionCutShort);
         let mut pg = self.data.0.lock();
-        // Recovery ends once all of the WAL is replayed.
+        if pg.server.is_none() {
+            return Err(not_running());
+        }
+        // Recovery ends once all of the WAL is replayed, and with a checkpoint.
         self.replay_all(&mut pg);
+        pg.redo = pg.wal.end().lsn;
         pg.newest_history += 1;
         let timeline = pg.newest_history;
         pg.wal.begin_timeline(timeline);
@@ -1029,8 +1059,7 @@ impl PgControl for Pg {
             pg.standby = true;
             pg.upstream = None;
         }
-        self.start_up(false).await;
-        Ok(())
+        self.start_up(false).await
     }
 
     /// The supervisor's decision tree, over the model's facts.
@@ -1042,7 +1071,7 @@ impl PgControl for Pg {
                 pg.upstream = Some(leader);
                 pg.said = None;
             }
-            self.start_up(!self.shows_history()).await;
+            self.start_up(!self.shows_history()).await?;
             return Ok(Followed::Settled);
         }
         let short = self.given_up().await?.is_some();
@@ -1106,7 +1135,7 @@ impl PgControl for Pg {
             if standby {
                 self.query(|pg| self.follow(pg, None)).await?;
             } else {
-                self.follow_nobody().await;
+                self.follow_nobody().await?;
             }
             return Err(Error::Postgres("model: rewind past the RPO".to_string()));
         }
@@ -1203,6 +1232,8 @@ impl PgControl for Pg {
     }
 
     async fn set_readonly(&self, readonly: bool) -> Result<()> {
+        // It is a file before it is in force, and so is the sync list.
+        self.disk.writes().await;
         self.query(|pg| {
             if pg.standby || pg.readonly == readonly {
                 return;
@@ -1298,6 +1329,7 @@ impl PgControl for Pg {
             Some(Sabotage::CommitWaitsForEverybody) => everybody.as_str(),
             _ => names,
         };
+        self.disk.writes().await;
         self.query(|pg| {
             if lands && pg.sync_names != names {
                 self.log(format_args!("sync list becomes \"{names}\""));

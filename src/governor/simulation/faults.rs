@@ -15,9 +15,10 @@ use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 
 use super::coverage::Situation;
-use super::host::Host;
 use super::net::Weather;
+use super::raft_disk::RaftDisk;
 use super::schedule::World;
+use super::storage_faults::{self, StorageFault};
 use crate::governor::state_machine::NodeId;
 
 /// What a fault does. It is written into schedules that are kept, so a variant
@@ -48,12 +49,10 @@ pub(super) enum Fault {
     Lose(NodeId),
     /// An operator removes a lost node, and accepts to lose what only it holds.
     Remove(NodeId),
-    /// The disk of a node that is down loses the end of its WAL, from the last
-    /// write that all others have.
-    LoseWal(NodeId),
     /// An operator restores a node from a backup that lacks the last write all
     /// others have, and what came after it.
     Restore(NodeId),
+    Storage(NodeId, StorageFault),
 }
 
 /// What is broken for as long as a fault lasts.
@@ -82,8 +81,8 @@ impl Fault {
             Self::HintBits(node) => ("hint-bits", Reach::Node(node)),
             Self::Lose(_) => ("lose", Reach::Moment),
             Self::Remove(_) => ("remove", Reach::Moment),
-            Self::LoseWal(_) => ("lose-wal", Reach::Moment),
             Self::Restore(_) => ("restore", Reach::Moment),
+            Self::Storage(node, what) => what.describe(node),
         }
     }
 }
@@ -167,6 +166,13 @@ pub(super) const KINDS: &[Kind] = &[
             to: world.other_than(node),
         },
     },
+    storage_faults::SPOILT_STORE,
+    storage_faults::DRIVE_GLITCH,
+    storage_faults::SPOILT_WAL,
+    storage_faults::LOST_BACKEND,
+    storage_faults::SPOILT_PAGE,
+    storage_faults::STALLED_DISK,
+    storage_faults::FULL_DISK,
 ];
 
 impl World {
@@ -239,22 +245,14 @@ impl World {
                 let kept = self.disks_but(lost).flatten().collect();
                 self.history.let_go_of_all_but(now, &kept);
             }
-            Fault::LoseWal(node) => {
-                let all = self.on_all_but(node);
-                self.host(node).data().lose_wal_from_the_last(&all);
-            }
             Fault::Restore(node) => {
-                let all = self.on_all_but(node);
+                let held = self.disks_but(node).map(BTreeSet::from_iter);
+                let all = held.reduce(|one, other| &one & &other).unwrap_or_default();
                 return self.host(node).data().restore_without_the_last(&all);
             }
+            Fault::Storage(node, what) => return self.harm(node, what),
         }
         true
-    }
-
-    /// The writes that every node but `without` has.
-    fn on_all_but(&self, without: NodeId) -> BTreeSet<u64> {
-        let held = self.disks_but(without).map(BTreeSet::from_iter);
-        held.reduce(|one, other| &one & &other).unwrap_or_default()
     }
 
     /// The writes in the WAL of each node but `without`.
@@ -276,20 +274,20 @@ impl World {
                 }
             }
             Fault::Crash(node) | Fault::Bounce(node) => {
-                if self.host(node).is_up() {
+                if self.host(node).is_up() || self.host(node).is_refused() {
                     return false;
                 }
                 self.host(node).boot(now);
             }
             Fault::Suspend(node) => self.host(node).resume(now),
             Fault::Storm => self.net.set_weather(Weather::CALM),
-            Fault::SlowDisk(node) => self.host(node).set_slowest_fsync(Host::ORDINARY_FSYNC),
+            Fault::SlowDisk(node) => self.host(node).set_slowest_fsync(RaftDisk::ORDINARY_FSYNC),
             Fault::HintBits(node) => return self.queried.remove(&node),
+            Fault::Storage(node, what) => return self.mend(node, what),
             Fault::Reset(..)
             | Fault::Transfer { .. }
             | Fault::Lose(_)
             | Fault::Remove(_)
-            | Fault::LoseWal(_)
             | Fault::Restore(_) => return false,
         }
         true
