@@ -64,6 +64,9 @@ pub(super) fn data_directory_fault(line: &str) -> bool {
         "WAL file is from different database system",
         "is not a valid data directory",
         "but previous recovered WAL file came from timeline",
+        // `could not read file "…": read 0 of 16`: a file shorter than it was
+        // written, by a disk that lost a flush. A read error says why instead.
+        "\": read ",
     ];
     (line.contains("FATAL:  ") || line.contains("PANIC:  "))
         && FAULTS.iter().any(|fault| line.contains(fault))
@@ -816,6 +819,7 @@ mod tests {
             "FATAL:  could not create shared memory segment: No space left on device",
             "FATAL:  lock file \"postmaster.pid\" already exists",
             "FATAL:  configuration file \"/data/postgresql.auto.conf\" contains errors",
+            "PANIC:  could not read file \"pg_replslot/replica_2/state\": Input/output error",
         ] {
             assert!(
                 !data_directory_fault(environmental),
@@ -830,6 +834,8 @@ mod tests {
             "FATAL:  incorrect checksum in control file",
             "FATAL:  requested timeline 2 does not contain minimum recovery point 0/30000A0 on timeline 1",
             "FATAL:  according to history file, WAL location 0/835FEE8 belongs to timeline 6, but previous recovered WAL file came from timeline 7",
+            "PANIC:  could not read file \"pg_replslot/replica_2/state\": read 0 of 16",
+            "PANIC:  could not read file \"pg_logical/replorigin_checkpoint\": read 0 of 4",
         ] {
             assert!(data_directory_fault(refusal), "missed: {refusal}");
         }
