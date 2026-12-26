@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::constants::PG_CTL_PROMOTE_TIMEOUT_MS;
@@ -793,15 +794,20 @@ impl Supervisor {
 
     /// See to a server that runs on a directory put in place of this node's and
     /// takes no session yet. It replays what came with that, or waits for more
-    /// from the leader it was rewound onto. Once that one leads no longer, it
-    /// may wait for ever, and is cloned from the one that does.
+    /// from the leader it was rewound onto. Once that one leads no longer, or
+    /// has recycled that WAL, it may wait for ever, and is cloned.
     async fn await_consistency(
         &mut self,
         leader: SocketAddr,
         lineage: LineageTerm,
     ) -> Result<Followed> {
-        if self.lost_its_source(leader).await? {
-            tracing::warn!(%leader, "The leader this node was rewound onto leads no longer");
+        let recycled = self.wal_recycled.load(Ordering::Acquire);
+        if recycled || self.lost_its_source(leader).await? {
+            if recycled {
+                report_wal_hole(leader);
+            } else {
+                tracing::warn!(%leader, "The leader this node was rewound onto leads no longer");
+            }
             self.reprovision_from(leader, lineage).await?;
             return Ok(Followed::Settled);
         }

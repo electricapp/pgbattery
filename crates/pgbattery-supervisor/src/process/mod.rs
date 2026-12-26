@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::process::Child;
 
@@ -169,6 +170,9 @@ pub struct Supervisor {
     /// The running postmaster's stderr relay, which ends with the last line
     /// that named a data-directory fault.
     log_relay: Option<tokio::task::JoinHandle<Option<String>>>,
+    /// Whether the running server was told by a leader that the WAL it needs
+    /// next is recycled there.
+    wal_recycled: Arc<AtomicBool>,
     /// The `Exited` state of a postmaster reaped since the last start or stop,
     /// so every poll reads the exit rather than whichever came first.
     exited: Option<PostmasterState>,
@@ -194,6 +198,7 @@ impl Supervisor {
             config,
             child: None,
             log_relay: None,
+            wal_recycled: Arc::default(),
             exited: None,
             session,
             given_up,

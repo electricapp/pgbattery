@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pgbattery_core::constants::{PG_CTL_RELOAD_TIMEOUT_MS, PG_CTL_STOP_TIMEOUT_MS};
@@ -72,10 +74,21 @@ pub(super) fn data_directory_fault(line: &str) -> bool {
         && FAULTS.iter().any(|fault| line.contains(fault))
 }
 
+/// Whether a line is the walreceiver passing on that its leader has no more of
+/// the WAL this server needs next. No view says so to a server that takes no
+/// session yet.
+fn wal_was_recycled(line: &str) -> bool {
+    line.contains("could not receive data from WAL stream: ERROR:  requested WAL segment")
+        && line.contains("has already been removed")
+}
+
 /// Relay the postmaster's stderr into our own log until the pipe closes,
 /// which it does when `PostgreSQL` exits; returns the last line that named a
-/// data-directory fault.
-async fn relay_postgres_log(stderr: tokio::process::ChildStderr) -> Option<String> {
+/// data-directory fault. Sets `wal_recycled` once a line says so.
+async fn relay_postgres_log(
+    stderr: tokio::process::ChildStderr,
+    wal_recycled: Arc<AtomicBool>,
+) -> Option<String> {
     let mut lines = BufReader::new(stderr).lines();
     let mut level = tracing::Level::INFO;
     let mut fault = None;
@@ -86,6 +99,9 @@ async fn relay_postgres_log(stderr: tokio::process::ChildStderr) -> Option<Strin
             tracing::Level::WARN => tracing::warn!(target: "postgres", "{line}"),
             tracing::Level::INFO => tracing::info!(target: "postgres", "{line}"),
             _ => tracing::debug!(target: "postgres", "{line}"),
+        }
+        if wal_was_recycled(&line) {
+            wal_recycled.store(true, Ordering::Release);
         }
         if data_directory_fault(&line) {
             fault = Some(line);
@@ -294,8 +310,10 @@ impl Supervisor {
         // recovery stopped, or why a walsender rejected a standby. Discarding
         // it leaves those undiagnosable from the outside — including from the
         // logs CI keeps as a failure's evidence.
+        self.wal_recycled = Arc::default();
         if let Some(stderr) = child.stderr.take() {
-            self.log_relay = Some(tokio::spawn(relay_postgres_log(stderr)));
+            let relay = relay_postgres_log(stderr, Arc::clone(&self.wal_recycled));
+            self.log_relay = Some(tokio::spawn(relay));
         }
 
         self.child = Some(child);
@@ -839,6 +857,16 @@ mod tests {
         ] {
             assert!(data_directory_fault(refusal), "missed: {refusal}");
         }
+    }
+
+    /// This node's own walsender says the same of itself to a standby.
+    #[test]
+    fn only_a_walreceiver_says_that_the_leader_recycled_wal() {
+        let removed = "requested WAL segment 000000020000000000000005 has already been removed";
+        let received = "FATAL:  could not receive data from WAL stream: ERROR:  ";
+        assert!(wal_was_recycled(&format!("{received}{removed}")));
+        assert!(!wal_was_recycled(&format!("ERROR:  {removed}")));
+        assert!(!wal_was_recycled(&format!("{received}canceling statement")));
     }
 
     /// H3: only a new cluster's bootstrap runs `initdb`. A start that finds

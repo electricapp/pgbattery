@@ -266,6 +266,27 @@ enum Crash {
     Ahead,
     /// The same, and a record from before that is damaged.
     AheadAndDamaged,
+    /// It wrote on, and its successor has recycled the WAL since the fork.
+    AheadOfRecycledWal,
+}
+
+/// Has `server` recycle the WAL it is writing now.
+async fn recycle(server: &Supervisor) {
+    let segment = segment(server).await;
+    let keep = "ALTER SYSTEM SET wal_keep_size = 0";
+    server.execute_sql(keep).await.unwrap();
+    server.reload_config().await.unwrap();
+    let started = Instant::now();
+    let kept = format!("SELECT count(*) FROM pg_ls_waldir() WHERE name = '{segment}'");
+    while count(server, &kept).await == 1 {
+        assert!(started.elapsed() < Duration::from_secs(60), "never gone");
+        for sql in ["CREATE TABLE s ()", "DROP TABLE s"] {
+            server.execute_sql(sql).await.unwrap();
+        }
+        for sql in ["SELECT pg_switch_wal()", "CHECKPOINT"] {
+            server.execute_sql(sql).await.unwrap();
+        }
+    }
 }
 
 /// What a node is like once it follows its successor.
@@ -318,6 +339,9 @@ async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
     }
 
     successor.set_readonly(false).await.unwrap();
+    if crash_as == Crash::AheadOfRecycledWal {
+        recycle(&successor).await;
+    }
     successor.create_replication_slot(1).await.unwrap();
     insert(&successor, 3..6).await;
     // A clone starts from an empty directory, and a rewind removes it.
@@ -325,8 +349,13 @@ async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
     std::fs::write(&kept, "").unwrap();
     let mut server = supervisor(first);
     server.start().await.unwrap();
-    server.demote(address(&second), TERMS).await.unwrap();
-    until_one(&successor, streams).await;
+    // Pass after pass, as the reconciler does.
+    let started = Instant::now();
+    while count(&successor, streams).await != 1 {
+        assert!(started.elapsed() < Duration::from_secs(60), "never follows");
+        server.demote(address(&second), TERMS).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     until_one(
         &server,
         "SELECT count(*) FROM (SELECT max(id) AS last FROM t) AS t WHERE last = 5",
@@ -360,6 +389,16 @@ async fn a_crashed_primary_that_is_ahead_is_rewound() {
         let ahead = rejoins(crash_as, in_place).await;
         assert_eq!(ahead, Rejoined { kept, rows, ghosts });
     }
+}
+
+/// Rewound, it takes no session before it has the leader's WAL from the fork
+/// on, which nobody has any more.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_rewound_primary_that_needs_recycled_wal_is_rebuilt() {
+    let (kept, rows, ghosts) = (false, 6, 0);
+    let recycled = rejoins(Crash::AheadOfRecycledWal, false).await;
+    assert_eq!(recycled, Rejoined { kept, rows, ghosts });
 }
 
 /// Its WAL ends before the fork, with the rest of it still in its files. Were it

@@ -383,15 +383,6 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** each fault is shown to have happened, no contract breaks while
       a quorum's disks are sound, and removing a protection is caught.
 
-- [ ] **Clone a node whose rewind needs WAL the leader has recycled.** A rewound
-      node takes no session before it has the leader's WAL from the fork on. If
-      that is recycled already, it waits for as long as that leader leads
-      (`await_consistency` in `process/follow.rs` clones it only for another one):
-      the cluster is a copy short, and with a second node lost it does not serve.
-      Found by reading, not demonstrated.
-      **Done when** a test on a real server recycles that WAL during the rewind,
-      shows the node waiting, and then sees it cloned.
-
 - [ ] **Hold the model PostgreSQL to a real one.** Run the same operations against
       both and compare what the simulation relies on.
       **Done when** each behaviour the model claims is compared, and changing the
