@@ -28,6 +28,12 @@ pgbattery --config node1.toml run --bootstrap
 `pgbattery init` writes a starter config with sane defaults; edit advertised
 addresses if needed.
 
+Pass `--bootstrap` for this first start only, and leave it out of the service's
+configuration: from then on the node starts with `run`. A node that lost its
+disks cannot tell a cluster that does not exist yet from one it cannot reach.
+With the flag still set it founds a second one, and takes writes that the real
+cluster never sees.
+
 ## Add More Nodes
 
 ```bash

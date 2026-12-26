@@ -172,10 +172,12 @@ pub enum Commands {
 
     /// Run the pgbattery node
     Run {
-        /// Bootstrap a new cluster (first node only)
+        /// Bootstrap a new cluster (first node only, first start only)
         ///
         /// Creates an empty cluster with this node as the initial leader.
         /// Other nodes should use 'pgbattery join' to join the cluster.
+        /// Never for a service's configuration: a node that lost its disks and
+        /// reaches no other member would found a second cluster.
         #[arg(long, default_value = "false")]
         bootstrap: bool,
     },
