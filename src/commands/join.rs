@@ -196,7 +196,8 @@ pub async fn run_join(
     if let Some(output_path) = write_config {
         let client = http_client(30)?;
         ceprintln!("Fetching cluster information from {peer}...");
-        let join_info = fetch_join_info(&client, peer, JOIN_PEER_WAIT).await?;
+        let named = std::slice::from_ref(peer);
+        let join_info = fetch_join_info(&client, named, JOIN_PEER_WAIT).await?;
         let actual_node_id = node_id.unwrap_or(join_info.next_node_id);
         return write_join_config(&output_path, actual_node_id, &join_info);
     }
@@ -225,24 +226,28 @@ pub async fn run_join(
         return app.run_join_flow(told).await;
     }
 
-    // Fresh-join path: fetch cluster info to discover peers and node_id.
-    //
-    // join trusts the peer address: it pulls the node id, peer list, and leader
-    // from `peer` over the (assumed-trusted) management network and then runs
-    // pg_basebackup, which overwrites this node's PostgreSQL data directory.
-    // There is no cluster-identity handshake, so pointing --peer at the wrong
-    // host enrolls this node into the wrong cluster and destroys its data.
+    // join trusts the peer address, over the (assumed-trusted) management
+    // network: at the wrong host this node is taken into the wrong cluster. A
+    // database that is not shown to be that cluster's makes it refuse.
     warn!(
         peer = %peer,
-        "join will enroll this node into the cluster reached at this peer address and \
-         overwrite the local PostgreSQL data directory via pg_basebackup; ensure the peer \
-         is a trusted member of the intended cluster"
+        "join will enroll this node into the cluster reached at this peer address, and \
+         replace a database of that cluster here by a clone if it cannot follow; ensure the \
+         peer is a trusted member of the intended cluster"
     );
-    let client = http_client(30)?;
-    info!(peer = %peer, "Fetching cluster information");
-    let join_info = fetch_join_info(&client, peer, JOIN_PEER_WAIT).await?;
+    // A node that comes back without its Raft log may be the very one its peer
+    // waits for, so it asks for nothing that it was told or has configured.
+    let discovered = if node_id.is_some() && !config.peers.is_empty() {
+        None
+    } else {
+        info!(peer = %peer, "Fetching cluster information");
+        let configured = config.peers.iter().map(|p| p.get_mgmt_addr().to_string());
+        let peers: Vec<String> = std::iter::once(peer.clone()).chain(configured).collect();
+        Some(fetch_join_info(&http_client(30)?, &peers, JOIN_PEER_WAIT).await?)
+    };
 
-    let actual_node_id = node_id.unwrap_or(join_info.next_node_id);
+    let next_node_id = discovered.as_ref().map(|info| info.next_node_id);
+    let actual_node_id = node_id.or(next_node_id).unwrap_or_default();
     if actual_node_id == 0 {
         anyhow::bail!(
             "Cluster returned next_node_id 0 (the auto-assign sentinel); refusing to join \
@@ -262,7 +267,7 @@ pub async fn run_join(
         "Joining cluster"
     );
 
-    if config.peers.is_empty() {
+    if let Some(join_info) = discovered.filter(|_| config.peers.is_empty()) {
         info!(
             count = join_info.peers.len(),
             "Auto-discovered peers from cluster"
@@ -288,7 +293,7 @@ pub async fn run_join(
     }
 
     // The join process handles everything:
-    // 1. Discover leader from peer
+    // 1. Discover the leader, from the peer or a configured one
     // 2. Register as learner with Raft
     // 3. Start the node, which clones the leader's database
     // 4. Auto-promote to voter if --voter flag is set
@@ -297,7 +302,7 @@ pub async fn run_join(
     app.run_join_flow(told).await
 }
 
-/// How long a join waits for the peer's management API to start listening.
+/// How long a join waits for a peer's management API to start listening.
 ///
 /// A cold cluster starts every node at once, and the bootstrap node has to run
 /// `initdb` and open its API before it can answer anyone. A peer that is not
@@ -307,35 +312,45 @@ const JOIN_PEER_WAIT: Duration = Duration::from_secs(90);
 /// Gap between attempts inside that window.
 const JOIN_PEER_RETRY: Duration = Duration::from_secs(1);
 
+/// How long one peer may take over an answer before the next one is asked.
+const JOIN_PEER_PATIENCE: Duration = Duration::from_secs(5);
+
+/// What the first of `peers` to answer says of the cluster.
 async fn fetch_join_info(
     client: &reqwest::Client,
-    peer: &str,
+    peers: &[String],
     wait: Duration,
 ) -> Result<JoinInfoResponse> {
-    let url = format!("http://{peer}/api/v1/cluster/join-info");
     let deadline = Instant::now() + wait;
     loop {
-        let sent = client.get(&url).send().await;
-        let error = match sent {
-            Ok(response) => {
-                return response
-                    .json()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to parse join info: {e}"));
+        for peer in peers {
+            let url = format!("http://{peer}/api/v1/cluster/join-info");
+            let sent = client.get(&url).timeout(JOIN_PEER_PATIENCE).send().await;
+            let error = match sent {
+                Ok(response) => {
+                    return response
+                        .json()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Failed to parse join info: {e}"));
+                }
+                Err(e) => e,
+            };
+            // Only a peer we could not reach is worth waiting on. Anything else
+            // — a wrong address that resolves, a proxy answering for something
+            // else — is a mistake the operator wants told now, not in ninety
+            // seconds.
+            if !peer_not_listening_yet(&error) || Instant::now() >= deadline {
+                return Err(anyhow::anyhow!(
+                    "{}\nError: {}",
+                    hints::connection_failed(peer),
+                    error
+                ));
             }
-            Err(e) => e,
-        };
-        // Only a peer we could not reach is worth waiting on. Anything else —
-        // a wrong address that resolves, a proxy answering for something else
-        // — is a mistake the operator wants told now, not in ninety seconds.
-        if !peer_not_listening_yet(&error) || Instant::now() >= deadline {
-            return Err(anyhow::anyhow!(
-                "{}\nError: {}",
-                hints::connection_failed(peer),
-                error
-            ));
         }
-        info!(peer, "Peer is not answering yet; waiting for it to come up");
+        info!(
+            ?peers,
+            "No peer is answering yet; waiting for one to come up"
+        );
         tokio::time::sleep(JOIN_PEER_RETRY).await;
     }
 }
@@ -490,7 +505,7 @@ mod tests {
         let client = reqwest::Client::builder().build().unwrap();
         let peer = a_closed_port().await;
         let started = Instant::now();
-        let result = fetch_join_info(&client, &peer, Duration::from_secs(2)).await;
+        let result = fetch_join_info(&client, &[peer], Duration::from_secs(2)).await;
         let waited = started.elapsed();
 
         assert!(result.is_err(), "nothing is listening on that port");
@@ -503,14 +518,34 @@ mod tests {
     #[tokio::test]
     async fn a_peer_that_never_comes_up_still_fails_with_the_hint() {
         let client = reqwest::Client::builder().build().unwrap();
-        let peer = a_closed_port().await;
+        let peer = [a_closed_port().await];
         let Err(error) = fetch_join_info(&client, &peer, Duration::ZERO).await else {
             panic!("nothing is listening on that port");
         };
         assert!(
-            error.to_string().contains(&peer),
+            error.to_string().contains(&peer[0]),
             "the operator is not told which peer: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_configured_peer_answers_for_the_one_that_is_down() {
+        let info = r#"{"next_node_id": 4, "peers": []}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peers = [
+            a_closed_port().await,
+            listener.local_addr().unwrap().to_string(),
+        ];
+        let api = axum::Router::new().route(
+            "/api/v1/cluster/join-info",
+            axum::routing::get(move || std::future::ready(info)),
+        );
+        drop(tokio::spawn(
+            async move { axum::serve(listener, api).await },
+        ));
+        let client = reqwest::Client::builder().build().unwrap();
+        let answer = fetch_join_info(&client, &peers, JOIN_PEER_WAIT).await;
+        assert_eq!(answer.unwrap().next_node_id, 4);
     }
 
     #[test]

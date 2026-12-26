@@ -18,8 +18,8 @@ pub(crate) mod http;
 /// be the leader that the others wait for this node to replace.
 const PATIENCE: Duration = Duration::from_secs(3);
 
-/// Between two rounds of asking for a leader, and how many of them pass before
-/// the log says again what is wrong.
+/// Between two rounds of asking for a leader, and how many of them pass each time
+/// before the log says what is wrong.
 const RETRY: Duration = Duration::from_secs(2);
 const SAYS_SO_EVERY: u32 = 15;
 
@@ -192,6 +192,11 @@ async fn wait_for_leader(
         if let Some(leader) = leader_by(peers, named, others, node_id).await {
             return leader;
         }
+        rounds = rounds.wrapping_add(1);
+        // The nodes of a new cluster start at once, and the founder takes a while.
+        if rounds == 1 {
+            info!(node_id, ?named, ?others, "Waiting for a leader");
+        }
         if rounds.is_multiple_of(SAYS_SO_EVERY) {
             warn!(
                 ?named,
@@ -205,7 +210,6 @@ async fn wait_for_leader(
                  {node_id} --one-of-two`."
             );
         }
-        rounds = rounds.wrapping_add(1);
         tokio::time::sleep(RETRY).await;
     }
 }
