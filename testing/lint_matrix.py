@@ -90,9 +90,7 @@ restarts into recovery, and the target refuses the transfer throughout."""
 
 # Optional scripts are checked only if they exist (skeletons during build-out).
 _OPTIONAL_SCRIPTS = [LINEARIZABILITY_PATH, UNIT_TEST_PATH]
-PYTHON_SCRIPTS = [RUNNER_PATH, CORRECTNESS_LITE_PATH] + [
-    p for p in _OPTIONAL_SCRIPTS if p.exists()
-]
+PYTHON_SCRIPTS = [RUNNER_PATH, CORRECTNESS_LITE_PATH] + [p for p in _OPTIONAL_SCRIPTS if p.exists()]
 
 # Contract IDs are the `### <ID> — <title>` headings in docs/CONTRACTS.md.
 CONTRACT_HEADING_PATTERN = re.compile(r"^###\s+([A-Z]{1,3}[0-9]{1,2})\b", re.MULTILINE)
