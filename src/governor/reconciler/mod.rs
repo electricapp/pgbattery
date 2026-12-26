@@ -583,7 +583,7 @@ impl NodeReconciler {
     /// A node that `gave_up` its WAL confirms nothing to anyone, and its server
     /// may take no session in which it could be told to leave an older leader.
     async fn follow<P: PgControl>(
-        &self,
+        &mut self,
         pg: &mut P,
         leader: SocketAddr,
         view: &View,
@@ -598,7 +598,7 @@ impl NodeReconciler {
             self.clearance.has_settled(term, Answer::Settled(None));
             return Followed::Settled;
         }
-        if !gave_up && !follow::leave_older_leaders(pg, leader).await {
+        if !gave_up && !follow::leave_older_leaders(pg, leader, &mut self.commits_wait).await {
             return Followed::Deferred;
         }
         // Attaching ends every session of a former leader, to which a follower
@@ -2045,6 +2045,37 @@ mod tests {
         tokio::time::sleep(promised).await;
         node.pass(&mut pg, &view).await;
         assert!(demoted(&pg), "{:?}", pg.calls());
+    }
+
+    /// It led without a sync list. Until the checkpointer has read the one that
+    /// names nobody, a session that writes is still told of its commit, which
+    /// would lie past the end this node had answered with.
+    #[tokio::test]
+    async fn a_former_leader_settles_only_once_its_commits_wait() {
+        let mut pg = ModelPg {
+            checkpointer_reads: false,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        view.role = Role::Follower {
+            leader: 2,
+            pg_addr: Some(SocketAddr::from(([10, 0, 0, 2], 5_434))),
+            mgmt_addr: None,
+        };
+        let (term, cleared) = (view.term, false);
+        let answer = |node: &NodeReconciler| {
+            let mut following = node.clearance.following.write();
+            following.answer(AskSettled { term, cleared })
+        };
+
+        node.pass(&mut pg, &view).await;
+        assert!(pg.is_readonly());
+        assert!(matches!(answer(&node), Answer::NotYet(_)), "too early");
+        pg.checkpointer_reads = true;
+        node.pass(&mut pg, &view).await;
+        assert_eq!(answer(&node), Answer::Settled(Some(MODEL_WAL_END)));
     }
 
     /// Its directory went for a clone of a leader that is lost. The other

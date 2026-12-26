@@ -383,17 +383,6 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** each fault is shown to have happened, no contract breaks while
       a quorum's disks are sound, and removing a protection is caught.
 
-- [ ] **Have a deposed primary settle only once its commits wait.** One whose sync
-      list was empty gets one that names nobody (`leave_older_leaders` in
-      `reconciler/follow.rs`), and says where its WAL ends (`process/settle.rs`)
-      before its checkpointer has read that list. Until then a session that opened
-      a read-write transaction of its own still has its commit acknowledged, past
-      the end the new leader was told. It takes a committed async fallback. The
-      list was seen unread on 18.7 with the checkpointer stopped; a lost write is
-      not demonstrated.
-      **Done when** a test on a real server stops the checkpointer, sees such a
-      commit acknowledged after the node has settled, and then sees it wait.
-
 - [ ] **Open with a survivor whose restored backup is older than its record.** It
       had confirmed more than its server holds, and says so (`GaveUp`). Once the
       node that has the rest is lost for good, the two survivors stay closed, also

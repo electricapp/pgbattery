@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use parking_lot::RwLock;
 use tracing::{error, info, warn};
 
+use super::opening::within_budget;
 use super::replication::{peer_voter_names, sync_standby_list};
 use crate::governor::SharedLeaseState;
 use crate::governor::pg_control::PgControl;
 use crate::governor::state_machine::{ClusterState, NodeId, TimelineClaim, TimelineTerms};
 use crate::observability::spec_trace::{self, SpecEvent};
-use crate::supervisor::{Followed, NO_STANDBY, Timelines};
+use crate::supervisor::{CommitsWait, Followed, NO_STANDBY, Timelines};
 
 /// What a leader whose standby must promote does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,19 +286,23 @@ pub(super) const fn leaves_stopped_standby(awaits_rejoin: bool, has_postmaster: 
 ///
 /// It ends no session, which is the lease fence's to time (`LeaseState::promise`).
 /// One may still commit, and a standby yet to hear of the new leader may still
-/// stream; with no standby that counts, such a commit is never confirmed.
-pub(super) async fn leave_older_leaders<P: PgControl>(pg: &mut P, leader: SocketAddr) -> bool {
+/// stream; with no standby that counts, such a commit is never confirmed. That
+/// takes commits that wait, which `commits_wait` says was shown of this server.
+pub(super) async fn leave_older_leaders<P: PgControl>(
+    pg: &mut P,
+    leader: SocketAddr,
+    commits_wait: &mut Option<CommitsWait>,
+) -> bool {
     if should_fence_before_demote(pg.has_postmaster(), pg.is_in_recovery().await.ok()) {
         if let Err(e) = pg.set_readonly(true).await {
             metrics::counter!("pgbattery_demote_fence_failures").increment(1);
             error!(error = %e, "Failed to fence before following the leader");
             return false;
         }
-        if let Err(e) = pg.set_sync_standby_names(NO_STANDBY).await {
-            warn!(error = %e, "Could not stop this deposed primary confirming commits");
-            return false;
-        }
-        return true;
+        let waits = pg.commits_wait_for(NO_STANDBY, commits_wait.take());
+        let waits = within_budget("Having commits wait for no standby", waits).await;
+        *commits_wait = waits.flatten();
+        return commits_wait.is_some();
     }
     if let Err(e) = pg.take_wal_only_from(leader).await {
         warn!(error = %e, "Could not leave the former primary");

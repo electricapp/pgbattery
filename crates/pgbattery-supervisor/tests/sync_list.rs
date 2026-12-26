@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use pgbattery_core::{PgAuthMode, WalLevel};
 use pgbattery_supervisor::{
-    CommitsWait, FollowTerms, InMemory, LineageTerm, NO_STANDBY, Supervisor, SupervisorConfig,
+    CommitsWait, FollowTerms, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor,
+    SupervisorConfig,
 };
 
 const TERMS: FollowTerms = FollowTerms {
@@ -109,6 +110,30 @@ async fn commits_wait_for_a_list_once_the_checkpointer_has_read_it() {
     until_shown(&primary, LIST).await;
     assert_eq!(sessions_left_waiting(&primary).await, "0");
     assert!(!acknowledges_alone(&primary, "late").await);
+    primary.stop().await.unwrap();
+}
+
+/// It led without a list, and a new leader asks where its WAL ends. The list
+/// that names nobody is in place, and a commit is acknowledged past that end.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_former_primary_confirms_nothing_past_its_answer_once_commits_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut primary = fenced_primary(&dir).await;
+    let new_leader = SocketAddr::from(([127, 0, 0, 1], 1));
+
+    checkpointer(&primary, "STOP").await;
+    let shown = primary.commits_wait_for(NO_STANDBY, None).await.unwrap();
+    assert_eq!(shown, None, "took the list for its effect");
+    let SettledWal::Ends(answered) = primary.settled_wal(new_leader).await.unwrap() else {
+        unreachable!("no standby counts, and the list says so");
+    };
+    assert!(acknowledges_alone(&primary, "lost").await, "no fault");
+    assert!(primary.wal_end().await.unwrap().unwrap() > answered);
+
+    checkpointer(&primary, "CONT").await;
+    until_shown(&primary, NO_STANDBY).await;
+    assert!(!acknowledges_alone(&primary, "kept").await);
     primary.stop().await.unwrap();
 }
 
