@@ -1,0 +1,110 @@
+name: Proofs
+
+# Proves the decisions that carry the contracts, over every input within the
+# bounds proofs/ledger.tsv gives. The runner counts what it expected, ran and
+# saw fail on purpose, and any difference is red. Rules: proofs/README.md.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "proofs/**"
+      - "Cargo.*"
+      - ".github/workflows/proofs.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "proofs/**"
+      - "Cargo.*"
+      - ".github/workflows/proofs.yml"
+  schedule:
+    # 02:20 UTC, before the Elle matrix (03:00).
+    - cron: "20 2 * * *"
+  workflow_dispatch:
+
+# A nightly or manual run gets a group of its own: GitHub replaces a group's
+# pending run with any newer one, so a push would otherwise drop it.
+concurrency:
+  group: proofs-${{ github.ref }}-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.run_id || 'push' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Deny-all by default; each job re-grants only the scopes it needs.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Its bundled compiler has to be as new as `rust-version`.
+  KANI_VERSION: "0.68.0"
+
+jobs:
+  ledger:
+    name: Ledger and suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: proofs/run.sh lint
+
+  kani:
+    name: Prove
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache Kani
+        id: kani
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}
+
+      - name: Install Kani
+        if: steps.kani.outputs.cache-hit != 'true'
+        run: cargo install --locked kani-verifier --version "$KANI_VERSION"
+
+      # Also after a cache hit: the compiler it needs lives in rustup, not here.
+      - name: Set Kani up
+        run: cargo kani setup
+
+      - name: Cache the build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/kani
+          key: ${{ runner.os }}-proofs-${{ env.KANI_VERSION }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Prove
+        env:
+          TIER: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || 'push' }}
+        run: proofs/run.sh "$TIER"
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proofs
+          path: target/proofs
+          if-no-files-found: ignore

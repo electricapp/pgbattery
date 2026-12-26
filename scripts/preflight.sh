@@ -79,6 +79,9 @@ gate "prettier (markdown)" npx --yes prettier@3.10.3 --check "**/*.md"
 gate "cargo audit" cargo audit --deny warnings
 # mirrors: ci.yml:deny
 gate "cargo deny" cargo deny check
+# The tables only: proving takes minutes and Kani (proofs/README.md).
+# mirrors: proofs.yml:ledger
+gate "proof ledger" proofs/run.sh lint
 
 # mirrors: ha-ci.yml:lint-test-harness
 gate "ruff format" uv run --project testing ruff format --check testing/
