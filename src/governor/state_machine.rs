@@ -77,8 +77,8 @@ pub struct ClusterState {
     pub feature_level: u32,
 
     /// Nodes meant to be voters, sorted. The leader promotes each one that is
-    /// a caught-up learner (`management_api::cluster::promote_intended_voters`),
-    /// so the intent outlives the joiner that asked and any leader change.
+    /// a caught-up learner (`Roster::promote_intended_voters`), so the intent
+    /// outlives the joiner that asked and any leader change.
     #[serde(default)]
     pub voter_intent: Vec<NodeId>,
 

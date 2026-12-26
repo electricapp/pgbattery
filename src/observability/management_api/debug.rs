@@ -100,7 +100,7 @@ pub(super) struct StateResponse {
 ///
 /// `node_count` counts registered `NodeInfo` entries, not members.
 pub(super) async fn get_state(State(state): State<Arc<ManagementApiState>>) -> Json<StateResponse> {
-    let (leader_id, membership_config) = state.leader_and_membership();
+    let (leader_id, membership_config) = state.roster.leader_and_membership();
     let membership = membership_config.membership();
     let voters: Vec<u64> = membership.voter_ids().collect();
     let learners: Vec<u64> = membership.non_write_voter_ids().collect();

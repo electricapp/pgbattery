@@ -26,6 +26,7 @@ mod cutover;
 mod debug;
 mod discovery;
 mod lsn;
+mod membership;
 mod upgrade;
 
 use std::borrow::Cow;
@@ -44,7 +45,6 @@ use serde::Serialize;
 use std::time::Duration as StdDuration;
 use tower_http::timeout::TimeoutLayer;
 
-use openraft::alias::StoredMembershipOf;
 use openraft::async_runtime::WatchReceiver as _;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
@@ -52,7 +52,8 @@ use tracing::info;
 
 use crate::config::RedactedSecret;
 use crate::governor::pg_control::DrainSession;
-use crate::governor::raft::{Raft, TypeConfig, known_leader};
+use crate::governor::raft::{Raft, known_leader};
+use crate::governor::roster::Roster;
 use crate::governor::state_machine::{ClusterState, NodeId};
 use crate::observability::debug_events::DebugEventBuffer;
 
@@ -60,7 +61,7 @@ use crate::observability::debug_events::DebugEventBuffer;
 pub use backup::{
     BackupCreateResponse, BackupItemResponse, BackupListResponse, BackupRestoreResponse,
 };
-pub use cluster::{MemberInfo, MembershipResponse, TransferResponse};
+pub use cluster::TransferResponse;
 pub use cutover::{
     AdvanceSequencesRequest, AdvanceSequencesResponse, CutoverActionResponse,
     CutoverStatusResponse, DonorRetentionResponse, DonorRisk, SchemaDigestResponse, SequenceValue,
@@ -71,6 +72,7 @@ pub use discovery::{
     PeerInfo, VersionResponse,
 };
 pub use lsn::{LagResponse, ReportLsnRequest, ReportLsnResponse};
+pub use membership::{MemberInfo, MembershipResponse};
 pub use upgrade::{
     BlueGreenPreflightHttpResponse, BlueGreenPreflightReport, BlueGreenPreflightRequest,
     PostgresBinDirInfo, PostgresBinsResponse, PostgresStatusResponse, PostgresUpgradeApplyRequest,
@@ -93,8 +95,8 @@ pub struct ManagementApiState {
     pub cluster_state: Arc<RwLock<ClusterState>>,
     /// This node's lease, which carries the promotion hold-down anchor.
     pub lease: crate::governor::SharedLeaseState,
-    /// Members' WAL positions as this node last heard them (soft state).
-    pub wal_positions: crate::governor::wal_positions::SharedWalPositions,
+    /// Who the members are, and every change to that.
+    pub roster: Arc<Roster>,
     /// `PostgreSQL` manager for creating replication slots (`None` for witness nodes)
     pub postgres_manager: Option<Arc<tokio::sync::Mutex<crate::supervisor::Supervisor>>>,
     /// Backup manager (None for witness nodes or if backups disabled)
@@ -110,12 +112,6 @@ pub struct ManagementApiState {
     pub debug_events: Arc<DebugEventBuffer>,
     /// One leadership transfer at a time; a second is refused.
     pub transfer_lock: tokio::sync::Mutex<()>,
-    /// One membership change at a time. A newcomer commits its addresses and
-    /// then its membership entry, and any other membership entry applied in
-    /// between drops the addresses of a node that is no member yet.
-    pub membership_lock: tokio::sync::Mutex<()>,
-    /// Where a change of voters waits for the reconciler to allow it.
-    pub voter_change: crate::governor::voter_change::SharedVoterChange,
     /// Serializes backup create/restore: two restores (or a restore racing a
     /// create) on the same PGDATA corrupt it, and the supervisor lock doesn't
     /// cover dump restores or create. `try_lock` fast-fails the second request.
@@ -177,13 +173,6 @@ impl ManagementApiState {
 
     fn leads(&self) -> bool {
         self.leader() == Some(self.node_id)
-    }
-
-    /// The leader and the membership, read at one instant.
-    fn leader_and_membership(&self) -> (Option<NodeId>, Arc<StoredMembershipOf<TypeConfig>>) {
-        let metrics = self.raft.metrics();
-        let m = metrics.borrow_watched();
-        (known_leader(&m), Arc::clone(&m.membership_config))
     }
 }
 
@@ -374,16 +363,16 @@ pub async fn start_management_api(
             post(cluster::transfer_leadership),
         )
         .route("/internal/elect-readiness", post(cluster::elect_readiness))
-        .route("/api/v1/cluster/join", post(cluster::join_cluster))
+        .route("/api/v1/cluster/join", post(membership::join_cluster))
         // LSN reporting is a write path (updates Raft state), so protect it too.
         .route("/api/v1/cluster/report-lsn", post(lsn::report_lsn))
         .route(
             "/api/v1/cluster/promote/{node_id}",
-            post(cluster::promote_node),
+            post(membership::promote_node),
         )
         .route(
             "/api/v1/cluster/remove/{node_id}",
-            post(cluster::remove_node),
+            post(membership::remove_node),
         )
         // Backup inventory is token-gated: it leaks absolute filesystem paths,
         // the backup schedule, and database sizes (recon), and drives a
@@ -421,7 +410,7 @@ pub async fn start_management_api(
         .route("/api/v1/admin/self-upgrade", post(upgrade::self_upgrade))
         .route(
             "/api/v1/cluster/finalize-upgrade",
-            post(cluster::finalize_upgrade),
+            post(membership::finalize_upgrade),
         )
         .route(
             "/api/v1/admin/postgres-upgrade/preflight",
@@ -523,14 +512,14 @@ pub async fn start_management_api(
         // Replication lag (for health-based promotion)
         .route("/api/v1/cluster/node/{node_id}/lag", get(lsn::get_node_lag))
         // Membership operations
-        .route("/api/v1/cluster/members", get(cluster::list_members))
+        .route("/api/v1/cluster/members", get(membership::list_members))
         .merge(protected_routes)
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             StdDuration::from_secs(MGMT_API_REQUEST_TIMEOUT_SECS),
         ));
 
-    let promoter_state = Arc::clone(&state);
+    let roster = Arc::clone(&state.roster);
     let app = timed_routes
         .merge(backup_routes)
         // Body limit applies to every route (create/restore bodies are tiny).
@@ -538,12 +527,9 @@ pub async fn start_management_api(
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    // Lives and dies with the server: it acts through the same state and
-    // membership lock as the /promote handler.
-    let promoter = tokio::spawn(cluster::promote_intended_voters(
-        promoter_state,
-        shutdown_rx.clone(),
-    ));
+    // Lives and dies with the server, whose handlers share its lock.
+    let shutdown = shutdown_rx.clone();
+    let promoter = tokio::spawn(async move { roster.promote_intended_voters(shutdown).await });
     info!(
         addr = %addr,
         "Management API server started (use reverse proxy for rate limiting in production)"

@@ -35,8 +35,10 @@ Cargo **workspace** with three members (`Cargo.toml` `[workspace]`): the root bi
 ```
 src/                           — root crate (`pgbattery` binary)
   cli.rs, main.rs, app.rs      — entrypoint, CLI, orchestration
+  startup.rs                   — how a node that starts finds its place: resume, join, found
   cluster/                     — Raft consensus, membership, replication
-  governor/                    — leader/follower state machines, failover
+  governor/                    — leader/follower state machines, failover; roster.rs: every
+                                 membership change
   gateway/                     — TCP proxy to current leader
   supervisor/mod.rs            — RE-EXPORT SHIM only
   observability/               — Prometheus + management HTTP API

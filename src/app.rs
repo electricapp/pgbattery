@@ -4,18 +4,16 @@
 //! to provide a cleaner structure and better testability.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use std::error::Error as StdError;
 use tokio::signal;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
-use crate::cluster::MemberRole;
 use crate::config::Config;
 use crate::config::constants;
 use crate::gateway::Gateway;
@@ -24,15 +22,16 @@ use crate::governor::core::{Core, spawn_component};
 use crate::governor::network::{RaftRpcClient, RaftRpcServer};
 use crate::governor::raft::{FenceState, Raft};
 use crate::governor::reconciler;
+use crate::governor::roster::Roster;
 use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::NodeId;
 use crate::governor::storage::RedbLogStorage;
 use crate::governor::tls::RaftTlsConfig;
 use crate::governor::voter_change::SharedVoterChange;
 use crate::governor::wal_positions::SharedWalPositions;
-use crate::observability::management_api::{
-    LeaderResponse, ManagementApiState, MemberInfo, start_management_api,
-};
+use crate::observability::management_api::{ManagementApiState, start_management_api};
+use crate::startup::http::{HttpPeers, management_client};
+use crate::startup::{self, DataDir, Place, Remains, Start};
 use crate::supervisor::{BackupManager, FenceSession, GivenUpStore as _, Supervisor, data_dir};
 
 use openraft::BasicNode;
@@ -45,16 +44,6 @@ pub struct App {
     /// its `pg_bin_dir` / `pg_data_dir` keys so the active-PG pointer
     /// survives a restart.
     config_path: Option<PathBuf>,
-}
-
-/// How this process came to run the node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Start {
-    /// May found a cluster if there is none to return to.
-    Bootstrap,
-    Resume,
-    /// The leader has just taken this node in with an empty log.
-    Joined,
 }
 
 /// Why we exited the main shutdown wait.  The caller uses this to decide
@@ -438,29 +427,23 @@ impl App {
             return Ok(true);
         }
 
-        // The cluster has the database this node is missing, and an initdb here
-        // would mint a lineage no peer follows.
-        if is_member || start == Start::Joined || self.peer_listing_this_node().await.is_some() {
-            info!(
-                data_dir = %self.config.pg_data_dir.display(),
-                "No database here; leaving PostgreSQL down for the reconciler to clone \
-                 the leader's"
-            );
-            return Ok(false);
+        let (peers, addrs) = (HttpPeers::new(&self.config)?, self.peer_addrs());
+        let node_id = self.config.node_id;
+        match startup::data_dir(&peers, &addrs, self, node_id, is_member, start).await? {
+            DataDir::LeaveToReconciler => {}
+            DataDir::Create => {
+                info!("No existing data, will run initdb for new cluster...");
+                supervisor.initialize().await?;
+                supervisor.start().await?;
+            }
         }
-        if start == Start::Bootstrap {
-            info!("No existing data, will run initdb for new cluster...");
-            supervisor.initialize().await?;
-            supervisor.start().await?;
-            return Ok(false);
-        }
+        Ok(false)
+    }
 
-        anyhow::bail!(
-            "No PostgreSQL data found at {}. Use one of:\n\
-             - `pgbattery run --bootstrap` to initialize a new cluster\n\
-             - `pgbattery join --peer <addr>` to join an existing cluster",
-            self.config.pg_data_dir.display()
-        );
+    /// The configured peers' management APIs.
+    fn peer_addrs(&self) -> Vec<String> {
+        let peers = self.config.peers.iter();
+        peers.map(|p| p.get_mgmt_addr().to_string()).collect()
     }
 
     fn create_lease_state() -> crate::governor::SharedLeaseState {
@@ -517,88 +500,21 @@ impl App {
         start: Start,
         is_member: bool,
     ) -> Result<()> {
-        if is_member || start == Start::Joined {
-            return Ok(());
-        }
-        // Its Raft store is gone while a live cluster still counts on it.
-        // Founding a second one here would put an impostor under this id.
-        if let Some((peer, voters)) = self.peer_listing_this_node().await {
-            warn!(
-                node_id = self.config.node_id,
-                %peer,
-                "No Raft state, and a peer's cluster lists this node; joining it anew"
-            );
-            return self.start_over(peer, voters).await;
-        }
-        if start == Start::Bootstrap {
-            let mut initial_membership = std::collections::BTreeMap::new();
-            initial_membership.insert(
-                self.config.node_id,
-                BasicNode {
-                    addr: self.config.get_advertise_raft_addr().to_string(),
-                },
-            );
-            info!(
-                node_id = self.config.node_id,
-                "Initializing single-node Raft cluster"
-            );
-            if governor.initialize(initial_membership).await? {
-                info!("Raft cluster initialized - this node is the leader");
-            }
-            return Ok(());
-        }
-
-        anyhow::bail!(
-            "No Raft state, and no reachable peer lists this node. Use one of:\n\
-             - `pgbattery join --peer <addr>` to join an existing cluster\n\
-             - `pgbattery run --bootstrap` to found a new one"
-        )
-    }
-
-    /// The first configured peer whose committed membership lists this node,
-    /// and how many voters that has.
-    async fn peer_listing_this_node(&self) -> Option<(SocketAddr, usize)> {
-        let client = Self::build_management_http_client(Duration::from_secs(3), None).ok()?;
-        for peer in &self.config.peers {
-            let addr = peer.get_mgmt_addr();
-            let Ok(members) = Self::committed_members(&client, &addr.to_string()).await else {
-                continue;
-            };
-            if members.iter().any(|m| m.node_id == self.config.node_id) {
-                let voters = members.iter().filter(|m| m.role == MemberRole::Voter);
-                return Some((addr, voters.count()));
+        let node_id = self.config.node_id;
+        let (peers, addrs) = (HttpPeers::new(&self.config)?, self.peer_addrs());
+        match startup::place(&peers, &addrs, node_id, is_member, start).await? {
+            Place::Member => {}
+            Place::Founder => {
+                info!(node_id, "Initializing single-node Raft cluster");
+                let raft_addr = self.config.get_advertise_raft_addr();
+                let alone =
+                    std::collections::BTreeMap::from([(node_id, BasicNode::new(raft_addr))]);
+                if governor.initialize(alone).await? {
+                    info!("Raft cluster initialized - this node is the leader");
+                }
             }
         }
-        None
-    }
-
-    /// Have the leader take this node in with an empty log, before Raft starts
-    /// here: until then the cluster counts this node for a log it lost.
-    async fn start_over(&self, peer: SocketAddr, voters: usize) -> Result<()> {
-        let client = self.join_client()?;
-        let peer = peer.to_string();
-        let joined = retry_join_step(JOIN_ATTEMPTS, JOIN_RETRY, || async {
-            let leader = self.discover_join_leader(&client, &peer).await?;
-            self.register_with_leader(&client, &leader, false).await
-        })
-        .await;
-        match joined {
-            // The other of two voters holds everything that committed, and
-            // cannot lead without this one's vote.
-            Err(e) if voters == 2 => {
-                warn!(error = %e, "Returning as one of two voters without a leader's word");
-                Ok(())
-            }
-            joined => joined,
-        }
-    }
-
-    fn join_client(&self) -> Result<reqwest::Client> {
-        let token = self.config.management_api_token.as_ref();
-        Self::build_management_http_client(
-            Duration::from_secs(30),
-            token.map(pgbattery_core::RedactedSecret::as_str),
-        )
+        Ok(())
     }
 
     fn create_backup_manager(&self) -> Option<Arc<BackupManager>> {
@@ -743,10 +659,9 @@ impl App {
             .management_api_token
             .as_ref()
             .map(|s| s.as_str().to_string());
-        let report_client =
-            Self::build_management_http_client(Duration::from_secs(2), token.as_deref())?;
+        let report_client = management_client(Duration::from_secs(2), token.as_deref())?;
         // A yield waits for the handover inside the endpoint.
-        let yield_client = Self::build_management_http_client(
+        let yield_client = management_client(
             Duration::from_secs(constants::LEADERSHIP_YIELD_CLIENT_TIMEOUT_SECS),
             token.as_deref(),
         )?;
@@ -885,10 +800,18 @@ impl App {
         (wal_positions, voter_change): (SharedWalPositions, SharedVoterChange),
         drain: FenceSession,
     ) -> Arc<ManagementApiState> {
-        Arc::new(ManagementApiState {
+        let roster = Roster {
             node_id: self.config.node_id,
+            raft: raft.clone(),
+            cluster_state: cluster_state.clone(),
+            lease: lease.clone(),
             wal_positions,
             voter_change,
+            lock: tokio::sync::Mutex::new(()),
+        };
+        Arc::new(ManagementApiState {
+            node_id: self.config.node_id,
+            roster: Arc::new(roster),
             drain: Box::new(drain),
             raft: raft.clone(),
             cluster_state: cluster_state.clone(),
@@ -898,7 +821,6 @@ impl App {
             management_api_token: self.config.management_api_token.clone(),
             debug_events,
             transfer_lock: tokio::sync::Mutex::new(()),
-            membership_lock: tokio::sync::Mutex::new(()),
             backup_lock: tokio::sync::Mutex::new(()),
             upgrade_lock: tokio::sync::Mutex::new(()),
             shutdown_tx,
@@ -1063,109 +985,31 @@ impl App {
         }
     }
 
-    fn build_management_http_client(
-        timeout: Duration,
-        management_api_token: Option<&str>,
-    ) -> Result<reqwest::Client> {
-        let mut builder = reqwest::Client::builder().timeout(timeout);
-        if let Some(token) = management_api_token {
-            let mut headers = reqwest::header::HeaderMap::new();
-            let value = reqwest::header::HeaderValue::from_str(token)
-                .map_err(|e| anyhow::anyhow!("Invalid management_api_token header value: {e}"))?;
-            headers.insert(
-                reqwest::header::HeaderName::from_static("x-pgbattery-token"),
-                value,
-            );
-            builder = builder.default_headers(headers);
-        }
-        builder
-            .build()
-            .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))
+    /// Join an existing cluster, or resume in it.
+    ///
+    /// The running node does the rest, as for any member: its reconciler has its
+    /// database follow the leader's, or clones that if it has none, and with
+    /// `auto_promote` the leader promotes it once it is caught up (committed
+    /// voter intent, recorded at registration).
+    ///
+    /// # Errors
+    /// Returns an error if the peer is unreachable, the local database is not
+    /// shown to be the cluster's, or registration or node startup fails.
+    pub async fn run_join_flow(self, peer_addr: String, auto_promote: bool) -> Result<()> {
+        crate::observability::logging::init_logging(self.config.log_json);
+        crate::observability::metrics::init_metrics(self.config.metrics_addr)?;
+        let peers = HttpPeers::new(&self.config)?;
+        let node_id = self.config.node_id;
+        let start = startup::join(&peers, &self, node_id, &peer_addr, auto_promote).await?;
+        drop(peers);
+        self.run_data_node(start).await
     }
+}
 
-    /// Whether this node's own log says what cluster it is in. A store without
-    /// a membership is as good as none.
+impl Remains for App {
     fn has_raft_membership(&self) -> Result<bool> {
         let path = self.config.get_raft_data_dir().join("raft.db");
         Ok(path.exists() && RedbLogStorage::new(&path)?.has_membership()?)
-    }
-
-    /// The `PostgreSQL` lineage of this node's data directory, if it has one.
-    ///
-    /// Read from the control file: this runs before `PostgreSQL` starts.
-    async fn local_cluster_lineage(&self) -> Option<u64> {
-        match crate::supervisor::read_system_identifier(
-            &self.config.pg_bin_dir,
-            &self.config.pg_data_dir,
-        )
-        .await
-        {
-            Ok(lineage) => lineage,
-            Err(e) => {
-                warn!(error = %e, "Could not read the local cluster lineage");
-                None
-            }
-        }
-    }
-
-    /// The lineage a peer reports, or `None` when it does not say.
-    ///
-    /// An older peer has no identity endpoint and a witness has no data
-    /// directory; both answer "unknown", which is not evidence of a mismatch.
-    async fn peer_cluster_lineage(&self, client: &reqwest::Client, peer_addr: &str) -> Option<u64> {
-        let url = format!("http://{peer_addr}/api/v1/cluster/identity");
-        let resp = client.get(&url).send().await.ok()?;
-        resp.json::<crate::observability::management_api::ClusterIdentityResponse>()
-            .await
-            .ok()?
-            .cluster_lineage
-    }
-
-    /// Whether `peer_addr` speaks for the cluster this node's data belongs to.
-    ///
-    /// A node that has lost its state directory re-bootstraps under the same
-    /// id and address, and answers membership questions for a cluster of one.
-    /// Believing it costs a healthy member its Raft state — it wipes on being
-    /// told it was removed, and then cannot rejoin, because the only peer it
-    /// knows is the impostor. Comparing lineages is what makes the answer
-    /// attributable: two nodes share a `PostgreSQL` system identifier exactly
-    /// when they share a data history.
-    ///
-    /// Unknown on either side is not a mismatch: a witness has no data
-    /// directory, and a node that has never been provisioned has nothing to
-    /// protect.
-    async fn peer_speaks_for_our_cluster(&self, client: &reqwest::Client, peer_addr: &str) -> bool {
-        let local = self.local_cluster_lineage().await;
-        let peer = self.peer_cluster_lineage(client, peer_addr).await;
-        if peer_speaks_for_lineage(local, peer) {
-            return true;
-        }
-        metrics::counter!("pgbattery_foreign_cluster_answers").increment(1);
-        error!(
-            peer = %peer_addr,
-            local_lineage = local,
-            peer_lineage = peer,
-            "Peer answers for a different PostgreSQL cluster than this node's data belongs to; \
-             its membership answers are not about us and will not be acted on"
-        );
-        false
-    }
-
-    /// The members of the cluster `peer_addr` is in, as that peer knows them.
-    async fn committed_members(
-        client: &reqwest::Client,
-        peer_addr: &str,
-    ) -> Result<Vec<MemberInfo>> {
-        let url = format!("http://{peer_addr}/api/v1/cluster/members");
-        let resp: crate::observability::management_api::MembershipResponse = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch membership from {peer_addr}: {e}"))?
-            .json()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to parse membership from {peer_addr}: {e}"))?;
-        Ok(resp.members)
     }
 
     /// Wipe the Raft storage directory in preparation for a fresh join.
@@ -1207,250 +1051,30 @@ impl App {
         Ok(())
     }
 
-    /// The leader's management address, as `peer_addr` knows it.
-    async fn discover_join_leader(
-        &self,
-        client: &reqwest::Client,
-        peer_addr: &str,
-    ) -> Result<String> {
-        info!("Discovering cluster leader...");
-        let leader_url = format!("http://{peer_addr}/api/v1/cluster/leader");
-        let leader_resp = client
-            .get(&leader_url)
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to contact peer {peer_addr}: {e}"))?
-            .json::<LeaderResponse>()
-            .await?;
-
-        let leader = leader_resp
-            .leader_mgmt_addr
-            .ok_or_else(|| anyhow::anyhow!("No leader found in cluster"))?;
-        info!(%leader, "Found cluster leader");
-        Ok(leader)
+    fn data_dir(&self) -> &Path {
+        &self.config.pg_data_dir
     }
 
-    /// Refuse to join with a database that is not shown to be this cluster's:
-    /// the reconciler would replace it by a clone of the leader's.
-    async fn refuse_foreign_database(&self, leader_lineage: Option<u64>) -> Result<()> {
-        let data_dir = &self.config.pg_data_dir;
-        if !data_dir::holds_database(data_dir)? {
-            return Ok(());
-        }
-        let lineage = self.local_cluster_lineage().await;
-        anyhow::ensure!(
-            clone_supersedes_local_data(lineage, leader_lineage),
-            "Data directory {} is not empty: it holds a database of lineage {lineage:?}, \
-             and nothing proves that the leader's ({leader_lineage:?}) replaces it. Remove \
-             it first or use an empty directory.",
-            data_dir.display()
-        );
-        Ok(())
+    fn holds_database(&self) -> Result<bool> {
+        Ok(data_dir::holds_database(&self.config.pg_data_dir)?)
     }
 
-    /// Ask the leader to take this node in with an empty Raft log.
-    async fn register_with_leader(
-        &self,
-        client: &reqwest::Client,
-        leader_mgmt_addr: &str,
-        voter: bool,
-    ) -> Result<()> {
-        info!(voter, "Registering with leader...");
-        let join_request = crate::cluster::JoinRequest {
-            voter,
-            ..crate::cluster::JoinRequest::from_config(&self.config)
-        };
-        let join_url = format!("http://{leader_mgmt_addr}/api/v1/cluster/join");
-        debug!(url = %join_url, request = ?join_request, "Sending join request to leader");
-
-        let join_resp = client
-            .post(&join_url)
-            .json(&join_request)
-            .send()
-            .await
-            .map_err(|e| {
-                let mut msg = format!("Failed to register with leader at {join_url}: {e}");
-                if let Some(source) = e.source() {
-                    use std::fmt::Write;
-                    let _ = write!(msg, " (cause: {source})");
-                }
-                if e.is_connect() {
-                    msg.push_str(" [connection error]");
-                } else if e.is_timeout() {
-                    msg.push_str(" [timeout]");
-                }
-                anyhow::anyhow!(msg)
-            })?;
-
-        if join_resp.status().is_success() {
-            info!("Registered in Raft cluster");
-            return Ok(());
-        }
-
-        let status = join_resp.status();
-        let why = join_resp.text().await.unwrap_or_default();
-        anyhow::bail!("Leader rejected join request ({status}): {why}");
-    }
-
-    /// Join an existing cluster as a new node.
-    ///
-    /// This is the main entry point for adding nodes to a running cluster.
-    /// Handles both data nodes and witness nodes appropriately.
-    ///
-    /// For DATA nodes:
-    /// 1. Check for existing state (rejoin detection)
-    /// 2. Discover leader from peer
-    /// 3. Register as Raft learner with leader
-    /// 4. Start the node, whose reconciler has its database follow the leader's,
-    ///    or clones that if it has none, as for any member
-    /// 5. With `auto_promote`, the leader promotes it to voter once caught up
-    ///    (committed voter intent, recorded at registration)
-    ///
-    /// For WITNESS nodes:
-    /// 1. Discover leader from peer
-    /// 2. Register as Raft learner (optionally auto-promote to voter)
-    ///
-    /// # Errors
-    /// Returns an error if the peer is unreachable, the local database is not
-    /// shown to be the cluster's, or registration or node startup fails.
-    pub async fn run_join_flow(self, peer_addr: String, auto_promote: bool) -> Result<()> {
-        let client = self.join_client()?;
-
-        // Decide: resume vs fresh-join.
-        //
-        // Resume is only valid if we have local Raft state AND the cluster
-        // still lists us as a member. Otherwise this node was removed (or is
-        // brand new) and its local state — if any — is stale relative to the
-        // cluster's committed term. We must wipe it before joining, else the
-        // rejoining node would reject all heartbeats from the current leader.
-        if self.has_raft_membership()? {
-            let listed = Self::committed_members(&client, &peer_addr)
-                .await
-                .map(|members| members.iter().any(|m| m.node_id == self.config.node_id));
-            match listed {
-                Ok(true) => {
-                    info!(
-                        node_id = self.config.node_id,
-                        "Existing Raft state matches committed membership - resuming"
-                    );
-                    return self.run(false).await;
-                }
-                Ok(false) if !self.peer_speaks_for_our_cluster(&client, &peer_addr).await => {
-                    // The peer answered for a cluster this node's data has
-                    // never been part of, so "you were removed" is not about
-                    // us. Keep the Raft state and resume: the real cluster is
-                    // still out there, and this node is still in it.
-                    warn!(
-                        peer = %peer_addr,
-                        node_id = self.config.node_id,
-                        "Ignoring a membership answer from a different cluster and resuming \
-                         with local Raft state"
-                    );
-                    return self.run(false).await;
-                }
-                Ok(false) => {
-                    // Removed from cluster. Wipe the stale Raft state and fall
-                    // through to the join path.
-                    self.wipe_raft_state()?;
-                }
-                Err(e) => {
-                    // Resume with the existing state. A removed node loses
-                    // every pre-vote, so it cannot disrupt the cluster.
-                    warn!(
-                        node_id = self.config.node_id,
-                        error = %e,
-                        "Could not verify membership; resuming with existing Raft state"
-                    );
-                    return self.run(false).await;
-                }
+    /// Read from the control file: this runs before `PostgreSQL` starts.
+    async fn lineage(&self) -> Option<u64> {
+        let (bin_dir, data_dir) = (&self.config.pg_bin_dir, &self.config.pg_data_dir);
+        match crate::supervisor::read_system_identifier(bin_dir, data_dir).await {
+            Ok(lineage) => lineage,
+            Err(e) => {
+                warn!(error = %e, "Could not read the local cluster lineage");
+                None
             }
         }
-
-        crate::observability::metrics::init_metrics(self.config.metrics_addr)?;
-        info!(
-            node_id = self.config.node_id,
-            peer = %peer_addr,
-            "Starting pgbattery join process"
-        );
-
-        self.be_taken_in(&client, &peer_addr, auto_promote).await?;
-        self.run_data_node(Start::Joined).await
     }
-
-    /// Have the leader that `peer_addr` names take this node in, with whatever
-    /// database it has. That one may be the last to hold an acknowledged write,
-    /// so nothing here gives it up: the reconciler goes on from it, rewinds it
-    /// or replaces it, once a leader has opened, as for any node that comes back.
-    async fn be_taken_in(
-        &self,
-        client: &reqwest::Client,
-        peer_addr: &str,
-        voter: bool,
-    ) -> Result<()> {
-        let leader = self.discover_join_leader(client, peer_addr).await?;
-        let leader_lineage = self.peer_cluster_lineage(client, &leader).await;
-        self.refuse_foreign_database(leader_lineage).await?;
-        self.register_with_leader(client, &leader, voter).await
-    }
-}
-
-/// Whether a peer's answer is about the cluster this node's data belongs to.
-///
-/// Two nodes share a `PostgreSQL` system identifier exactly when they share a
-/// data history: `initdb` mints it once and `pg_basebackup` carries it. A node
-/// that lost its state directory re-bootstraps under the same id and address
-/// and mints a new one, so a differing lineage is the evidence that the peer
-/// answering is not the cluster this node belongs to.
-///
-/// Unknown on either side is not a mismatch. A witness has no data directory,
-/// an older peer serves no identity endpoint, and a node that has never been
-/// provisioned has no history to protect — treating any of those as an
-/// impostor would strand a legitimate rejoin.
-const fn peer_speaks_for_lineage(local: Option<u64>, peer: Option<u64>) -> bool {
-    match (local, peer) {
-        (Some(local), Some(peer)) => local == peer,
-        _ => true,
-    }
-}
-
-/// Whether a clone from `leader` may replace local data of lineage `local`.
-///
-/// Only a proven match qualifies. This is the strict counterpart of
-/// [`peer_speaks_for_lineage`], and the asymmetry is the point: refusing to act
-/// on an unknown lineage costs a stalled membership answer there, and a wiped
-/// data directory here, so unknown resolves the safe way in each.
-const fn clone_supersedes_local_data(local: Option<u64>, leader: Option<u64>) -> bool {
-    matches!((local, leader), (Some(local), Some(leader)) if local == leader)
 }
 
 /// How long a bootstrap node waits to lead its own one-member cluster before
 /// leaving the genesis feature level to an explicit finalize.
 const GENESIS_LEADERSHIP_WAIT: Duration = Duration::from_secs(30);
-
-/// Attempts a node gets to be taken in anew before its start fails.
-const JOIN_ATTEMPTS: u32 = 12;
-const JOIN_RETRY: Duration = Duration::from_secs(2);
-
-/// Run `attempt` until it succeeds, up to `attempts` times, pausing `delay`
-/// between tries. The caller sees the last failure.
-async fn retry_join_step<F, Fut>(attempts: u32, delay: Duration, mut attempt: F) -> Result<()>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<()>>,
-{
-    let attempts = attempts.max(1);
-    let mut last = None;
-    for n in 1..=attempts {
-        match attempt().await {
-            Ok(()) => return Ok(()),
-            Err(e) => last = Some(e),
-        }
-        if n < attempts {
-            tokio::time::sleep(delay).await;
-        }
-    }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("no attempt was made")))
-}
 
 /// Check if two paths are on the same filesystem mount point.
 ///
@@ -1499,10 +1123,9 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
 )]
 mod tests {
     use super::{
-        App, Arc, LeaderResponse, RedbLogStorage, Start, Supervisor, clone_supersedes_local_data,
-        data_dir, peer_speaks_for_lineage, retry_join_step,
+        App, Arc, HttpPeers, RedbLogStorage, Remains as _, Start, Supervisor, data_dir, startup,
     };
-    use crate::observability::management_api::ClusterIdentityResponse;
+    use crate::observability::management_api::{ClusterIdentityResponse, LeaderResponse};
     use crate::supervisor::GivenUpStore as _;
     use axum::http::StatusCode;
     use axum::routing::{get, post};
@@ -1510,7 +1133,6 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
 
     /// A node with its data in `dir` and no `PostgreSQL` programs to run there.
     fn app_in(dir: &Path) -> App {
@@ -1655,9 +1277,10 @@ mod tests {
             }
             let (leader, asked) = leader_answering(status).await;
             let app = app_in(dir.path());
-            let client = app.join_client().unwrap();
-            let taken_in = app.be_taken_in(&client, &leader, true).await;
-            assert_eq!(taken_in.is_ok(), asks && status.is_success());
+            let peers = HttpPeers::new(&app.config).unwrap();
+            let node_id = app.config.node_id;
+            let joined = startup::join(&peers, &app, node_id, &leader, true).await;
+            assert_eq!(joined.is_ok(), asks && status.is_success());
             assert_eq!(asked.load(Ordering::Relaxed), u32::from(asks));
             assert!(
                 data_dir::holds_database(&data).unwrap(),
@@ -1687,98 +1310,6 @@ mod tests {
             app.wipe_raft_state().unwrap();
             assert!(std::fs::read_dir(&raft).unwrap().next().is_none());
             assert_eq!(data_dir::holds_database(&data).unwrap(), kept);
-        }
-    }
-
-    /// Being taken in anew fails for reasons outside this node, such as a
-    /// cluster between leaders, so a first refusal must not end the process.
-    mod join_retry {
-        use super::{Duration, retry_join_step};
-        use std::cell::Cell;
-
-        const NONE: Duration = Duration::ZERO;
-
-        #[tokio::test]
-        async fn a_step_that_fails_once_is_tried_again() {
-            let attempts = Cell::new(0);
-            let seen = &attempts;
-            let result = retry_join_step(12, NONE, || async move {
-                seen.set(seen.get() + 1);
-                if seen.get() < 2 {
-                    anyhow::bail!("No leader found in cluster");
-                }
-                Ok(())
-            })
-            .await;
-
-            assert!(result.is_ok());
-            assert_eq!(
-                attempts.get(),
-                2,
-                "the second attempt is the one that joins"
-            );
-        }
-
-        #[tokio::test]
-        async fn a_step_that_never_succeeds_spends_the_budget_and_reports_the_last_failure() {
-            let attempts = Cell::new(0);
-            let seen = &attempts;
-            let result = retry_join_step(4, NONE, || async move {
-                seen.set(seen.get() + 1);
-                Err(anyhow::anyhow!("attempt {} failed", seen.get()))
-            })
-            .await;
-
-            assert_eq!(attempts.get(), 4);
-            assert_eq!(result.unwrap_err().to_string(), "attempt 4 failed");
-        }
-
-        #[tokio::test]
-        async fn a_step_that_works_first_time_is_not_retried() {
-            let attempts = Cell::new(0);
-            let seen = &attempts;
-            retry_join_step(12, NONE, || async move {
-                seen.set(seen.get() + 1);
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-            assert_eq!(attempts.get(), 1);
-        }
-    }
-
-    mod superseding_lineage {
-        use super::clone_supersedes_local_data;
-
-        #[test]
-        fn a_proven_match_supersedes() {
-            assert!(clone_supersedes_local_data(Some(42), Some(42)));
-        }
-
-        #[test]
-        fn a_different_lineage_never_supersedes() {
-            // The impostor case: a node that lost its state directory
-            // re-bootstraps under the same id and mints a new identifier.
-            // Cloning from it would destroy the only copy of real data.
-            assert!(!clone_supersedes_local_data(Some(42), Some(43)));
-        }
-
-        #[test]
-        fn an_unknown_lineage_never_supersedes() {
-            // Strictly the opposite of `peer_speaks_for_lineage`, which treats
-            // unknown as "no evidence of a mismatch". Here unknown must mean
-            // "no evidence it is safe" — the cost of being wrong is the data.
-            assert!(!clone_supersedes_local_data(None, Some(42)));
-            assert!(!clone_supersedes_local_data(Some(42), None));
-            assert!(!clone_supersedes_local_data(None, None));
-        }
-
-        #[test]
-        fn unknown_is_read_the_other_way_by_the_membership_guard() {
-            use super::peer_speaks_for_lineage;
-            assert!(peer_speaks_for_lineage(None, Some(42)));
-            assert!(!clone_supersedes_local_data(None, Some(42)));
         }
     }
 
@@ -1947,39 +1478,5 @@ mod tests {
                 "the recorded event is not the transition that followed the resends"
             );
         }
-    }
-
-    /// A node that lost its state directory re-bootstraps under the same id
-    /// and address and answers membership for a cluster of one. Acting on that
-    /// answer costs a healthy member its Raft state, and it cannot rejoin
-    /// afterwards because the impostor is the only peer it knows.
-    #[test]
-    fn test_a_different_lineage_does_not_speak_for_us() {
-        assert!(!peer_speaks_for_lineage(
-            Some(7_675_741_024_400_711_708),
-            Some(7_675_750_886_508_929_058)
-        ));
-    }
-
-    #[test]
-    fn test_the_same_lineage_speaks_for_us() {
-        let lineage = 7_675_741_024_400_711_708;
-        assert!(peer_speaks_for_lineage(Some(lineage), Some(lineage)));
-    }
-
-    /// Unknown is not evidence of a mismatch: a witness has no data directory
-    /// and an unprovisioned node has no history to protect. Refusing those
-    /// would strand every legitimate rejoin.
-    #[test]
-    fn test_an_unknown_lineage_is_not_a_mismatch() {
-        assert!(peer_speaks_for_lineage(
-            None,
-            Some(7_675_741_024_400_711_708)
-        ));
-        assert!(peer_speaks_for_lineage(
-            Some(7_675_741_024_400_711_708),
-            None
-        ));
-        assert!(peer_speaks_for_lineage(None, None));
     }
 }

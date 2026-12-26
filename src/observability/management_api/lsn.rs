@@ -88,8 +88,8 @@ pub(super) async fn get_node_lag(
         return forward_lag_to_leader(&state, leader_id, node_id).await;
     }
     let now = state.lease.read().now();
-    let leader_lsn = state.wal_positions.fresh(state.node_id, now);
-    let node_lsn = state.wal_positions.fresh(node_id, now);
+    let leader_lsn = state.roster.wal_positions.fresh(state.node_id, now);
+    let node_lsn = state.roster.wal_positions.fresh(node_id, now);
     let (lag_bytes, is_synced) = match (leader_lsn, node_lsn) {
         (Some(leader), Some(node)) => {
             let lag = leader.saturating_sub(node);
@@ -215,7 +215,8 @@ pub(super) async fn report_lsn(
     }
 
     let now = state.lease.read().now();
-    state.wal_positions.record(req.node_id, req.lsn_bytes, now);
+    let positions = &state.roster.wal_positions;
+    positions.record(req.node_id, req.lsn_bytes, now);
     (
         StatusCode::OK,
         Json(ReportLsnResponse {

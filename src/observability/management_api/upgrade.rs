@@ -116,7 +116,7 @@ pub(super) async fn self_upgrade(
         );
     };
 
-    let (leader, membership_config) = state.leader_and_membership();
+    let (leader, membership_config) = state.roster.leader_and_membership();
     let voters = membership_config.voter_ids().count();
     if self_upgrade_refused_on_leader(leader == Some(state.node_id), voters) {
         return (

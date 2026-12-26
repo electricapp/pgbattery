@@ -19,6 +19,7 @@ pub mod promotion_watchdog;
 pub mod propose;
 pub mod raft;
 pub mod reconciler;
+pub mod roster;
 pub mod settlement;
 pub mod state_machine;
 pub mod storage;
