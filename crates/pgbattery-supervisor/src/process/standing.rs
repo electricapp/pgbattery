@@ -16,6 +16,9 @@ use super::Supervisor;
 use super::controldata::read_stopped_wal_end;
 use super::timelines::history_file_name;
 
+#[cfg(kani)]
+mod proofs;
+
 /// The way a server's WAL came: where it left each earlier timeline, oldest
 /// first, and where it ends now.
 #[derive(Debug, Clone, PartialEq, Eq)]

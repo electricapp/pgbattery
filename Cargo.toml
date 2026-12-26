@@ -16,6 +16,8 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/electricapp/pgbattery"
 
 [workspace.lints.rust]
+# `cargo kani` compiles the proofs (`proofs/README.md`) under this cfg.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }

@@ -13,6 +13,9 @@ use crate::governor::state_machine::NodeId;
 use crate::governor::voter_change::{Asked, Behind, SharedVoterChange, VoterChange};
 use crate::supervisor::{ReplicationStat, ReplicationState};
 
+#[cfg(kani)]
+mod proofs;
+
 /// How many voters a commit that waited for `required` of a list is on at the
 /// least besides the leader, with `strangers` on that list who are none.
 const fn still_required(required: usize, strangers: usize) -> usize {

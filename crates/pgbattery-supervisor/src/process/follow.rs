@@ -18,6 +18,9 @@ use super::settle::NO_STANDBY;
 use super::standing::{Divergence, WalStanding};
 use super::{PostmasterState, Supervisor, SupervisorConfig, bounded_peer_conninfo};
 
+#[cfg(kani)]
+mod proofs;
+
 /// How long a standby just started gets to say where its WAL ends, before the
 /// next pass asks it, and how often it is asked.
 const PLACE_BUDGET: Duration = Duration::from_secs(1);

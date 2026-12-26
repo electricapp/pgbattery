@@ -6,6 +6,9 @@ use std::net::SocketAddr;
 
 use super::storage::{LogEntry, LogEntryPayload};
 
+#[cfg(kani)]
+mod proofs;
+
 /// Node identifier type.
 pub type NodeId = u64;
 

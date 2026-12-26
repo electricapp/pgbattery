@@ -47,6 +47,9 @@ use crate::config::PeerConfig;
 use crate::error::{Error, Result};
 use crate::observability::spec_trace::{self, CutoverStep, SpecEvent};
 
+#[cfg(kani)]
+mod proofs;
+
 // Use openraft's declare_raft_types! macro for proper type configuration
 openraft::declare_raft_types!(
     /// Type configuration for our Raft implementation.

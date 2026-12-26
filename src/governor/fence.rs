@@ -21,6 +21,9 @@ use super::lease::LEASE_CHECK_INTERVAL;
 use super::pg_control::PgFence;
 use crate::observability::spec_trace::{self, SpecEvent};
 
+#[cfg(kani)]
+mod proofs;
+
 /// Per-SQL-call budget on the hot ticks (the fence, the reconciler's write
 /// gate and LSN read). A hung postmaster must not stall a tick past it; on
 /// expiry the tick fails closed or is skipped, and the next one retries.

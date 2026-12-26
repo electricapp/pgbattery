@@ -95,7 +95,10 @@ Two concurrent nodes with valid leases constitute a split-brain violation.
 **Tests**: `stale-leader-fencing`, `rogue-pg-promote`, I4 in
 `correctness-lite-invariants`. Directly, by racing concurrent writes at all
 three internal PG ports: `testing/dual_writability_prober.py`, run standalone
-and again inside `testing/wal_enospc.py`'s full-disk window.
+and again inside `testing/wal_enospc.py`'s full-disk window. That a deposed
+leader's lease ends before its successor may open is proved for every time
+(`no_two_nodes_hold_authority_at_once` in `governor/raft/proofs.rs`; bounds and
+assumptions in `proofs/ledger.tsv`).
 
 ---
 
@@ -135,8 +138,11 @@ mode.
 **Violation**: a leader promotes, or opens writes, without such a write, causing
 unrecoverable data loss.
 
-**Tests**: `tla/clearance.tla` and its five counterexamples; unit and property
-tests in `governor/settlement.rs`
+**Tests**: `tla/clearance.tla` and its five counterexamples; proved over the
+shipped `judge` for up to five voters
+(`no_leader_of_five_opens_without_a_write_there_is` in
+`governor/settlement/proofs.rs`); unit and property tests in
+`governor/settlement.rs`
 (`a_leader_one_byte_short_waits_for_the_others_and_then_hands_over`,
 `a_hand_over_always_goes_up`); `crates/pgbattery-supervisor/tests/settled_wal.rs`
 against a real PostgreSQL; every schedule of the simulation, and
@@ -389,7 +395,7 @@ oracle data it must reject, proving the oracle can fail.
 | W3                                | FATAL    | `ddl-failover`                                                                                                                                                                                                             | `assert-sanity-ddl`                                                                                                                                                                                                                                                                   |
 | L1                                | FATAL    | `stale-leader-fencing`, `rogue-pg-promote`, `correctness-lite-invariants` I4, `dual-writability-prober`, `testing/wal_enospc.py` (prober across the full-disk window)                                                      | unit: `test_two_confirmed_acceptances_is_a_fatal_violation`, `test_split_brain_signal_flags_l2`                                                                                                                                                                                       |
 | L2                                | FATAL    | `majority-loss`, `async-degraded-durability`, `correctness-lite-invariants` I5                                                                                                                                             | unit: `test_contained_ack_is_fatal_i5`, `test_fence_failure_signal_flags_l2`                                                                                                                                                                                                          |
-| L3                                | FATAL    | unit: `a_hand_over_always_goes_up`, `testing/torn_raft.py` — a torn `raft.db` must tolerate or refuse, never vote on a store nothing vouched for                                                                           | unit: `test_emergency_fence_without_confirmation_flags_l3`, the simulation's `OpensWithoutAsking` and `SettlesWhileStreaming`, `testing/torn_raft.py` run with the store mangled past repair                                                                                          |
+| L3                                | FATAL    | proof: `no_leader_of_five_opens_without_a_write_there_is`, unit: `a_hand_over_always_goes_up`, `testing/torn_raft.py` — a torn `raft.db` must tolerate or refuse, never vote on a store nothing vouched for                | unit: `test_emergency_fence_without_confirmation_flags_l3`, proof: `must_fail_one_confirmation_fewer_is_enough`, the simulation's `OpensWithoutAsking` and `SettlesWhileStreaming`, `testing/torn_raft.py` run with the store mangled past repair                                     |
 | L4                                | FATAL    | unit: `a_follower_stops_relaying_to_a_leader_without_a_quorum`, `a_client_waits_for_the_lease_to_be_shown_again`; live: `trace-validation`, whose `trace_lease` rule holds a follower's evidence to its leader's fence     | unit: `an_answer_that_outlived_the_leaders_lease_is_withheld`; `tla/read_lease.inv-evidence-from-arrival.cfg`, `tla/read_lease.inv-answer-runs-to-lease-end.cfg`; the drift in `testing/trace_lease.py`                                                                               |
 | Linearizability (single-register) | FATAL    | `linearizability-register`                                                                                                                                                                                                 | `testing/test_checker_sanity.py` — every `assert_flagged` case, Elle `bit_flip_unchecked`                                                                                                                                                                                             |
 | V1                                | SLO      | `ha-sequential` wait budgets, `ha-controlplane-pr`                                                                                                                                                                         | —                                                                                                                                                                                                                                                                                     |

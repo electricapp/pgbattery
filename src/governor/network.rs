@@ -34,6 +34,9 @@ use super::tls::RaftTlsConfig;
 use crate::error::{Error, Result};
 use crate::observability::spec_trace::{self, SpecEvent};
 
+#[cfg(kani)]
+mod proofs;
+
 /// Maximum RPC frame size. A snapshot travels in one frame and is a few KB:
 /// node ids, addresses and the cutover record.
 const MAX_RPC_FRAME_LEN: usize = 4 * 1024 * 1024;

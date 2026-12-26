@@ -6,6 +6,9 @@
 
 use bytes::{BufMut, BytesMut};
 
+#[cfg(kani)]
+mod proofs;
+
 /// `PostgreSQL` message types we care about for state tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageType {

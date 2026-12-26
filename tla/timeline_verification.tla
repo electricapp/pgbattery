@@ -91,7 +91,7 @@
  * WHAT IT DOES NOT CLAIM: "no two primaries share a timeline" (false in the
  *   partition model — Raft provides single-primary, not the timeline number;
  *   see lease_fencing.tla) and the pg_rewind data-loss gate (pure logic,
- *   covered by the Rust unit tests for rewind_divergence_decision).
+ *   proved over rewind_divergence_decision itself, see proofs/README.md).
  *
  * Authors: pgbattery team
  * Date: 2026
@@ -224,8 +224,9 @@ PropagateTimeline(primary, standby) ==
  * gate is not consulted — a standby that promoted in a partition, and is
  * therefore AHEAD of the primary it is being rewound onto, takes the source's
  * lower timeline and loses the history it forked. `rewind_divergence_decision`
- * is the code that refuses exactly this, and its Rust property tests are what
- * hold the real gate; here it exists so the property has something to catch.
+ * is the code that refuses exactly this, and the proofs of it (proofs/README.md)
+ * are what hold the real gate; here it exists so the property has something to
+ * catch.
  *
  * Guarded off in every model but `timeline_verification.inv-rewind-lowers-
  * timeline.cfg`, which exists to watch it fire.
@@ -277,7 +278,7 @@ TimelineMonotonic ==
  * the same timeline number on different forks, so this predicate is FALSE in
  * the partition model and is left unchecked. Single-primary safety is Raft's
  * (see lease_fencing.tla); the pg_rewind data-loss gate is pure logic covered
- * by the Rust unit tests for rewind_divergence_decision. *)
+ * by the proofs of rewind_divergence_decision (proofs/README.md). *)
 NoDualPrimariesSameTimeline ==
     ~\E n1, n2 \in Nodes :
         /\ n1 /= n2

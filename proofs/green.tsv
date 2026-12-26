@@ -1,0 +1,87 @@
+crate	proof	file	seconds
+pgbattery	gateway::handlers::failover::proofs::a_session_is_routed_only_to_whoever_may_write	c4e05f86beeb	6871714	0
+pgbattery	gateway::protocol::proofs::a_cancel_request_carries_its_key	01189282158c	6871714	4
+pgbattery	gateway::protocol::proofs::a_frame_is_its_header_and_what_the_length_says	01189282158c	6871714	0
+pgbattery	gateway::protocol::proofs::a_special_request_is_exactly_one_of_them	01189282158c	6871714	0
+pgbattery	gateway::protocol::proofs::any_error_response_is_read_within_its_bounds	01189282158c	22
+pgbattery	gateway::protocol::proofs::must_fail_every_refusal_is_a_walsender	01189282158c	6871714	1
+pgbattery	gateway::protocol::proofs::no_open_transaction_reads_as_migratable	01189282158c	6871714	0
+pgbattery	gateway::protocol::proofs::no_other_parameter_starts_a_walsender	01189282158c	77
+pgbattery	gateway::protocol::proofs::no_walsender_gets_past_the_gateway	01189282158c	178
+pgbattery	governor::fence::proofs::a_lapsed_lease_leaves_no_primary_alone	3abc2d9835ed	6871714	0
+pgbattery	governor::fence::proofs::an_unread_server_is_closed	3abc2d9835ed	6871714	0
+pgbattery	governor::lease::proofs::a_follower_relays_only_on_a_promise_that_is_kept	b8751885af61	6871714	24
+pgbattery	governor::lease::proofs::a_later_anchor_survives_an_earlier_ones_spending	b8751885af61	6871714	0
+pgbattery	governor::lease::proofs::a_lease_ends_one_lease_after_its_quorum_ack	b8751885af61	6871714	3
+pgbattery	governor::lease::proofs::a_promotion_without_an_anchor_starts_one_now	b8751885af61	6871714	0
+pgbattery	governor::lease::proofs::must_fail_a_lease_runs_from_its_renewal	b8751885af61	6871714	1
+pgbattery	governor::lease::proofs::must_fail_an_answer_counts_from_its_arrival	b8751885af61	6871714	4
+pgbattery	governor::membership::proofs::a_voter_without_its_log_stops_voting_whenever_that_can_commit	725fffa760e6	6871714	0
+pgbattery	governor::network::proofs::a_header_is_peeked_once_it_has_arrived	0d3c3eb8c1eb	6871714	0
+pgbattery	governor::network::proofs::a_length_is_accepted_only_within_its_bounds	0d3c3eb8c1eb	6871714	0
+pgbattery	governor::network::proofs::a_type_byte_names_one_type	0d3c3eb8c1eb	6871714	5
+pgbattery	governor::network::proofs::any_bytes_decode_to_what_encodes_them_or_stay	0d3c3eb8c1eb	17
+pgbattery	governor::network::proofs::decoding_undoes_encoding	0d3c3eb8c1eb	60
+pgbattery	governor::network::proofs::must_fail_every_version_is_decoded	0d3c3eb8c1eb	6871714	5
+pgbattery	governor::raft::proofs::a_leader_opens_no_sooner_than_a_lease_after_its_term_began	f627164d8c4c	6871714	1
+pgbattery	governor::raft::proofs::a_quorum_is_a_fresh_ack_or_a_sole_voter	f627164d8c4c	6871714	0
+pgbattery	governor::raft::proofs::a_stalled_governor_extends_no_lease	f627164d8c4c	6871714	5
+pgbattery	governor::raft::proofs::must_fail_the_anchor_is_from_before_the_term	f627164d8c4c	6871714	3
+pgbattery	governor::raft::proofs::no_promise_outlives_the_hold_down	f627164d8c4c	6871714	10
+pgbattery	governor::raft::proofs::no_two_nodes_hold_authority_at_once	f627164d8c4c	6871714	7
+pgbattery	governor::reconciler::follow::proofs::a_claim_is_a_new_timeline	5f000e07c24f	6871714	0
+pgbattery	governor::reconciler::follow::proofs::a_hold_down_lasts_one_lease	5f000e07c24f	6871714	1
+pgbattery	governor::reconciler::follow::proofs::a_primary_opens_only_on_the_newest_claim	5f000e07c24f	6871714	0
+pgbattery	governor::reconciler::follow::proofs::whatever_may_be_writable_is_fenced	5f000e07c24f	6871714	0
+pgbattery	governor::reconciler::opening::proofs::a_primary_opens_only_over_commits_its_standbys_hold	f1edd6d53fe8	6871714	0
+pgbattery	governor::reconciler::replication::proofs::a_write_set_meets_every_majority_and_no_smaller_one_does	9f0e29d01081	6871714	0
+pgbattery	governor::reconciler::replication::proofs::must_fail_one_standby_fewer_is_enough	9f0e29d01081	6871714	0
+pgbattery	governor::reconciler::replication::proofs::sync_is_given_up_only_when_nobody_streams	9f0e29d01081	6871714	0
+pgbattery	governor::reconciler::replication::proofs::writes_open_only_over_the_durability_promised	9f0e29d01081	6871714	0
+pgbattery	governor::reconciler::voters::proofs::a_list_serves_only_voters_that_meet_its_commits	719702645ec4	6871714	0
+pgbattery	governor::settlement::proofs::a_hand_over_goes_to_the_most_wal_there_is	5640b0767bf6	22
+pgbattery	governor::settlement::proofs::an_answer_is_for_the_term_that_asks	5640b0767bf6	6871714	0
+pgbattery	governor::settlement::proofs::covering_is_the_order_of_wal_ends	5640b0767bf6	6871714	0
+pgbattery	governor::settlement::proofs::more_wal_takes_no_clearance_back	5640b0767bf6	6871714	3
+pgbattery	governor::settlement::proofs::must_fail_a_leader_opens_with_every_write	5640b0767bf6	6871714	3
+pgbattery	governor::settlement::proofs::must_fail_one_confirmation_fewer_is_enough	5640b0767bf6	6871714	3
+pgbattery	governor::settlement::proofs::no_leader_of_five_opens_without_a_write_there_is	5640b0767bf6	6871714	5
+pgbattery	governor::settlement::proofs::no_leader_of_four_opens_without_a_write_there_is	5640b0767bf6	6871714	5
+pgbattery	governor::settlement::proofs::no_leader_of_three_opens_without_a_write_there_is	5640b0767bf6	6871714	3
+pgbattery	governor::state_machine::proofs::a_new_pair_of_clusters_starts_with_one_owner	39843d651ff9	6871714	0
+pgbattery	governor::state_machine::proofs::a_node_takes_writes_only_on_its_own_clusters_authority	39843d651ff9	6871714	0
+pgbattery	governor::state_machine::proofs::a_timeline_that_may_end_alone_is_counted	39843d651ff9	6871714	1
+pgbattery	governor::state_machine::proofs::async_ends_with_the_entry_that_returns_to_sync	39843d651ff9	18
+pgbattery	governor::state_machine::proofs::must_fail_an_unnamed_recipient_owns_nothing	39843d651ff9	6871714	3
+pgbattery	governor::state_machine::proofs::must_fail_sync_may_return_before_the_standbys_have_it	39843d651ff9	6871714	0
+pgbattery	governor::state_machine::proofs::one_cluster_at_a_time_takes_client_writes	39843d651ff9	6871714	13
+pgbattery-core	lsn::proofs::an_lsn_is_read_as_pg_lsn_in_reads_it	9cb075816cf7	a55f246	13
+pgbattery-core	lsn::proofs::eight_hex_digits_reach_every_value	9cb075816cf7	a55f246	0
+pgbattery-core	lsn::proofs::must_fail_a_half_may_have_any_number_of_digits	9cb075816cf7	a55f246	1
+pgbattery-core	sql::proofs::a_literal_is_quoted_as_postgres_quotes_it	e54af5452d04	a55f246	75
+pgbattery-core	sql::proofs::an_identifier_is_quoted_as_postgres_quotes_it	e54af5452d04	a55f246	41
+pgbattery-core	sql::proofs::must_fail_a_backslash_needs_no_care	e54af5452d04	a55f246	0
+pgbattery-core	types::proofs::a_slot_this_cluster_writes_is_recognised	bf516864ed7f	a55f246	7
+pgbattery-core	types::proofs::no_two_names_are_read_as_one_node	bf516864ed7f	a55f246	4
+pgbattery-core	types::proofs::positions_compare_timeline_first	bf516864ed7f	a55f246	0
+pgbattery-supervisor	process::follow::proofs::a_former_primary_stops_for_no_leader_it_cannot_place	ce2fa578a175	5b283e5	0
+pgbattery-supervisor	process::follow::proofs::a_gap_costs_the_directory_only_on_an_answer	ce2fa578a175	5b283e5	0
+pgbattery-supervisor	process::follow::proofs::a_standby_follows_by_name_only_on_the_leaders_history	ce2fa578a175	5b283e5	0
+pgbattery-supervisor	process::follow::proofs::must_fail_two_unknown_lineages_match	ce2fa578a175	5b283e5	0
+pgbattery-supervisor	process::follow::proofs::only_the_committed_lineage_is_followed	ce2fa578a175	5b283e5	0
+pgbattery-supervisor	process::follow::proofs::the_leaders_timeline_is_the_one_postgres_reads	ce2fa578a175	5b283e5	0
+pgbattery-supervisor	process::rewind::proofs::a_failed_rewind_discards_only_a_directory_it_broke	750a9fcd7046	5b283e5	0
+pgbattery-supervisor	process::rewind::proofs::a_rewind_is_refused_only_for_what_may_be_acknowledged	750a9fcd7046	5b283e5	0
+pgbattery-supervisor	process::rewind::proofs::a_rewind_never_discards_more_than_the_rpo_of_an_async_timeline	750a9fcd7046	5b283e5	0
+pgbattery-supervisor	process::rewind::proofs::a_rewind_reports_exactly_what_it_discards	750a9fcd7046	5b283e5	0
+pgbattery-supervisor	process::rewind::proofs::must_fail_a_forgotten_async_timeline_is_discarded	750a9fcd7046	5b283e5	0
+pgbattery-supervisor	process::standing::proofs::a_crashed_primary_is_cloned_exactly_when_it_lost_wal	b9dd9cada454	5b283e5	42
+pgbattery-supervisor	process::standing::proofs::a_history_leaves_a_timeline_where_the_loop_says	b9dd9cada454	5b283e5	8
+pgbattery-supervisor	process::standing::proofs::must_fail_a_node_behind_the_leader_is_on_its_history	b9dd9cada454	5b283e5	5
+pgbattery-supervisor	process::standing::proofs::must_fail_the_leader_came_on_the_timeline_it_left	b9dd9cada454	5b283e5	2
+pgbattery-supervisor	process::standing::proofs::the_fork_is_the_first_byte_the_leader_lacks	b9dd9cada454	5b283e5	12
+pgbattery-supervisor	process::standing::proofs::the_fork_names_the_oldest_timeline_past_it	b9dd9cada454	5b283e5	12
+pgbattery-supervisor	process::standing::proofs::the_wal_before_a_position_is_on_one_timeline	b9dd9cada454	5b283e5	8
+pgbattery-supervisor	process::timelines::proofs::a_history_file_is_named_as_postgres_names_it	d160c7be8323	5b283e5	37
+pgbattery-supervisor	process::timelines::proofs::a_history_file_is_one_exactly_when_postgres_says_so	d160c7be8323	5b283e5	3
+pgbattery-supervisor	process::timelines::proofs::must_fail_any_eight_hex_digits_name_a_timeline	d160c7be8323	5b283e5	0

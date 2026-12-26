@@ -13,6 +13,8 @@ pub mod clock;
 pub mod constants;
 pub mod error;
 pub mod lsn;
+#[cfg(kani)]
+pub mod proof_support;
 pub mod sql;
 pub mod types;
 

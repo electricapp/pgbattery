@@ -20,6 +20,9 @@ use crate::governor::raft::FenceState;
 
 use super::{ConnectionHandler, RECONNECT_BACKOFF, write_all_within_deadline};
 
+#[cfg(kani)]
+mod proofs;
+
 /// Where a session's queries go: the one routing answer every gateway
 /// decision reads (`STATE_MACHINE` §6).
 ///

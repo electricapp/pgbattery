@@ -167,7 +167,7 @@ the donor does not hold authority, so it still cannot arm.
   backwards step.
 - Does **not** claim "no two primaries share a timeline" — false in the partition
   model. Single-primary safety lives in `lease_fencing.tla` (Raft); the `pg_rewind`
-  data-loss gate is covered by Rust unit tests for `rewind_divergence_decision`.
+  data-loss gate is proved over `rewind_divergence_decision` itself.
 
 ## Checked against the running binary
 
@@ -190,6 +190,10 @@ An event evicted before it was read makes an instance unverifiable, never
 violated.
 
 ## Code mapping
+
+The specs check which steps can follow which. What the functions that take those
+steps do, for every term, time and position, is proved over the shipped code:
+`proofs/ledger.tsv` says which definition here each proof implements.
 
 Each spec's header maps its TLA+ variables and actions to the Rust that implements
 them, by file and function (not line number, which rots). The supervisor lives in

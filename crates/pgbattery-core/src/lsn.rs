@@ -1,6 +1,9 @@
 //! `PostgreSQL`'s hexadecimal names for a place in the WAL, read exactly as
 //! `PostgreSQL` reads them.
 
+#[cfg(kani)]
+mod proofs;
+
 /// Parse an LSN such as `0/16B3C90` as `pg_lsn_in` does: two halves of one to
 /// eight hex digits. Whitespace around it is dropped.
 #[must_use]

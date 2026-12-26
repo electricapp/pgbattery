@@ -21,6 +21,9 @@ use crate::governor::state_machine::{ClusterState, NodeId};
 use crate::governor::storage::{LogEntry, RedbLogStorage};
 use crate::supervisor::{ReplicationStat, ReplicationState, SyncState};
 
+#[cfg(kani)]
+mod proofs;
+
 /// Consecutive slot-drop failures before the warning becomes an error.
 const SLOT_DROP_FAILURE_ESCALATION: u32 = 5;
 

@@ -23,6 +23,9 @@ use super::raft::FenceState;
 use super::state_machine::NodeId;
 use crate::observability::spec_trace::{self, SpecEvent};
 
+#[cfg(kani)]
+pub(super) mod proofs;
+
 /// Default lease duration - conservative value
 /// Leader must renew within this window or lose write authority
 pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(2);

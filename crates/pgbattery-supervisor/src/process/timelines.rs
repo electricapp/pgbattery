@@ -14,6 +14,9 @@ use tokio::fs;
 use super::Supervisor;
 use super::config_files::{with_auto_conf_setting, write_file_durably_in};
 
+#[cfg(kani)]
+mod proofs;
+
 /// The timeline a `pg_wal` history file names, from `0000000A.history`: eight
 /// digits, and upper case only, as `PostgreSQL` has it.
 fn history_timeline(name: &str) -> Option<u32> {

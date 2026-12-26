@@ -15,7 +15,7 @@ mod clearance;
 pub(crate) mod follow;
 mod management;
 mod opening;
-mod replication;
+pub(crate) mod replication;
 mod voters;
 
 pub(crate) use management::{HttpManagement, Management};

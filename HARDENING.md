@@ -266,12 +266,11 @@ wait, the case contract L4 leaves open.
 
 A test samples; a proof covers every input within its stated bounds. The
 decisions that carry the contracts are small pure functions, which is what
-[Kani](https://github.com/model-checking/kani) checks. The rules are
-[pgrust](https://github.com/malisper/pgrust/tree/main/proofs)'s: prove the
-shipped function and never a copy of it; where PostgreSQL has the same function,
-prove the two equal; keep one ledger that states each proof's bounds and never
-calls a test a proof; keep proofs that must fail, so that a broken rig cannot
-pass; and treat every counterexample as a finding.
+[Kani](https://github.com/model-checking/kani) checks, after the method of
+[pgrust](https://github.com/malisper/pgrust/tree/main/proofs).
+`proofs/ledger.tsv` lists each one with its bounds and what it assumes, and
+`proofs/README.md` gives the rules. A new decision of that kind gets a row there
+and a proof in the commit that adds it.
 
 ## Accepted risks
 
@@ -388,11 +387,9 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** each behaviour the model claims is compared, and changing the
       model in any of them fails the test.
 
-- [ ] **Prove the decisions that carry the contracts** with Kani (Tier 7): the
-      clearing of a leader, the lease and the hold-down, what a rewind may discard, the sync
-      quorum, LSN and timeline parsing, and the frame codec.
-      **Done when** a ledger lists each with its bounds, CI checks them, and each
-      family has a proof that must fail.
+- [ ] **See the proofs hold in CI** (Tier 7). They have run on a Mac alone, and
+      `proofs.yml` has yet to run.
+      **Done when** a push and a nightly run of `proofs.yml` are green.
 
 - [ ] **Run Jepsen with clocks that jump** (Tier 6). `jepsen.yml` has a test for
       it, on virtual machines, since containers share their host's clock. It has

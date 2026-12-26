@@ -12,6 +12,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(kani)]
+mod proofs;
+
 /// Node identifier type.
 pub type NodeId = u64;
 

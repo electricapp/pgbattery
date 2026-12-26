@@ -44,7 +44,7 @@ src/                           — root crate (`pgbattery` binary)
   commands/                    — backup/restore
 
 crates/
-  pgbattery-core/src/          — clock, constants, error, types
+  pgbattery-core/src/          — clock, constants, error, lsn, sql, types
   pgbattery-supervisor/src/    — PostgreSQL process mgmt (process/, session.rs, backup.rs)
 ```
 
@@ -104,24 +104,25 @@ scripts/dev-image.sh && ./testing/ci_runner.py --suite ha-parallel --case <id> -
 
 Know which layer covers a change before adding another. For counts: `./testing/ci_runner.py --list`, `cargo test --workspace`.
 
-| Layer                   | Where                                     | What it checks                                                                       |
-| ----------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------ |
-| Rust unit tests         | inline `mod tests`                        | Pure decision functions (`process/`, gateway handlers, `state_machine.rs`)           |
-| Property tests          | `proptest!`                               | Clearing a leader, promotion gate, `rewind_divergence_decision`, sync-standby quorum |
-| Storage conformance     | openraft's own `Suite` in `storage.rs`    | Log/SM stores + crash-recovery / durability-pin                                      |
-| In-process elections    | `src/governor/cluster_tests.rs`           | Pre-vote, transfer, isolation: 3 Raft nodes over the real transport                  |
-| Simulation              | `src/governor/simulation/`                | Seeded failovers: production governor and reconciler; model net, disk and PG         |
-| TLA+                    | `tla/` (`make check`)                     | One spec per safety argument; `tla/README.md` lists what each proves                 |
-| Fuzzing                 | `fuzz/`                                   | PG wire, query analysis, Raft RPC, snapshot decode, LSN parse                        |
-| Docker HA matrix        | `testing/ci_runner.py` + `ci_matrix.yaml` | Real 3-node faults; cases cite contract IDs                                          |
-| Transactional anomaly   | `linearizability_register.py` + Elle      | Strict serializability + in-tree WGL                                                 |
-| Durability/split-brain  | `correctness_lite.py`                     | History invariants + log-grep                                                        |
-| Single-writer oracle    | `dual_writability_prober.py`              | L1 via concurrent writes to all internal PG ports                                    |
-| Dirty crash             | `durability_crash.py`                     | W1/R2 on LazyFS; `cluster-crash` is the R2 test                                      |
-| Torn writes (PG / redb) | `torn_write.py` / `torn_raft.py`          | Half-written pages/segments/`raft.db` never silent                                   |
-| Disk exhaustion         | `wal_enospc.py`                           | W1 at WAL segment alloc + concurrent L1                                              |
-| Join/rejoin edges       | `join_edges.py`                           | Clone/slot/learner/wiped-node edges; every voter holds the Raft log                  |
-| Harness self-tests      | `testing/test_*.py`                       | Checkers/oracles/faults can fail                                                     |
+| Layer                   | Where                                     | What it checks                                                               |
+| ----------------------- | ----------------------------------------- | ---------------------------------------------------------------------------- |
+| Rust unit tests         | inline `mod tests`                        | Pure decision functions (`process/`, gateway handlers, `state_machine.rs`)   |
+| Proofs (Kani)           | `<module>/proofs.rs`, `proofs/`           | Decisions that carry the contracts, for every input in `proofs/ledger.tsv`   |
+| Property tests          | `proptest!`                               | Hand-overs, voter changes and sync lists, past the sizes the proofs reach    |
+| Storage conformance     | openraft's own `Suite` in `storage.rs`    | Log/SM stores + crash-recovery / durability-pin                              |
+| In-process elections    | `src/governor/cluster_tests.rs`           | Pre-vote, transfer, isolation: 3 Raft nodes over the real transport          |
+| Simulation              | `src/governor/simulation/`                | Seeded failovers: production governor and reconciler; model net, disk and PG |
+| TLA+                    | `tla/` (`make check`)                     | One spec per safety argument; `tla/README.md` lists what each proves         |
+| Fuzzing                 | `fuzz/`                                   | PG wire, query analysis, Raft RPC, snapshot decode, LSN parse                |
+| Docker HA matrix        | `testing/ci_runner.py` + `ci_matrix.yaml` | Real 3-node faults; cases cite contract IDs                                  |
+| Transactional anomaly   | `linearizability_register.py` + Elle      | Strict serializability + in-tree WGL                                         |
+| Durability/split-brain  | `correctness_lite.py`                     | History invariants + log-grep                                                |
+| Single-writer oracle    | `dual_writability_prober.py`              | L1 via concurrent writes to all internal PG ports                            |
+| Dirty crash             | `durability_crash.py`                     | W1/R2 on LazyFS; `cluster-crash` is the R2 test                              |
+| Torn writes (PG / redb) | `torn_write.py` / `torn_raft.py`          | Half-written pages/segments/`raft.db` never silent                           |
+| Disk exhaustion         | `wal_enospc.py`                           | W1 at WAL segment alloc + concurrent L1                                      |
+| Join/rejoin edges       | `join_edges.py`                           | Clone/slot/learner/wiped-node edges; every voter holds the Raft log          |
+| Harness self-tests      | `testing/test_*.py`                       | Checkers/oracles/faults can fail                                             |
 
 Contracts: `docs/CONTRACTS.md` (W1–W3, L1–L3, V1–V2, S1–S2, R1–R2). FATAL = release-blocking.
 
@@ -135,6 +136,7 @@ Python harnesses use `#!/usr/bin/env -S uv run --project testing python` (`testi
 | `elle.yml`                                             | `kill` smoke                                                                                                      | full attack matrix, 03:00 UTC       |
 | `tla.yml`                                              | every spec                                                                                                        | larger bounds, 03:40 UTC            |
 | `ci.yml` / `simulation.yml`                            | the simulation's corpus, its planted bugs, 5_000 new seeds                                                        | new seeds on 8 machines, 01:30 UTC  |
+| `proofs.yml`                                           | the ledger, and every proof of the `push` tier                                                                    | all proofs, 02:20 UTC               |
 | `correctness-lite.yml`, `fuzz.yml`, `supply-chain.yml` | see workflow                                                                                                      | —                                   |
 
 `ci.yml`'s `simulation` job runs every failure kept in `src/governor/simulation/corpus/` and seeds no run before it had; `simulation.yml` searches for 50 minutes on eight machines. A failure prints the smallest schedule that still fails, the commands that replay it and the seed, and the corpus file to commit with the fix. Locally `PGBATTERY_SIM_SEED=<first> PGBATTERY_SIM_RUNS=<n> cargo test --lib simulation::no_seed -- --nocapture`; a seed alone prints its whole history. The other variables, and where to add a fault or a situation, are in `src/governor/simulation/mod.rs`.
@@ -177,4 +179,5 @@ Full incident list and exit criteria live in `HARDENING.md`. Short version:
 - `docs/MEMBERSHIP.md` — membership operations
 - `docs/RUNBOOK.md`, `docs/DEPLOYMENT.md`, `docs/RELEASING.md` — operations
 - `tla/README.md` — what each spec proves / does not
+- `proofs/README.md`, `proofs/ledger.tsv` — what is proved of each function, its bounds and assumptions
 - `HARDENING.md` — verification gaps and fault-effect discipline

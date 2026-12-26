@@ -15,6 +15,9 @@ use parking_lot::RwLock;
 use pgbattery_core::{NodeId, WalEnd};
 use serde::{Deserialize, Serialize};
 
+#[cfg(kani)]
+mod proofs;
+
 /// A leader's question to every member: where does your WAL end in my term?
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskSettled {

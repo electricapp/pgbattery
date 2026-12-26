@@ -2,6 +2,9 @@
 
 use std::iter::once;
 
+#[cfg(kani)]
+mod proofs;
+
 /// `value` as a string literal, as `quote_literal` writes it: the same string
 /// whatever `standard_conforming_strings` says.
 #[must_use]

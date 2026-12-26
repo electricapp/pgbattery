@@ -20,6 +20,9 @@ use super::voter_change::Held;
 use crate::config::constants::{MGMT_API_JOIN_MAX_RETRIES, MGMT_API_JOIN_RETRY_DELAY_MS};
 use crate::error::{Error, Result};
 
+#[cfg(kani)]
+mod proofs;
+
 /// What a node that asks to join already is to the cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {

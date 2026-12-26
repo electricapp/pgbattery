@@ -10,6 +10,9 @@ use crate::governor::fence::{TICK_SQL_BUDGET, budget_ms};
 use crate::governor::pg_control::PgControl;
 use crate::supervisor::PgWriteState;
 
+#[cfg(kani)]
+mod proofs;
+
 /// Why writes, and with them reads through any gateway, stay closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StaysClosed {

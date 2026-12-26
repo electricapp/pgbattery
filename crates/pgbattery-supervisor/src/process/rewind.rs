@@ -16,6 +16,9 @@ use tokio::time::sleep;
 
 use super::{FollowTerms, Supervisor, bounded_peer_conninfo};
 
+#[cfg(kani)]
+mod proofs;
+
 /// Hard wall-clock budget for the *entire* rewind sequence (pre-flight wait +
 /// retry loop + each command). Without this an unreachable source can stretch
 /// demote latency unpredictably, pinning the supervisor mutex and stalling
@@ -1033,7 +1036,7 @@ mod tests {
     }
 
     /// Pins the published async RPO. Changing it is a data-safety decision,
-    /// not a drive-by; the boundary itself is a property test below.
+    /// not a drive-by; the boundary itself is proved (`rewind/proofs.rs`).
     #[test]
     fn test_rewind_divergence_threshold_value() {
         use pgbattery_core::constants::PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
@@ -1331,101 +1334,5 @@ mod tests {
             )),
             RewindRecovery::RestartInPlace
         );
-    }
-
-    /// Property tests over the pure `pg_rewind` data-loss gate.
-    mod props {
-        use super::*;
-        use proptest::prelude::*;
-
-        /// Increasing severity: `Safe` < `WithinTolerance` < `Refuse`.
-        const fn severity(decision: RewindDecision) -> u8 {
-            match decision {
-                RewindDecision::Safe => 0,
-                RewindDecision::WithinTolerance { .. } => 1,
-                RewindDecision::Refuse { .. } => 2,
-            }
-        }
-
-        proptest! {
-            /// The gate is monotone in divergence magnitude: pushing the local
-            /// WAL further ahead of the source can only ever make the decision
-            /// stricter. Non-monotonicity would mean some larger divergence
-            /// slips through as `Proceed` while a smaller one is refused.
-            #[test]
-            fn prop_rewind_decision_monotone_in_divergence(
-                fork in 0u64..u64::MAX / 2,
-                async_through in 0u32..4,
-                lower_ahead in 0u64..256 * 1024 * 1024,
-                extra_ahead in 0u64..256 * 1024 * 1024,
-            ) {
-                let lower = fork.saturating_add(lower_ahead);
-                let higher = lower.saturating_add(extra_ahead);
-                let decide = |local| rewind_divergence_decision(local, fork_at(fork), async_through);
-                let lower_decision = decide(lower);
-                let higher_decision = decide(higher);
-                prop_assert!(
-                    severity(lower_decision) <= severity(higher_decision),
-                    "local {lower} gave {lower_decision:?} but local {higher} \
-                     gave the weaker {higher_decision:?}"
-                );
-            }
-
-            /// Exact classification, including the reported byte count that the
-            /// operator-facing error carries.
-            #[test]
-            fn prop_rewind_decision_classification_is_exact(
-                ahead in -64i64 * 1024 * 1024..64 * 1024 * 1024,
-                fork in 1u64 << 32..u64::MAX / 2,
-                async_through in 0u32..4,
-            ) {
-                let local = fork.saturating_add_signed(ahead);
-                let decision = rewind_divergence_decision(local, fork_at(fork), async_through);
-                if local <= fork {
-                    prop_assert_eq!(decision, RewindDecision::Safe);
-                } else {
-                    let divergence_bytes = local - fork;
-                    let expected = if async_through < 2
-                        || divergence_bytes <= PG_REWIND_DIVERGENCE_THRESHOLD_BYTES
-                    {
-                        RewindDecision::WithinTolerance { divergence_bytes }
-                    } else {
-                        RewindDecision::Refuse { divergence_bytes }
-                    };
-                    prop_assert_eq!(decision, expected);
-                }
-            }
-
-            /// Documented boundary rule: divergence *exactly* at the threshold
-            /// proceeds (`<=`, so boundary conditions cannot deadlock
-            /// failover), one byte further refuses.
-            #[test]
-            fn prop_rewind_decision_threshold_boundary(fork in 0u64..u64::MAX / 4) {
-                let threshold = PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
-                prop_assert_eq!(
-                    rewind_divergence_decision(fork + threshold, fork_at(fork), 2),
-                    RewindDecision::WithinTolerance { divergence_bytes: threshold }
-                );
-                prop_assert_eq!(
-                    rewind_divergence_decision(fork + threshold + 1, fork_at(fork), 2),
-                    RewindDecision::Refuse { divergence_bytes: threshold + 1 }
-                );
-            }
-
-            /// Local WAL ending at or before the fork has nothing for
-            /// `pg_rewind` to discard, so it is unconditionally safe.
-            #[test]
-            fn prop_rewind_never_refuses_when_local_not_past_the_fork(
-                local: u64,
-                behind_by: u64,
-                async_through: u32,
-            ) {
-                let fork = fork_at(local.saturating_add(behind_by));
-                prop_assert_eq!(
-                    rewind_divergence_decision(local, fork, async_through),
-                    RewindDecision::Safe
-                );
-            }
-        }
     }
 }

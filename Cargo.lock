@@ -2781,7 +2781,6 @@ dependencies = [
  "pg_query",
  "pgbattery-core",
  "postgres-protocol",
- "proptest",
  "tar",
  "tempfile",
  "tokio",

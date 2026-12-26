@@ -18,6 +18,9 @@ use crate::governor::state_machine::{ClusterState, NodeId, TimelineClaim, Timeli
 use crate::observability::spec_trace::{self, SpecEvent};
 use crate::supervisor::{CommitsWait, Followed, NO_STANDBY, Timelines};
 
+#[cfg(kani)]
+mod proofs;
+
 /// What a leader whose standby must promote does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PromotionStep {
