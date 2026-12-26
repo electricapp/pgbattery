@@ -266,9 +266,9 @@ hosts, sharing nothing with the harnesses here (`jepsen/README.md`). A plain
 PostgreSQL under the same workload is the control: an anomaly it shows too is
 not ours.
 
-What it does not reach: clocks, which containers share with their host, and
-storage faults. No schedule crashes a single backend, or cancels a commit's
-wait, the case contract L4 leaves open.
+What it does not reach: storage faults, and clocks beyond one test, which runs on
+virtual machines, since containers share their host's. No schedule crashes a
+single backend, or cancels a commit's wait, the case contract L4 leaves open.
 
 ## Tier 7 — Proofs of the shipped code
 
@@ -393,12 +393,6 @@ Tasks carry no size estimate: every one of them is in scope now.
 - [ ] **See the proofs hold in CI** (Tier 7). They have run on a Mac alone, and
       `proofs.yml` has yet to run.
       **Done when** a push and a nightly run of `proofs.yml` are green.
-
-- [ ] **Run Jepsen with clocks that jump** (Tier 6). `jepsen.yml` has a test for
-      it, on virtual machines, since containers share their host's clock. It has
-      yet to run.
-      **Done when** that test is green and its clock faults are seen to have moved
-      a primary's clock.
 
 - [ ] **Prove the red-nightly issue live.** `red-nightly.yml` keeps one issue
       per scheduled workflow whose newest scheduled run is not green, and only
