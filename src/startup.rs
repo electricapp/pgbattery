@@ -1,6 +1,7 @@
 //! How a node that starts finds its place: back in the cluster its Raft store
 //! names, taken in by one that runs, or founding its own.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,12 +14,14 @@ use crate::observability::management_api::MemberInfo;
 
 pub(crate) mod http;
 
-/// Attempts a node gets to be taken in anew before its start fails.
-const JOIN_ATTEMPTS: u32 = 12;
-const JOIN_RETRY: Duration = Duration::from_secs(2);
+/// How long a node that starts waits for one peer to answer a question. It may
+/// be the leader that the others wait for this node to replace.
+const PATIENCE: Duration = Duration::from_secs(3);
 
-/// How long a node that starts waits for one peer to list its members.
-const LISTING_PATIENCE: Duration = Duration::from_secs(3);
+/// Between two rounds of asking for a leader, and how many of them pass before
+/// the log says again what is wrong.
+const RETRY: Duration = Duration::from_secs(2);
+const SAYS_SO_EVERY: u32 = 15;
 
 /// How this process came to run the node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,13 +29,32 @@ pub(crate) enum Start {
     /// May found a cluster if there is none to return to.
     Bootstrap,
     Resume,
-    /// The leader has just taken this node in with an empty log.
+    /// The leader has just taken this node in with an empty log, or an operator
+    /// vouches that it may vote with one.
     Joined,
+}
+
+/// What `pgbattery join` was told.
+#[derive(Debug, Clone, Default)]
+pub struct JoinOptions {
+    /// The management address of a member.
+    pub peer: String,
+    /// Have the leader promote this node once it is caught up.
+    pub voter: bool,
+    /// An operator vouches that `peer` and this node, which lost its Raft log,
+    /// are all the voters there are.
+    pub one_of_two: bool,
+    /// And that whoever else the peer lists is gone for good, with what only
+    /// that node holds.
+    pub accept_write_loss: bool,
 }
 
 /// What a starting node asks of the members already running. A peer is named by
 /// its management address.
 pub(crate) trait Peers: Sync {
+    /// Which node `peer` is.
+    fn id(&self, peer: &str) -> impl Future<Output = Result<NodeId>> + Send;
+
     /// The members of the cluster `peer` is in, as that peer knows them.
     fn members(&self, peer: &str) -> impl Future<Output = Result<Vec<MemberInfo>>> + Send;
 
@@ -65,31 +87,30 @@ pub(crate) trait Remains: Sync {
 }
 
 /// `pgbattery join`: resume with the Raft log this node has, or have the
-/// leader that `peer` names take it in with none.
+/// leader take it in with none.
 ///
 /// Resuming is right only while the cluster still lists this node. Removed, its
 /// log is stale against the cluster's committed term and it would refuse every
 /// heartbeat, so the log goes first.
 ///
-/// The `others` are the peers its configuration names. A voter without its log
-/// returns through any of them while `peer` is down: that one may be waiting for
-/// this node, as the peer it was itself started with.
+/// The leader may be known to the peer it is `told` to join through, or to one
+/// of the `others` its configuration names.
 ///
 /// Whatever database there is stays. It may be the last to hold an acknowledged
 /// write: the reconciler goes on from it, rewinds it or replaces it, once a
 /// leader has opened, as for any node that comes back.
 ///
 /// # Errors
-/// No leader took this node in, or its database is not shown to be the
-/// cluster's.
+/// The leader did not take this node in, its database is not shown to be the
+/// cluster's, or the peer's list contradicts the operator who vouches for it.
 pub(crate) async fn join(
     peers: &impl Peers,
     remains: &impl Remains,
     node_id: NodeId,
-    peer: &str,
+    told: &JoinOptions,
     others: &[String],
-    voter: bool,
 ) -> Result<Start> {
+    let peer = told.peer.as_str();
     if remains.has_raft_membership()? {
         let members = listing(peers, peer).await;
         match members.map(|members| members.iter().any(|m| m.node_id == node_id)) {
@@ -126,20 +147,125 @@ pub(crate) async fn join(
     }
 
     info!(node_id, %peer, "Starting pgbattery join process");
-    let leader = match peers.leader(peer).await {
-        Ok(leader) => leader,
-        // There may be none until this node votes, or `peer` may be down.
-        // `place` settles that with whoever answers.
-        Err(e) if is_voter(peers, peer, others, node_id).await => {
-            warn!(node_id, error = %e, "A voter without its Raft log finds no leader");
-            return Ok(Start::Resume);
-        }
-        Err(e) => return Err(e),
-    };
+    let named = Some(peer);
+    if told.one_of_two && leader_by(peers, named, others, node_id).await.is_none() {
+        check_one_of_two(peers, node_id, told, others).await?;
+        refuse_foreign_database(remains, peers.lineage(peer).await).await?;
+        warn!(node_id, %peer, "Returning without a leader's word, on an operator's");
+        return Ok(Start::Joined);
+    }
+    let leader = wait_for_leader(peers, named, others, node_id).await;
     let leader_lineage = peers.lineage(&leader).await;
     refuse_foreign_database(remains, leader_lineage).await?;
-    peers.register(&leader, voter).await?;
+    peers.register(&leader, told.voter).await?;
     Ok(Start::Joined)
+}
+
+/// The leader, by the peer an operator `named` or by one of the `others` that
+/// lists this node. One that does not may have founded a cluster of its own
+/// under a member's id.
+async fn leader_by(
+    peers: &impl Peers,
+    named: Option<&str>,
+    others: &[String],
+    node_id: NodeId,
+) -> Option<String> {
+    for addr in named.into_iter().chain(others.iter().map(String::as_str)) {
+        if named != Some(addr) && !lists(peers, addr, node_id).await {
+            continue;
+        }
+        if let Ok(Ok(leader)) = tokio::time::timeout(PATIENCE, peers.leader(addr)).await {
+            return Some(leader);
+        }
+    }
+    None
+}
+
+async fn wait_for_leader(
+    peers: &impl Peers,
+    named: Option<&str>,
+    others: &[String],
+    node_id: NodeId,
+) -> String {
+    let mut rounds = 0u32;
+    loop {
+        if let Some(leader) = leader_by(peers, named, others, node_id).await {
+            return leader;
+        }
+        if rounds.is_multiple_of(SAYS_SO_EVERY) {
+            warn!(
+                ?named,
+                ?others,
+                "No leader takes node {node_id} in, and without its Raft log it may not vote \
+                 before one does. It goes on asking. If only two nodes vote, the other one cannot \
+                 lead without this one, and an operator has to vouch for it. First make sure of what \
+                 no list shows: since the other voter last heard from this node, was it removed, or \
+                 was anybody added or promoted? If neither, and if the other voter has its data, \
+                 start this node once with `pgbattery join --peer <the other voter> --node-id \
+                 {node_id} --one-of-two`."
+            );
+        }
+        rounds = rounds.wrapping_add(1);
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+/// Whether anybody contradicts the operator who vouches that there are only the
+/// two voters, this node and the one it is told of.
+///
+/// The other voter's list proves nothing. This node may have led on without its
+/// hearing of it, with a third one that is the last to hold what was
+/// acknowledged since. That one has it in its own log, so all are asked, and a
+/// learner of the other voter has to answer.
+async fn check_one_of_two(
+    peers: &impl Peers,
+    node_id: NodeId,
+    told: &JoinOptions,
+    others: &[String],
+) -> Result<()> {
+    let peer = &told.peer;
+    let (other, voters, learners) = views(peers, peer).await?;
+    anyhow::ensure!(
+        other != node_id && voters == BTreeSet::from([node_id, other]),
+        "--one-of-two is for two voters, with the other one as the peer. {peer} is node {other} \
+         and lists the voters {voters:?}; this is node {node_id}."
+    );
+    let mut unheard: BTreeSet<NodeId> = learners.iter().map(|m| m.node_id).collect();
+    // One that joined after this node was configured is known to the peer alone.
+    let known = learners.iter().filter_map(|m| m.mgmt_addr.as_ref());
+    for addr in others.iter().chain(known) {
+        let Ok((id, theirs, _)) = views(peers, addr).await else {
+            continue;
+        };
+        if theirs.is_empty() {
+            continue;
+        }
+        anyhow::ensure!(
+            theirs == voters,
+            "Node {id} at {addr} lists the voters {theirs:?}, not just {voters:?}. If it is a \
+             member, start this node without --one-of-two. Only if it was removed, stop it and \
+             repeat this."
+        );
+        unheard.remove(&id);
+    }
+    anyhow::ensure!(
+        unheard.is_empty() || told.accept_write_loss,
+        "Node {other} also lists {unheard:?}, which may have become a voter without node {other} \
+         hearing of it, and be the last to hold acknowledged writes. It does not answer. Bring it \
+         back and repeat this. Only if it is gone for good, add --accept-write-loss."
+    );
+    Ok(())
+}
+
+/// Which node `peer` is, and the voters and the learners it lists.
+async fn views(
+    peers: &impl Peers,
+    peer: &str,
+) -> Result<(NodeId, BTreeSet<NodeId>, Vec<MemberInfo>)> {
+    let id = tokio::time::timeout(PATIENCE, peers.id(peer)).await??;
+    let members = listing(peers, peer).await?.into_iter();
+    let (voters, learners): (Vec<_>, Vec<_>) = members.partition(|m| m.role == MemberRole::Voter);
+    Ok((id, voters.iter().map(|m| m.node_id).collect(), learners))
 }
 
 /// Refuse to join with a database that is not shown to be this cluster's: the
@@ -178,11 +304,11 @@ pub(crate) enum Place {
 ///
 /// A node whose store is gone while a live cluster still counts on it is taken
 /// in anew: founding a second cluster would put an impostor under its id, and
-/// mint a lineage that no member follows.
+/// mint a lineage that no member follows. It waits for as long as there is no
+/// leader to do that, whatever the lists say of who votes.
 ///
 /// # Errors
-/// The cluster that lists this node did not take it in, or none lists it and
-/// it may not found one.
+/// No cluster lists this node, and it may not found one.
 pub(crate) async fn place(
     peers: &impl Peers,
     addrs: &[String],
@@ -193,14 +319,16 @@ pub(crate) async fn place(
     if is_member || start == Start::Joined {
         return Ok(Place::Member);
     }
-    if let Some((peer, voters)) = listed_by(peers, addrs, node_id).await {
-        warn!(
-            node_id,
-            %peer,
-            "No Raft state, and a peer's cluster lists this node; joining it anew"
-        );
-        start_over(peers, peer, voters).await?;
-        return Ok(Place::Member);
+    for peer in addrs {
+        if lists(peers, peer, node_id).await {
+            warn!(
+                node_id,
+                %peer,
+                "No Raft state, and a peer's cluster lists this node; joining it anew"
+            );
+            start_over(peers, addrs, node_id).await;
+            return Ok(Place::Member);
+        }
     }
     if start == Start::Bootstrap {
         return Ok(Place::Founder);
@@ -212,58 +340,28 @@ pub(crate) async fn place(
     )
 }
 
-/// The members `peer` lists, if it answers soon. It may be the leader that the
-/// others wait for this node to replace.
+/// The members `peer` lists, if it answers soon.
 async fn listing(peers: &impl Peers, peer: &str) -> Result<Vec<MemberInfo>> {
-    tokio::time::timeout(LISTING_PATIENCE, peers.members(peer)).await?
+    tokio::time::timeout(PATIENCE, peers.members(peer)).await?
 }
 
-/// Whether `peer`, or one of the `others`, lists this node as a voter.
-async fn is_voter(peers: &impl Peers, peer: &str, others: &[String], node_id: NodeId) -> bool {
-    for addr in std::iter::once(peer).chain(others.iter().map(String::as_str)) {
-        let members = listing(peers, addr).await.unwrap_or_default();
-        let mut voters = members.iter().filter(|m| m.role == MemberRole::Voter);
-        if voters.any(|m| m.node_id == node_id) {
-            return true;
-        }
-    }
-    false
-}
-
-/// The first of `addrs` whose cluster lists this node, and how many voters that
-/// has.
-async fn listed_by<'a>(
-    peers: &impl Peers,
-    addrs: &'a [String],
-    node_id: NodeId,
-) -> Option<(&'a str, usize)> {
-    for addr in addrs {
-        let Ok(members) = listing(peers, addr).await else {
-            continue;
-        };
-        if members.iter().any(|m| m.node_id == node_id) {
-            let voters = members.iter().filter(|m| m.role == MemberRole::Voter);
-            return Some((addr, voters.count()));
-        }
-    }
-    None
+/// Whether `peer` says that this node is in its cluster.
+async fn lists(peers: &impl Peers, peer: &str, node_id: NodeId) -> bool {
+    let members = listing(peers, peer).await.unwrap_or_default();
+    members.iter().any(|m| m.node_id == node_id)
 }
 
 /// Have the leader take this node in with an empty log, before Raft starts
-/// here: until then the cluster counts this node for a log it lost.
-async fn start_over(peers: &impl Peers, peer: &str, voters: usize) -> Result<()> {
-    let joined = retry_join_step(JOIN_ATTEMPTS, JOIN_RETRY, || async {
-        let leader = peers.leader(peer).await?;
-        peers.register(&leader, false).await
-    });
-    match joined.await {
-        // The other of two voters holds everything that committed, and cannot
-        // lead without this one's vote.
-        Err(e) if voters == 2 => {
-            warn!(error = %e, "Returning as one of two voters without a leader's word");
-            Ok(())
+/// here: until then the cluster counts this node for a log it lost. It may
+/// refuse for reasons outside this node, and is asked again then.
+async fn start_over(peers: &impl Peers, addrs: &[String], node_id: NodeId) {
+    loop {
+        let leader = wait_for_leader(peers, None, addrs, node_id).await;
+        match peers.register(&leader, false).await {
+            Ok(()) => return,
+            Err(e) => warn!(node_id, %leader, error = %e, "Not taken in; asking again"),
         }
-        joined => joined,
+        tokio::time::sleep(RETRY).await;
     }
 }
 
@@ -316,27 +414,6 @@ const fn clone_supersedes_local_data(local: Option<u64>, leader: Option<u64>) ->
     matches!((local, leader), (Some(local), Some(leader)) if local == leader)
 }
 
-/// Run `attempt` until it succeeds, up to `attempts` times, pausing `delay`
-/// between tries. The caller sees the last failure.
-async fn retry_join_step<F, Fut>(attempts: u32, delay: Duration, mut attempt: F) -> Result<()>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<()>>,
-{
-    let attempts = attempts.max(1);
-    let mut last = None;
-    for n in 1..=attempts {
-        match attempt().await {
-            Ok(()) => return Ok(()),
-            Err(e) => last = Some(e),
-        }
-        if n < attempts {
-            tokio::time::sleep(delay).await;
-        }
-    }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("no attempt was made")))
-}
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -351,6 +428,10 @@ mod tests {
     struct CutOff;
 
     impl Peers for CutOff {
+        async fn id(&self, _: &str) -> Result<NodeId> {
+            std::future::pending().await
+        }
+
         async fn members(&self, _: &str) -> Result<Vec<MemberInfo>> {
             std::future::pending().await
         }
@@ -374,6 +455,10 @@ mod tests {
         have_the_log: bool,
     }
 
+    const EMPTIED: Disks = Disks {
+        have_the_log: false,
+    };
+
     impl Remains for Disks {
         fn has_raft_membership(&self) -> Result<bool> {
             Ok(self.have_the_log)
@@ -396,101 +481,201 @@ mod tests {
         }
     }
 
+    fn through(peer: &str) -> JoinOptions {
+        JoinOptions {
+            peer: peer.to_string(),
+            ..JoinOptions::default()
+        }
+    }
+
     /// The others may need this one's vote to replace the very peer it asks.
     #[tokio::test(start_paused = true)]
     async fn a_member_does_not_wait_for_a_peer_that_is_cut_off() {
-        let whole = Disks { have_the_log: true };
-        let join = join(&CutOff, &whole, 2, "peer", &[], true);
-        let start = tokio::time::timeout(LISTING_PATIENCE * 2, join).await;
+        let (whole, told) = (Disks { have_the_log: true }, through("peer"));
+        let join = join(&CutOff, &whole, 2, &told, &[]);
+        let start = tokio::time::timeout(PATIENCE * 2, join).await;
         assert!(matches!(start, Ok(Ok(Start::Resume))), "{start:?}");
     }
 
-    fn voter(node_id: NodeId) -> MemberInfo {
-        MemberInfo {
-            node_id,
-            addr: String::new(),
-            role: MemberRole::Voter,
-        }
-    }
-
-    /// It led, and the other one cannot win without its vote: no leader ever
-    /// answers. Of three, the two others elect one, which takes it in.
-    #[tokio::test(start_paused = true)]
-    async fn one_of_two_voters_returns_without_its_log_though_nobody_leads() {
-        let disks = Disks {
-            have_the_log: false,
-        };
-        let addrs = ["peer".to_string()];
-        for (voters, starts) in [
-            (vec![voter(1), voter(2)], true),
-            ((1..=3).map(voter).collect(), false),
-        ] {
-            let peer = Peer(Mutex::new(vec![voters; 2]));
-            let start = join(&peer, &disks, 2, &addrs[0], &[], true).await.unwrap();
-            let place = place(&peer, &addrs, 2, false, start).await;
-            assert_eq!(matches!(place, Ok(Place::Member)), starts, "{place:?}");
-        }
-    }
-
-    /// The peer it was once started with may be waiting for this very node.
-    #[tokio::test(start_paused = true)]
-    async fn a_voter_without_its_log_returns_through_any_peer() {
-        let disks = Disks {
-            have_the_log: false,
-        };
-        let peer = Peer(Mutex::new(vec![vec![voter(1), voter(2)]]));
-        let start = join(&peer, &disks, 2, DOWN, &["peer".to_string()], true).await;
-        assert!(matches!(start, Ok(Start::Resume)), "{start:?}");
-        let nobody = join(&peer, &disks, 2, DOWN, &[], true).await;
-        assert!(nobody.is_err(), "{nobody:?}");
-    }
-
     const DOWN: &str = "a peer that is down";
+    const THIRD: &str = "node 3";
 
-    /// The members a peer answers with, one answer at a time, and then silence.
-    struct Peer(Mutex<Vec<Vec<MemberInfo>>>);
+    /// A node, and what it knows of the cluster.
+    #[derive(Default)]
+    struct Peer {
+        id: NodeId,
+        voters: Vec<NodeId>,
+        learners: Vec<NodeId>,
+        /// The voters that node 3 lists, at an address of its own.
+        third_lists: Vec<NodeId>,
+        /// How often it is asked for a leader before it knows one. Without a
+        /// number it never does.
+        leads_after: Mutex<Option<u32>>,
+        /// Whether those it took in asked to vote.
+        took_in: Mutex<Vec<bool>>,
+    }
 
     #[allow(
         clippy::unused_async_trait_impl,
         reason = "it answers at once, where a real peer is waited for"
     )]
     impl Peers for Peer {
-        async fn members(&self, peer: &str) -> Result<Vec<MemberInfo>> {
-            anyhow::ensure!(peer != DOWN, "connection refused");
-            let answer = self.0.lock().unwrap().pop();
-            answer.ok_or_else(|| anyhow::anyhow!("connection refused"))
+        async fn id(&self, peer: &str) -> Result<NodeId> {
+            Ok(if peer == THIRD { 3 } else { self.id })
         }
 
-        async fn leader(&self, _: &str) -> Result<String> {
-            anyhow::bail!("connection refused")
+        async fn members(&self, peer: &str) -> Result<Vec<MemberInfo>> {
+            anyhow::ensure!(peer != DOWN, "connection refused");
+            let voters = if peer == THIRD {
+                &self.third_lists
+            } else {
+                &self.voters
+            };
+            let voters = voters.iter().map(|id| (*id, MemberRole::Voter));
+            let learners = self.learners.iter().map(|id| (*id, MemberRole::Learner));
+            let listed = voters.chain(learners).map(|(node_id, role)| MemberInfo {
+                node_id,
+                addr: String::new(),
+                role,
+                mgmt_addr: (node_id == 3).then(|| THIRD.to_string()),
+            });
+            Ok(listed.collect())
+        }
+
+        async fn leader(&self, peer: &str) -> Result<String> {
+            anyhow::ensure!(peer != DOWN, "connection refused");
+            let mut left = self.leads_after.lock().unwrap();
+            let known = *left == Some(0);
+            *left = left.map(|left| left.saturating_sub(1));
+            drop(left);
+            anyhow::ensure!(known, "no leader");
+            Ok(peer.to_string())
         }
 
         async fn lineage(&self, _: &str) -> Option<u64> {
-            None
+            Some(42)
         }
 
-        async fn register(&self, _: &str, _: bool) -> Result<()> {
-            anyhow::bail!("connection refused")
+        async fn register(&self, _: &str, voter: bool) -> Result<()> {
+            self.took_in.lock().unwrap().push(voter);
+            Ok(())
         }
     }
 
-    /// The peer that listed it goes down right after. Founding one then puts a
-    /// second cluster under an id the first counts on.
+    /// The other of two voters says that there are the two of them, and no leader
+    /// ever answers. A third voter can have been added without its hearing of
+    /// it, and be the only one that has what was acknowledged since.
     #[tokio::test(start_paused = true)]
-    async fn a_founder_that_a_peer_listed_founds_no_second_cluster() {
-        let listing = vec![voter(1), voter(2), voter(3)];
-        let addrs = ["peer".to_string()];
-        for (listings, founds) in [(vec![listing], false), (Vec::new(), true)] {
-            let peer = Peer(Mutex::new(listings));
+    async fn no_list_brings_a_voter_back_without_its_log() {
+        let peer = Peer {
+            id: 1,
+            voters: vec![1, 2],
+            ..Peer::default()
+        };
+        let (day, told) = (Duration::from_hours(24), through("peer"));
+        let joined = tokio::time::timeout(day, join(&peer, &EMPTIED, 2, &told, &[])).await;
+        assert!(joined.is_err(), "{joined:?}");
+        for start in [Start::Bootstrap, Start::Resume] {
+            let addrs = ["peer".to_string()];
+            let place = tokio::time::timeout(day, place(&peer, &addrs, 2, false, start)).await;
+            assert!(place.is_err(), "{place:?}");
+        }
+    }
+
+    /// The list has to agree with the operator, and be the other voter's own.
+    #[tokio::test(start_paused = true)]
+    async fn an_operator_brings_one_of_two_voters_back() {
+        for (id, voters, learners, third_lists, accept_write_loss, returns) in [
+            (1, vec![1, 2], vec![], vec![], false, true),
+            (3, vec![1, 2], vec![], vec![], true, false),
+            (1, vec![1, 2, 3], vec![], vec![], true, false),
+            // It may be a voter by now, with the only copy, and says nothing.
+            (1, vec![1, 2], vec![3], vec![], false, false),
+            (1, vec![1, 2], vec![3], vec![], true, true),
+            // It says which.
+            (1, vec![1, 2], vec![3], vec![1, 2], false, true),
+            (1, vec![1, 2], vec![3], vec![1, 2, 3], true, false),
+            // Node 2 removed the other voter and went on with one it never knew.
+            (1, vec![1, 2], vec![], vec![2, 3], false, false),
+            (1, vec![1, 2], vec![], vec![2, 3], true, false),
+        ] {
+            // The other voter knows where its learner is; the configuration may
+            // be older.
+            let configured = learners.is_empty().then(|| THIRD.to_string());
+            let others: Vec<String> = configured.into_iter().collect();
+            let peer = Peer {
+                id,
+                voters,
+                learners,
+                third_lists,
+                ..Peer::default()
+            };
+            let told = JoinOptions {
+                one_of_two: true,
+                accept_write_loss,
+                ..through("peer")
+            };
+            let start = join(&peer, &EMPTIED, 2, &told, &others).await;
+            assert_eq!(matches!(start, Ok(Start::Joined)), returns, "{start:?}");
+        }
+    }
+
+    /// Not every peer has to be up, and there may be no leader yet. Where there is
+    /// one, no operator is asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_joins_through_whoever_knows_the_leader() {
+        for (voter, one_of_two, leads_after) in [(true, false, 20), (false, true, 0)] {
+            let peer = Peer {
+                voters: vec![1, 2],
+                leads_after: Mutex::new(Some(leads_after)),
+                ..Peer::default()
+            };
+            let told = JoinOptions {
+                voter,
+                one_of_two,
+                ..through(DOWN)
+            };
+            let start = join(&peer, &EMPTIED, 2, &told, &["peer".to_string()]).await;
+            assert!(matches!(start, Ok(Start::Joined)), "{start:?}");
+            assert_eq!(*peer.took_in.lock().unwrap(), [voter]);
+        }
+    }
+
+    /// A member that lost its store and founded a cluster leads that one, and no
+    /// operator named it.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_that_does_not_list_this_node_is_not_followed() {
+        let peer = Peer {
+            voters: vec![1],
+            leads_after: Mutex::new(Some(0)),
+            ..Peer::default()
+        };
+        let (told, others) = (through(DOWN), ["peer".to_string()]);
+        let join = join(&peer, &EMPTIED, 2, &told, &others);
+        let joined = tokio::time::timeout(Duration::from_hours(24), join).await;
+        assert!(joined.is_err(), "{joined:?}");
+    }
+
+    /// The cluster that lists it has to take it in first.
+    #[tokio::test(start_paused = true)]
+    async fn a_founder_that_a_peer_lists_founds_no_second_cluster() {
+        let addrs = [DOWN.to_string(), "peer".to_string()];
+        for (voters, founds) in [(vec![1, 2, 3], false), (vec![2, 3], true)] {
+            let peer = Peer {
+                voters,
+                leads_after: Mutex::new(Some(20)),
+                ..Peer::default()
+            };
             let place = place(&peer, &addrs, 1, false, Start::Bootstrap).await;
             assert_eq!(matches!(place, Ok(Place::Founder)), founds, "{place:?}");
+            assert_eq!(peer.took_in.lock().unwrap().is_empty(), founds);
         }
     }
 
     /// Started to resume with nothing to resume, it founds nothing either.
     #[tokio::test(start_paused = true)]
     async fn only_a_founder_founds() {
-        let peer = Peer(Mutex::default());
+        let peer = Peer::default();
         for (is_member, start, starts) in [
             (true, Start::Resume, true),
             (false, Start::Joined, true),
@@ -499,64 +684,6 @@ mod tests {
             let place = place(&peer, &["peer".to_string()], 1, is_member, start).await;
             assert_eq!(matches!(place, Ok(Place::Member)), starts, "{start:?}");
             assert!(!matches!(place, Ok(Place::Founder)), "{start:?}");
-        }
-    }
-
-    /// Being taken in anew fails for reasons outside this node, such as a
-    /// cluster between leaders, so a first refusal must not end the process.
-    mod join_retry {
-        use super::{Duration, retry_join_step};
-        use std::cell::Cell;
-
-        const NONE: Duration = Duration::ZERO;
-
-        #[tokio::test]
-        async fn a_step_that_fails_once_is_tried_again() {
-            let attempts = Cell::new(0);
-            let seen = &attempts;
-            let result = retry_join_step(12, NONE, || async move {
-                seen.set(seen.get() + 1);
-                if seen.get() < 2 {
-                    anyhow::bail!("No leader found in cluster");
-                }
-                Ok(())
-            })
-            .await;
-
-            assert!(result.is_ok());
-            assert_eq!(
-                attempts.get(),
-                2,
-                "the second attempt is the one that joins"
-            );
-        }
-
-        #[tokio::test]
-        async fn a_step_that_never_succeeds_spends_the_budget_and_reports_the_last_failure() {
-            let attempts = Cell::new(0);
-            let seen = &attempts;
-            let result = retry_join_step(4, NONE, || async move {
-                seen.set(seen.get() + 1);
-                Err(anyhow::anyhow!("attempt {} failed", seen.get()))
-            })
-            .await;
-
-            assert_eq!(attempts.get(), 4);
-            assert_eq!(result.unwrap_err().to_string(), "attempt 4 failed");
-        }
-
-        #[tokio::test]
-        async fn a_step_that_works_first_time_is_not_retried() {
-            let attempts = Cell::new(0);
-            let seen = &attempts;
-            retry_join_step(12, NONE, || async move {
-                seen.set(seen.get() + 1);
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-            assert_eq!(attempts.get(), 1);
         }
     }
 

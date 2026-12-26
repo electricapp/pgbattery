@@ -5,9 +5,9 @@ use pgbattery::Config;
 use pgbattery::app::App;
 use pgbattery::cli::{BackupCommands, ClusterCommands, Commands, OutputFormat};
 use pgbattery::commands::{
-    GlobalFlags, InitParams, init_globals, run_backup_create, run_backup_list, run_backup_restore,
-    run_doctor, run_finalize_upgrade, run_init, run_join, run_leader, run_members, run_promote,
-    run_remove, run_status, run_upgrade,
+    GlobalFlags, InitParams, JoinOptions, init_globals, run_backup_create, run_backup_list,
+    run_backup_restore, run_doctor, run_finalize_upgrade, run_init, run_join, run_leader,
+    run_members, run_promote, run_remove, run_status, run_upgrade,
 };
 
 /// Default config path searched when `--config` is not given (see `Config::load`).
@@ -94,7 +94,17 @@ async fn main() -> Result<()> {
             node_id,
             voter,
             write_config,
-        } => run_join(peer, node_id, voter, write_config, cli.config).await,
+            one_of_two,
+            accept_write_loss,
+        } => {
+            let told = JoinOptions {
+                peer,
+                voter,
+                one_of_two,
+                accept_write_loss,
+            };
+            run_join(told, node_id, write_config, cli.config).await
+        }
         Commands::Init {
             output,
             node_id,

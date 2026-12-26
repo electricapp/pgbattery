@@ -9,6 +9,7 @@ use tracing::{debug, info};
 use super::Peers;
 use crate::cluster::JoinRequest;
 use crate::config::{Config, RedactedSecret};
+use crate::governor::state_machine::NodeId;
 use crate::observability::management_api::{
     ClusterIdentityResponse, LeaderResponse, MemberInfo, MembershipResponse,
 };
@@ -51,6 +52,17 @@ impl<'a> HttpPeers<'a> {
 }
 
 impl Peers for HttpPeers<'_> {
+    async fn id(&self, peer: &str) -> Result<NodeId> {
+        let url = format!("http://{peer}/api/v1/cluster/identity");
+        let resp = self.client.get(&url).send().await;
+        let identity: ClusterIdentityResponse = resp
+            .map_err(|e| anyhow::anyhow!("Failed to contact peer {peer}: {e}"))?
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("{peer} does not say which node it is: {e}"))?;
+        Ok(identity.node_id)
+    }
+
     async fn members(&self, peer: &str) -> Result<Vec<MemberInfo>> {
         let url = format!("http://{peer}/api/v1/cluster/members");
         let resp = self.client.get(&url).send().await;

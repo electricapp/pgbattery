@@ -197,6 +197,24 @@ pub enum Commands {
         /// Write discovered cluster config to this path (creates starter config)
         #[arg(long, value_name = "PATH")]
         write_config: Option<String>,
+
+        /// Return without a leader, as one of two voters, after this node lost
+        /// its Raft log
+        ///
+        /// Vouches that --peer and this node are all the voters there are: since
+        /// the peer last heard from this node it was not removed, and nobody was
+        /// added or promoted. No list shows that. The peer has to have its data,
+        /// too. If any of it is wrong, acknowledged writes can be lost. Meant
+        /// for one start, never for a service's configuration. Name this node
+        /// with --node-id.
+        #[arg(long, conflicts_with = "write_config")]
+        one_of_two: bool,
+
+        /// With --one-of-two: proceed although the peer lists a learner, which
+        /// is gone for good and may be the last to hold acknowledged writes:
+        /// they are lost
+        #[arg(long, requires = "one_of_two")]
+        accept_write_loss: bool,
     },
 
     /// Show cluster status dashboard

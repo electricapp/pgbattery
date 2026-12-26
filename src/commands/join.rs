@@ -8,6 +8,7 @@ use tracing::{info, warn};
 
 use super::common::{ceprintln, colors, cprintln, fsync_dir, hints, http_client};
 use super::init::{JoinConfigParams, generate_join_config};
+use crate::startup::JoinOptions;
 
 /// Marker file beside `raft.db` recording the consensus identity (node id)
 /// this Raft state was created under. The config file is not authoritative
@@ -178,12 +179,12 @@ fn loaded_config_path(config_path: Option<&str>) -> std::path::PathBuf {
 /// Returns an error if the peer is unreachable, cluster info is invalid, or the
 /// join flow (basebackup, registration, startup) fails.
 pub async fn run_join(
-    peer: String,
+    told: JoinOptions,
     node_id: Option<u64>,
-    voter: bool,
     write_config: Option<String>,
     config_path: Option<String>,
 ) -> Result<()> {
+    let peer = &told.peer;
     // 0 is the auto-assign sentinel; a node must never claim it as an
     // explicit consensus identity (tooling treats 0 as "unset").
     if node_id == Some(0) {
@@ -195,7 +196,7 @@ pub async fn run_join(
     if let Some(output_path) = write_config {
         let client = http_client(30)?;
         ceprintln!("Fetching cluster information from {peer}...");
-        let join_info = fetch_join_info(&client, &peer, JOIN_PEER_WAIT).await?;
+        let join_info = fetch_join_info(&client, peer, JOIN_PEER_WAIT).await?;
         let actual_node_id = node_id.unwrap_or(join_info.next_node_id);
         return write_join_config(&output_path, actual_node_id, &join_info);
     }
@@ -221,7 +222,7 @@ pub async fn run_join(
         );
         let app = crate::app::App::new(config)
             .with_config_path(Some(loaded_config_path(config_path.as_deref())));
-        return app.run_join_flow(peer, voter).await;
+        return app.run_join_flow(told).await;
     }
 
     // Fresh-join path: fetch cluster info to discover peers and node_id.
@@ -239,7 +240,7 @@ pub async fn run_join(
     );
     let client = http_client(30)?;
     info!(peer = %peer, "Fetching cluster information");
-    let join_info = fetch_join_info(&client, &peer, JOIN_PEER_WAIT).await?;
+    let join_info = fetch_join_info(&client, peer, JOIN_PEER_WAIT).await?;
 
     let actual_node_id = node_id.unwrap_or(join_info.next_node_id);
     if actual_node_id == 0 {
@@ -257,7 +258,7 @@ pub async fn run_join(
         node_id = actual_node_id,
         peer = %peer,
         auto_assigned = node_id.is_none(),
-        voter,
+        voter = told.voter,
         "Joining cluster"
     );
 
@@ -293,7 +294,7 @@ pub async fn run_join(
     // 4. Auto-promote to voter if --voter flag is set
     let app = crate::app::App::new(config)
         .with_config_path(Some(loaded_config_path(config_path.as_deref())));
-    app.run_join_flow(peer, voter).await
+    app.run_join_flow(told).await
 }
 
 /// How long a join waits for the peer's management API to start listening.

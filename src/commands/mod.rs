@@ -14,6 +14,7 @@ mod status;
 pub(crate) mod upgrade;
 
 // Re-export all command functions
+pub use crate::startup::JoinOptions;
 pub use backup::{run_backup_create, run_backup_list, run_backup_restore};
 pub use cluster::{run_finalize_upgrade, run_leader, run_members, run_promote, run_remove};
 pub use doctor::run_doctor;

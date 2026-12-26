@@ -32,7 +32,7 @@ use crate::governor::voter_change::SharedVoterChange;
 use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{ManagementApiState, start_management_api};
 use crate::startup::http::{HttpPeers, management_client};
-use crate::startup::{self, Place, Remains, Start};
+use crate::startup::{self, JoinOptions, Place, Remains, Start};
 use crate::supervisor::{BackupManager, FenceSession, GivenUpStore as _, Supervisor, data_dir};
 
 use openraft::BasicNode;
@@ -983,19 +983,19 @@ impl App {
     ///
     /// The running node does the rest, as for any member: its reconciler has its
     /// database follow the leader's, or clones that if it has none, and with
-    /// `auto_promote` the leader promotes it once it is caught up (committed
-    /// voter intent, recorded at registration).
+    /// `voter` the leader promotes it once it is caught up (committed voter
+    /// intent, recorded at registration).
     ///
     /// # Errors
-    /// Returns an error if the peer is unreachable, the local database is not
-    /// shown to be the cluster's, or registration or node startup fails.
-    pub async fn run_join_flow(self, peer_addr: String, auto_promote: bool) -> Result<()> {
+    /// Returns an error if the local database is not shown to be the cluster's,
+    /// the peer's list contradicts an operator who vouches for this node, or
+    /// registration or node startup fails.
+    pub async fn run_join_flow(self, told: JoinOptions) -> Result<()> {
         crate::observability::logging::init_logging(self.config.log_json);
         crate::observability::metrics::init_metrics(self.config.metrics_addr)?;
         let (peers, others) = (HttpPeers::new(&self.config)?, self.peer_addrs());
         let node_id = self.config.node_id;
-        let start =
-            startup::join(&peers, &self, node_id, &peer_addr, &others, auto_promote).await?;
+        let start = startup::join(&peers, &self, node_id, &told, &others).await?;
         drop(peers);
         self.run_data_node(start).await
     }
@@ -1118,7 +1118,8 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
 )]
 mod tests {
     use super::{
-        App, Arc, HttpPeers, Place, RedbLogStorage, Remains as _, Supervisor, data_dir, startup,
+        App, Arc, HttpPeers, JoinOptions, Place, RedbLogStorage, Remains as _, Supervisor,
+        data_dir, startup,
     };
     use crate::observability::management_api::{ClusterIdentityResponse, LeaderResponse};
     use crate::supervisor::GivenUpStore as _;
@@ -1270,7 +1271,11 @@ mod tests {
             let app = app_in(dir.path());
             let peers = HttpPeers::new(&app.config).unwrap();
             let node_id = app.config.node_id;
-            let joined = startup::join(&peers, &app, node_id, &leader, &[], true).await;
+            let told = JoinOptions {
+                peer: leader,
+                ..JoinOptions::default()
+            };
+            let joined = startup::join(&peers, &app, node_id, &told, &[]).await;
             assert_eq!(joined.is_ok(), asks && status.is_success());
             assert_eq!(asked.load(Ordering::Relaxed), u32::from(asks));
             assert!(

@@ -123,10 +123,15 @@ rm -rf /var/lib/postgresql/data/* /var/lib/postgresql/raft/*
 ```
 
 The same path covers a node whose Raft store is lost while the cluster still
-lists it: a torn `raft.db`, or a wiped state volume. It needs no operator. If it
-was a voter, the leader makes it a learner until it holds the log again, then
-promotes it, so for that time the cluster has one voter less. One of two voters
-returns as the voter it was: without it the other can commit nothing.
+lists it: a torn `raft.db`, or a wiped state volume. It asks for a leader until
+one takes it in, and needs no operator. If it was a voter, the leader makes it a
+learner until it holds the log again, then promotes it, so for that time the
+cluster has one voter less. One of two voters returns as the voter it was: without
+it the other can commit nothing.
+
+If that one of two was the leader, nobody can lead before it is back, and an
+operator has to vouch for it with `join --one-of-two`. What to make sure of first
+is in `docs/RUNBOOK.md` §1.
 
 ## API Reference
 

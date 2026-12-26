@@ -36,6 +36,9 @@ pub struct MemberInfo {
     pub node_id: u64,
     pub addr: String,
     pub role: MemberRole,
+    /// Where its own management API listens.
+    #[serde(default)]
+    pub mgmt_addr: Option<String>,
 }
 
 type MembershipHttpResponse = (StatusCode, Json<MembershipResponse>);
@@ -48,6 +51,7 @@ pub(crate) fn members(roster: &Roster) -> Vec<MemberInfo> {
     let learners = membership
         .non_write_voter_ids()
         .map(|id| (id, MemberRole::Learner));
+    let state = roster.cluster_state.read();
     let mut members: Vec<MemberInfo> = voters
         .chain(learners)
         .map(|(node_id, role)| MemberInfo {
@@ -56,8 +60,10 @@ pub(crate) fn members(roster: &Roster) -> Vec<MemberInfo> {
                 .get_node(&node_id)
                 .map_or_default(|n| n.addr.clone()),
             role,
+            mgmt_addr: state.nodes.get(&node_id).map(|n| n.mgmt_addr.to_string()),
         })
         .collect();
+    drop(state);
     members.sort_by_key(|m| m.node_id);
     members
 }

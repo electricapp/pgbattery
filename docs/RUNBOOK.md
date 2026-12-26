@@ -45,6 +45,26 @@ on a copy of its data directory.
 A node that answers `NotYet(NoServer)` has a database that PostgreSQL does not
 open, which may hold such writes too. Its own log says why.
 
+If a node logs `No leader takes node <id> in`, it lost its Raft log and waits for
+a leader. With three voters the two others elect one, and it needs nothing. Of two
+voters the other cannot lead without it, and nobody writes until you act:
+
+1. Make sure that these are the two voters: since the other one last heard from
+   this node, was it removed, or was anybody added or promoted? No list shows
+   that. While the other voter was cut off, this node may have led on with a third
+   one, or have removed the other. If so, do not go on here: who voted last has
+   the last acknowledged writes. Start those nodes first.
+2. Make sure that the other voter has its data directory.
+3. Stop this node, and start it once with
+   `pgbattery join --peer <the other voter> --node-id <id> --one-of-two`. Do not
+   leave that flag in the service's configuration.
+4. If that is refused because a node lists other voters, that node may be the one
+   that this one went on with: start this node as usual. Only if it was removed
+   and still runs with an old list, stop it and repeat step 3.
+5. If that is refused because the other voter lists a learner which does not
+   answer, bring the learner back and repeat step 3. Only if it is gone for good,
+   add `--accept-write-loss`: what only it holds is lost.
+
 ## 2. Add or Replace a Node
 
 ```bash
