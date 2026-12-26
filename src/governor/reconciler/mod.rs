@@ -1131,7 +1131,7 @@ impl<P: PgControl, M: Management> Driver<P, M> {
                 () = tokio::time::sleep(wait) => false,
             };
             if ending {
-                self.stop_postgres().await;
+                stop_postgres(&self.postgres, &self.reconciler.lease).await;
                 return;
             }
             let (outcome, probe_target) = {
@@ -1383,20 +1383,30 @@ impl<P: PgControl, M: Management> Driver<P, M> {
         }
         true
     }
+}
 
-    /// Stop PG on shutdown, bounded: a hung postmaster (the very thing being
-    /// recovered from) must not pin the exit.
-    async fn stop_postgres(&self) {
-        info!("Supervisor shutting down");
-        let stop = async { self.postgres.lock().await.stop().await };
-        match tokio::time::timeout(Duration::from_secs(5), stop).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => error!(error = %e, "Failed to stop PostgreSQL during shutdown"),
-            Err(_) => warn!(
-                "pg.stop() timed out during shutdown (postmaster hung?); \
-                 proceeding without graceful PG stop"
-            ),
-        }
+/// Stop PG on shutdown, bounded: a hung postmaster (the very thing being
+/// recovered from) must not pin the exit.
+///
+/// It ends every session, which shows the commits they waited on. No gateway
+/// may relay here by then: this node's stops at once, and a follower's when the
+/// last answer it was given has run out (`LeaseState::promise`).
+async fn stop_postgres<P: PgControl>(postgres: &tokio::sync::Mutex<P>, lease: &SharedLeaseState) {
+    info!("Supervisor shutting down");
+    let promised = {
+        let mut lease = lease.write();
+        lease.expose();
+        lease.promised_for()
+    };
+    tokio::time::sleep(promised).await;
+    let stop = async { postgres.lock().await.stop().await };
+    match tokio::time::timeout(Duration::from_secs(5), stop).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => error!(error = %e, "Failed to stop PostgreSQL during shutdown"),
+        Err(_) => warn!(
+            "pg.stop() timed out during shutdown (postmaster hung?); \
+             proceeding without graceful PG stop"
+        ),
     }
 }
 
@@ -2159,6 +2169,26 @@ mod tests {
         tokio::time::sleep(promised).await;
         node.pass(&mut pg, &view).await;
         assert!(demoted(&pg), "{:?}", pg.calls());
+    }
+
+    /// So does stopping the server, as the node shuts down: a follower may still
+    /// relay to it, and is told nothing new meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_that_shuts_down_stops_its_server_once_its_promise_has_run_out() {
+        let (lease, promised) = crate::governor::lease::tests::promising_leader();
+        let postgres = tokio::sync::Mutex::new(ModelPg::default());
+        let stopped = async || {
+            let calls = postgres.lock().await.calls();
+            calls.iter().any(|call| call == "stop")
+        };
+        let mut stopping = std::pin::pin!(stop_postgres(&postgres, &lease));
+
+        let early = tokio::time::timeout(promised / 2, &mut stopping).await;
+        assert!(early.is_err() && !stopped().await, "within its promise");
+        assert_eq!(lease.write().promise(), Duration::ZERO, "promised anew");
+        assert!(!lease.read().relays(), "its own gateway relays on");
+        stopping.await;
+        assert!(stopped().await);
     }
 
     /// It led without a sync list. Until the checkpointer has read the one that
