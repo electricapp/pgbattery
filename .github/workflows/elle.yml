@@ -246,8 +246,12 @@ jobs:
         run: docker compose version
 
       # The harness waits for the cluster to settle itself, before each attack.
+      # The witness that membership_change starts is built here too: built during
+      # the attack, it outlasts the attack's deadline.
       - name: Bring up pgbattery cluster
-        run: docker compose up -d --build
+        run: |
+          docker compose --profile witness build
+          docker compose up -d
 
       - name: Run Elle matrix
         run: |

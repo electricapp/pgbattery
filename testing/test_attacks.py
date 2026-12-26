@@ -33,6 +33,7 @@ from linreg.attacks import (
     drive,
     kill_leader,
     storm_plan,
+    transfer_leader,
 )
 from linreg.config import WorkloadConfig
 from linreg.records import History, Op
@@ -76,6 +77,23 @@ class MatrixCoverage(unittest.TestCase):
             [matrix, "--list-attacks"], capture_output=True, text=True, check=True
         ).stdout.split()
         self.assertEqual(sorted(listed), sorted(set(ATTACKS) - INVERSIONS))
+
+
+class HandOvers(HarnessFixture):
+    def test_a_leader_that_refuses_for_now_is_asked_again(self) -> None:
+        """It refuses until it has heard how much WAL the target holds, which a
+        leader that was handed the lead a moment ago has not."""
+        self.no_waiting()
+        refusal = CommandResult(22, "retry after replication converges", "")
+        answers = iter([refusal, refusal, ok()])
+        runner = ScriptedRunner([LEADER])
+        self.install(
+            lambda cmd, timeout_s: (
+                next(answers) if "transfer-leadership" in cmd else runner(cmd, timeout_s)
+            )
+        )
+        transfer_leader()
+        self.assertEqual(list(answers), [])
 
 
 class DrivenRuns(unittest.TestCase):

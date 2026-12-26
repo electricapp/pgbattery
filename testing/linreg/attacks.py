@@ -108,10 +108,18 @@ def freeze_leader() -> None:
 
 def transfer_leader() -> None:
     """Have the leader hand over to the next node. The endpoint answers with
-    success only once somebody else leads."""
-    leader = current_leader()
-    target = NODES[(NODES.index(leader) + 1) % len(NODES)]
-    _must(f"{_post(leader)}/cluster/transfer-leadership/{fp.NODE_IDS[target]}", 35.0)
+    success only once somebody else leads. A leader refuses until it has heard
+    how much WAL the target holds, so one that is new to it is asked again."""
+
+    def handed_over() -> bool | None:
+        leader = current_leader()
+        target = fp.NODE_IDS[NODES[(NODES.index(leader) + 1) % len(NODES)]]
+        answer = fp.run(f"{_post(leader)}/cluster/transfer-leadership/{target}", 35.0)
+        if not answer.ok:
+            print(f"transfer: {leader} to node {target}: {answer.output.strip()}")
+        return answer.ok or None
+
+    await_effect(handed_over, "hand-over that a leader agreed to")
 
 
 def cascade_kill() -> None:
