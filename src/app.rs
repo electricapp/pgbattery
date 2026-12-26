@@ -31,7 +31,7 @@ use crate::governor::voter_change::SharedVoterChange;
 use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{ManagementApiState, start_management_api};
 use crate::startup::http::{HttpPeers, management_client};
-use crate::startup::{self, DataDir, Place, Remains, Start};
+use crate::startup::{self, Place, Remains, Start};
 use crate::supervisor::{BackupManager, FenceSession, GivenUpStore as _, Supervisor, data_dir};
 
 use openraft::BasicNode;
@@ -175,11 +175,14 @@ impl App {
             .has_membership()
             .map_err(|e| anyhow::anyhow!("Failed to read Raft membership from storage: {e}"))?;
 
+        let place = {
+            let (peers, addrs) = (HttpPeers::new(&self.config)?, self.peer_addrs());
+            startup::place(&peers, &addrs, self.config.node_id, is_member, start).await?
+        };
+
         let mut supervisor =
             Supervisor::new(self.config.supervisor_config(), Arc::new(storage.clone()));
-        let found_primary = self
-            .start_supervisor(&mut supervisor, start, is_member)
-            .await?;
+        let found_primary = self.start_supervisor(&mut supervisor, place).await?;
 
         let raft_tls_config = self.setup_raft_tls()?;
         let lease_state = Self::create_lease_state();
@@ -194,8 +197,9 @@ impl App {
                 raft_tls_config.as_ref(),
             )
             .await?;
-        self.initialize_membership(&governor, start, is_member)
-            .await?;
+        if place == Place::Founder {
+            self.found_cluster(&governor).await?;
+        }
 
         let raft = Arc::new(governor.raft().clone());
         let cluster_state = governor.cluster_state_ref();
@@ -398,12 +402,7 @@ impl App {
 
     /// Start `PostgreSQL`, or leave it down for the reconcile loop. Returns
     /// whether that one is to start a primary found here.
-    async fn start_supervisor(
-        &self,
-        supervisor: &mut Supervisor,
-        start: Start,
-        is_member: bool,
-    ) -> Result<bool> {
+    async fn start_supervisor(&self, supervisor: &mut Supervisor, place: Place) -> Result<bool> {
         // A full restore interrupted by process death leaves a partial tree at
         // the canonical PGDATA with the intact pre-restore copy staged beside
         // it. Roll that back before probing the directory, so the role
@@ -427,11 +426,13 @@ impl App {
             return Ok(true);
         }
 
-        let (peers, addrs) = (HttpPeers::new(&self.config)?, self.peer_addrs());
-        let node_id = self.config.node_id;
-        match startup::data_dir(&peers, &addrs, self, node_id, is_member, start).await? {
-            DataDir::LeaveToReconciler => {}
-            DataDir::Create => {
+        match place {
+            Place::Member => info!(
+                data_dir = %self.config.pg_data_dir.display(),
+                "No database here; leaving PostgreSQL down for the reconciler to clone \
+                 the leader's"
+            ),
+            Place::Founder => {
                 info!("No existing data, will run initdb for new cluster...");
                 supervisor.initialize().await?;
                 supervisor.start().await?;
@@ -494,25 +495,13 @@ impl App {
         .map_err(anyhow::Error::from)
     }
 
-    async fn initialize_membership(
-        &self,
-        governor: &Governor,
-        start: Start,
-        is_member: bool,
-    ) -> Result<()> {
+    async fn found_cluster(&self, governor: &Governor) -> Result<()> {
         let node_id = self.config.node_id;
-        let (peers, addrs) = (HttpPeers::new(&self.config)?, self.peer_addrs());
-        match startup::place(&peers, &addrs, node_id, is_member, start).await? {
-            Place::Member => {}
-            Place::Founder => {
-                info!(node_id, "Initializing single-node Raft cluster");
-                let raft_addr = self.config.get_advertise_raft_addr();
-                let alone =
-                    std::collections::BTreeMap::from([(node_id, BasicNode::new(raft_addr))]);
-                if governor.initialize(alone).await? {
-                    info!("Raft cluster initialized - this node is the leader");
-                }
-            }
+        info!(node_id, "Initializing single-node Raft cluster");
+        let raft_addr = self.config.get_advertise_raft_addr();
+        let alone = std::collections::BTreeMap::from([(node_id, BasicNode::new(raft_addr))]);
+        if governor.initialize(alone).await? {
+            info!("Raft cluster initialized - this node is the leader");
         }
         Ok(())
     }
@@ -1123,7 +1112,7 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
 )]
 mod tests {
     use super::{
-        App, Arc, HttpPeers, RedbLogStorage, Remains as _, Start, Supervisor, data_dir, startup,
+        App, Arc, HttpPeers, Place, RedbLogStorage, Remains as _, Supervisor, data_dir, startup,
     };
     use crate::observability::management_api::{ClusterIdentityResponse, LeaderResponse};
     use crate::supervisor::GivenUpStore as _;
@@ -1152,22 +1141,18 @@ mod tests {
         App::new(crate::config::Config::load_from(file.to_str().unwrap()).unwrap())
     }
 
-    /// A member whose clone was cut short starts again, `--bootstrap` or not,
-    /// and mints no lineage of its own.
+    /// A member whose clone was cut short starts again, and mints no lineage of
+    /// its own, as a founder does: there is no `initdb` here, so that fails.
     #[tokio::test]
     async fn a_member_without_a_database_waits_for_the_leaders() {
         let dir = tempfile::tempdir().unwrap();
         let app = app_in(dir.path());
         let store = Arc::new(RedbLogStorage::new(dir.path().join("raft.db")).unwrap());
-        for start in [Start::Resume, Start::Bootstrap] {
-            let mut supervisor = Supervisor::new(app.config.supervisor_config(), store.clone());
-            app.start_supervisor(&mut supervisor, start, true)
-                .await
-                .unwrap();
-            app.start_supervisor(&mut supervisor, start, false)
-                .await
-                .unwrap_err();
-        }
+        let mut supervisor = Supervisor::new(app.config.supervisor_config(), store);
+        let member = app.start_supervisor(&mut supervisor, Place::Member).await;
+        assert!(!member.unwrap());
+        let founder = app.start_supervisor(&mut supervisor, Place::Founder).await;
+        founder.unwrap_err();
     }
 
     /// Followers may still relay to it on the word of the process before this
@@ -1181,11 +1166,11 @@ mod tests {
         std::fs::write(data.join("PG_VERSION"), "18").unwrap();
         let store = Arc::new(RedbLogStorage::new(dir.path().join("raft.db")).unwrap());
         let mut supervisor = Supervisor::new(app.config.supervisor_config(), store);
-        let found = app.start_supervisor(&mut supervisor, Start::Resume, true);
+        let found = app.start_supervisor(&mut supervisor, Place::Member);
         assert!(found.await.unwrap());
 
         std::fs::write(data.join("standby.signal"), "").unwrap();
-        let found = app.start_supervisor(&mut supervisor, Start::Resume, true);
+        let found = app.start_supervisor(&mut supervisor, Place::Member);
         assert!(!found.await.unwrap(), "a standby promised nobody anything");
     }
 
@@ -1208,7 +1193,7 @@ mod tests {
         store.save(Some(given_up)).unwrap();
 
         let mut supervisor = Supervisor::new(app.config.supervisor_config(), store.clone());
-        app.start_supervisor(&mut supervisor, Start::Resume, true)
+        app.start_supervisor(&mut supervisor, Place::Member)
             .await
             .unwrap();
         assert!(!data_dir::holds_database(&data).unwrap());

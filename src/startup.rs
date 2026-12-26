@@ -156,61 +156,23 @@ async fn refuse_foreign_database(
     Ok(())
 }
 
-/// What a node without a database does about that before Raft says who leads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DataDir {
-    /// Leave `PostgreSQL` down: the reconciler clones the leader's directory.
-    LeaveToReconciler,
-    /// Make the first directory of a new cluster.
-    Create,
-}
-
-/// Only a founder makes a data directory, and only when no peer's cluster
-/// lists this node: it would mint a lineage that cluster's members never
-/// follow.
-///
-/// # Errors
-/// This node was not started to found a cluster.
-pub(crate) async fn data_dir(
-    peers: &impl Peers,
-    addrs: &[String],
-    remains: &impl Remains,
-    node_id: NodeId,
-    is_member: bool,
-    start: Start,
-) -> Result<DataDir> {
-    if is_member || start == Start::Joined || listed_by(peers, addrs, node_id).await.is_some() {
-        info!(
-            data_dir = %remains.data_dir().display(),
-            "No database here; leaving PostgreSQL down for the reconciler to clone the leader's"
-        );
-        return Ok(DataDir::LeaveToReconciler);
-    }
-    if start == Start::Bootstrap {
-        return Ok(DataDir::Create);
-    }
-    anyhow::bail!(
-        "No PostgreSQL data found at {}. Use one of:\n\
-         - `pgbattery run --bootstrap` to initialize a new cluster\n\
-         - `pgbattery join --peer <addr>` to join an existing cluster",
-        remains.data_dir().display()
-    )
-}
-
-/// What a node about to start Raft is to the cluster.
+/// What a node about to start is to the cluster. `PostgreSQL` and Raft both go
+/// by this one answer: a peer asked twice may be gone the second time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
-    /// Its store names it, or a leader has taken it in.
+    /// Its store names it, or a leader has taken it in. The cluster has the
+    /// database that it may be missing.
     Member,
-    /// No cluster knows it, and it may found one.
+    /// No cluster knows it, and it may found one, with a database of its own.
     Founder,
 }
 
-/// Let Raft start only with a membership in the store, right after a join, or
+/// Let a node start only with a membership in its store, right after a join, or
 /// as the founder of a cluster no peer knows.
 ///
 /// A node whose store is gone while a live cluster still counts on it is taken
-/// in anew: founding a second cluster would put an impostor under its id.
+/// in anew: founding a second cluster would put an impostor under its id, and
+/// mint a lineage that no member follows.
 ///
 /// # Errors
 /// The cluster that lists this node did not take it in, or none lists it and
@@ -481,6 +443,34 @@ mod tests {
 
         async fn register(&self, _: &str, _: bool) -> Result<()> {
             anyhow::bail!("connection refused")
+        }
+    }
+
+    /// The peer that listed it goes down right after. Founding one then puts a
+    /// second cluster under an id the first counts on.
+    #[tokio::test(start_paused = true)]
+    async fn a_founder_that_a_peer_listed_founds_no_second_cluster() {
+        let listing = vec![voter(1), voter(2), voter(3)];
+        let addrs = ["peer".to_string()];
+        for (listings, founds) in [(vec![listing], false), (Vec::new(), true)] {
+            let peer = Peer(Mutex::new(listings));
+            let place = place(&peer, &addrs, 1, false, Start::Bootstrap).await;
+            assert_eq!(matches!(place, Ok(Place::Founder)), founds, "{place:?}");
+        }
+    }
+
+    /// Started to resume with nothing to resume, it founds nothing either.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_founder_founds() {
+        let peer = Peer(Mutex::default());
+        for (is_member, start, starts) in [
+            (true, Start::Resume, true),
+            (false, Start::Joined, true),
+            (false, Start::Resume, false),
+        ] {
+            let place = place(&peer, &["peer".to_string()], 1, is_member, start).await;
+            assert_eq!(matches!(place, Ok(Place::Member)), starts, "{start:?}");
+            assert!(!matches!(place, Ok(Place::Founder)), "{start:?}");
         }
     }
 
