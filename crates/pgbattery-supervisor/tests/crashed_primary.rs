@@ -127,8 +127,12 @@ fn damage_commit(config: &SupervisorConfig, segment: &str, later: usize) {
     let low = u64::from_str_radix(low, 16).unwrap();
     // Past the record's own header, in what its checksum covers.
     let at = low % (16 * 1024 * 1024) + 26;
-    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.write_all_at(&[0xff], at).unwrap();
+    let mut file = std::fs::OpenOptions::new();
+    let file = file.read(true).write(true).open(&path).unwrap();
+    // A part of the commit's time: any fixed value is there already, now and then.
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, at).unwrap();
+    file.write_all_at(&[!byte[0]], at).unwrap();
     file.sync_all().unwrap();
     assert_eq!(commits().len(), kept);
 }
