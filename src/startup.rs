@@ -121,7 +121,15 @@ pub(crate) async fn join(
     }
 
     info!(node_id, %peer, "Starting pgbattery join process");
-    let leader = peers.leader(peer).await?;
+    let leader = match peers.leader(peer).await {
+        Ok(leader) => leader,
+        // There may be none until this node votes. `place` settles that.
+        Err(e) if is_voter_at(peers, peer, node_id).await => {
+            warn!(node_id, error = %e, "A voter without its Raft log finds no leader");
+            return Ok(Start::Resume);
+        }
+        Err(e) => return Err(e),
+    };
     let leader_lineage = peers.lineage(&leader).await;
     refuse_foreign_database(remains, leader_lineage).await?;
     peers.register(&leader, voter).await?;
@@ -242,6 +250,12 @@ async fn listing(peers: &impl Peers, peer: &str) -> Result<Vec<MemberInfo>> {
     tokio::time::timeout(LISTING_PATIENCE, peers.members(peer)).await?
 }
 
+async fn is_voter_at(peers: &impl Peers, peer: &str, node_id: NodeId) -> bool {
+    let members = listing(peers, peer).await.unwrap_or_default();
+    let mut voters = members.iter().filter(|m| m.role == MemberRole::Voter);
+    voters.any(|m| m.node_id == node_id)
+}
+
 /// The first of `addrs` whose cluster lists this node, and how many voters that
 /// has.
 async fn listed_by<'a>(
@@ -355,6 +369,8 @@ where
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     /// Peers behind a link that is cut: nothing refuses, and nothing answers.
@@ -378,12 +394,15 @@ mod tests {
         }
     }
 
-    /// The disks of a member that restarts.
-    struct Whole;
+    /// The disks of a member that restarts, with its database, and with its Raft
+    /// log or without.
+    struct Disks {
+        have_the_log: bool,
+    }
 
-    impl Remains for Whole {
+    impl Remains for Disks {
         fn has_raft_membership(&self) -> Result<bool> {
-            Ok(true)
+            Ok(self.have_the_log)
         }
 
         fn wipe_raft_state(&self) -> Result<()> {
@@ -406,9 +425,63 @@ mod tests {
     /// The others may need this one's vote to replace the very peer it asks.
     #[tokio::test(start_paused = true)]
     async fn a_member_does_not_wait_for_a_peer_that_is_cut_off() {
-        let join = join(&CutOff, &Whole, 2, "peer", true);
+        let whole = Disks { have_the_log: true };
+        let join = join(&CutOff, &whole, 2, "peer", true);
         let start = tokio::time::timeout(LISTING_PATIENCE * 2, join).await;
         assert!(matches!(start, Ok(Ok(Start::Resume))), "{start:?}");
+    }
+
+    fn voter(node_id: NodeId) -> MemberInfo {
+        MemberInfo {
+            node_id,
+            addr: String::new(),
+            role: MemberRole::Voter,
+        }
+    }
+
+    /// It led, and the other one cannot win without its vote: no leader ever
+    /// answers. Of three, the two others elect one, which takes it in.
+    #[tokio::test(start_paused = true)]
+    async fn one_of_two_voters_returns_without_its_log_though_nobody_leads() {
+        let disks = Disks {
+            have_the_log: false,
+        };
+        let addrs = ["peer".to_string()];
+        for (voters, starts) in [
+            (vec![voter(1), voter(2)], true),
+            ((1..=3).map(voter).collect(), false),
+        ] {
+            let peer = Peer(Mutex::new(vec![voters; 2]));
+            let start = join(&peer, &disks, 2, &addrs[0], true).await.unwrap();
+            let place = place(&peer, &addrs, 2, false, start).await;
+            assert_eq!(matches!(place, Ok(Place::Member)), starts, "{place:?}");
+        }
+    }
+
+    /// The members a peer answers with, one answer at a time, and then silence.
+    struct Peer(Mutex<Vec<Vec<MemberInfo>>>);
+
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "it answers at once, where a real peer is waited for"
+    )]
+    impl Peers for Peer {
+        async fn members(&self, _: &str) -> Result<Vec<MemberInfo>> {
+            let answer = self.0.lock().unwrap().pop();
+            answer.ok_or_else(|| anyhow::anyhow!("connection refused"))
+        }
+
+        async fn leader(&self, _: &str) -> Result<String> {
+            anyhow::bail!("connection refused")
+        }
+
+        async fn lineage(&self, _: &str) -> Option<u64> {
+            None
+        }
+
+        async fn register(&self, _: &str, _: bool) -> Result<()> {
+            anyhow::bail!("connection refused")
+        }
     }
 
     /// Being taken in anew fails for reasons outside this node, such as a
