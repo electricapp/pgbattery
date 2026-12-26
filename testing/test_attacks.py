@@ -7,7 +7,9 @@ Run with:
 
 from __future__ import annotations
 
+import subprocess
 import unittest
+from pathlib import Path
 from threading import Thread
 from typing import Final
 from unittest import mock
@@ -24,6 +26,7 @@ from linreg import attacks
 from linreg.attacks import (
     ATTACK_DISPATCH,
     ATTACKS,
+    INVERSIONS,
     STORM_KINDS,
     InjectorOutcome,
     attack_named,
@@ -48,7 +51,7 @@ class AttacksThatHitNothing(HarnessFixture):
         for attack in ATTACKS:
             with self.subTest(attack):
                 self.install(ScriptedRunner(world))
-                with self.assertRaises((FaultError, NotImplementedError)):
+                with self.assertRaises(FaultError):
                     attack_named(attack, seed=1)()
 
     def test_the_command_is_refused(self) -> None:
@@ -63,6 +66,16 @@ class AttacksThatHitNothing(HarnessFixture):
         self.install(ScriptedRunner([LEADER, container, runs]))
         with self.assertRaises(FaultEffectNotObserved):
             kill_leader()
+
+
+class MatrixCoverage(unittest.TestCase):
+    def test_the_matrix_runs_every_attack_there_is(self) -> None:
+        """An attack the matrix does not list is one nobody runs."""
+        matrix = Path(__file__).with_name("run_elle_matrix.sh")
+        listed = subprocess.run(
+            [matrix, "--list-attacks"], capture_output=True, text=True, check=True
+        ).stdout.split()
+        self.assertEqual(sorted(listed), sorted(set(ATTACKS) - INVERSIONS))
 
 
 class DrivenRuns(unittest.TestCase):

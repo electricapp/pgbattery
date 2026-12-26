@@ -26,6 +26,12 @@ from linreg.cluster import NODES
 from linreg.config import WorkloadConfig
 from linreg.effects import EFFECT_TIMEOUT_S, await_effect, current_leader
 from linreg.records import History
+from linreg.storage_attacks import (
+    bit_flip,
+    bit_flip_unchecked,
+    fsync_drop,
+    fsync_drop_everywhere,
+)
 from waiting import WaitTimeout, await_until
 
 
@@ -276,63 +282,6 @@ def membership_change() -> None:
     _must(f"{WITNESS} rm -sf witness", 60.0)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Disk-layer attacks, not implemented
-# ─────────────────────────────────────────────────────────────────────────────
-#
-# Both need changes to the image or to compose. They are registered so that
-# `--attack fsync_drop` names what is missing, and are in neither
-# `run_elle_matrix.sh`'s ALL_ATTACKS nor the storm's pool until they work.
-
-
-_FSYNC_DROP_PRECONDITION = (
-    "fsync_drop requires libeatmydata preloaded into the postgres process.\n"
-    "  To enable, in Dockerfile add:\n"
-    "    RUN apt-get update && apt-get install -y libeatmydata1\n"
-    "  Modify config/nodeN.toml so pgbattery starts postgres with\n"
-    "    env LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libeatmydata.so\n"
-    "  ... only after `touch /tmp/fsync_drop_enabled`. The fault-injection\n"
-    "  hook below toggles that sentinel + SIGHUPs postgres so fsync()\n"
-    "  becomes a no-op only inside the chaos window.\n"
-    "  Smoke-validate by running `eatmydata pg_isready`; check that\n"
-    "  pg_stat_database shows blks_hit increasing but pg_xact files don't\n"
-    "  fsync() during the window.\n"
-    "  Then remove this guard and the matching ALL_ATTACKS / chaos_storm\n"
-    "  exclusion."
-)
-
-
-def fsync_drop() -> None:
-    """True fsync drop via libeatmydata LD_PRELOAD.
-
-    Distinct from `fsync_stall` (SIGSTOP the checkpointer): a real
-    fsync drop returns success immediately *without* flushing, so PG
-    acks the commit but the data isn't durable.
-    """
-    raise NotImplementedError(_FSYNC_DROP_PRECONDITION)
-
-
-_BIT_FLIP_PRECONDITION = (
-    "bit_flip requires a corruptible block device under /var/lib/postgresql.\n"
-    "  Approach A (recommended): docker-compose sidecar exposing an `nbd-server`\n"
-    "  backed by a file. The nbd-client in each pgbattery container mounts it\n"
-    "  at /var/lib/postgresql. At fault time, send the nbd-server a SIGUSR1 to\n"
-    "  enter corrupt-on-write mode, then SIGUSR2 to restore.\n"
-    "  Approach B: dmsetup `flakey` target wrapping a loop device. Requires\n"
-    "  privileged: true and CAP_SYS_ADMIN in compose; less portable but no\n"
-    "  sidecar.\n"
-    "  Either approach: validate by torturing PG with `pgbench -c8 -T30` and\n"
-    "  checking that pg_amcheck reports corruption afterward.\n"
-    "  Then remove this guard."
-)
-
-
-def bit_flip() -> None:
-    """Random bit-flip on writes to the leader's PG data volume: the only test
-    of detecting and recovering from on-disk corruption."""
-    raise NotImplementedError(_BIT_FLIP_PRECONDITION)
-
-
 ATTACK_DISPATCH: Final[dict[str, Callable[[], None]]] = {
     "kill": kill_leader,
     "partition": partition_leader,
@@ -350,7 +299,13 @@ ATTACK_DISPATCH: Final[dict[str, Callable[[], None]]] = {
     "membership_change": membership_change,
     "fsync_drop": fsync_drop,
     "bit_flip": bit_flip,
+    "fsync_drop_everywhere": fsync_drop_everywhere,
+    "bit_flip_unchecked": bit_flip_unchecked,
 }
+
+INVERSIONS: Final[frozenset[str]] = frozenset({"fsync_drop_everywhere", "bit_flip_unchecked"})
+"""Attacks that take a protection away. The checker has to refuse the history
+they leave, so for these a violation is exit 0 and a clean verdict is not."""
 
 STORM_KINDS: Final[tuple[str, ...]] = (
     "kill",
@@ -433,11 +388,7 @@ def _settle_storm(faults: list[tuple[str, InjectorOutcome, threading.Thread]]) -
         )
 
 
-NO_VERDICT: Final[tuple[type[Exception], ...]] = (
-    fp.FaultError,
-    WaitTimeout,
-    NotImplementedError,
-)
+NO_VERDICT: Final[tuple[type[Exception], ...]] = (fp.FaultError, WaitTimeout)
 """What ends a run that then says nothing about consistency either way."""
 
 CLEAN_STRETCH_TIMEOUT_S: Final[float] = 300.0

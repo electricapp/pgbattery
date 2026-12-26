@@ -237,7 +237,7 @@ Stated explicitly because they bound what the contracts above guarantee:
 - **A crashed PostgreSQL backend restarts its node.** An OOM kill or a segfault ends PostgreSQL (`restart_after_crash = off`) rather than having it recover in place, so that the node has to win an election with the WAL it really has. Its clients are held as in any failover, and the node needs a restart policy to come back.
 - **PostgreSQL 13 and newer; CI tests 17, 18 and 19.** Every push runs on 18, and upgrades to 19 with 18 and 17 as the start; the HA suites run on 19 every night. On 19 a failover ends sessions that used session state in 19-only syntax, since the gateway's SQL parser knows 18's grammar. See [UPGRADING.md](docs/UPGRADING.md#postgresql-majors).
 - **Async fallback trades RPO for availability.** With no standby streaming for 30 s the leader drops to asynchronous replication and the published RPO becomes non-zero (up to the 16 MB election/rewind threshold).
-- **Power-loss durability is tested on LazyFS, not on real disks.** The dirty-crash and torn-write suites (`durability_crash.py`, `torn_write.py`, `torn_raft.py`, `wal_enospc.py`) drop un-fsynced writes and tear pages through a FUSE filesystem; they prove the software honours `fsync`, not that your storage does. See `HARDENING.md`.
+- **Power-loss durability is tested on LazyFS, not on real disks.** The dirty-crash and torn-write suites (`durability_crash.py`, `torn_write.py`, `torn_raft.py`, `wal_enospc.py`, and Elle's `fsync_drop` and `bit_flip`) drop writes, tear pages and flip bits through a FUSE filesystem; they prove the software honours `fsync`, not that your storage does. See `HARDENING.md`.
 
 ### Manual Recovery Required
 

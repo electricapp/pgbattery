@@ -13,10 +13,14 @@
 #   .env       PGBATTERY_MANAGEMENT_API_TOKEN, or export it
 #
 # Usage:
-#   testing/run_elle_matrix.sh                   # every attack in ALL_ATTACKS
+#   testing/run_elle_matrix.sh                   # every attack this cluster can run
 #   testing/run_elle_matrix.sh kill              # single attack
 #   testing/run_elle_matrix.sh kill partition    # subset
 #   testing/run_elle_matrix.sh --list-attacks    # print ALL_ATTACKS, one per line
+#
+# The storage attacks run on the cluster whose disks can lie:
+#   export COMPOSE_FILE=docker-compose.lazyfs.yml
+#   docker compose up -d --build && testing/run_elle_matrix.sh
 #
 # Environment:
 #   ELLE_PROFILE=full|smoke  Density preset. `full` (default) is the
@@ -25,8 +29,8 @@
 #                            config: 4 workers, 300 commits, 1 fault.
 #   ELLE_SEED=<int>          Pin the worker RNG seed to replay one run. Default
 #                            is a fresh random seed per attack per run.
-#   ELLE_SHARD=i/n           Run only shard i of n, slicing ALL_ATTACKS
-#                            round-robin. Ignored when attacks are named.
+#   ELLE_SHARD=i/n           Run only shard i of n, slicing this cluster's
+#                            attacks round-robin. Ignored when attacks are named.
 #   ELLE_WORKLOAD, ELLE_WORKERS, ELLE_KEYS, ELLE_CLEAN_OPS, ELLE_FAULT_WAVES,
 #   ELLE_TIMEOUT             Override individual knobs. Docker Desktop's loopback
 #                            proxy runs this workload ~50x slower than CI, and
@@ -51,7 +55,7 @@
 
 set -eu
 
-ALL_ATTACKS=(
+CLUSTER_ATTACKS=(
   kill
   partition
   freeze
@@ -68,13 +72,25 @@ ALL_ATTACKS=(
   membership_change
   chaos_storm
 )
+# These need a disk that can lie, so they run on docker-compose.lazyfs.yml. It
+# has no libfaketime, so the others do not.
+STORAGE_ATTACKS=(
+  fsync_drop
+  bit_flip
+)
+ALL_ATTACKS=("${CLUSTER_ATTACKS[@]}" "${STORAGE_ATTACKS[@]}")
 
-# Answered before anything else so the CI verdict job can ask for the canonical
-# attack list without a JDK, docker, or a built uberjar.
-if [ "${1:-}" = "--list-attacks" ]; then
-  printf '%s\n' "${ALL_ATTACKS[@]}"
-  exit 0
-fi
+# Answered before anything else so CI can ask for the canonical attack lists
+# without a JDK, docker, or a built uberjar.
+case "${1:-}" in
+  --list-attacks) printf '%s\n' "${ALL_ATTACKS[@]}"; exit 0 ;;
+  --list-storage-attacks) printf '%s\n' "${STORAGE_ATTACKS[@]}"; exit 0 ;;
+esac
+
+case "${COMPOSE_FILE:-}" in
+  *lazyfs*) CLUSTER=lazyfs; RUNNABLE=("${STORAGE_ATTACKS[@]}") ;;
+  *) CLUSTER=default; RUNNABLE=("${CLUSTER_ATTACKS[@]}") ;;
+esac
 
 # Ensure the Elle uberjar exists (build it on first run, or whenever the
 # shim source has changed). The script is idempotent and a no-op when
@@ -99,8 +115,8 @@ else
 fi
 
 # ── Attack selection ─────────────────────────────────────────────────────────
-# Sharding slices ALL_ATTACKS round-robin, so the union of shards 1..n is
-# exactly the full matrix by construction — no attack list is duplicated in
+# Sharding slices RUNNABLE round-robin, so the union of shards 1..n is exactly
+# this cluster's attacks by construction — no attack list is duplicated in
 # YAML where it could drift, and no attack can be dropped without the shard
 # banner below saying so. Round-robin (not contiguous) spreads the expensive
 # attacks (chaos_storm, flap_partition) across shards.
@@ -131,7 +147,7 @@ elif [ -n "${ELLE_SHARD:-}" ]; then
   fi
   ATTACKS=()
   idx=0
-  for a in "${ALL_ATTACKS[@]}"; do
+  for a in "${RUNNABLE[@]}"; do
     if [ $(( idx % shard_count + 1 )) -eq "$shard_index" ]; then
       ATTACKS+=("$a")
     fi
@@ -139,15 +155,17 @@ elif [ -n "${ELLE_SHARD:-}" ]; then
   done
   if [ "${#ATTACKS[@]}" -eq 0 ]; then
     echo "[ERR] shard ${shard_index}/${shard_count} is empty — more shards than the" \
-      "${#ALL_ATTACKS[@]} attacks in ALL_ATTACKS" >&2
+      "${#RUNNABLE[@]} attacks the ${CLUSTER} cluster runs" >&2
     exit 2
   fi
-  echo "[INFO] shard ${shard_index}/${shard_count} runs ${#ATTACKS[@]} of ${#ALL_ATTACKS[@]} attacks:" \
-    "${ATTACKS[*]}"
+  echo "[INFO] shard ${shard_index}/${shard_count} of the ${CLUSTER} cluster runs ${#ATTACKS[@]} of" \
+    "${#ALL_ATTACKS[@]} attacks: ${ATTACKS[*]}"
   echo "[INFO] the remaining $(( ${#ALL_ATTACKS[@]} - ${#ATTACKS[@]} )) attacks run in the other" \
-    "$(( shard_count - 1 )) shard(s) of this workflow; coverage is complete only across all shards"
+    "shards of this workflow; coverage is complete only across all of them"
 else
-  ATTACKS=("${ALL_ATTACKS[@]}")
+  ATTACKS=("${RUNNABLE[@]}")
+  echo "[INFO] the ${CLUSTER} cluster runs ${#ATTACKS[@]} of ${#ALL_ATTACKS[@]} attacks;" \
+    "the rest need the other one (see COMPOSE_FILE above)"
 fi
 
 # macOS ships no `timeout`; coreutils installs it as `gtimeout`. Without this
@@ -193,6 +211,11 @@ case "$PROFILE" in
     exit 2
     ;;
 esac
+# A storage attack is a schedule of its own: a quorum covers for one bad disk,
+# so it waits for that node to be whole again before it touches another.
+if [ "$CLUSTER" = lazyfs ]; then
+  P_WAVES=1
+fi
 
 WORKLOAD="${ELLE_WORKLOAD:-list-append}"
 WORKERS="${ELLE_WORKERS:-$P_WORKERS}"
@@ -229,7 +252,7 @@ overall_rc=0
 for attack in "${ATTACKS[@]}"; do
   seed="${ELLE_SEED:-$(random_seed)}"
   artifact_dir="testing/artifacts/elle-$attack"
-  replay="ELLE_SEED=$seed ELLE_PROFILE=$PROFILE testing/run_elle_matrix.sh $attack"
+  replay="${COMPOSE_FILE:+COMPOSE_FILE=$COMPOSE_FILE }ELLE_SEED=$seed ELLE_PROFILE=$PROFILE testing/run_elle_matrix.sh $attack"
 
   echo
   echo "═══ Elle × $attack (seed=$seed, profile=$PROFILE) ═══"

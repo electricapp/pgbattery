@@ -124,8 +124,8 @@ first.
 _clean_ fault: SIGKILL, container stop, network disconnect, SIGSTOP.
 `docker kill` leaves the host page cache intact and the kernel still flushes
 dirty pages, so none of them can discard an un-fsynced write. The dirty-crash and
-torn-write suites are the separate answer to that, and they run against
-`docker-compose.lazyfs.yml`.
+torn-write suites and Elle's storage attacks are the separate answer to that, and
+they run against `docker-compose.lazyfs.yml`.
 
 ### Class B — the violation cannot be observed
 
@@ -294,6 +294,13 @@ changes.
   that one may hold acknowledged writes. It opens once a majority has answered,
   so of three nodes with one lost, both others have to: a PostgreSQL that hangs,
   does not start or has yet to replay its WAL keeps the cluster closed (V1).
+- **A node that lost flushed writes still counts.** Of three nodes, an
+  acknowledged write is sure to be on two. If the disk of one loses it, and its
+  Raft store with it, that node does not know. Back before the others have a
+  leader, it says where its WAL ends now, and with the third, which may never
+  have had the write, that is a majority: a leader opens without it (W1). Raft
+  assumes the same of its own log. `fsync_drop` keeps the node down until the
+  survivors have a leader, so it does not test this.
 - **A function body that leaves session state is migrated.** `SELECT my_func()`
   parses to a `SelectStmt`, which has its own `classify_statement` arm, so a
   function that creates a temp table or takes a session advisory lock is
@@ -436,9 +443,3 @@ Tasks carry no size estimate: every one of them is in scope now.
       its rotation of the TLS certificates need a case each first, unless one
       has them already.
       **Done when** it is gone, and `SLEEPS_UNREAD` in `lint_matrix.py` with it.
-
-- [ ] **Implement the `fsync_drop` and `bit_flip` attacks** in
-      `linearizability_register.py` on the LazyFS or dm-flakey image, and add
-      them to `ALL_ATTACKS`.
-      **Done when** both run in the Elle matrix and each fault verifies its own
-      effect before the history is checked.

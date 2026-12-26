@@ -148,9 +148,8 @@ Local: `./testing/ci_runner.py --suite <suite> [--case <id>]`, `testing/run_elle
 Skeletons that raise rather than silently pass:
 
 - `testing/five_node_suite.py` — phases 1–2 green on `docker-compose.5node.yml` (quorum, partition shapes, RW-1 asymmetric). Not implemented: membership chaos, 2-sync/2-async, Elle at five nodes.
-- `fsync_drop` / `bit_flip` in `linearizability_register.py` — need LazyFS / dm-flakey image work; excluded from `ALL_ATTACKS` / `chaos_storm`.
 
-Default-matrix faults are **clean** (SIGKILL, stop, disconnect, SIGSTOP) — host page cache intact. Dirty-crash / torn-write suites use `docker-compose.lazyfs.yml` (separate LazyFS for PGDATA and Raft). Details and fault-effect rules: `HARDENING.md`.
+Default-matrix faults are **clean** (SIGKILL, stop, disconnect, SIGSTOP) — host page cache intact. Dirty-crash / torn-write suites and Elle's storage attacks (`fsync_drop`, `bit_flip`) use `docker-compose.lazyfs.yml` (separate LazyFS for PGDATA and Raft). Details and fault-effect rules: `HARDENING.md`.
 
 ### Harness rules (summary)
 

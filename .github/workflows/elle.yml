@@ -10,8 +10,8 @@ on:
     paths-ignore:
       - '**/*.md'
   schedule:
-    # Nightly 03:00 UTC — full 16-attack matrix, `full` density, a fresh random
-    # seed per attack. Seeds are recorded in every artifact so any failure is
+    # Nightly 03:00 UTC — every attack, `full` density, a fresh random seed per
+    # attack. Seeds are recorded in every artifact so any failure is
     # replayable; see testing/run_elle_matrix.sh.
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -50,9 +50,12 @@ jobs:
       profile: ${{ steps.plan.outputs.profile }}
       seed: ${{ steps.plan.outputs.seed }}
       shards: ${{ steps.plan.outputs.shards }}
-      shard_count: ${{ steps.plan.outputs.shard_count }}
     steps:
-      - name: Decide attacks, density, and shard count
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Decide attacks, density, and shards
         id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -69,31 +72,48 @@ jobs:
           # bring-up took 550 s in run 30495947519: one job of 15 attacks could
           # take 159 min and be killed at 60, silently skipping attacks. Four
           # shards of at most 4 finish within 49 min even if every attack hangs.
+          # The attacks on a disk have a cluster of their own, and so a shard:
+          # 2 attacks, then the 2 inversions that show Elle can refuse them.
+          #
+          # `id` names a shard, `slice` is its ELLE_SHARD, and an empty
+          # `attacks` means that slice of everything the cluster runs.
+          shard() {
+            jq -nc --arg id "$1" --arg slice "$2" --arg compose "$3" --arg attacks "$4" \
+              '{$id, $slice, $compose, $attacks}'
+          }
+          cluster=docker-compose.yml
+          storage=docker-compose.lazyfs.yml
           if [ "$EVENT" = "pull_request" ] || [ "$EVENT" = "push" ]; then
             attacks="kill"
             profile="smoke"
             seed=""
-            shards="[1]"
-            shard_count=1
           else
             attacks="$IN_ATTACKS"
             profile="${IN_PROFILE:-full}"
             seed="$IN_SEED"
-            if [ -n "$attacks" ]; then
-              # An explicit attack list is small by definition — one shard.
-              shards="[1]"
-              shard_count=1
-            else
-              shards="[1, 2, 3, 4]"
-              shard_count=4
-            fi
+          fi
+          if [ -n "$attacks" ]; then
+            # An explicit attack list is small by definition — one shard for
+            # each cluster it needs.
+            on_a_disk="$(./testing/run_elle_matrix.sh --list-storage-attacks)"
+            named="$(tr -s ' ' '\n' <<<"$attacks")"
+            of_storage="$(grep -xF "$on_a_disk" <<<"$named" | xargs)"
+            of_cluster="$(grep -vxF "$on_a_disk" <<<"$named" | xargs)"
+            shards="$({
+              [ -z "$of_cluster" ] || shard 1 1/1 "$cluster" "$of_cluster"
+              [ -z "$of_storage" ] || shard storage 1/1 "$storage" "$of_storage"
+            } | jq -sc .)"
+          else
+            shards="$({
+              for i in 1 2 3 4; do shard "$i" "$i/4" "$cluster" ""; done
+              shard storage 1/1 "$storage" ""
+            } | jq -sc .)"
           fi
           {
             echo "attacks=$attacks"
             echo "profile=$profile"
             echo "seed=$seed"
             echo "shards=$shards"
-            echo "shard_count=$shard_count"
           } >> "$GITHUB_OUTPUT"
           echo "event=$EVENT attacks='${attacks:-<full matrix>}' profile=$profile" \
             "shards=$shards seed='${seed:-<random per attack>}'"
@@ -176,7 +196,7 @@ jobs:
           retention-days: 14
 
   elle-matrix:
-    name: Elle × Attacks (shard ${{ matrix.shard }})
+    name: Elle × Attacks (shard ${{ matrix.shard.id }})
     needs: [plan, build-elle-jar]
     runs-on: ubuntu-latest
     # Sized against the worst case computed in the `plan` job: 4 attacks that
@@ -189,11 +209,12 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     env:
-      ATTACKS: ${{ needs.plan.outputs.attacks }}
+      ATTACKS: ${{ matrix.shard.attacks }}
       ELLE_PROFILE: ${{ needs.plan.outputs.profile }}
       ELLE_SEED: ${{ needs.plan.outputs.seed }}
-      ELLE_SHARD: ${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}
-      COMPOSE_PROJECT_NAME: pgbha_elle_${{ matrix.shard }}_${{ github.run_id }}_${{ github.run_attempt }}
+      ELLE_SHARD: ${{ matrix.shard.slice }}
+      COMPOSE_FILE: ${{ matrix.shard.compose }}
+      COMPOSE_PROJECT_NAME: pgbha_elle_${{ matrix.shard.id }}_${{ github.run_id }}_${{ github.run_attempt }}
       PGBATTERY_MANAGEMENT_API_TOKEN: ci-elle-token-${{ github.run_id }}
       # This job downloads the prebuilt uberjar artifact and has no lein/JDK
       # build toolchain — trust the jar, don't let run_elle_matrix.sh rebuild.
@@ -241,6 +262,19 @@ jobs:
             ./testing/run_elle_matrix.sh
           fi
 
+      # Each takes away what the attack above relies on, and passes only if Elle
+      # refuses the history. Last, because they leave the cluster's data wrong.
+      # The keys are many so that a list stays short enough to be stored as text.
+      - name: Prove the storage attacks can fail
+        if: matrix.shard.id == 'storage'
+        run: |
+          for inversion in bit_flip_unchecked fsync_drop_everywhere; do
+            timeout 600 uv run --project testing testing/linearizability_register.py \
+              --attack "$inversion" --workload list-append --check elle \
+              --workers 6 --keys 50 --clean-ops 500 \
+              --artifact-dir "testing/artifacts/inversion-$inversion"
+          done
+
       - name: Upload elle results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -250,7 +284,7 @@ jobs:
           # the verdict job re-aggregates. Raw histories are excluded here and
           # uploaded separately on failure — at full density they are hundreds
           # of MB per attack.
-          name: elle-results-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ matrix.shard }}
+          name: elle-results-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ matrix.shard.id }}
           path: |
             testing/artifacts/elle-*/
             !testing/artifacts/elle-*/history.elle.json
@@ -258,16 +292,22 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Collect cluster logs (failure only)
+        if: failure()
+        run: docker compose logs --no-color > testing/artifacts/compose.log 2>&1 || true
+
       - name: Upload elle histories (failure only)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # The raw history is what you re-run Elle against when reproducing a
           # nightly anomaly, so it travels whenever something went wrong.
-          name: elle-histories-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ matrix.shard }}
+          name: elle-histories-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ matrix.shard.id }}
           path: |
+            testing/artifacts/compose.log
             testing/artifacts/elle-*/history.elle.json
             testing/artifacts/elle-*/history.json
+            testing/artifacts/inversion-*/
           if-no-files-found: warn
           retention-days: 14
 

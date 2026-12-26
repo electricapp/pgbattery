@@ -19,6 +19,7 @@ contracts:
       - testing/durability_crash.py
       - testing/torn_write.py
       - testing/wal_enospc.py
+      - fsync_drop_everywhere
 
   W2:
     severity: FATAL
@@ -112,6 +113,7 @@ contracts:
     inversions:
       - testing/test_checker_sanity.py
       - assert_flagged
+      - bit_flip_unchecked
 
   # Every inversion below is a test or model that FAILS when the mechanism it
   # names is removed. A source file, or a happy-path unit test, satisfies the

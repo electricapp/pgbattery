@@ -8,8 +8,10 @@
 #     # cluster the matrix claims to describe, and parses it into models.
 #     "pyyaml>=6.0",
 #     "pydantic>=2.12",
-#     # correctness_lite.py, whose log markers it checks, asks nodes over HTTP.
+#     # correctness_lite.py, whose log markers it checks, asks nodes over HTTP,
+#     # and its attacks ask in SQL.
 #     "httpx>=0.28",
+#     "psycopg[binary]==3.3.10",
 # ]
 # ///
 """Lint the CI test harness: matrix structure, Python syntax, SQL and contract refs.

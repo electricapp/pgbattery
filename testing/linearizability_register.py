@@ -27,7 +27,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from linreg.attacks import ATTACKS, NO_VERDICT, attack_named, drive, recover
+from linreg.attacks import ATTACKS, INVERSIONS, NO_VERDICT, attack_named, drive, recover
 from linreg.checkers import (
     _is_linearizable,
     _is_weakly_consistent,
@@ -340,6 +340,16 @@ def run(
             f"[yellow]INCONCLUSIVE[/]: keys {unchecked_keys} exceeded the WGL state "
             "budget and were never checked. This is not a pass."
         )
+    if attack in INVERSIONS:
+        # Unknown is no refusal: only a definite violation shows it can be seen.
+        refused = any_failure if elle_summary is None else elle_summary["valid"] is False
+        console.print(
+            f"[green]{attack}: the checker refused the history, as it must[/]"
+            if refused
+            else f"[bold red]{attack}: the checker did not refuse the history, so its "
+            "PASS on the real attack proves nothing[/]"
+        )
+        exit_code = 0 if refused else 2
     raise typer.Exit(code=exit_code)
 
 
