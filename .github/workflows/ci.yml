@@ -401,11 +401,41 @@ jobs:
               cargo test --locked --lib session_state_oracle -- --nocapture
           done
 
-      - name: Run the supervisor's tests against real servers
-        run: scripts/real-postgres-tests.sh 17 18 19
+  # What the supervisor does to a PostgreSQL, done to one: crashes, rewinds,
+  # promotions and sync lists.
+  real-postgres:
+    name: Supervisor on PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [17, 18, 19]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Run the supervisor's tests against real servers
-        run: scripts/real-postgres-tests.sh 17 18
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run the supervisor's tests
+        env:
+          POSTGRES: ${{ matrix.postgres }}
+        run: scripts/real-postgres-tests.sh "$POSTGRES"
 
   # Whole failovers from a seed, thousands a minute: every failure ever kept,
   # the bugs planted to prove the oracles, and seeds no run before had. One that

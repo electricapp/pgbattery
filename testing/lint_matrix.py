@@ -998,6 +998,9 @@ PREFLIGHT_CANNOT_RUN: Final[dict[str, str]] = {
         "needs a live PostgreSQL, which CI gets from a service container and a "
         "developer machine may not have; run it by hand with PGBATTERY_ORACLE_PSQL"
     ),
+    "ci.yml:real-postgres": (
+        "minutes of real servers in Docker; run it by hand with scripts/real-postgres-tests.sh"
+    ),
 }
 """CI jobs `preflight.sh` deliberately does not mirror, and why.
 
