@@ -85,15 +85,16 @@ class HandOvers(HarnessFixture):
         leader that was handed the lead a moment ago has not."""
         self.no_waiting()
         refusal = CommandResult(22, "retry after replication converges", "")
-        answers = iter([refusal, refusal, ok()])
-        runner = ScriptedRunner([LEADER])
-        self.install(
-            lambda cmd, timeout_s: (
-                next(answers) if "transfer-leadership" in cmd else runner(cmd, timeout_s)
-            )
-        )
+        answers = [refusal, refusal, ok()]
+
+        class Asked(ScriptedRunner):
+            def __call__(self, cmd: str, timeout_s: float) -> CommandResult:
+                asks = "transfer-leadership" in cmd
+                return answers.pop(0) if asks else super().__call__(cmd, timeout_s)
+
+        self.install(Asked([LEADER]))
         transfer_leader()
-        self.assertEqual(list(answers), [])
+        self.assertEqual(answers, [])
 
 
 class DrivenRuns(unittest.TestCase):
