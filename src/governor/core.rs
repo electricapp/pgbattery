@@ -6,12 +6,13 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{error, info};
 
+use super::disk_watch::Disks;
 use super::pg_control::{PgControl, PgFence};
 use super::reconciler::{Driver, Management};
-use super::{Governor, SharedLeaseState, fence};
+use super::{Governor, SharedLeaseState, disk_watch, fence};
 
 /// Raft, the reconciler and the lease fence of one node, ready to run.
-pub(crate) struct Core<P, M, F, R> {
+pub(crate) struct Core<P, M, F, R, D> {
     pub governor: Governor,
     pub reconciler: Driver<P, M>,
     /// The fence's own session, taken once: it never waits on the supervisor
@@ -20,14 +21,16 @@ pub(crate) struct Core<P, M, F, R> {
     pub lease: SharedLeaseState,
     /// Answers the other nodes' Raft RPCs until shutdown.
     pub rpc_server: R,
+    pub disks: D,
 }
 
-impl<P, M, F, R> Core<P, M, F, R>
+impl<P, M, F, R, D> Core<P, M, F, R, D>
 where
     P: PgControl + 'static,
     M: Management,
     F: PgFence + 'static,
     R: Future<Output = crate::error::Result<()>> + Send + 'static,
+    D: Disks + 'static,
 {
     pub(crate) fn spawn(
         self,
@@ -40,8 +43,14 @@ where
             fence_session,
             lease,
             rpc_server,
+            disks,
         } = self;
         vec![
+            spawn_component(
+                "disk-watch",
+                shutdown_tx,
+                disk_watch::run(disks, lease.clone(), shutdown_rx.clone()),
+            ),
             spawn_component("governor", shutdown_tx, async move { governor.run().await }),
             spawn_component("reconciler", shutdown_tx, async move {
                 reconciler.run().await;

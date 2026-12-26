@@ -202,7 +202,9 @@ itself is `tla/read_lease.tla`.
 ### V1 — Bounded Failover Recovery (non-fatal / SLO)
 
 After a supported fault (leader crash, single-node failure), a writable leader
-must be elected within 30 seconds on a healthy 3-node cluster.
+must be elected within 30 seconds on a healthy 3-node cluster. A leader whose
+disk hangs has failed too, and is taken for failed once one small write on it has
+not ended for 10 seconds (`governor/disk_watch.rs`).
 
 One case is outside the 30 seconds. With one node down, the leader opens only
 once the other has said where its WAL ends (L3), and a PostgreSQL that has

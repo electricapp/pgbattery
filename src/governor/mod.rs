@@ -8,6 +8,7 @@
 //! - Clearing a leader: its primary opens only with all the WAL a majority holds
 
 pub(crate) mod core;
+pub(crate) mod disk_watch;
 pub mod fence;
 mod leader_lease;
 pub mod lease;

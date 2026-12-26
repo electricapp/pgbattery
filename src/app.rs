@@ -19,6 +19,7 @@ use crate::config::constants;
 use crate::gateway::Gateway;
 use crate::governor::Governor;
 use crate::governor::core::{Core, spawn_component};
+use crate::governor::disk_watch::DataDisks;
 use crate::governor::network::{RaftRpcClient, RaftRpcServer};
 use crate::governor::raft::{FenceState, Raft};
 use crate::governor::reconciler;
@@ -598,6 +599,10 @@ impl App {
             fence_session,
             lease: lease_state,
             rpc_server: rpc_server.run(),
+            disks: DataDisks(vec![
+                self.config.pg_data_dir.join("pg_wal"),
+                self.config.get_raft_data_dir(),
+            ]),
         };
         let mut components = core.spawn(&shutdown_tx, shutdown_rx.clone());
         components.extend([

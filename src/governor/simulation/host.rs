@@ -37,6 +37,7 @@ use crate::config::constants::{
     LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, QUORUM_TIMEOUT_MS, REPLICA_CHECK_INTERVAL_MS,
 };
 use crate::governor::core::Core;
+use crate::governor::disk_watch::Disks;
 use crate::governor::lease::LeaseState;
 use crate::governor::membership;
 use crate::governor::network::{RaftRpcClient, RpcService, serve_peer};
@@ -163,6 +164,7 @@ impl Host {
             self.seat.clone(),
             pg,
             self.store.clone(),
+            self.disk.clone(),
             Arc::clone(&parts),
         ));
         self.running = Some(Incarnation {
@@ -422,6 +424,13 @@ impl Disk for SimDisk {
     }
 }
 
+/// None of these disks hangs.
+impl Disks for SimDisk {
+    fn write(&self) -> impl Future<Output = std::io::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
 fn peer(node: NodeId) -> PeerConfig {
     PeerConfig {
         id: node,
@@ -439,7 +448,13 @@ fn peer(node: NodeId) -> PeerConfig {
     clippy::too_many_lines,
     reason = "one node's wiring, in the order it happens"
 )]
-async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Parts>>) {
+async fn run(
+    seat: Seat,
+    pg: Pg,
+    store: RedbLogStorage,
+    disks: SimDisk,
+    started: Arc<OnceLock<Parts>>,
+) {
     let clock = pg.clock;
     let node = seat.node;
     let forgets = seat.sabotage == Some(Sabotage::PromisesForgotten);
@@ -561,6 +576,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
                 lease: Arc::clone(&lease),
             },
         ),
+        disks,
     };
     drop(core.spawn(&shutdown_tx, shutdown_rx));
     drop(tokio::spawn(raise_feature_level(
