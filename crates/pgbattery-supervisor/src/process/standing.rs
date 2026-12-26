@@ -68,7 +68,7 @@ impl WalHistory {
     /// The lowest position from there on. A server that is headed for a newer
     /// timeline and promotes before it gets there writes down where that one
     /// began, further on than where it turned away itself.
-    fn until(&self, timeline: u32) -> Option<WalEnd> {
+    pub(super) fn until(&self, timeline: u32) -> Option<WalEnd> {
         let ends = self.left.iter().chain([&self.end]);
         let from = ends.skip_while(|end| end.timeline != timeline);
         let lsn = from.map(|end| end.lsn).min()?;
@@ -172,7 +172,8 @@ impl Supervisor {
                 return WalStanding::Unknown;
             }
             // Received and not replayed yet. Startup asks for a timeline only
-            // when all it holds is on the way there, so nothing else does.
+            // when all it holds is on the way there, so nothing else does: a
+            // start sees to that too (`forget_timelines_outrun`).
             let received = self.timeline_received_from(leader).await;
             return if received == Some(leaders.end.timeline) {
                 WalStanding::On

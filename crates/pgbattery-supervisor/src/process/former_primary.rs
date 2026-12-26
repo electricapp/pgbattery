@@ -92,11 +92,17 @@ impl Supervisor {
         if self.newest_timeline_history().await.ok()? > timeline {
             return None;
         }
-        let (bin, data) = (&self.config.pg_bin_dir, &self.config.pg_data_dir);
-        let dumped =
-            tokio::time::timeout(RECOVERY_BUDGET, waldump_from(bin, data, last, &["--stats"]));
-        let lsn = dumped.await.ok()??.lines().find_map(end_of_stats)?;
+        let lsn = self.wal_ends(&last.timeline, &last.redo).await?;
         Some(WalEnd { timeline, lsn })
+    }
+
+    /// Where the WAL ends that is here on `timeline`, read from `start` on;
+    /// `None` if `pg_waldump` cannot say.
+    pub(super) async fn wal_ends(&self, timeline: &str, start: &str) -> Option<u64> {
+        let (bin, data) = (&self.config.pg_bin_dir, &self.config.pg_data_dir);
+        let dumped = waldump_from(bin, data, (timeline, start), &["--stats"]);
+        let dumped = tokio::time::timeout(RECOVERY_BUDGET, dumped).await;
+        dumped.ok()??.lines().find_map(end_of_stats)
     }
 
     /// Run crash recovery and shut down, on a server that takes no connection.
@@ -178,21 +184,22 @@ async fn running_lists(
     limit: &[&str],
 ) -> Option<Vec<bool>> {
     let options = [&["-r", "Standby"], limit].concat();
-    let records = waldump_from(bin, data, last, &options).await?;
+    let start = (last.timeline.as_str(), last.redo.as_str());
+    let records = waldump_from(bin, data, start, &options).await?;
     Some(records.lines().filter_map(lists_all_running).collect())
 }
 
-/// What `pg_waldump` prints of the WAL since that checkpoint; `None` if it did
-/// not run. It ends with an error every time, where the WAL does.
+/// What `pg_waldump` prints of a timeline's WAL from a position on; `None` if
+/// it did not run. It ends with an error every time, where the WAL does.
 async fn waldump_from(
     bin: &Path,
     data: &Path,
-    last: &Checkpoint,
+    (timeline, start): (&str, &str),
     options: &[&str],
 ) -> Option<String> {
     let output = Command::new(bin.join("pg_waldump"))
         .env("LC_ALL", "C")
-        .args(["-t", &last.timeline, "-s", &last.redo])
+        .args(["-t", timeline, "-s", start])
         .args(options)
         .arg("-p")
         .arg(data.join("pg_wal"))

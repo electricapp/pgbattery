@@ -270,6 +270,7 @@ impl Supervisor {
         self.configure_postgresql().await?;
         self.fence_writes_at_start().await?;
         self.release_held_timelines().await?;
+        self.forget_timelines_outrun().await?;
         self.remove_timelines_cut_short().await?;
 
         // Ensure correct permissions on data directory (PostgreSQL requires 700)

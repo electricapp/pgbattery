@@ -413,3 +413,158 @@ async fn a_crashed_primary_that_lost_wal_is_rebuilt() {
         assert_eq!(short, Rejoined { kept, rows, ghosts });
     }
 }
+
+/// How the old timeline ends on a standby that is promoted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastWal {
+    Replayed,
+    /// Replay is paused behind it.
+    Received,
+    /// Its last record is there up to the middle.
+    CutShort,
+}
+
+/// The rest of the segment `standby` receives is gone from the middle of the
+/// long record that begins at `from`. It starts on that, following nobody.
+async fn cut_short(
+    standby: &mut Supervisor,
+    config: &SupervisorConfig,
+    segment: &str,
+    from: WalEnd,
+) {
+    let received = settles(standby).await;
+    standby.stop().await.unwrap();
+    let at = usize::try_from(from.lsn % (16 << 20)).unwrap() + LONG_RECORD / 2;
+    let path = config.pg_data_dir.join("pg_wal").join(segment);
+    let mut wal = std::fs::read(&path).unwrap();
+    wal[at..].fill(0);
+    std::fs::write(&path, wal).unwrap();
+    standby.start().await.unwrap();
+    assert!(settles(standby).await < received, "nothing was cut");
+}
+
+const LONG_RECORD: usize = 100_000;
+
+/// What `config`'s control file says of its last checkpoint.
+fn checkpoint_timeline(config: &SupervisorConfig) -> u32 {
+    let control = Command::new(config.pg_bin_dir.join("pg_controldata"))
+        .arg(&config.pg_data_dir)
+        .output()
+        .unwrap();
+    let control = String::from_utf8(control.stdout).unwrap();
+    let named = "Latest checkpoint's TimeLineID:";
+    let timeline = control.lines().find_map(|line| line.strip_prefix(named));
+    timeline.unwrap().trim().parse().unwrap()
+}
+
+/// Node 2 is promoted and takes a write, and crashes before its first
+/// checkpoint since. Its control file names the timeline it left, so the newest
+/// one it has a history of is its own.
+async fn keeps_its_promotion(last: LastWal, archives: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, mut second] = [config(dir.path(), 1), config(dir.path(), 2)];
+    if archives {
+        let archive = dir.path().join("archive");
+        std::fs::create_dir(&archive).unwrap();
+        second.wal_archive_dir = Some(archive);
+    }
+    let mut server = primary(&first).await;
+    server.create_replication_slot(2).await.unwrap();
+    let mut successor = supervisor(second.clone());
+    successor.demote(address(&first), TERMS).await.unwrap();
+    // Its commits are to wait for nobody, and a checkpointer that is held does
+    // not say so: the next one reads that as it starts.
+    successor.set_sync_standby_names("").await.unwrap();
+    successor.stop().await.unwrap();
+    successor.start().await.unwrap();
+    let streams = "SELECT count(*) FROM pg_stat_replication \
+                   WHERE state = 'streaming' AND flush_lsn >= pg_current_wal_lsn()";
+    insert(&server, 0..3).await;
+    until_one(&server, streams).await;
+    let mut rows = 3;
+    if last != LastWal::Replayed {
+        let caught_up = "SELECT count(*) FROM (SELECT count(*) AS rows FROM t) AS t WHERE rows = 3";
+        until_one(&successor, caught_up).await;
+        let pause = "SELECT pg_wal_replay_pause()";
+        successor.execute_sql(pause).await.unwrap();
+        let paused = "SELECT count(*) WHERE pg_get_wal_replay_pause_state() = 'paused'";
+        until_one(&successor, paused).await;
+        let from = wal_end(&server).await;
+        if last == LastWal::Received {
+            insert(&server, 3..6).await;
+            rows = 6;
+        } else {
+            let long =
+                format!("SELECT pg_logical_emit_message(true, '', repeat('x', {LONG_RECORD}))");
+            server.execute_sql(&long).await.unwrap();
+        }
+        until_one(&server, streams).await;
+        let behind = "SELECT count(*) WHERE pg_last_wal_replay_lsn() < pg_last_wal_receive_lsn()";
+        assert_eq!(count(&successor, behind).await, 1, "replay is not held");
+        if last == LastWal::CutShort {
+            let segment = segment(&server).await;
+            successor.take_wal_only_from(None).await.unwrap();
+            cut_short(&mut successor, &second, &segment, from).await;
+        }
+    }
+
+    let checkpointer = "SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'";
+    let checkpointer = count(&successor, checkpointer).await;
+    let held = Command::new("sh")
+        .args(["-c", &format!("kill -STOP {checkpointer}")])
+        .status();
+    assert!(held.unwrap().success());
+    successor.promote("").await.unwrap();
+    successor.set_readonly(false).await.unwrap();
+    insert(&successor, 10..11).await;
+    crash(successor, &second);
+    assert_eq!(checkpoint_timeline(&second), 1, "it had its checkpoint");
+    let pg_wal = second.pg_data_dir.join("pg_wal");
+    let partial = || {
+        let mut files = std::fs::read_dir(&pg_wal).unwrap();
+        files.any(|file| file.unwrap().path().extension() == Some("partial".as_ref()))
+    };
+    assert_eq!(
+        partial(),
+        archives,
+        "how the old timeline's last file is named"
+    );
+
+    let mut successor = supervisor(second.clone());
+    let started = tokio::time::timeout(Duration::from_secs(60), successor.start()).await;
+    started.expect("never took a session").unwrap();
+    assert!(
+        pg_wal.join("00000002.history").exists(),
+        "forgot its own promotion"
+    );
+    let written = "SELECT count(*) FROM t WHERE id = 10";
+    until_one(&successor, written).await;
+    let all = count(&successor, "SELECT count(*) FROM t").await;
+    assert_eq!(all, rows + 1);
+    successor.stop().await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_primary_that_crashed_before_its_first_checkpoint_keeps_its_promotion() {
+    for archives in [false, true] {
+        keeps_its_promotion(LastWal::Replayed, archives).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn so_does_one_promoted_while_its_replay_was_paused() {
+    for archives in [false, true] {
+        keeps_its_promotion(LastWal::Received, archives).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn so_does_one_promoted_from_a_record_cut_short() {
+    for archives in [false, true] {
+        keeps_its_promotion(LastWal::CutShort, archives).await;
+    }
+}

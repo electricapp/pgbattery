@@ -465,6 +465,106 @@ async fn a_node_rewound_onto_a_lost_leader_answers_the_next_and_is_cloned_from_i
     pair.stop().await;
 }
 
+/// Node 3 leads for a while without a commit that node 2 has and nobody
+/// acknowledged, and node 1 is rewound onto it before it leads again. Node 2
+/// follows node 1 all along: it hears of both timelines, and is past the fork.
+async fn overtaken(pair: &mut Pair) {
+    let third = config(pair.configs[0].pg_data_dir.parent().unwrap(), 3);
+    let leader = SocketAddr::from(([127, 0, 0, 1], third.pg_port));
+    let mut third = supervisor(third);
+    pair.primary.create_replication_slot(3).await.unwrap();
+    third.demote(pair.primary_addr, TERMS).await.unwrap();
+    // The fork is inside a segment then. At the start of one there is nothing
+    // left of the old timeline to send, and node 2 would not be heard.
+    let insert = "INSERT INTO held VALUES (1)";
+    pair.primary.execute_sql(insert).await.unwrap();
+    eventually(&third, "SELECT count(*) = 1 FROM held").await;
+    third.take_wal_only_from(None).await.unwrap();
+
+    let list = "FIRST 2 (pgbattery_node_2, pgbattery_node_3)";
+    pair.primary.set_sync_standby_names(list).await.unwrap();
+    drop(pair.commit_waits().await);
+    eventually(&pair.standby, "SELECT count(*) = 1 FROM acked").await;
+
+    third.promote("").await.unwrap();
+    third.set_readonly(false).await.unwrap();
+    third.create_replication_slot(1).await.unwrap();
+    pair.primary.demote(leader, TERMS).await.unwrap();
+    eventually(&pair.primary, "SELECT count(*) = 0 FROM acked").await;
+    third.stop().await.unwrap();
+    pair.primary.promote("").await.unwrap();
+    pair.primary.set_readonly(false).await.unwrap();
+
+    let started = Instant::now();
+    while pair.standby.newest_timeline_history().await.unwrap() < 3 {
+        assert!(started.elapsed() < PATIENCE, "never heard of timeline 3");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Its host goes down so, before a pass has rewound it.
+async fn an_overtaken_standby_comes_back_after(stop: &str) {
+    let mut pair = Pair::start().await;
+    overtaken(&mut pair).await;
+    let stopped = Command::new(pair.configs[1].pg_bin_dir.join("pg_ctl"))
+        .args(["stop", "-m", stop, "-D"])
+        .arg(&pair.configs[1].pg_data_dir)
+        .status();
+    assert!(stopped.unwrap().success());
+
+    // The leader's WAL goes on well past where that of node 2 ends.
+    for sql in [
+        "INSERT INTO acked VALUES (3)",
+        "INSERT INTO held SELECT generate_series(1, 30000)",
+    ] {
+        pair.primary.execute_sql(sql).await.unwrap();
+    }
+    pair.primary.create_replication_slot(2).await.unwrap();
+    let slot = "FROM pg_replication_slots WHERE slot_name = 'replica_2'";
+    let reserved = format!("SELECT restart_lsn {slot}");
+    let reserved = pair.primary.execute_sql(&reserved).await.unwrap();
+
+    pair.standby = supervisor(pair.configs[1].clone());
+    pair.standby.start().await.unwrap();
+    // Before the first pass it was sent all there is, or was turned away.
+    let answered = format!(
+        "SELECT restart_lsn = pg_current_wal_lsn() \
+         OR (NOT active AND restart_lsn <> '{}') {slot}",
+        reserved.trim()
+    );
+    eventually(&pair.primary, &answered).await;
+    let follows = async {
+        loop {
+            // One that fails is tried again, as by the reconciler.
+            drop(pair.standby.demote(pair.primary_addr, TERMS).await);
+            let has = "SELECT string_agg(id::text, ',') = '3' FROM acked";
+            if matches!(pair.standby.execute_sql(has).await, Ok(rows) if rows.trim() == "t") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let follows = tokio::time::timeout(PATIENCE, follows).await;
+    follows.expect("it never follows the leader");
+    pair.stop().await;
+}
+
+/// `PostgreSQL` refuses to start towards a timeline that left before the pages
+/// here were written.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_standby_stopped_past_a_fork_it_heard_of_comes_back() {
+    an_overtaken_standby_comes_back_after("fast").await;
+}
+
+/// No page is from past the fork, so it does start, and would take the leader's
+/// WAL on top of its own.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_standby_crashed_past_a_fork_it_heard_of_comes_back() {
+    an_overtaken_standby_comes_back_after("immediate").await;
+}
+
 /// The commit was waiting before the list named nobody, and a standby then
 /// receives all of it.
 #[tokio::test]
