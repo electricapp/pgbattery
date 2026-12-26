@@ -6,10 +6,10 @@
 
 use bytes::BytesMut;
 use std::time::Instant;
-use tokio::net::TcpStream;
 
 use super::ConnectionHandler;
 use crate::error::{Error, Result};
+use crate::gateway::io::SessionStream;
 use crate::governor::LEASE_CHECK_INTERVAL;
 use crate::governor::raft::FenceState;
 
@@ -32,7 +32,7 @@ impl ConnectionHandler {
     /// ends one mid-transaction.
     pub(super) async fn hold_for_lease(
         &mut self,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         backend_buf: &mut BytesMut,
     ) -> Result<()> {
         if self.lease_holds() {

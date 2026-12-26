@@ -8,8 +8,8 @@ use tokio::sync::watch;
 
 use crate::config::UNKNOWN_SOCKET_ADDR;
 use crate::gateway::connection::{ConnectionRegistry, SharedConnectionState};
+use crate::gateway::io::{Connect as _, SessionStream, Tcp};
 use crate::gateway::proxy::GatewayConfig;
-use crate::gateway::ssl::MaybeTlsStream;
 use crate::governor::raft::FenceState;
 
 use super::ConnectionHandler;
@@ -53,7 +53,8 @@ pub(super) async fn test_handler_with_watches(
     lease.write().show_leader_lease(1, shown_until);
     let handler = ConnectionHandler::new(
         0,
-        MaybeTlsStream::Plain(client),
+        Box::new(client),
+        Arc::new(Tcp),
         state,
         leader_rx,
         fence_rx,
@@ -92,11 +93,11 @@ pub(super) fn parse_message(stmt_name: &str, query: &str) -> BytesMut {
 /// stay open while the test writes through them.
 pub(super) async fn proxied(
     state: SharedConnectionState,
-) -> (ConnectionHandler, TcpStream, TcpStream, TcpStream) {
+) -> (ConnectionHandler, SessionStream, TcpStream, TcpStream) {
     let (handler, client_peer) = test_handler_with_peer(state).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (backend, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let (backend, accepted) = tokio::join!(Tcp.connect(addr), listener.accept());
     (handler, backend.unwrap(), client_peer, accepted.unwrap().0)
 }
 
@@ -136,7 +137,7 @@ pub(super) fn ready(status: u8) -> BytesMut {
 
 pub(super) async fn client_sends(
     handler: &mut ConnectionHandler,
-    backend: &mut TcpStream,
+    backend: &mut SessionStream,
     parts: &[BytesMut],
 ) {
     let mut buf = BytesMut::new();

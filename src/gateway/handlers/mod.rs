@@ -14,24 +14,24 @@ mod stream;
 mod test_support;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use pgbattery_core::Clock;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::config::{GATEWAY_BUFFER_SIZE, MAX_GATEWAY_BUFFER_SIZE, UNKNOWN_SOCKET_ADDR};
 use crate::error::{Error, Result};
 use crate::gateway::connection::{ConnectionRegistry, SharedConnectionState};
+use crate::gateway::io::{Connect, SessionStream};
 use crate::gateway::protocol::{
     MAX_CANCEL_REQUEST_LEN, build_cancel_request, build_fatal_error_response, cancel_request_key,
     is_cancel_request, is_gssenc_request, is_ssl_request, startup_has_replication_option,
 };
 use crate::gateway::proxy::GatewayConfig;
 use crate::gateway::session_replay::Awaited;
-use crate::gateway::ssl::MaybeTlsStream;
 use crate::governor::raft::FenceState;
 
 pub use analysis::QueryKeywordFlags;
@@ -127,10 +127,34 @@ where
     }
 }
 
+/// Bytes read from one side of a session: 0 at its end.
+enum Read {
+    Client(std::io::Result<usize>),
+    Backend(std::io::Result<usize>),
+}
+
+/// Wait for bytes from either side, looking at the client first when
+/// `client_first`. A caller that alternates it starves neither: a peer whose
+/// data is always ready would otherwise hold the other's back for good.
+async fn read_either(
+    (client, client_buf): (&mut SessionStream, &mut BytesMut),
+    (backend, backend_buf): (&mut SessionStream, &mut BytesMut),
+    client_first: bool,
+) -> Read {
+    let client = async { Read::Client(client.read_buf(client_buf).await) };
+    let backend = async { Read::Backend(backend.read_buf(backend_buf).await) };
+    if client_first {
+        tokio::select! { biased; read = client => read, read = backend => read }
+    } else {
+        tokio::select! { biased; read = backend => read, read = client => read }
+    }
+}
+
 /// Handler for a single client connection.
 pub struct ConnectionHandler {
     pub id: u64,
-    pub client: MaybeTlsStream,
+    pub client: SessionStream,
+    pub backends: Arc<dyn Connect>,
     pub state: SharedConnectionState,
     pub leader_rx: watch::Receiver<Option<SocketAddr>>,
     pub fence_rx: watch::Receiver<FenceState>,
@@ -142,6 +166,8 @@ pub struct ConnectionHandler {
     pub extended_protocol_seen: bool,
     /// Leader lease - checked before forwarding writes
     pub lease: crate::governor::SharedLeaseState,
+    /// The clock the lease expires on.
+    clock: Arc<dyn Clock>,
     /// First 8 bytes of the client's initial message, already consumed by
     /// `negotiate_ssl` while classifying the connection opener.
     preread: Option<[u8; 8]>,
@@ -165,9 +191,10 @@ impl ConnectionHandler {
         clippy::too_many_arguments,
         reason = "wires together the per-connection collaborators at construction"
     )]
-    pub const fn new(
+    pub fn new(
         id: u64,
-        client: MaybeTlsStream,
+        client: SessionStream,
+        backends: Arc<dyn Connect>,
         state: SharedConnectionState,
         leader_rx: watch::Receiver<Option<SocketAddr>>,
         fence_rx: watch::Receiver<FenceState>,
@@ -176,9 +203,12 @@ impl ConnectionHandler {
         lease: crate::governor::SharedLeaseState,
         preread: Option<[u8; 8]>,
     ) -> Self {
+        let clock = lease.read().clock();
         Self {
             id,
             client,
+            backends,
+            clock,
             state,
             leader_rx,
             fence_rx,
@@ -393,7 +423,7 @@ impl ConnectionHandler {
         // the same timeout as regular backend connections so an unresponsive
         // target can't pin this task.
         let timeout_duration = Duration::from_millis(self.config.connection_timeout_ms);
-        let mut backend = timeout(timeout_duration, TcpStream::connect(target))
+        let mut backend = timeout(timeout_duration, self.backends.connect(target))
             .await
             .map_err(|_| Error::ConnectionTimeout(target))?
             .map_err(|e| Error::Connect {
@@ -418,15 +448,13 @@ impl ConnectionHandler {
         route(&fence, leader).ok_or(Error::NoLeader)
     }
 
-    async fn connect_to_backend(&self, addr: SocketAddr) -> Result<TcpStream> {
+    async fn connect_to_backend(&self, addr: SocketAddr) -> Result<SessionStream> {
         let timeout_duration = Duration::from_millis(self.config.connection_timeout_ms);
 
-        let stream = timeout(timeout_duration, TcpStream::connect(addr))
+        let stream = timeout(timeout_duration, self.backends.connect(addr))
             .await
             .map_err(|_| Error::ConnectionTimeout(addr))?
             .map_err(|e| Error::Connect { addr, source: e })?;
-
-        stream.set_nodelay(true)?;
 
         self.state.write().backend_addr = Some(addr);
 
@@ -439,11 +467,12 @@ impl ConnectionHandler {
         Ok(stream)
     }
 
-    async fn proxy_loop(&mut self, backend: &mut TcpStream) -> Result<()> {
+    async fn proxy_loop(&mut self, backend: &mut SessionStream) -> Result<()> {
         let mut client_buf = BytesMut::with_capacity(GATEWAY_BUFFER_SIZE);
         let mut backend_buf = BytesMut::with_capacity(GATEWAY_BUFFER_SIZE);
         let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
         let mut last_activity = Instant::now();
+        let mut client_first = false;
 
         loop {
             self.wait_for_upgrade_hold_if_needed().await?;
@@ -458,12 +487,12 @@ impl ConnectionHandler {
                 return Err(self.sever_idle().await);
             }
 
-            // No `biased;` here: with biased polling, a client that always
-            // has data ready would starve the backend-read arm (and vice
-            // versa), letting one peer keep response bytes queued
-            // indefinitely. Random arm polling keeps both directions and
-            // the timeout/fencing arms live under sustained load.
+            // The arms that end or hold a session come before its data, so no
+            // load keeps them waiting.
+            client_first = !client_first;
             tokio::select! {
+                biased;
+
                 () = tokio::time::sleep(idle.unwrap_or_default()), if idle.is_some() => {
                     return Err(self.sever_idle().await);
                 }
@@ -487,27 +516,32 @@ impl ConnectionHandler {
                     // session proactively.
                 }
 
-                result = self.client.read_buf(&mut client_buf) => {
-                    let n = result?;
-                    if n > 0 {
-                        self.hold_for_lease(backend, &mut backend_buf).await?;
+                read = read_either(
+                    (&mut self.client, &mut client_buf),
+                    (backend, &mut backend_buf),
+                    client_first,
+                ) => match read {
+                    Read::Client(result) => {
+                        let n = result?;
+                        if n > 0 {
+                            self.hold_for_lease(backend, &mut backend_buf).await?;
+                        }
+                        if self
+                            .handle_client_read_result(n, backend, &mut client_buf, &mut last_activity)
+                            .await?
+                        {
+                            return Ok(());
+                        }
                     }
-                    if self
-                        .handle_client_read_result(n, backend, &mut client_buf, &mut last_activity)
-                        .await?
-                    {
-                        return Ok(());
+                    Read::Backend(result) => {
+                        // A reset from a dying primary is a disconnect like EOF.
+                        let n = result.unwrap_or_else(|e| {
+                            tracing::debug!(conn_id = self.id, error = %e, "Backend read failed");
+                            0
+                        });
+                        self.handle_backend_read_result(n, backend, &mut backend_buf, &mut last_activity)
+                            .await?;
                     }
-                }
-
-                result = backend.read_buf(&mut backend_buf) => {
-                    // A reset from a dying primary is a disconnect like EOF.
-                    let n = result.unwrap_or_else(|e| {
-                        tracing::debug!(conn_id = self.id, error = %e, "Backend read failed");
-                        0
-                    });
-                    self.handle_backend_read_result(n, backend, &mut backend_buf, &mut last_activity)
-                        .await?;
                 }
             }
         }
@@ -529,7 +563,7 @@ impl ConnectionHandler {
     async fn handle_client_read_result(
         &mut self,
         n: usize,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         client_buf: &mut BytesMut,
         last_activity: &mut Instant,
     ) -> Result<bool> {
@@ -562,7 +596,7 @@ impl ConnectionHandler {
     async fn handle_backend_read_result(
         &mut self,
         n: usize,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         backend_buf: &mut BytesMut,
         last_activity: &mut Instant,
     ) -> Result<()> {

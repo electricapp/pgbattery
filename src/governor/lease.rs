@@ -180,6 +180,13 @@ impl LeaseState {
         self.clock.now()
     }
 
+    /// That clock, for a caller that compares many instants with a deadline
+    /// and would otherwise take this lease's lock for each.
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
+    }
+
     /// Renew a leader's lease on its latest quorum ack, or end it.
     ///
     /// The lease runs from the ack, never from now: a late or suspended

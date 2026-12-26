@@ -33,6 +33,7 @@
 //! # Modules
 //!
 //! - [`connection`]: Connection state tracking and registry
+//! - [`io`]: The byte streams a session runs over
 //! - [`protocol`]: `PostgreSQL` wire protocol parsing
 //! - [`proxy`]: Main proxy loop and configuration
 //! - [`ssl`]: TLS/SSL handling
@@ -40,6 +41,7 @@
 
 pub mod connection;
 pub mod handlers;
+pub mod io;
 pub mod protocol;
 pub mod proxy;
 pub mod session_replay;

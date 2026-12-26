@@ -2,11 +2,11 @@
 
 use bytes::{Bytes, BytesMut};
 use std::time::Instant;
-use tokio::net::TcpStream;
 
 use crate::config::MAX_GATEWAY_BUFFER_SIZE;
 use crate::error::{Error, Result};
 use crate::gateway::connection::ProxyMode;
+use crate::gateway::io::SessionStream;
 use crate::gateway::protocol::{
     MessageType, PacketHeader, TransactionStatus, error_ends_backend, extract_transaction_status,
 };
@@ -75,19 +75,19 @@ impl ConnectionHandler {
     /// once per message (the lease lock is written by the governor and read
     /// by every connection on every core; per-message reads bounce its cache
     /// line at high throughput). A lease that expires while a batch is in
-    /// flight is caught by the post-send re-check against a fresh
-    /// `Instant::now()`.
+    /// flight is caught by the post-send re-check against a fresh reading of
+    /// the lease's clock.
     fn batch_fence_snapshot(&self) -> BatchFenceSnapshot {
-        // Staleness: the unbiased `select!` may service a client write before
-        // the loop brings the session to its route; if the route moved, or
-        // there is none yet, `backend` may be a deposed primary. See
-        // docs/STATE_MACHINE.md section 6.
+        // Staleness: the loop may service a client write before it brings the
+        // session to its route; if the route moved, or there is none yet,
+        // `backend` may be a deposed primary. See docs/STATE_MACHINE.md
+        // section 6.
         let fence = *self.fence_rx.borrow();
         let leader = *self.leader_rx.borrow();
         let backend_stale = backend_stale(&fence, leader, self.state.read().backend_addr);
         BatchFenceSnapshot {
             lease_until: self.lease_until(&fence),
-            now: Instant::now(),
+            now: self.clock.now(),
             backend_stale,
         }
     }
@@ -95,7 +95,7 @@ impl ConnectionHandler {
     pub(super) async fn process_client_data(
         &mut self,
         buf: &mut BytesMut,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
     ) -> Result<()> {
         // Check proxy mode once upfront, and how large a message may be: until
         // the backend has answered, the client is still authenticating.
@@ -220,7 +220,7 @@ impl ConnectionHandler {
         // Double-check lease after send (defense-in-depth): the snapshot
         // deadline saved above stands in for a second lease-lock read.
         if let Some(deadline) = lease_deadline
-            && Instant::now() >= deadline
+            && self.clock.now() >= deadline
         {
             tracing::error!(conn_id = self.id, "Lease expired during message send");
             self.send_failover_error_response(

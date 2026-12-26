@@ -20,6 +20,7 @@ use crate::governor::raft::FenceState;
 use super::connection::{
     ConnectionRegistry, ConnectionState, ProxyMode, SharedConnectionState, SslMode,
 };
+use super::io::Tcp;
 use super::protocol::{is_gssenc_request, is_ssl_request};
 use super::ssl::{MaybeTlsStream, TlsConfig, upgrade_to_tls};
 use crate::gateway::handlers::ConnectionHandler;
@@ -269,7 +270,8 @@ impl Gateway {
 
             let result = ConnectionHandler::new(
                 conn_id,
-                client,
+                Box::new(client),
+                Arc::new(Tcp),
                 state.clone(),
                 leader_rx,
                 fence_rx,

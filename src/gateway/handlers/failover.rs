@@ -4,7 +4,6 @@ use bytes::{BufMut, BytesMut};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::config::{
@@ -12,6 +11,7 @@ use crate::config::{
 };
 use crate::error::{Error, Result};
 use crate::gateway::connection::ProxyMode;
+use crate::gateway::io::SessionStream;
 use crate::gateway::protocol::{
     MessageType, PacketHeader, TransactionStatus, error_sqlstate, refusal_is_transient,
 };
@@ -91,6 +91,7 @@ impl ConnectionHandler {
                 return Ok(addr);
             }
             tokio::select! {
+                biased;
                 res = self.leader_rx.changed() => {
                     if res.is_err() {
                         return Err(Error::ChannelClosed);
@@ -112,7 +113,7 @@ impl ConnectionHandler {
     /// its next message re-checks the route before it is forwarded.
     pub(super) async fn follow_route(
         &mut self,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         backend_buf: &mut BytesMut,
     ) -> Result<()> {
         let (current, settled) = {
@@ -283,7 +284,7 @@ impl ConnectionHandler {
     /// recovered in time.
     async fn recover_lost_backend(
         &mut self,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         backend_buf: &mut BytesMut,
     ) -> Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(FENCE_WAIT_TIMEOUT_SECS);
@@ -299,6 +300,7 @@ impl ConnectionHandler {
                 Err(e) => return Err(e),
             }
             tokio::select! {
+                biased;
                 res = self.leader_rx.changed() => {
                     if res.is_err() {
                         return Err(Error::ChannelClosed);
@@ -350,7 +352,7 @@ impl ConnectionHandler {
 
     pub(super) async fn handle_backend_disconnect(
         &mut self,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         backend_buf: &mut BytesMut,
     ) -> Result<()> {
         // Snapshot session state once; is_migratable already folds in
@@ -398,7 +400,7 @@ impl ConnectionHandler {
     /// no route accepts it in time.
     async fn reroute_lost_backend(
         &mut self,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         backend_buf: &mut BytesMut,
     ) -> Result<()> {
         match self.recover_lost_backend(backend, backend_buf).await {
@@ -441,7 +443,7 @@ impl ConnectionHandler {
     /// `backend_lost` says the current backend is gone.
     async fn handle_leader_change(
         &mut self,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         backend_buf: &mut BytesMut,
         backend_lost: bool,
     ) -> Result<()> {
@@ -685,7 +687,11 @@ impl ConnectionHandler {
     /// holds no credentials, so an auth *challenge* ('R' with a non-zero
     /// code) can never be answered. It severs immediately (08006) instead
     /// of absorbing the challenge until the connection timeout expires.
-    async fn wait_for_ready(&mut self, backend: &mut TcpStream, buf: &mut BytesMut) -> Result<()> {
+    async fn wait_for_ready(
+        &mut self,
+        backend: &mut SessionStream,
+        buf: &mut BytesMut,
+    ) -> Result<()> {
         let timeout_duration = Duration::from_millis(self.config.connection_timeout_ms);
         let result = timeout(timeout_duration, self.read_until_ready(backend, buf)).await;
         match result {
@@ -743,7 +749,7 @@ impl ConnectionHandler {
     /// The scan behind [`Self::wait_for_ready`], unbounded.
     async fn read_until_ready(
         &self,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         buf: &mut BytesMut,
     ) -> Result<WaitOutcome> {
         let mut refused: Option<String> = None;
@@ -793,7 +799,7 @@ impl ConnectionHandler {
 
     async fn restore_listen_subscriptions(
         &mut self,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         backend_buf: &mut BytesMut,
     ) -> Result<()> {
         // Build all LISTEN commands in one batch while holding the read lock briefly
@@ -858,7 +864,7 @@ impl ConnectionHandler {
     /// went away, is retried from a fresh connection: replay is idempotent.
     async fn restore_prepared_statements(
         &mut self,
-        backend: &mut TcpStream,
+        backend: &mut SessionStream,
         backend_buf: &mut BytesMut,
     ) -> Result<()> {
         let prepared = {
@@ -1230,6 +1236,7 @@ mod tests {
     #[tokio::test]
     async fn a_commit_lost_in_flight_is_answered_with_08006_alone() {
         use crate::gateway::connection::ConnectionState;
+        use crate::gateway::io::{Connect as _, Tcp};
         use tokio::io::AsyncReadExt;
 
         let state = Arc::new(parking_lot::RwLock::new(ConnectionState::new(0)));
@@ -1237,7 +1244,7 @@ mod tests {
         let (mut handler, mut client) = test_handler_with_peer(state.clone()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (backend, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (backend, accepted) = tokio::join!(Tcp.connect(addr), listener.accept());
         let mut backend = backend.unwrap();
         let (mut server, _) = accepted.unwrap();
 
