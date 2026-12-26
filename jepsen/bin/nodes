@@ -74,9 +74,9 @@ describe() {
 
 resolves() { sudo timeout 10 incus exec "$1" -- getent hosts deb.debian.org; }
 
-answers() {
+over_ssh() {
   ssh -i "$key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=2 "root@$1" true
+    -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=2 "root@$1" "$2"
 }
 
 down() {
@@ -155,8 +155,8 @@ up() {
 
   printf '%s' "$hosts" | sudo tee -a /etc/hosts >/dev/null
   for node in "${nodes[@]}"; do
-    within 60 "SSH on $node" answers "$node"
-    printf '%s' "$hosts" | sudo incus exec "$node" -- tee -a /etc/hosts >/dev/null
+    within 60 "SSH on $node" over_ssh "$node" true
+    printf '%s' "$hosts" | over_ssh "$node" 'cat >> /etc/hosts'
   done
   echo "$key"
 }
