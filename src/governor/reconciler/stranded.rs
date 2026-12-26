@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::time::sleep;
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 use crate::config::constants::LEADER_YIELD_COOLDOWN_MS;
 use crate::governor::network::RaftRpcClient;
@@ -87,7 +87,8 @@ pub(super) async fn relieve<H: Future<Output = ()>>(
         let reached = peers.who_answers(successor.addr, &successor.others).await;
         let (target, better) = (successor.id, successor.would_do_better(&reached));
         if !better {
-            info!(
+            // Once a second for as long as it lasts.
+            debug!(
                 target,
                 ?reached,
                 "Commits wait for standbys, and this one has no more either"
