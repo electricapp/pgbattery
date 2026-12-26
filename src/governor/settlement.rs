@@ -102,16 +102,72 @@ pub const fn covers(own: WalEnd, voter: Option<WalEnd>) -> bool {
     own.timeline > voter.timeline || (own.timeline == voter.timeline && own.lsn >= voter.lsn)
 }
 
-/// Judge a leader by its voters' answers. `configs` are the voter sets that
-/// may elect, more than one while a membership change is under way.
-///
-/// `own` is `None` for a leader that gave up what it held: it covers nobody,
-/// and any voter with WAL is ahead of it.
+/// A voter, as far as the leader that asks knows.
+#[derive(Debug, Clone, Copy)]
+struct Voter {
+    id: NodeId,
+    leads: bool,
+    answer: Option<Answer>,
+    /// An operator said that it is lost for good.
+    let_go: bool,
+}
+
+impl Voter {
+    /// Whether a leader whose WAL ends at `own` has all this one holds or held.
+    const fn is_covered(&self, own: WalEnd) -> bool {
+        self.leads
+            || match self.answer {
+                Some(Answer::Settled(wal)) => covers(own, wal),
+                Some(Answer::GaveUp(wal) | Answer::Gone(Some(wal))) => covers(own, Some(wal)),
+                Some(Answer::Gone(None) | Answer::NotYet(_) | Answer::Silent) | None => false,
+            }
+    }
+
+    const fn has_no_more(&self, own: WalEnd) -> bool {
+        self.is_covered(own) || self.let_go || matches!(self.answer, Some(Answer::Gone(_)))
+    }
+
+    /// The WAL this one could lead with, if a leader whose WAL ends at `own`
+    /// lacks some of it.
+    fn holds_more(&self, own: Option<WalEnd>) -> Option<WalEnd> {
+        let Some(Answer::Settled(end)) = self.answer else {
+            return None;
+        };
+        end.filter(|_| own.is_none_or(|own| !self.is_covered(own)))
+    }
+}
+
+/// Whether one set of voters lets a leader whose WAL ends at `own` open.
 ///
 /// Short of a majority it is cleared once no voter has more. What one gave up
 /// went for a copy of a leader that had it, and that is a voter as long as no
-/// operator took it out. One is `let_go` if an operator said that it is lost
-/// for good, so all the others have to answer: any may have what it had.
+/// operator took it out. Once one is let go of, all the others have to answer:
+/// any may have what it had.
+fn clears(own: WalEnd, voters: &[Voter]) -> bool {
+    let covered = voters.iter().filter(|voter| voter.is_covered(own)).count();
+    2 * covered > voters.len() || voters.iter().all(|voter| voter.has_no_more(own))
+}
+
+/// Whom a leader that is not cleared waits for.
+fn waits_for(own: Option<WalEnd>, voters: &[Voter]) -> Judgement {
+    let ahead = voters
+        .iter()
+        .filter_map(|voter| Some((voter.holds_more(own)?, voter.id)));
+    let mut ahead: Vec<(WalEnd, NodeId)> = ahead.collect();
+    ahead.sort_unstable_by(|a, b| b.cmp(a));
+    let ahead = ahead.into_iter().map(|(_, id)| id).collect();
+    let to_hear = voters
+        .iter()
+        .any(|voter| !voter.leads && matches!(voter.answer, None | Some(Answer::NotYet(_))));
+    Judgement::Waiting { ahead, to_hear }
+}
+
+/// Judge a leader by its voters' answers. `configs` are the voter sets that
+/// may elect, more than one while a membership change is under way. `let_go`
+/// are those an operator said are lost for good.
+///
+/// `own` is `None` for a leader that gave up what it held: it covers nobody,
+/// and any voter with WAL is ahead of it.
 #[must_use]
 pub fn judge(
     leader: NodeId,
@@ -120,43 +176,22 @@ pub fn judge(
     answers: &BTreeMap<NodeId, Answer>,
     let_go: &BTreeSet<NodeId>,
 ) -> Judgement {
-    let covered = |id: &NodeId| {
-        own.is_some_and(|own| {
-            *id == leader
-                || match answers.get(id) {
-                    Some(Answer::Settled(wal)) => covers(own, *wal),
-                    Some(Answer::GaveUp(wal) | Answer::Gone(Some(wal))) => covers(own, Some(*wal)),
-                    Some(Answer::Gone(None) | Answer::NotYet(_) | Answer::Silent) | None => false,
-                }
-        })
+    let known = |voters: &BTreeSet<NodeId>| {
+        let voters = voters.iter().map(|id| Voter {
+            id: *id,
+            leads: *id == leader,
+            answer: answers.get(id).copied(),
+            let_go: let_go.contains(id),
+        });
+        voters.collect::<Vec<Voter>>()
     };
-    let majority = |voters: &BTreeSet<NodeId>| {
-        2 * voters.iter().filter(|id| covered(id)).count() > voters.len()
-    };
-    let has_no_more = |id: &NodeId| {
-        covered(id) || let_go.contains(id) || matches!(answers.get(id), Some(Answer::Gone(_)))
-    };
-    let none_has_more = |voters: &BTreeSet<NodeId>| own.is_some() && voters.iter().all(has_no_more);
     if configs
         .iter()
-        .all(|voters| majority(voters) || none_has_more(voters))
+        .all(|voters| own.is_some_and(|own| clears(own, &known(voters))))
     {
         return Judgement::Cleared;
     }
-    let voters: BTreeSet<NodeId> = configs.iter().flatten().copied().collect();
-    let ahead = voters.iter().filter(|id| !covered(id));
-    let mut ahead: Vec<(WalEnd, NodeId)> = ahead
-        .filter_map(|id| match answers.get(id) {
-            Some(Answer::Settled(Some(wal))) => Some((*wal, *id)),
-            _ => None,
-        })
-        .collect();
-    ahead.sort_unstable_by(|a, b| b.cmp(a));
-    let ahead = ahead.into_iter().map(|(_, id)| id).collect();
-    let to_hear = voters
-        .iter()
-        .any(|id| *id != leader && matches!(answers.get(id), None | Some(Answer::NotYet(_))));
-    Judgement::Waiting { ahead, to_hear }
+    waits_for(own, &known(&configs.iter().flatten().copied().collect()))
 }
 
 #[cfg(test)]

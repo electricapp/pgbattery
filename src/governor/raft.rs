@@ -203,6 +203,10 @@ enum AnchorChange {
     Clear,
 }
 
+/// Silence publishes no metrics: a leader losing its quorum, or a follower its
+/// leader, is seen on this tick.
+const METRICS_TICK: Duration = Duration::from_millis(250);
+
 impl GovernorRunState {
     const fn at_boot(term: u64) -> Self {
         Self {
@@ -341,9 +345,7 @@ impl Governor {
         let mut metrics_rx = self.raft.metrics();
         let mut shutdown_rx = self.shutdown_rx.clone();
         let mut runtime = GovernorRunState::at_boot(metrics_rx.borrow_watched().current_term);
-        // Silence publishes nothing: a leader losing its quorum, or a follower
-        // its leader, is seen on this tick.
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut tick = tokio::time::interval(METRICS_TICK);
         let asker = Asker {
             node_id: self.node_id,
             raft: self.raft.clone(),

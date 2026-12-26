@@ -13,6 +13,12 @@ use crate::governor::state_machine::NodeId;
 use crate::governor::voter_change::{Asked, Behind, SharedVoterChange, VoterChange};
 use crate::supervisor::{ReplicationStat, ReplicationState};
 
+/// How many voters a commit that waited for `required` of a list is on at the
+/// least besides the leader, with `strangers` on that list who are none.
+const fn still_required(required: usize, strangers: usize) -> usize {
+    required.saturating_sub(strangers)
+}
+
 /// Commits wait for `required` of `standbys`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SyncQuorum {
@@ -34,7 +40,7 @@ impl SyncQuorum {
     /// however few of those it waited for are among them.
     fn serves(&self, leader: NodeId, voters: &BTreeSet<NodeId>) -> bool {
         let strangers = self.standbys.difference(voters).count();
-        self.required.saturating_sub(strangers) >= Self::of(leader, voters).required
+        still_required(self.required, strangers) >= Self::of(leader, voters).required
     }
 
     /// Those that serve every one of `sets`: a list made for one of them, the
