@@ -987,9 +987,10 @@ impl App {
     pub async fn run_join_flow(self, peer_addr: String, auto_promote: bool) -> Result<()> {
         crate::observability::logging::init_logging(self.config.log_json);
         crate::observability::metrics::init_metrics(self.config.metrics_addr)?;
-        let peers = HttpPeers::new(&self.config)?;
+        let (peers, others) = (HttpPeers::new(&self.config)?, self.peer_addrs());
         let node_id = self.config.node_id;
-        let start = startup::join(&peers, &self, node_id, &peer_addr, auto_promote).await?;
+        let start =
+            startup::join(&peers, &self, node_id, &peer_addr, &others, auto_promote).await?;
         drop(peers);
         self.run_data_node(start).await
     }
@@ -1264,7 +1265,7 @@ mod tests {
             let app = app_in(dir.path());
             let peers = HttpPeers::new(&app.config).unwrap();
             let node_id = app.config.node_id;
-            let joined = startup::join(&peers, &app, node_id, &leader, true).await;
+            let joined = startup::join(&peers, &app, node_id, &leader, &[], true).await;
             assert_eq!(joined.is_ok(), asks && status.is_success());
             assert_eq!(asked.load(Ordering::Relaxed), u32::from(asks));
             assert!(

@@ -71,6 +71,10 @@ pub(crate) trait Remains: Sync {
 /// log is stale against the cluster's committed term and it would refuse every
 /// heartbeat, so the log goes first.
 ///
+/// The `others` are the peers its configuration names. A voter without its log
+/// returns through any of them while `peer` is down: that one may be waiting for
+/// this node, as the peer it was itself started with.
+///
 /// Whatever database there is stays. It may be the last to hold an acknowledged
 /// write: the reconciler goes on from it, rewinds it or replaces it, once a
 /// leader has opened, as for any node that comes back.
@@ -83,6 +87,7 @@ pub(crate) async fn join(
     remains: &impl Remains,
     node_id: NodeId,
     peer: &str,
+    others: &[String],
     voter: bool,
 ) -> Result<Start> {
     if remains.has_raft_membership()? {
@@ -123,8 +128,9 @@ pub(crate) async fn join(
     info!(node_id, %peer, "Starting pgbattery join process");
     let leader = match peers.leader(peer).await {
         Ok(leader) => leader,
-        // There may be none until this node votes. `place` settles that.
-        Err(e) if is_voter_at(peers, peer, node_id).await => {
+        // There may be none until this node votes, or `peer` may be down.
+        // `place` settles that with whoever answers.
+        Err(e) if is_voter(peers, peer, others, node_id).await => {
             warn!(node_id, error = %e, "A voter without its Raft log finds no leader");
             return Ok(Start::Resume);
         }
@@ -212,10 +218,16 @@ async fn listing(peers: &impl Peers, peer: &str) -> Result<Vec<MemberInfo>> {
     tokio::time::timeout(LISTING_PATIENCE, peers.members(peer)).await?
 }
 
-async fn is_voter_at(peers: &impl Peers, peer: &str, node_id: NodeId) -> bool {
-    let members = listing(peers, peer).await.unwrap_or_default();
-    let mut voters = members.iter().filter(|m| m.role == MemberRole::Voter);
-    voters.any(|m| m.node_id == node_id)
+/// Whether `peer`, or one of the `others`, lists this node as a voter.
+async fn is_voter(peers: &impl Peers, peer: &str, others: &[String], node_id: NodeId) -> bool {
+    for addr in std::iter::once(peer).chain(others.iter().map(String::as_str)) {
+        let members = listing(peers, addr).await.unwrap_or_default();
+        let mut voters = members.iter().filter(|m| m.role == MemberRole::Voter);
+        if voters.any(|m| m.node_id == node_id) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The first of `addrs` whose cluster lists this node, and how many voters that
@@ -388,7 +400,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_member_does_not_wait_for_a_peer_that_is_cut_off() {
         let whole = Disks { have_the_log: true };
-        let join = join(&CutOff, &whole, 2, "peer", true);
+        let join = join(&CutOff, &whole, 2, "peer", &[], true);
         let start = tokio::time::timeout(LISTING_PATIENCE * 2, join).await;
         assert!(matches!(start, Ok(Ok(Start::Resume))), "{start:?}");
     }
@@ -414,11 +426,26 @@ mod tests {
             ((1..=3).map(voter).collect(), false),
         ] {
             let peer = Peer(Mutex::new(vec![voters; 2]));
-            let start = join(&peer, &disks, 2, &addrs[0], true).await.unwrap();
+            let start = join(&peer, &disks, 2, &addrs[0], &[], true).await.unwrap();
             let place = place(&peer, &addrs, 2, false, start).await;
             assert_eq!(matches!(place, Ok(Place::Member)), starts, "{place:?}");
         }
     }
+
+    /// The peer it was once started with may be waiting for this very node.
+    #[tokio::test(start_paused = true)]
+    async fn a_voter_without_its_log_returns_through_any_peer() {
+        let disks = Disks {
+            have_the_log: false,
+        };
+        let peer = Peer(Mutex::new(vec![vec![voter(1), voter(2)]]));
+        let start = join(&peer, &disks, 2, DOWN, &["peer".to_string()], true).await;
+        assert!(matches!(start, Ok(Start::Resume)), "{start:?}");
+        let nobody = join(&peer, &disks, 2, DOWN, &[], true).await;
+        assert!(nobody.is_err(), "{nobody:?}");
+    }
+
+    const DOWN: &str = "a peer that is down";
 
     /// The members a peer answers with, one answer at a time, and then silence.
     struct Peer(Mutex<Vec<Vec<MemberInfo>>>);
@@ -428,7 +455,8 @@ mod tests {
         reason = "it answers at once, where a real peer is waited for"
     )]
     impl Peers for Peer {
-        async fn members(&self, _: &str) -> Result<Vec<MemberInfo>> {
+        async fn members(&self, peer: &str) -> Result<Vec<MemberInfo>> {
+            anyhow::ensure!(peer != DOWN, "connection refused");
             let answer = self.0.lock().unwrap().pop();
             answer.ok_or_else(|| anyhow::anyhow!("connection refused"))
         }
