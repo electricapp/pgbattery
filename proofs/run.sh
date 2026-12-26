@@ -120,7 +120,12 @@ record() {
   {
     printf 'crate\tproof\tfile\tseconds\n'
     {
-      rows "$GREEN" | awk -F'\t' -v crate="$crate" 'NR == FNR { new[$1]; next } !($1 == crate && $2 in new)' "$2" -
+      # Of the others, those there still are.
+      rows "$GREEN" | awk -F'\t' -v crate="$crate" -v suite="$SUITE" '
+        FILENAME == suite { listed[$1, $2]; next }
+        FILENAME != "-" { new[$1]; next }
+        ($1, $2) in listed && !($1 == crate && $2 in new)
+      ' "$SUITE" "$2" -
       while IFS=$'\t' read -r name millis; do
         printf '%s\t%s\t%s\t%s\n' "$crate" "$name" "$(digest "$crate" "$name")" "$((millis / 1000))"
       done <"$2"
