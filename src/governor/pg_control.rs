@@ -205,8 +205,9 @@ pub trait DrainSession: std::fmt::Debug + Send + Sync {
     /// Role, read-only default and sync delivery in one round trip.
     fn write_state(&self) -> BoxFuture<'_, Result<PgWriteState>>;
 
-    /// Whether `node`'s standby has flushed everything this primary has.
-    fn standby_holds_all_wal(&self, node: NodeId) -> BoxFuture<'_, Result<bool>>;
+    /// How many bytes of this primary's WAL `node`'s standby has yet to flush,
+    /// or `None` if it streams none.
+    fn standby_trails(&self, node: NodeId) -> BoxFuture<'_, Result<Option<u64>>>;
 }
 
 impl DrainSession for crate::supervisor::FenceSession {
@@ -214,8 +215,8 @@ impl DrainSession for crate::supervisor::FenceSession {
         Box::pin(Self::probe(self))
     }
 
-    fn standby_holds_all_wal(&self, node: NodeId) -> BoxFuture<'_, Result<bool>> {
-        Box::pin(Self::standby_holds_all_wal(self, node))
+    fn standby_trails(&self, node: NodeId) -> BoxFuture<'_, Result<Option<u64>>> {
+        Box::pin(Self::standby_trails(self, node))
     }
 }
 

@@ -120,8 +120,8 @@ pub const LSN_CATCHUP_THRESHOLD_BYTES_ASYNC: u64 = 16_000_000;
 
 /// How far a sampled position may trail under each replication mode.
 ///
-/// Advice for a transfer, a learner promotion or a yield; a leader is cleared
-/// by live positions instead (`settlement::judge`).
+/// Advice for a learner promotion or a yield; a transfer and a leader's opening
+/// go by live positions (`transfer`, `settlement::judge`).
 #[must_use]
 pub const fn lsn_catchup_threshold_for(sync_active: bool) -> u64 {
     if sync_active {
@@ -162,8 +162,8 @@ pub const PG_REWIND_MAX_RETRIES: u32 = 10;
 /// Delay between `pg_rewind` retry attempts in milliseconds.
 pub const PG_REWIND_RETRY_DELAY_MS: u64 = 1_000;
 
-/// How long a transfer holds writes closed for the target to flush the last of
-/// this node's WAL.
+/// How long a transfer waits for the target to come near this node's WAL, and
+/// then holds writes closed for it to flush the last of that.
 pub const LEADERSHIP_TRANSFER_DRAIN_MS: u64 = 2_000;
 
 /// How long a transfer waits to see a new leader.
@@ -319,7 +319,8 @@ mod tests {
         );
         let worst_ms = black_box(ELECT_READINESS_CLIENT_TIMEOUT_SECS) * 1_000
             + black_box(QUORUM_TIMEOUT_MS)
-            + black_box(LEADERSHIP_TRANSFER_DRAIN_MS)
+            // With writes open, and then closed.
+            + 2 * black_box(LEADERSHIP_TRANSFER_DRAIN_MS)
             + black_box(LEADERSHIP_TRANSFER_WAIT_MS);
         assert!(
             worst_ms < crate::observability::management_api::MGMT_API_REQUEST_TIMEOUT_SECS * 1_000,

@@ -36,9 +36,7 @@ use super::schedule::FOUNDER_LEADS_BY;
 use super::swarm::Timings;
 use super::transcript::Transcript;
 use crate::config::PeerConfig;
-use crate::config::constants::{
-    LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, QUORUM_TIMEOUT_MS, REPLICA_CHECK_INTERVAL_MS,
-};
+use crate::config::constants::{QUORUM_TIMEOUT_MS, REPLICA_CHECK_INTERVAL_MS};
 use crate::governor::core::Core;
 use crate::governor::lease::LeaseState;
 use crate::governor::membership;
@@ -114,7 +112,6 @@ struct Parts {
     lease: SharedLeaseState,
     fence_tx: watch::Sender<FenceState>,
     drain: Pg,
-    wal_positions: SharedWalPositions,
     voter_change: SharedVoterChange,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -473,7 +470,6 @@ impl Host {
                 Arc::clone(&parts.lease),
                 parts.fence_tx.clone(),
                 parts.drain.clone(),
-                Arc::clone(&parts.wal_positions),
             ));
         }
     }
@@ -652,7 +648,6 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
         lease,
         fence_tx,
         drain: pg,
-        wal_positions,
         voter_change,
         shutdown_tx,
     })
@@ -726,18 +721,13 @@ async fn transfer(
     lease: SharedLeaseState,
     fence_tx: watch::Sender<FenceState>,
     drain: Pg,
-    wal_positions: SharedWalPositions,
 ) {
     let (term, leader) = {
         let metrics = raft.metrics();
         let metrics = metrics.borrow_watched();
         (metrics.current_term, known_leader(&metrics))
     };
-    let now = lease.read().now();
-    let (caught_up, _) = wal_positions.caught_up(target, LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, now);
-    if let Some(leader) = leader
-        && caught_up
-    {
+    if let Some(leader) = leader {
         history.begins(leader, Situation::HandOverCutShort);
         let now_leads = hand_leadership_to(target, term, &raft, &lease, &fence_tx, &drain).await;
         history.ends(leader, Situation::HandOverCutShort);
@@ -812,7 +802,6 @@ impl Management for SimManagement {
             Arc::clone(&self.lease),
             self.fence_tx.clone(),
             self.drain.clone(),
-            Arc::clone(&self.wal_positions),
         )
     }
 }

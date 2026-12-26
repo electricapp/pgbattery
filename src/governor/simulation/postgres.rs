@@ -1460,11 +1460,12 @@ impl DrainSession for Pg {
         Box::pin(self.probe_role_and_readonly())
     }
 
-    fn standby_holds_all_wal(&self, node: NodeId) -> BoxFuture<'_, Result<bool>> {
+    fn standby_trails(&self, node: NodeId) -> BoxFuture<'_, Result<Option<u64>>> {
         Box::pin(self.query(move |pg| {
             let end = pg.wal.end().lsn;
-            let mut standbys = pg.server.iter().flat_map(|s| s.standbys.values());
-            standbys.any(|standby| standby.named && standby.node == node && standby.flushed >= end)
+            let standbys = pg.server.iter().flat_map(|s| s.standbys.values());
+            let of_node = standbys.filter(|standby| standby.named && standby.node == node);
+            of_node.map(|it| end.saturating_sub(it.flushed)).min()
         }))
     }
 }

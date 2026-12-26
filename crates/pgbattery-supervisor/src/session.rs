@@ -514,19 +514,25 @@ impl FenceSession {
         self.session.terminate_client_backends().await
     }
 
-    /// Whether `node`'s standby has flushed everything this primary has.
+    /// How many bytes of this primary's WAL `node`'s standby has yet to flush, or
+    /// `None` if it streams none.
     ///
     /// # Errors
     /// The server did not answer, or is not a primary.
-    pub async fn standby_holds_all_wal(&self, node: u64) -> Result<bool> {
-        let held = self
+    pub async fn standby_trails(&self, node: u64) -> Result<Option<u64>> {
+        let bytes = self
             .session
             .execute_sql(&format!(
-                "SELECT coalesce(bool_or(flush_lsn >= pg_current_wal_flush_lsn()), false)::text \
+                "SELECT coalesce(min(greatest(pg_current_wal_flush_lsn() - flush_lsn, 0))::text, '') \
                  FROM pg_stat_replication WHERE application_name = 'pgbattery_node_{node}'"
             ))
             .await?;
-        Ok(held.trim() == "true")
+        let bytes = bytes.trim();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let unreadable = |e| Error::Protocol(format!("unreadable WAL distance {bytes:?}: {e}"));
+        bytes.parse().map(Some).map_err(unreadable)
     }
 }
 

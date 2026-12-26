@@ -17,7 +17,7 @@ use tracing::{info, warn};
 
 use crate::config::constants::{
     ELECT_READINESS_CLIENT_TIMEOUT_SECS, ELECT_READINESS_SUPERVISOR_WAIT_SECS,
-    LEADERSHIP_TRANSFER_DRAIN_MS, LSN_CATCHUP_THRESHOLD_BYTES_ASYNC,
+    LEADERSHIP_TRANSFER_DRAIN_MS,
 };
 use crate::governor::state_machine::NodeId;
 use crate::governor::transfer::{StillLeading, hand_leadership_to};
@@ -193,21 +193,6 @@ pub(super) async fn transfer_leadership(
         Err(response) => return response,
     };
 
-    // Cheap refusals first, while this node still takes writes. Reports are a
-    // second old, so under load only a gap the drain cannot close counts.
-    let now = state.lease.read().now();
-    let positions = &state.roster.wal_positions;
-    let (caught_up, reason) =
-        positions.caught_up(target_node_id, LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, now);
-    if !caught_up {
-        return transfer_refused(
-            &state,
-            StatusCode::CONFLICT,
-            format!(
-                "Target node {target_node_id} is behind on WAL ({reason}); retry after replication converges"
-            ),
-        );
-    }
     if let Err(e) =
         confirm_target_ready(target_mgmt_addr, state.management_api_token.as_deref()).await
     {
@@ -229,6 +214,14 @@ pub(super) async fn transfer_leadership(
     .await;
     match handed_over {
         Ok(new_leader) => transfer_outcome(target_node_id, new_leader),
+        Err(StillLeading::Behind(trails)) => {
+            let how = trails.map_or_else(
+                || "does not stream from this node".to_string(),
+                |bytes| format!("is behind on WAL by {bytes} bytes"),
+            );
+            let why = format!("Target node {target_node_id} {how}; retry once it has caught up");
+            transfer_refused(&state, StatusCode::CONFLICT, why)
+        }
         Err(StillLeading::NotDrained) => transfer_refused(
             &state,
             StatusCode::CONFLICT,
