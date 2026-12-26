@@ -13,6 +13,14 @@
     "time_limit": 900
   },
   {
+    "name": "append, clocks that jump",
+    "why": "Containers share their host's clock, so these nodes are virtual machines.",
+    "command": "test",
+    "args": "-w append --nemesis partition,kill,clock",
+    "time_limit": 600,
+    "nodes": "--vm"
+  },
+  {
     "name": "wr",
     "command": "test",
     "args": "-w wr --nemesis partition,kill,pause",

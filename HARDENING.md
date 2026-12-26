@@ -394,11 +394,11 @@ Tasks carry no size estimate: every one of them is in scope now.
       **Done when** a ledger lists each with its bounds, CI checks them, and each
       family has a proof that must fail.
 
-- [ ] **Run Jepsen in CI, and with its clock faults** (Tier 6). The tests have run
-      by hand on LXC containers alone, whose clocks cannot be moved apart.
-      **Done when** a run of `jepsen.yml` is green, the two broken clusters it
-      must catch included, and a run with `--nemesis clock` on nodes made by
-      `bin/nodes up --vm` is reported.
+- [ ] **Run Jepsen with clocks that jump** (Tier 6). `jepsen.yml` has a test for
+      it, on virtual machines, since containers share their host's clock. It has
+      yet to run.
+      **Done when** that test is green and its clock faults are seen to have moved
+      a primary's clock.
 
 - [ ] **Prove the red-nightly issue live.** `red-nightly.yml` keeps one issue
       per scheduled workflow whose newest scheduled run is not green, and only
@@ -408,4 +408,3 @@ Tasks carry no size estimate: every one of them is in scope now.
       finish, must close it.
       **Done when** a deliberately failed scheduled run opens the issue and
       the following green run closes it.
-

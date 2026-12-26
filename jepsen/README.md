@@ -24,8 +24,8 @@ bin/nodes down
 
 The binary runs on Debian trixie, so link it against glibc 2.41 or older.
 `lein run test --help` lists every option. CI runs every test in `tests.json`
-weekly, and on demand all of them or one by name:
-`gh workflow run jepsen.yml -f only=append`.
+weekly and after every change to this directory, and on demand all of them or one
+by name: `gh workflow run jepsen.yml -f only=append`.
 
 The exit status is Jepsen's: 0 when the history is valid, 1 when it is not, 2
 when the run proved nothing. A run proves nothing when a requested fault was

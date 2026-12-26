@@ -1,8 +1,13 @@
 name: Jepsen
 
 # Strict serializability of transactions through the gateway, tested by Jepsen
-# on five LXC hosts under its own nemeses. See jepsen/README.md.
+# on five hosts under its own nemeses. See jepsen/README.md.
 on:
+  push:
+    branches: [main]
+    paths:
+      - "jepsen/**"
+      - ".github/workflows/jepsen.yml"
   schedule:
     - cron: "0 6 * * 6" # Weekly, Saturday 06:00 UTC
   workflow_dispatch:
@@ -18,8 +23,10 @@ on:
 
 permissions: {}
 
+# A weekly or manual run gets a group of its own: GitHub replaces a group's
+# pending run with any newer one, so a push would otherwise drop it.
 concurrency:
-  group: jepsen-${{ github.ref }}
+  group: jepsen-${{ github.ref }}-${{ github.event_name != 'push' && github.run_id || 'push' }}
   cancel-in-progress: false
 
 jobs:
@@ -100,16 +107,19 @@ jobs:
           [ -s "$jar" ] || fetch "https://github.com/technomancy/leiningen/releases/download/${LEIN}/leiningen-${LEIN}-standalone.jar" "$jar"
           sudo install -m 0755 ~/.lein/bin/lein /usr/local/bin/lein
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y incus gnuplot-nox graphviz
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            incus qemu-system-x86 ovmf gnuplot-nox graphviz
 
       - name: Test the checkers
         working-directory: jepsen
         run: lein test
 
       - name: Create the five nodes
-        timeout-minutes: 8
+        timeout-minutes: 12
         working-directory: jepsen
-        run: bin/nodes up
+        env:
+          KIND: ${{ matrix.nodes }}
+        run: bin/nodes up ${KIND:+"$KIND"}
 
       - name: Run Jepsen
         working-directory: jepsen
