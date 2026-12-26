@@ -429,6 +429,8 @@ pub(super) struct Pg {
     pub transcript: Transcript,
     pub rng: Arc<Mutex<SmallRng>>,
     pub disk: DiskHealth,
+    /// The longest that copying a directory takes.
+    pub copy_ms: u64,
     pub archiving: bool,
     /// What this node has applied of the log, once its Raft runs: the oracle's
     /// view of which mode an acknowledgement was given under.
@@ -896,6 +898,26 @@ impl Pg {
         self.start_up(false).await
     }
 
+    /// Copy what differs. It ends with the server it is copied from.
+    async fn copy_from(&self, leader: SocketAddr) -> Result<()> {
+        const LOOK: Duration = Duration::from_secs(1);
+        let mut left = Duration::from_millis({
+            let mut rng = self.rng.lock();
+            rng.random_range(self.copy_ms / 5..self.copy_ms)
+        });
+        while left > LOOK {
+            sleep(LOOK).await;
+            left -= LOOK;
+            if self.ask(leader, Ask::History, PEER_TIMEOUT).await.is_none() {
+                return Err(Error::Postgres(
+                    "model: the copy lost its source".to_string(),
+                ));
+            }
+        }
+        sleep(left).await;
+        Ok(())
+    }
+
     /// Stop, discard what the leader does not have, and come back following it.
     async fn rewind_onto(&self, leader: SocketAddr) -> Result<()> {
         let end = self.data.0.lock().wal.end().lsn;
@@ -937,8 +959,10 @@ impl Pg {
             wal
         });
         self.history.begins(self.node, Situation::RewindCutShort);
-        self.takes(300..1_500).await;
-        let copied = self.disk.takes_writes().await;
+        let copied = match self.copy_from(leader).await {
+            Ok(()) => self.disk.takes_writes().await,
+            Err(gone) => Err(gone),
+        };
         self.history.ends(self.node, Situation::RewindCutShort);
         copied?;
         {

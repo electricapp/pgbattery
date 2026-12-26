@@ -31,7 +31,8 @@ use crate::governor::state_machine::NodeId;
 pub(super) const FOUNDER_LEADS_BY: Duration = Duration::from_millis(700);
 /// How long the founding cluster may take to serve every member.
 const FORMATION_BOUND: Duration = Duration::from_mins(1);
-/// V2: every member streaming again this soon after the last fault heals.
+/// V2: every member streaming again this soon after the last fault heals, and
+/// what it takes to copy a directory.
 const RESYNC_BOUND: Duration = Duration::from_mins(2);
 /// Docker's restart of a process that exited.
 const RESTART: Duration = Duration::from_secs(1);
@@ -196,10 +197,15 @@ impl World {
         }
         self.history.fault(self.now, "over");
         let mut owed = self.kept_a_quorums_stores();
-        if owed && !self.runs_until(RESYNC_BOUND, Self::serves_everyone) {
+        let bound = RESYNC_BOUND + Duration::from_millis(self.schedule.timings.copy_ms);
+        if owed && !self.runs_until(bound, Self::serves_everyone) {
             owed = !self.waits_for_a_refused();
             if owed {
-                self.verdict("V2", "a member is not streaming 2 min after the last fault");
+                let bound = bound.as_secs();
+                self.verdict(
+                    "V2",
+                    format_args!("a member is not streaming {bound} s after the last fault"),
+                );
             } else {
                 self.history.stalemate();
             }
@@ -261,16 +267,34 @@ impl World {
         let from = self.now + DEFAULT_LEASE_DURATION;
         let bound = service_bound(self.schedule.timings);
         let began = self.now;
-        if self.runs_until(bound, |world| world.history.last_acked() > from) {
+        let quorum = self.schedule.quorum.clone();
+        let copies = |world: &Self| {
+            let mut members = world.hosts.iter().zip(world.members());
+            members.any(|(host, id)| quorum.contains(&id) && host.data().gave_up())
+        };
+        // A copy takes the time it takes.
+        let mut waived = Duration::ZERO;
+        let longest = Duration::from_millis(self.schedule.timings.copy_ms);
+        while self.history.last_acked() <= from && self.history.violation().is_none() {
+            let at = self.now;
+            if at >= began + bound + waived {
+                break;
+            }
+            let is_copying = copies(self);
+            self.step();
+            if is_copying && waived < longest {
+                waived += self.now.saturating_sub(at);
+            }
+        }
+        if self.history.last_acked() > from {
             self.history.served_after(self.now.saturating_sub(began));
             return;
         }
-        let quorum = self.schedule.quorum.clone();
         if quorum.iter().any(|id| bad.contains(id)) {
             return;
         }
         let held: Vec<_> = quorum.iter().map(|id| self.host(*id).holds()).collect();
-        if !quorum.iter().any(|id| self.host(*id).data().gave_up()) {
+        if !copies(self) {
             let bound = bound.as_secs();
             self.verdict(
                 "V1",

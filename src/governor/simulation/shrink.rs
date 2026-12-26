@@ -66,9 +66,11 @@ fn smaller(schedule: &Schedule) -> Vec<Schedule> {
     let Timings { disconnect_ms, .. } = ordinary.timings;
     offer(&|s| s.timings = ordinary.timings);
     offer(&|s| s.timings.disconnect_ms = disconnect_ms);
+    offer(&|s| s.timings.copy_ms = ordinary.timings.copy_ms);
     offer(&|s| {
         s.timings = Timings {
             disconnect_ms: s.timings.disconnect_ms,
+            copy_ms: s.timings.copy_ms,
             ..ordinary.timings
         };
     });
@@ -128,6 +130,7 @@ mod tests {
         let settings = [
             schedule.quorum != ordinary.quorum,
             schedule.timings.disconnect_ms != ordinary.timings.disconnect_ms,
+            schedule.timings.copy_ms != ordinary.timings.copy_ms,
             schedule.timings.election_ms != ordinary.timings.election_ms,
             schedule.timings.heartbeat_ms != ordinary.timings.heartbeat_ms,
             schedule.archiving != ordinary.archiving,

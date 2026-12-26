@@ -6,7 +6,7 @@
 //! narrowed to the connected ones deadlocks when the last drops, because the
 //! `ALTER SYSTEM` that would fix it is itself a write.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -341,6 +341,15 @@ impl Replicas {
                         .is_some_and(|at| now.duration_since(at) < disconnect_timeout)
             })
             .count()
+    }
+
+    /// The members found streaming within `patience`.
+    pub(super) fn streamed_within(&self, patience: Duration, now: Instant) -> BTreeSet<NodeId> {
+        let lately = |at: Instant| now.duration_since(at) < patience;
+        let of = self.status.iter();
+        of.filter(|(_, status)| status.last_streaming.is_some_and(lately))
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     fn publish(&mut self, voters: &HashSet<NodeId>) {

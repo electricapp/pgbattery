@@ -7,14 +7,16 @@
 //! per-connection buffers survive that (`FramedIo`): a torn frame is finished
 //! before the next request, and a late response is skipped by its `corr_id`.
 
+use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, BytesMut};
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, join_all};
 use openraft::alias::{SnapshotMetaOf, VoteOf};
+use openraft::async_runtime::WatchReceiver as _;
 use openraft::raft::{
     AppendEntriesRequest, StreamAppendResult, TransferLeaderRequest, VoteRequest, VoteResponse,
 };
@@ -30,6 +32,7 @@ use super::SharedLeaseState;
 use super::leader_lease::LeaseLeft;
 use super::raft::{Raft, TypeConfig};
 use super::settlement::{Answer, AskSettled, SharedFollowing};
+use super::state_machine::NodeId;
 use super::tls::RaftTlsConfig;
 use crate::error::{Error, Result};
 use crate::observability::spec_trace::{self, SpecEvent};
@@ -294,6 +297,10 @@ pub enum RpcType {
     /// A leader asks where this node's WAL ends in its term.
     AskSettled = 14,
     AskSettledResponse = 15,
+    /// A leader asks which of some voters answer this node; see
+    /// `reconciler::stranded`.
+    WhoAnswers = 16,
+    WhoAnswersResponse = 17,
 }
 
 impl RpcType {
@@ -307,6 +314,7 @@ impl RpcType {
             Self::TransferLeader => Ok(Self::TransferLeaderResponse),
             Self::LeaseQuery => Ok(Self::LeaseQueryResponse),
             Self::AskSettled => Ok(Self::AskSettledResponse),
+            Self::WhoAnswers => Ok(Self::WhoAnswersResponse),
             Self::AppendEntriesResponse
             | Self::VoteResponse
             | Self::InstallSnapshotResponse
@@ -314,7 +322,8 @@ impl RpcType {
             | Self::PreVoteResponse
             | Self::TransferLeaderResponse
             | Self::LeaseQueryResponse
-            | Self::AskSettledResponse => {
+            | Self::AskSettledResponse
+            | Self::WhoAnswersResponse => {
                 Err(Error::Protocol(format!("not a request RPC type: {self:?}")))
             }
         }
@@ -341,6 +350,8 @@ impl TryFrom<u8> for RpcType {
             13 => Ok(Self::LeaseQueryResponse),
             14 => Ok(Self::AskSettled),
             15 => Ok(Self::AskSettledResponse),
+            16 => Ok(Self::WhoAnswers),
+            17 => Ok(Self::WhoAnswersResponse),
             _ => Err(Error::Protocol(format!("Invalid RPC type: {value}"))),
         }
     }
@@ -352,6 +363,8 @@ pub(super) struct RpcService {
     pub(super) following: SharedFollowing,
     /// This node's own lease, for the followers that ask after it.
     pub(super) lease: SharedLeaseState,
+    /// For a leader that asks whom this node reaches.
+    pub(super) peers: RaftRpcClient,
 }
 
 /// Raft RPC server that listens for incoming requests.
@@ -408,6 +421,7 @@ impl RaftRpcServer {
                 raft,
                 following,
                 lease,
+                peers: RaftRpcClient::new(tls_config.as_ref()),
             }),
             tls_config,
             shutdown_rx,
@@ -676,8 +690,27 @@ impl RpcService {
                 let settled = self.following.write().answer(decode_body(body)?);
                 append_frame_serialize(out, reply, corr_id, &settled)
             }
+            RpcType::WhoAnswers => {
+                let answer = self.who_answers(decode_body(body)?).await;
+                append_frame_serialize(out, reply, corr_id, &answer)
+            }
             _ => Err(Error::Protocol(format!("Unexpected request type: {rpc:?}"))),
         }
+    }
+
+    /// Those of `voters` that answer this node now.
+    async fn who_answers(&self, voters: BTreeSet<NodeId>) -> BTreeSet<NodeId> {
+        let membership = {
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            Arc::clone(&metrics.membership_config)
+        };
+        let answers = voters.into_iter().map(async |voter| {
+            let node = membership.membership().get_node(&voter)?;
+            let answers = self.peers.answers(node.addr.parse().ok()?).await;
+            answers.then_some(voter)
+        });
+        join_all(answers).await.into_iter().flatten().collect()
     }
 
     /// Answer a vote or a pre-vote. No WAL is weighed: a leader that lacks
@@ -947,6 +980,32 @@ impl RaftRpcClient {
         match tokio::time::timeout(BUDGET, answer).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) | Err(_) => Answer::Silent,
+        }
+    }
+
+    /// Whether the member at `addr` answers its Raft port: a question for its
+    /// lease, which every node answers and none acts on.
+    async fn answers(&self, addr: SocketAddr) -> bool {
+        const BUDGET: Duration = Duration::from_millis(500);
+        let mut conn = None;
+        let answer = self.call::<_, LeaseLeft>(&mut conn, addr, RpcType::LeaseQuery, &());
+        matches!(tokio::time::timeout(BUDGET, answer).await, Ok(Ok(_)))
+    }
+
+    /// Ask the member at `addr` which of `voters` answer it. None, if it does
+    /// not answer itself.
+    pub(super) async fn who_answers(
+        &self,
+        addr: SocketAddr,
+        voters: &BTreeSet<NodeId>,
+    ) -> BTreeSet<NodeId> {
+        /// It asks them all at once, for half a second.
+        const BUDGET: Duration = Duration::from_secs(1);
+        let mut conn = None;
+        let answer = self.call(&mut conn, addr, RpcType::WhoAnswers, voters);
+        match tokio::time::timeout(BUDGET, answer).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => BTreeSet::new(),
         }
     }
 

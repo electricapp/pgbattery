@@ -1,0 +1,4 @@
+{
+  "broke": "V1: node 2 leads five and is cut off from nodes 4 and 5 while node 1 copies its directory. Node 1 answers heartbeats and streams nothing, so node 2 kept its lease while each commit waited for a second standby. Nodes 3, 4 and 5 could serve and elected nobody. All disks are sound. A leader short of standbys hands over to one that reaches them (reconciler/stranded.rs).",
+  "schedule": {"nodes":5,"timings":{"copy_ms":120000},"over_ms":8000,"quorum":[3,4,5],"strikes":[[500,{"Transfer":{"to":2}},0],[8000,{"CutPair":[2,4]},1],[8000,{"CutPair":[2,5]},1]]}
+}

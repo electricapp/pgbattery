@@ -1,0 +1,6 @@
+{
+  "broke": "V1: node 1 leads five and is cut off from nodes 4 and 5, and the disk of node 3 hangs. Heartbeats need no disk, so node 3 went on answering them and node 1 kept its lease, while each commit waited for a second standby. Nodes 2, 4 and 5 could serve and elected nobody. A leader short of standbys hands over to one that reaches them (reconciler/stranded.rs).",
+  "commit": "77323e6",
+  "seed": 70003587,
+  "schedule": {"nodes":5,"over_ms":20,"quorum":[2,4,5],"strikes":[[0,{"CutPair":[1,4]},25],[20,{"CutPair":[1,5]},1],[20,{"Storage":[3,"Stall"]},1]]}
+}

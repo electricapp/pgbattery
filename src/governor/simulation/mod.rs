@@ -405,6 +405,41 @@ fn the_most_wal_and_the_longest_log_need_not_be_on_one_node() {
     }
 }
 
+/// Two of five are dead and node 1 is copying from node 2, so commits wait. Node
+/// 3 has no more standbys than node 2, and to hand over to it would only cut the
+/// copy short.
+#[test]
+fn a_leader_that_nobody_can_better_stays_until_its_clone_is_done() {
+    let schedule = Schedule {
+        nodes: 5,
+        timings: Timings {
+            copy_ms: 60_000,
+            ..Timings::default()
+        },
+        strikes: vec![
+            (500, Fault::Transfer { to: 2 }, 0),
+            (8_000, Fault::Crash(4), 100_000),
+            (8_000, Fault::Crash(5), 100_000),
+        ],
+        over_ms: 90_000,
+        quorum: vec![1, 2, 3],
+        ..Schedule::default()
+    };
+    for seed in 0..5 {
+        let verdict = Verdict::of(seed, Plan::Written(schedule.clone()), None);
+        assert_eq!(verdict.violation, None);
+        let text = verdict.history.text();
+        let from = text.find("FAULT Crash(4)").unwrap();
+        let until = text.find("FAULT frozen").unwrap();
+        let meanwhile = &text[from..until];
+        assert!(!meanwhile.contains("lead term"), "seed {seed}:\n{text}");
+        assert!(
+            meanwhile.contains("node1 streams from node2"),
+            "seed {seed}:\n{text}"
+        );
+    }
+}
+
 /// The cluster opens with what the others have, and all of that.
 #[test]
 fn an_operator_lets_go_of_what_only_the_lost_node_has() {

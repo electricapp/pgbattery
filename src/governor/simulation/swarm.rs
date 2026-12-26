@@ -57,6 +57,9 @@ pub(super) struct Timings {
     pub heartbeat_ms: u64,
     /// How long without a standby before the leader falls back to async.
     pub disconnect_ms: u64,
+    /// The longest that a rewind or a clone takes to copy a directory: no
+    /// config, but the size of the database.
+    pub copy_ms: u64,
 }
 
 impl Default for Timings {
@@ -65,6 +68,7 @@ impl Default for Timings {
             election_ms: DEFAULT_ELECTION_TIMEOUT_MS,
             heartbeat_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
             disconnect_ms: REPLICA_DISCONNECT_TIMEOUT_MS,
+            copy_ms: 1_500,
         }
     }
 }
@@ -144,6 +148,8 @@ pub(super) fn draw(rng: &mut SmallRng) -> (Schedule, Mix) {
             heartbeat_ms,
             // The default, and those that reach the fallback inside a fault.
             disconnect_ms: one_of(rng, &[ordinary.disconnect_ms, 10_000, 5_000, 2_000]),
+            // Some outlast what a leader waits for its standbys.
+            copy_ms: one_of(rng, &[ordinary.copy_ms, ordinary.copy_ms, 30_000]),
         },
         archiving: rng.random_bool(0.25),
         clients: rng.random_range(1..=3),

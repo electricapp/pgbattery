@@ -24,7 +24,8 @@ use crate::error::{Error, Result};
 const INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many looks a write may take. Counted, so that a process that was
-/// suspended does not take the time it lost for its disk's.
+/// suspended does not take the time it lost for its disk's. A healthy disk of
+/// 40 MB/s needed 0.5 s for one under a bulk load.
 const LOOKS: u32 = 10;
 
 /// The disks a leader's commits wait for.

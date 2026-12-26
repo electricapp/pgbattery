@@ -208,6 +208,7 @@ impl Host {
             transcript: self.seat.transcript.clone(),
             rng: Arc::clone(&self.seat.rng),
             disk: self.seat.disk.clone(),
+            copy_ms: self.seat.timings.copy_ms,
             archiving: self.seat.archiving,
             log_state: Arc::default(),
             sabotage: self.seat.sabotage,
@@ -510,6 +511,8 @@ fn peer(node: NodeId) -> PeerConfig {
     reason = "one node's wiring, in the order it happens"
 )]
 async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<Parts> {
+    // redb writes and syncs its header as it opens.
+    seat.disk.writes().await;
     let clock = pg.clock;
     let node = seat.node;
     let forgets = seat.sabotage == Some(Sabotage::PromisesForgotten);
@@ -627,6 +630,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
                 raft: Arc::clone(&raft),
                 following,
                 lease: Arc::clone(&lease),
+                peers: RaftRpcClient::over(seat.net.dialer(node, clock)),
             },
         ),
         disks: Watched {

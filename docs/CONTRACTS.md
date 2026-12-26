@@ -214,6 +214,14 @@ WAL since its last restartpoint, about 5 minutes (`checkpoint_timeout`) or 1 GB
 `recovery_min_apply_delay` set there is no bound. Writes stay closed for that
 long, and the leader's log names the voter and what it answered (`Replaying`).
 
+Nor does the time count in which a node that the majority needs is copying its
+database. That takes as long as the database is large, and until it is done the
+node can acknowledge nothing.
+
+A leader can also be cut off from the standbys its commits wait for, and keep its
+lease by a voter that streams nothing. It hands over after 10 seconds, to a
+standby that has a majority without that voter (`reconciler/stranded.rs`).
+
 **Violation**: cluster stuck with no leader for > 30 seconds after a supported
 fault.
 

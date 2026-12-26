@@ -290,6 +290,11 @@ Transitions are driven by a definitive source of truth — not by a timer, sleep
 - **Action**: `POST /api/v1/cluster/transfer-leadership/{target}` on self (§9). Client timeout pinned above API timeout.
 - **Target**: most-WAL peer the leader's book finds caught up (`WalPositions::caught_up`, fails closed on no fresh report); none → no yield. The target is cleared before it opens like any other leader (§1a).
 - **Flapping**: success clears `leader_since`; refusal retries after `LEADER_YIELD_COOLDOWN_MS`.
+- **A primary short of standbys** (`reconciler/stranded.rs`): a voter that is being cloned, has no server or whose disk hangs answers heartbeats and streams nothing. A leader cut off from the others keeps its lease by it, while each commit waits for a standby that never comes. With a sync list in force and async not committed, a leader that has had its lease for 10 s, and in that time fewer streaming voters than the list requires (`ReplicaStatus.last_streaming`), looks for one that can do better.
+  - **Who can**: a caught-up voter that streams, and that makes a majority of every voter set together with this leader and those that answer it. The leader asks it for them (`RpcType::WhoAnswers`), and it asks each at that moment. A voter that answers this leader and streams nothing does not count, wherever it is reached from: it would stream nothing there either. The answer is used once and kept nowhere.
+  - **Nobody can**: the leader stays. With two of five dead and the third being cloned, a hand-over would bring no standby, and would cut short the clone, whose source is the leader.
+  - **Not for the async fallback**: with no voter streaming there is nobody to ask, and the fallback decides (§4). Under it no commit waits.
+  - **Action**: the same yield, with the same pause after an attempt.
 
 ### 8. App orchestration — lease enforcement / fencing
 

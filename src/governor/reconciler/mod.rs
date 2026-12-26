@@ -16,6 +16,7 @@ pub(crate) mod follow;
 mod management;
 mod opening;
 pub(crate) mod replication;
+mod stranded;
 mod voters;
 
 pub(crate) use management::{HttpManagement, Management};
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 use openraft::async_runtime::WatchReceiver as _;
 use parking_lot::RwLock;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use self::clearance::Clearance;
@@ -37,6 +39,7 @@ use self::opening::{ClosedFor, Released, StaysClosed, within_budget};
 use self::replication::{
     Replicas, SyncPlan, peer_voter_names, plan_sync_replication, required_sync_standbys,
 };
+use self::stranded::Successor;
 use self::voters::VoterWatch;
 use super::SharedLeaseState;
 use super::fence::{TICK_SQL_BUDGET, budget_ms};
@@ -350,6 +353,9 @@ enum Effect {
     ReportLsn { lsn: u64, to: SocketAddr },
     /// Hand leadership to `target` through this node's own transfer endpoint.
     Yield { target: NodeId },
+    /// Do the same with the first of these that has the standbys this leader's
+    /// commits wait for.
+    Relieve(Vec<Successor>),
     /// Ask the members where their WAL ends under this leader.
     AskSettled(AskSettled),
     /// Hand leadership to a voter with WAL this leader lacks, before anything
@@ -439,6 +445,8 @@ pub(crate) struct NodeReconciler {
     released: Released,
     closed_for: ClosedFor,
     voter_watch: VoterWatch,
+    /// One [`Effect::Relieve`] at a time.
+    relieving: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for NodeReconciler {
@@ -482,6 +490,7 @@ impl NodeReconciler {
             released: Released::default(),
             closed_for: ClosedFor::default(),
             voter_watch: VoterWatch::new(voter_change),
+            relieving: None,
         }
     }
 
@@ -867,6 +876,12 @@ impl NodeReconciler {
         metrics::gauge!("pgbattery_replication_sync").set(if listed { 1.0 } else { 0.0 });
         #[allow(clippy::cast_precision_loss, reason = "small voter count")]
         metrics::gauge!("pgbattery_sync_standbys").set(if listed { streaming as f64 } else { 0.0 });
+        if plan == SyncPlan::FullList && !committed_async && view.has_quorum {
+            let successors = self.successors(view, &counted, required, now);
+            if !successors.is_empty() {
+                out.effects.push(Effect::Relieve(successors));
+            }
+        }
         // Two voters are async too, and have given no standby up.
         let fell_back = committed_async && plan == SyncPlan::AsyncFallback;
         self.voter_watch.answer(
@@ -878,6 +893,34 @@ impl NodeReconciler {
             fell_back,
         );
         self.open_writes(pg, view, required).await
+    }
+
+    /// Once fewer than `required` of `standbys` have streamed for
+    /// [`stranded::PATIENCE`]: those that did and may do better as the leader,
+    /// the one with the most WAL first.
+    fn successors(
+        &self,
+        view: &View,
+        standbys: &HashSet<NodeId>,
+        required: usize,
+        now: Instant,
+    ) -> Vec<Successor> {
+        let streamed = self.replicas.streamed_within(stranded::PATIENCE, now);
+        let mut has: Vec<NodeId> = streamed.iter().copied().collect();
+        has.retain(|id| standbys.contains(id));
+        // A new leader's followers have yet to re-point.
+        if has.len() >= required || self.lease.read().held_for() < stranded::PATIENCE {
+            return Vec::new();
+        }
+        let threshold = self.cluster_state.read().lsn_catchup_threshold_bytes();
+        has.retain(|id| self.wal_positions.caught_up(*id, threshold, now).0);
+        has.sort_by_key(|id| std::cmp::Reverse(self.wal_positions.fresh(*id, now)));
+        let idle = &view.answering - &streamed;
+        let successor = |id: NodeId| {
+            let addr = self.cluster_state.read().nodes.get(&id)?.raft_addr;
+            Successor::new((id, addr), self.node_id, &view.voter_sets, &idle)
+        };
+        has.into_iter().filter_map(successor).collect()
     }
 
     /// Have commits wait for `list`, and say whether every one acknowledged so
@@ -1237,6 +1280,7 @@ impl<P: PgControl, M: Management> Driver<P, M> {
             }
             Effect::ReportLsn { .. }
             | Effect::Yield { .. }
+            | Effect::Relieve(_)
             | Effect::AskSettled(_)
             | Effect::HandOver(_) => None,
         }
@@ -1304,6 +1348,18 @@ impl<P: PgControl, M: Management> Driver<P, M> {
             }
             // Detached: the endpoint waits for the handover, and passes go on.
             Effect::Yield { target } => drop(tokio::spawn(self.management.yield_to(target))),
+            Effect::Relieve(successors) => {
+                let relieving = &mut self.reconciler.relieving;
+                if relieving.as_ref().is_none_or(JoinHandle::is_finished) {
+                    let hand_over = |it: Successor| {
+                        let hand_over = self.management.yield_to(it.id);
+                        (it, hand_over)
+                    };
+                    let successors = successors.into_iter().map(hand_over).collect();
+                    let relief = stranded::relieve(self.peers.clone(), successors);
+                    *relieving = Some(tokio::spawn(relief));
+                }
+            }
             Effect::AskSettled(ask) => self.ask_settled(ask),
             Effect::HandOver(target) => {
                 if let Err(e) = self.raft.trigger().transfer_leader(target).await {
