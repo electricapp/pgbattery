@@ -237,7 +237,7 @@ impl World {
                 };
                 leader.remove(lost);
                 let kept = self.disks_but(lost).flatten().collect();
-                self.history.let_go_of_all_but(&kept);
+                self.history.let_go_of_all_but(now, &kept);
             }
             Fault::LoseWal(node) => {
                 let all = self.on_all_but(node);

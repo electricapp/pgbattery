@@ -65,6 +65,15 @@ situations! {
     RewindCutShort,
     /// A client's session was severed while its commit waited.
     OutcomeUnknown,
+    /// A commit whose client had no answer took effect all the same.
+    UnansweredAndKept,
+    /// One reached a primary's log, and the final one lacks it.
+    UnansweredAndLost,
+    /// 40001: a concurrent transaction was in the way.
+    RefusedToSerialize,
+    Deadlock,
+    /// A standby showed a commit that a failover then lost.
+    StandbyAhead,
     /// One standby was listed twice, by its dead connection and its new one.
     StandbyListedTwice,
     /// A cut link held something back until it healed.
@@ -109,6 +118,8 @@ pub(super) struct Coverage {
     reached: BTreeMap<Claim, u64>,
     /// How much was simulated.
     pub simulated: Duration,
+    /// How many answered transactions were held to T1 or T2.
+    pub transactions: usize,
     /// The longest a healed quorum took to serve.
     pub slowest_service: Duration,
     /// How many healed quorums waited instead: one of each was replacing its
@@ -129,6 +140,7 @@ impl Coverage {
             *self.reached.entry(*claim).or_default() += 1;
         }
         self.simulated += run.simulated;
+        self.transactions += run.transactions;
         self.slowest_service = self.slowest_service.max(run.slowest_service);
         self.stalemates += run.stalemates;
     }

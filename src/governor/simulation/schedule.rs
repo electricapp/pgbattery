@@ -193,9 +193,12 @@ impl World {
         if !self.runs_until(RESYNC_BOUND, Self::serves_everyone) {
             self.verdict("V2", "a member is not streaming 2 min after the last fault");
         }
-        let mut hosts = self.hosts.iter().zip(self.members());
-        if let Some((host, node)) = hosts.find(|(host, _)| host.serves()) {
-            self.history.settled(self.now, node, &host.data().writes());
+        // No run passes without being judged: this panics for want of a primary.
+        if self.history.violation().is_none() {
+            let primary = self.hosts.iter().find(|host| host.serves()).unwrap();
+            let (wal, rows) = (primary.data().wal(), primary.data().rows());
+            self.transcript
+                .read(|book| self.history.judge(self.now, book, &wal, &rows));
         }
     }
 

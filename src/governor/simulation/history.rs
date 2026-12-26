@@ -12,6 +12,10 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use super::coverage::{Claim, Coverage, Situation};
+use super::judgement::{Ending, judge};
+use super::postgres::{Key, Row};
+use super::transcript::Book;
+use super::wal::Wal;
 use crate::governor::state_machine::NodeId;
 
 /// How long a server may stay writable once its lease has lapsed: the fence's
@@ -55,8 +59,6 @@ struct Record {
     /// Writes no failover may lose: each was acknowledged with a standby
     /// holding it, whatever mode the log names then or later.
     durable: BTreeSet<u64>,
-    /// Every write acknowledged with none holding it.
-    async_writes: BTreeSet<u64>,
     /// The nodes whose applied log says async.
     committed_async: BTreeSet<NodeId>,
     /// Whether writes opened or a node's log changed mode since last asked.
@@ -74,6 +76,7 @@ struct Record {
     last_acked: Duration,
     /// How many writes an operator accepted to lose with a node.
     let_go: usize,
+    let_go_at: Duration,
     /// Every `(term, leader)` seen.
     elected: BTreeSet<(u64, NodeId)>,
     /// The newest leader, until it opens writes.
@@ -201,8 +204,6 @@ impl History {
         record.last_acked = at;
         if held {
             record.durable.insert(write);
-        } else {
-            record.async_writes.insert(write);
         }
         record.coverage.reached(if by_async {
             Situation::AckUnderAsync
@@ -213,8 +214,9 @@ impl History {
 
     /// An operator accepts to lose the writes that are not `kept`: those no
     /// node has that is still there.
-    pub(super) fn let_go_of_all_but(&self, kept: &BTreeSet<u64>) {
+    pub(super) fn let_go_of_all_but(&self, at: Duration, kept: &BTreeSet<u64>) {
         let mut record = self.0.lock();
+        record.let_go_at = at;
         let before = record.durable.len();
         record.durable.retain(|write| kept.contains(write));
         record.let_go += before - record.durable.len();
@@ -331,26 +333,30 @@ impl History {
         }
     }
 
-    /// W1 and W2: the surviving primary holds each acknowledged write once.
-    pub(super) fn settled(&self, at: Duration, node: NodeId, holds: &[u64]) {
-        if let Some(lost) = self.first_missing(holds) {
-            self.violate(
+    /// W1, T1 and T2, for the clients in `book`, by the WAL of the final
+    /// primary and the `rows` it shows.
+    pub(super) fn judge(&self, at: Duration, book: &Book, wal: &Wal, rows: &BTreeMap<Key, Row>) {
+        let judged = {
+            let record = self.0.lock();
+            let ending = Ending {
                 at,
-                "W1",
-                format_args!("acknowledged write {lost} is not on node{node}, the final primary"),
-            );
+                wal,
+                rows,
+                durable: &record.durable,
+                let_go: record.let_go_at,
+            };
+            judge(book, &ending)
+        };
+        {
+            let mut record = self.0.lock();
+            record.line(at, &format_args!("transactions {:016x}", judged.digest));
+            record.coverage.transactions = judged.transactions;
+            for situation in judged.reached {
+                record.coverage.reached(situation);
+            }
         }
-        let mut seen = BTreeSet::new();
-        if let Some(twice) = holds.iter().find(|write| !seen.insert(**write)) {
-            self.violate(
-                at,
-                "W2",
-                format_args!("write {twice} is on node{node} twice"),
-            );
-        }
-        let mut record = self.0.lock();
-        if !record.async_writes.is_subset(&seen) {
-            record.coverage.reached(Situation::AsyncWriteLost);
+        if let Some((contract, how)) = judged.violation {
+            self.violate(at, contract, how);
         }
     }
 
@@ -439,10 +445,14 @@ impl Record {
         self.lines.push(line);
     }
 
-    /// FNV-1a over whole words.
     fn digest(&mut self, words: impl IntoIterator<Item = u64>) {
-        self.digest = words.into_iter().fold(self.digest, |digest, word| {
-            (digest ^ word).wrapping_mul(0x0100_0000_01b3)
-        });
+        self.digest = digest(self.digest, words);
     }
+}
+
+/// Fold `words` into `digest`: FNV-1a over whole words.
+pub(super) fn digest(digest: u64, words: impl IntoIterator<Item = u64>) -> u64 {
+    words.into_iter().fold(digest, |digest, word| {
+        (digest ^ word).wrapping_mul(0x0100_0000_01b3)
+    })
 }

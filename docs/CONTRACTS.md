@@ -164,11 +164,10 @@ leader's answer to a question it asked. A lease that lapsed and came back
 covers no read until writes are open again, which takes standbys that hold
 every commit readable on the leader. A lease given up early, to a hand-over or a
 higher term, ends no session before the last answer given to a follower has run
-out, and a primary found at boot is not started before then. With all of it,
-SERIALIZABLE transactions through the gateway are strictly serializable, as they
-are on one PostgreSQL. Under a
-committed async fallback nothing is waited for: a value that was read can be
-lost with the leader, as an acknowledged write can (W1).
+out, and a primary found at boot is not started before then. This is the rule by
+which gateways keep T1. Under a committed async fallback nothing is waited for:
+a value that was read can be lost with the leader, as an acknowledged write can
+(W1).
 
 One commit escapes it, readable before a standby holds it with writes open
 throughout: one whose client cancels its wait, which PostgreSQL answers with a
@@ -179,8 +178,8 @@ crashes releases such commits too, but takes the server with it
 (`restart_after_crash = off`), and a server that starts serves nobody until
 writes open.
 
-**Violation**: a transaction that misses a write acknowledged before it began,
-or returns one that a later transaction does not see.
+**Violation**: a gateway passes on an answer that the leader gave without its
+lease, or relays to a leader that shows commits too few standbys hold.
 
 **Tests**: `a_follower_stops_relaying_to_a_leader_without_a_quorum` in
 `governor/cluster_tests.rs`, and the unit tests of
@@ -254,6 +253,73 @@ within the gateway's probe interval. Long-lived idle sessions may be
 disconnected; the client is responsible for reconnection.
 
 **Tests**: `gateway-connection-survival`, `session-semantics-contract`.
+
+---
+
+## Transaction Contracts
+
+What a transaction is promised depends on how its session reached the server.
+
+### T1 — Strict Serializability Through the Gateway (FATAL)
+
+The answered `SERIALIZABLE` transactions of gateway sessions have the effect of
+running one at a time, in an order that puts each after every one answered
+before it began. The same holds for a transaction that wrote through a node's
+internal port and was answered.
+
+A transaction whose `COMMIT` was not answered ran once or not at all, and ran if
+any other has read what it wrote.
+
+Under a committed async fallback a failover may drop the last commits of the
+log (W1), and the next one may bring them back in place of what was committed
+since. A transaction on a dropped branch goes with it, one that only read
+included. What remains is strictly serializable.
+
+PostgreSQL documents only that `SERIALIZABLE` has _some_ serial order. The order
+in time comes from the cluster: one writable primary (L1), answers only under
+the leader's lease (L4), and commits visible before they are answered. A read of
+the one commit that escapes L4 can be of a value that a failover then loses.
+Lower isolation levels get what PostgreSQL gives them.
+
+**Violation**: a cycle of dependencies among answered transactions: a stale
+read, a lost update, write skew, a read of what never committed or what a
+failover then lost, or an answered commit that later reads lack.
+
+**Tests**: `src/governor/simulation/serializability.rs` over every simulated
+schedule, Elle in `testing/run_elle_matrix.sh`, and Jepsen (`jepsen/README.md`).
+
+---
+
+### T2 — Standby Reads Are a Prefix of the Log (FATAL)
+
+A `REPEATABLE READ` transaction on the internal port of a node in recovery sees
+the state after some number of the log's commits: whole transactions, and no
+commit without all those before it. Later transactions of one session never see
+fewer.
+
+It is not promised:
+
+- **recency** — an acknowledged commit may be missing, because
+  `synchronous_commit = on` waits for a standby to flush and not to replay;
+- **durability** — a standby shows what it has replayed, acknowledged or not. Of
+  five nodes the leader and one standby are no majority, so a failover can lose
+  a commit that a standby has shown;
+- **agreement with the primary's order** — commits that one standby reply
+  releases become visible on the primary in any order, so a primary may show the
+  second of two where a standby shows the first;
+- **serializability** — a hot standby has no `SERIALIZABLE`, and its
+  `REPEATABLE READ` may see a state between two transactions that no serial order
+  of the primary's passes through (PostgreSQL manual, 13.6).
+
+A session that needs any of these goes through the gateway. The internal port of
+a node that is **not** in recovery promises a read-only session nothing: a
+deposed primary ends its sessions every 100 ms, and one that reads in between
+reads the past.
+
+**Violation**: a standby shows part of a transaction, a commit without an
+earlier one, or less than it showed the same session before.
+
+**Tests**: `src/governor/simulation/truth.rs` over every simulated schedule.
 
 ---
 
@@ -402,5 +468,7 @@ oracle data it must reject, proving the oracle can fail.
 | V2                                | SLO      | `diverged-node-rejoin`, `rewind-past-recycled-wal`, `wal-hole-resync`, `wal-hole-resync-across-timeline`, `storage-fault-recovery`                                                                                         | `assert-sanity-diverged`                                                                                                                                                                                                                                                              |
 | S1                                | FATAL    | `failover-commit-boundary`, `prepared-transaction-semantics`                                                                                                                                                               | `assert-sanity-commit-boundary`                                                                                                                                                                                                                                                       |
 | S2                                | SLO      | `gateway-connection-survival`, `session-semantics-contract`                                                                                                                                                                | `assert-sanity-gateway-migration`                                                                                                                                                                                                                                                     |
+| T1                                | FATAL    | `src/governor/simulation/` over every schedule, Elle, Jepsen                                                                                                                                                               | unit: `every_sabotage_is_caught`, `a_stale_read_is_g_single_in_real_time`, `write_skew_is_g2`, `a_history_it_cannot_decide_is_an_error`; `t1-*.json` in the simulation's corpus                                                                                                       |
+| T2                                | FATAL    | `src/governor/simulation/` over every schedule                                                                                                                                                                             | unit: `every_sabotage_is_caught`, `a_standby_may_lag_and_not_go_back`                                                                                                                                                                                                                 |
 | R1                                | FATAL    | `replication-slot-no-leak`                                                                                                                                                                                                 | `assert-sanity-slot-leak`                                                                                                                                                                                                                                                             |
 | R2                                | FATAL    | `acked-write-durability` (sync path), `testing/durability_crash.py` cluster-crash, `testing/torn_write.py`, `testing/torn_raft.py`                                                                                         | `assert-sanity-acked-dup`, `testing/durability_crash.py` weakened under cluster-crash, `testing/torn_write.py` with full_page_writes off, `testing/torn_raft.py` mangled                                                                                                              |

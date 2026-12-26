@@ -1,0 +1,5 @@
+{
+  "broke": "L4: the leader is cut off for less than an election takes. Its lease lapses, and its fence ends the sessions whose commits wait for a standby, which shows those commits to every later reader. It still leads when the cut heals, and neither standby, their streams broken, holds what it shows. A lease that is back vouches for no read until writes are open again.",
+  "planted": ["ReturnedLeaseServes", "L4"],
+  "schedule": {"strikes":[[1000,{"Reset":[1,2]},0],[2000,{"Cut":{"node":1,"inbound":true,"outbound":true}},2500],[3300,{"Reset":[1,3]},0],[5600,{"Crash":1},12000]],"over_ms":5700,"quorum":[2,3]}
+}

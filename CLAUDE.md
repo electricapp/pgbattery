@@ -111,7 +111,7 @@ Know which layer covers a change before adding another. For counts: `./testing/c
 | Property tests          | `proptest!`                               | Hand-overs, voter changes and sync lists, past the sizes the proofs reach    |
 | Storage conformance     | openraft's own `Suite` in `storage.rs`    | Log/SM stores + crash-recovery / durability-pin                              |
 | In-process elections    | `src/governor/cluster_tests.rs`           | Pre-vote, transfer, isolation: 3 Raft nodes over the real transport          |
-| Simulation              | `src/governor/simulation/`                | Seeded failovers: production governor and reconciler; model net, disk and PG |
+| Simulation              | `src/governor/simulation/`                | Seeded failovers, strict serializability; real governor, model net, disk, PG |
 | TLA+                    | `tla/` (`make check`)                     | One spec per safety argument; `tla/README.md` lists what each proves         |
 | Fuzzing                 | `fuzz/`                                   | PG wire, query analysis, Raft RPC, snapshot decode, LSN parse                |
 | Docker HA matrix        | `testing/ci_runner.py` + `ci_matrix.yaml` | Real 3-node faults; cases cite contract IDs                                  |

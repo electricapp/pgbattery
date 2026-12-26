@@ -1,0 +1,5 @@
+{
+  "broke": "T1: two transactions each read the row that the other writes, and both commit. It takes no fault, only clients that meet.",
+  "planted": ["ReadsTakeNoLocks", "T1"],
+  "schedule": {"over_ms":4000}
+}

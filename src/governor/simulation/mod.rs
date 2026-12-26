@@ -15,7 +15,9 @@
 //! sync standbys hold all it shows) and R2 (a standby holds what is
 //! acknowledged under sync). When the faults stop, a quorum is healed and has
 //! to serve within its timers, whatever is left of the rest (V1). Then all of
-//! it is, and W1, W2 and V2 are asked.
+//! it is (V2), and everything its clients did and saw is judged: T1, strict
+//! serializability, with a last read of every row, T2, what standbys showed,
+//! and W1.
 //!
 //! What to run, from the environment:
 //!
@@ -45,6 +47,7 @@ mod coverage;
 mod faults;
 mod history;
 mod host;
+mod judgement;
 mod net;
 mod postgres;
 mod runtime;
@@ -54,6 +57,7 @@ mod shrink;
 mod swarm;
 mod sweep;
 mod transcript;
+mod truth;
 mod wal;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -135,7 +139,7 @@ enum Sabotage {
 }
 
 /// Those that drawn schedules catch. A kept failure names each of the others.
-const SABOTAGES: [(Sabotage, &str); 11] = [
+const SABOTAGES: [(Sabotage, &str); 16] = [
     (Sabotage::LeaseIgnoresQuorum, "L1"),
     (Sabotage::FenceClosesNothing, "L2"),
     (Sabotage::OpensWithoutAsking, "L3"),
@@ -144,6 +148,11 @@ const SABOTAGES: [(Sabotage, &str); 11] = [
     (Sabotage::SyncListNeverLands, "V1"),
     (Sabotage::StandbysTakenAsLevel, "L4"),
     (Sabotage::PromisesForgotten, "L4"),
+    (Sabotage::ReturnedLeaseServes, "L4"),
+    (Sabotage::RouteIsNeverChecked, "T1"),
+    (Sabotage::LastUpdaterWins, "T1"),
+    (Sabotage::ReadsTakeNoLocks, "T1"),
+    (Sabotage::ReplayTearsTransactions, "T2"),
     // These three heal with the last fault: only a quorum left alone shows them.
     (Sabotage::CommitWaitsForEverybody, "V1"),
     (Sabotage::SilentStandbyIsKept, "V1"),
@@ -232,9 +241,11 @@ fn print(swept: &Sweep, first: u64) {
         swept.digest,
     );
     println!(
-        "slowest quorum to serve once healed: {:.1} s; {} waited for a node outside",
+        "slowest quorum to serve once healed: {:.1} s; {} waited for a node outside; {} \
+         transactions judged",
         swept.coverage.slowest_service.as_secs_f64(),
         swept.coverage.stalemates,
+        swept.coverage.transactions,
     );
     for (name, runs) in swept.coverage.counts() {
         println!("{runs:>9}  {name}");

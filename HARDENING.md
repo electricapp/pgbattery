@@ -214,6 +214,13 @@ the same run only on its commit. A sweep fails when it never came to a
 situation, or never bracketed a timer, that it claims to test
 (`simulation/coverage.rs`). `simulation.yml` searches new seeds every night.
 
+Its clients run transactions over several rows, and every run ends by holding
+all of them to T1 and T2 (`docs/CONTRACTS.md`). The checker works from what the
+clients saw, as Elle does, and passes a history only by an order that replays
+it: one it cannot decide fails the run. What the model assumes PostgreSQL does
+with a transaction is the list at the head of
+`simulation/postgres/transactions.rs`, each entry with its source.
+
 What it models instead of running, so cannot find a bug in:
 
 - **PostgreSQL**, which is not ours to simulate. The simulation is only as true
@@ -222,8 +229,9 @@ What it models instead of running, so cannot find a bug in:
 - **The supervisor crate.** Demoting, rewinding and promoting are written again
   in `simulation/postgres.rs` as the model's own decisions, not
   `process/follow.rs` and `process/rewind.rs`, which read a live server.
-- **The gateway.** Clients write to every node directly, which finds a second
-  primary and says nothing about parking or migrating a session.
+- **The gateway.** Its clients ask its own `route`, `backend_stale` and lease
+  where to go and when to stop, and some write past it, which finds a second
+  primary. Nothing parks, migrates or replays a session, or parses the wire.
 - **Joining, membership changes and node start-up**, which go through the
   management API's HTTP server and the data directory's files. The founding
   members change only where an operator removes a lost one.
@@ -362,11 +370,6 @@ Rules that apply to every task, so they are not repeated per line:
   where the account of the work goes.
 
 Tasks carry no size estimate: every one of them is in scope now.
-
-- [ ] **Check strict serializability in the simulation.** Clients read and run
-      multi-key transactions, and every history is checked against real time.
-      **Done when** a sweep checks every history, and a planted stale read, lost
-      update and write skew are each caught from a printed seed.
 
 - [ ] **Run the supervisor's own decisions in the simulation** instead of the
       model's copy of them: what a demotion does, and what a rewind may discard.

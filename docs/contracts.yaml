@@ -90,6 +90,29 @@ contracts:
     inversions:
       - assert-sanity-gateway-migration
 
+  # Each inversion plants the bug: `every_sabotage_is_caught` and the corpus,
+  # which `no_kept_failure_comes_back` runs, in a simulated cluster, the others
+  # in a history written by hand.
+  T1:
+    severity: FATAL
+    title: Strict Serializability Through the Gateway
+    inversions:
+      - every_sabotage_is_caught
+      - no_kept_failure_comes_back
+      - a_stale_read_is_g_single_in_real_time
+      - a_register_replaced_twice_is_a_lost_update
+      - write_skew_is_g2
+      - an_acknowledged_append_no_read_shows_is_found
+      - a_history_it_cannot_decide_is_an_error
+
+  T2:
+    severity: FATAL
+    title: Standby Reads Are a Prefix of the Log
+    inversions:
+      - every_sabotage_is_caught
+      - a_standby_may_lag_and_not_go_back
+      - a_standby_shows_whole_transactions_in_commit_order
+
   R1:
     severity: FATAL
     title: No Replication Slot Leak

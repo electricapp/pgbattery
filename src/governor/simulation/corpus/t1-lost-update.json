@@ -1,0 +1,5 @@
+{
+  "broke": "T1: two transactions change one row at once, and the second overwrites what the first committed after its snapshot. It takes no fault, only clients that meet.",
+  "planted": ["LastUpdaterWins", "T1"],
+  "schedule": {"over_ms":4000}
+}
