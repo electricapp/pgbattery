@@ -1987,6 +1987,34 @@ mod tests {
         assert!(!out.effects.contains(&promotes), "{:?}", out.effects);
     }
 
+    /// Told that it is cleared, node 2 attaches without settling, so nobody
+    /// could clear it again.
+    #[tokio::test]
+    async fn a_cleared_leader_stays_so_when_the_voter_it_went_by_falls_silent() {
+        let mut pg = ModelPg {
+            in_recovery: true,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        let asks = |cleared| Effect::AskSettled(AskSettled { term: 3, cleared });
+        node.pass(&mut pg, &view).await;
+        let gone = Answer::Gone(Some(MODEL_WAL_END));
+        node.clearance.hear(3, 3, gone);
+        let out = node.pass(&mut pg, &view).await;
+        assert!(out.effects.contains(&asks(true)), "{:?}", out.effects);
+
+        node.clearance.hear(3, 3, Answer::Silent);
+        let out = node.pass(&mut pg, &view).await;
+        assert!(out.effects.contains(&asks(true)), "{:?}", out.effects);
+
+        // It put a backup in place of its own data, which held more.
+        pg.given_up = Some(MODEL_WAL_END);
+        let out = node.pass(&mut pg, &view).await;
+        assert!(!out.effects.contains(&asks(true)), "{:?}", out.effects);
+    }
+
     /// Attached to one that is not, it could confirm its writes over a
     /// position the leader of the next term counts on.
     #[tokio::test]
@@ -2340,6 +2368,8 @@ mod tests {
             let (mut node, _, mut pg, view) = closed(true);
             for answer in &answers {
                 node.clearance.hear(3, 3, *answer);
+                // The first lets go of it, and the second is cleared without.
+                node.pass(&mut pg, &view).await;
                 node.pass(&mut pg, &view).await;
             }
             let out = node.pass(&mut pg, &view).await;

@@ -1,0 +1,6 @@
+{
+  "broke": "V1: node 1 of five leads with node 3 cut off, cleared by a voter that is lost right after. It went back to asking, and those it had told that it is cleared settle no more in that term: the healed majority of nodes 1, 2 and 5 waited for each other.",
+  "commit": "86f26a0",
+  "seed": 275000016,
+  "schedule": {"nodes":5,"over_ms":29574,"pause_ms":1000,"quorum":[1,2,5],"strikes":[[1585,"Storm",1543],[2660,{"Crash":1},3274],[4443,{"Cut":{"inbound":true,"node":4,"outbound":true}},1975],[6580,{"Crash":3},2000],[7710,{"Cut":{"inbound":true,"node":1,"outbound":false}},3000],[9695,{"Crash":1},2200],[10636,{"CutPair":[2,4]},3594],[10830,{"Cut":{"inbound":true,"node":2,"outbound":false}},1427],[12731,{"Suspend":5},1526],[13480,{"Cut":{"inbound":true,"node":4,"outbound":false}},1000],[13797,{"Cut":{"inbound":false,"node":4,"outbound":true}},1081],[15583,{"Cut":{"inbound":false,"node":2,"outbound":true}},2300],[17507,{"Crash":3},3500],[17706,{"Crash":4},2900],[17801,{"Cut":{"inbound":true,"node":3,"outbound":true}},2900],[19329,{"Crash":2},1255],[22871,"Storm",2660],[24020,{"Crash":5},2500],[27750,{"Cut":{"inbound":false,"node":3,"outbound":true}},3882],[29574,{"Crash":4},3023]],"timings":{"disconnect_ms":30000,"election_ms":321,"heartbeat_ms":107}}
+}

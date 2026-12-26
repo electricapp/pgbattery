@@ -33,6 +33,9 @@ struct Heard {
     silent: BTreeSet<NodeId>,
     /// Those of them an operator said are lost for good.
     let_go: BTreeSet<NodeId>,
+    /// This leader is cleared, and stays so: all that is acknowledged from then
+    /// on is its own. A voter that attached to it settles no more in this term,
+    /// so none could be asked again.
     cleared: bool,
     /// The log says who this leader waits for, as they last answered.
     told: bool,
@@ -59,7 +62,10 @@ impl Heard {
         } else {
             // It is not lost.
             self.silent.remove(&voter);
-            self.let_go.remove(&voter);
+            if self.let_go.remove(&voter) {
+                // And may have what this leader was cleared without.
+                self.cleared = false;
+            }
         }
         let before = self.answers.get(&voter).copied();
         let settled = matches!(before, Some(Answer::Settled(_)));
@@ -247,12 +253,16 @@ impl Clearance {
             );
         let mut heard = self.heard.lock();
         heard.enter(term);
+        let before = heard.cleared;
         let judgement = (wal.is_some() || holds_none).then(|| {
+            if before && wal.is_some() {
+                return Judgement::Cleared;
+            }
             let (sets, answers) = (&view.voter_sets, &heard.answers);
             judge(node_id, wal, sets, answers, &heard.let_go)
         });
         let cleared = judgement == Some(Judgement::Cleared);
-        let before = std::mem::replace(&mut heard.cleared, cleared);
+        heard.cleared = cleared || (before && judgement.is_none());
         let told = std::mem::replace(&mut heard.told, true);
         let news = !cleared && !told && !heard.answers.is_empty();
         let answers = news.then(|| format!("{:?}", heard.answers));
