@@ -16,8 +16,9 @@ cd "$(dirname "$0")/.."
 
 readonly SUITE=proofs/suite.tsv LEDGER=proofs/ledger.tsv GREEN=proofs/green.tsv
 readonly CRATES="pgbattery-core pgbattery-supervisor pgbattery"
-readonly MEMORY_KIB=$((4 * 1024 * 1024))
 readonly PUSH_SECONDS=60 NIGHTLY_SECONDS=600
+# Of the 16 GiB a runner has. Two of the slow proofs need more than 4.
+readonly PUSH_GIB=4 NIGHTLY_GIB=10
 
 errors=0
 error() {
@@ -157,7 +158,7 @@ watched() {
   while kill -0 "$child" 2>/dev/null; do
     for solver in $(tree "$child" | awk '$3 ~ /(cbmc|kissat)$/ { print $1 }'); do
       used=$(tree "$solver" | awk '{ sum += $2 } END { print sum + 0 }')
-      if [ "$used" -gt "$MEMORY_KIB" ]; then
+      if [ "$used" -gt $((gib * 1024 * 1024)) ]; then
         echo "memory limit: a solver reached $((used / 1024)) MiB and was stopped"
         kill -9 "$solver" || true
       fi
@@ -236,12 +237,13 @@ run_crate() {
 }
 
 main() {
-  local mode="${1:-push}" crates="${*:2}" tiers seconds crate dir
+  # `watched` reads `gib`.
+  local mode="${1:-push}" crates="${*:2}" tiers seconds gib crate dir
   case "$mode" in
     lint) ;;
-    push) tiers="push" seconds=$PUSH_SECONDS ;;
-    slow) tiers="nightly" seconds=$NIGHTLY_SECONDS ;;
-    nightly) tiers="push nightly" seconds=$NIGHTLY_SECONDS ;;
+    push) tiers="push" seconds=$PUSH_SECONDS gib=$PUSH_GIB ;;
+    slow) tiers="nightly" seconds=$NIGHTLY_SECONDS gib=$NIGHTLY_GIB ;;
+    nightly) tiers="push nightly" seconds=$NIGHTLY_SECONDS gib=$NIGHTLY_GIB ;;
     *) echo "usage: proofs/run.sh [push|slow|nightly|lint] [crate...]" >&2; exit 2 ;;
   esac
 

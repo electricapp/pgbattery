@@ -51,10 +51,11 @@ proofs/run.sh nightly    # everything
 proofs/run.sh lint       # the two tables alone; needs no Kani
 ```
 
-One solver runs at a time, under a time limit and a 4 GiB memory limit on its
-process tree. The run counts: proofs expected, proofs run, proofs that failed on
-purpose. Any difference is an error, as is a value either table does not define,
-a proof in the code that `suite.tsv` lacks, or a `cover!` no input reaches.
+One solver runs at a time, under a time limit and a memory limit on its process
+tree: 4 GiB for the proofs of a push, 10 for those of a night. The run counts:
+proofs expected, proofs run, proofs that failed on purpose. Any difference is an
+error, as is a value either table does not define, a proof in the code that
+`suite.tsv` lacks, or a `cover!` no input reaches.
 
 The run prints the commit and the folder of the code it proves. Cargo gives the
 crates of two worktrees the same names, so a build folder another tree has used
