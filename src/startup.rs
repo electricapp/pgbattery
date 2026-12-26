@@ -86,7 +86,7 @@ pub(crate) async fn join(
     voter: bool,
 ) -> Result<Start> {
     if remains.has_raft_membership()? {
-        let members = peers.members(peer).await;
+        let members = listing(peers, peer).await;
         match members.map(|members| members.iter().any(|m| m.node_id == node_id)) {
             Ok(true) => {
                 info!(
@@ -236,6 +236,12 @@ pub(crate) async fn place(
     )
 }
 
+/// The members `peer` lists, if it answers soon. It may be the leader that the
+/// others wait for this node to replace.
+async fn listing(peers: &impl Peers, peer: &str) -> Result<Vec<MemberInfo>> {
+    tokio::time::timeout(LISTING_PATIENCE, peers.members(peer)).await?
+}
+
 /// The first of `addrs` whose cluster lists this node, and how many voters that
 /// has.
 async fn listed_by<'a>(
@@ -244,8 +250,7 @@ async fn listed_by<'a>(
     node_id: NodeId,
 ) -> Option<(&'a str, usize)> {
     for addr in addrs {
-        let members = tokio::time::timeout(LISTING_PATIENCE, peers.members(addr)).await;
-        let Ok(Ok(members)) = members else {
+        let Ok(members) = listing(peers, addr).await else {
             continue;
         };
         if members.iter().any(|m| m.node_id == node_id) {
@@ -351,6 +356,60 @@ where
 )]
 mod tests {
     use super::*;
+
+    /// Peers behind a link that is cut: nothing refuses, and nothing answers.
+    struct CutOff;
+
+    impl Peers for CutOff {
+        async fn members(&self, _: &str) -> Result<Vec<MemberInfo>> {
+            std::future::pending().await
+        }
+
+        async fn leader(&self, _: &str) -> Result<String> {
+            std::future::pending().await
+        }
+
+        async fn lineage(&self, _: &str) -> Option<u64> {
+            std::future::pending().await
+        }
+
+        async fn register(&self, _: &str, _: bool) -> Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    /// The disks of a member that restarts.
+    struct Whole;
+
+    impl Remains for Whole {
+        fn has_raft_membership(&self) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn wipe_raft_state(&self) -> Result<()> {
+            anyhow::bail!("nobody said that this node was removed")
+        }
+
+        fn data_dir(&self) -> &Path {
+            Path::new("data")
+        }
+
+        fn holds_database(&self) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn lineage(&self) -> impl Future<Output = Option<u64>> + Send {
+            std::future::ready(Some(42))
+        }
+    }
+
+    /// The others may need this one's vote to replace the very peer it asks.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_does_not_wait_for_a_peer_that_is_cut_off() {
+        let join = join(&CutOff, &Whole, 2, "peer", true);
+        let start = tokio::time::timeout(LISTING_PATIENCE * 2, join).await;
+        assert!(matches!(start, Ok(Ok(Start::Resume))), "{start:?}");
+    }
 
     /// Being taken in anew fails for reasons outside this node, such as a
     /// cluster between leaders, so a first refusal must not end the process.

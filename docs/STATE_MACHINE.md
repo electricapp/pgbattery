@@ -236,7 +236,7 @@ Transitions are driven by a definitive source of truth — not by a timer, sleep
   - `Voter`: demoted to learner first, its voter intent committed, then promoted like any learner.
   - `OneOfTwo`: returns as the voter it was. The leader alone holds everything that committed, and without this node it can commit nothing, a demotion included. For the same reason this join takes no lock and proposes nothing: the change in flight may be waiting for its vote.
   - `Elsewhere`: refused; the id is a member at another address.
-- **Every start asks**: `startup::place` lets Raft start only with a membership in its store, right after a join, or as the founder of a cluster no peer knows. Otherwise it joins anew through a peer that lists it, and with no such peer it refuses to run.
+- **Every start asks**: `startup::place` lets Raft start only with a membership in its store, right after a join, or as the founder of a cluster no peer knows. Otherwise it joins anew through a peer that lists it, and with no such peer it refuses to run. A peer has 3 s to answer, also when a member restarts with `join` and asks whether it is still listed: that peer may be the leader the others wait for this node to replace. Without an answer the member resumes.
 - **Membership ≠ this map**: `change_membership` does not touch `nodes`; also commit `ClusterCommand::RemoveNode` (`Roster::forget`) or a removed peer stays listed and the leader keeps promoting it from voter intent. Best-effort after membership commits.
 - **Code**: `src/governor/state_machine.rs`, `src/governor/roster.rs`, `src/startup.rs`.
 
