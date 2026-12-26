@@ -35,7 +35,9 @@ use crate::gateway::session_replay::Awaited;
 use crate::governor::raft::FenceState;
 
 pub use analysis::QueryKeywordFlags;
-use failover::route;
+#[cfg(test)]
+pub(crate) use failover::backend_stale;
+pub(crate) use failover::route;
 
 /// Upper bound on any single hot-path proxy write (plus its flush).
 ///

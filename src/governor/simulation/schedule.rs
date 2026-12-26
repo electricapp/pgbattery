@@ -20,6 +20,7 @@ use super::net::Net;
 use super::postgres::{PEER_TIMEOUT, RECEIVER_RETRY};
 use super::runtime::SimulationThread;
 use super::swarm::{self, MAX_TIMED, Mix, Schedule, Timings};
+use super::transcript::Transcript;
 use super::{STEP, Sabotage, switched_on};
 use crate::governor::DEFAULT_LEASE_DURATION;
 use crate::governor::state_machine::NodeId;
@@ -71,6 +72,7 @@ pub(super) struct World {
     pub(super) net: Net,
     pub(super) hosts: Vec<Host>,
     pub(super) history: History,
+    transcript: Transcript,
     /// By time, what breaks before what heals, then as they were planned.
     events: BTreeMap<(Duration, bool, u64), Event>,
     planned: u64,
@@ -107,7 +109,8 @@ impl World {
         let thread = SimulationThread::new(stream(seed, "raft").next_u64());
         let history = History::default();
         let net = Net::new(stream(seed, "net").next_u64(), history.clone());
-        let writes = Arc::new(AtomicU64::new(1));
+        let transcript = Transcript::default();
+        let transactions = Arc::new(AtomicU64::new(1));
         let hosts = (1..=schedule.nodes)
             .map(|node| {
                 Host::new(Seat {
@@ -115,8 +118,9 @@ impl World {
                     members: (1..=schedule.nodes).collect(),
                     net: net.clone(),
                     history: history.clone(),
+                    transcript: transcript.clone(),
                     rng: Arc::new(Mutex::new(stream(seed, &format!("node {node}")))),
-                    writes: Arc::clone(&writes),
+                    transactions: Arc::clone(&transactions),
                     timings: schedule.timings,
                     clients: schedule.clients,
                     pause_ms: schedule.pause_ms,
@@ -131,6 +135,7 @@ impl World {
             net,
             hosts,
             history,
+            transcript,
             events: BTreeMap::new(),
             planned: 0,
             schedule,

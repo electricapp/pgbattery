@@ -6,6 +6,9 @@
 //! from a history it is on, and a rewind discards back to the fork. Every
 //! statement takes time from the seed, so a crash can land inside any of them.
 
+mod session;
+mod transactions;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::net::SocketAddr;
@@ -29,6 +32,7 @@ use super::coverage::Situation;
 use super::history::{History, Shown};
 use super::net::{Net, Stream, node_at, pg_addr};
 use super::runtime::HostClock;
+use super::transcript::Transcript;
 use super::wal::{Place, RECORD, Record, Wal};
 use crate::governor::pg_control::{DrainSession, MODEL_LINEAGE, PgControl, PgFence};
 use crate::governor::state_machine::{ClusterState, NodeId};
@@ -36,6 +40,9 @@ use crate::supervisor::{
     CommitsWait, FollowTerms, Followed, NO_STANDBY, PgWriteState, PostmasterState, ReadOnlyGuc,
     ReplicationStat, ReplicationState, SettledWal, SyncState, TimelineInfo, WalHistory,
 };
+use session::Clients;
+pub(super) use session::{Reply, Statement};
+pub(super) use transactions::{Key, Refusal, Row};
 
 /// `wal_sender_timeout`, and how long a libpq client waits on a silent peer.
 pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,7 +58,9 @@ const KEEPALIVE: Duration = Duration::from_secs(3);
 
 /// What one server asks another over a fresh connection.
 #[derive(Debug, Serialize, Deserialize)]
-enum Ask {
+pub(super) enum Ask {
+    /// A client's session, a [`Statement`] at a time.
+    Session,
     /// Stream WAL to `node` from where its own ends.
     Follow {
         node: NodeId,
@@ -128,6 +137,7 @@ struct Server {
     /// One walsender per connection, as `pg_stat_replication` lists them: a
     /// standby that reconnected is there twice until the old one times out.
     standbys: BTreeMap<u64, Walsender>,
+    clients: Clients,
     /// Commits waiting for a standby.
     waiting: Vec<Commit>,
     /// Whether they do: the checkpointer has read that there is a sync list.
@@ -181,8 +191,7 @@ impl Postgres {
     /// End the client sessions, answering none. The commits they waited on are
     /// there to read from now on. Returns how many there were.
     fn end_sessions(&mut self) -> usize {
-        let waiting = self.server.as_mut().map(|server| &mut server.waiting);
-        let ended = waiting.map_or(0, |waiting| waiting.drain(..).count());
+        let ended = self.server.as_mut().map_or(0, Server::evict_clients);
         self.releases += u32::from(ended > 0);
         ended
     }
@@ -400,6 +409,7 @@ pub(super) struct Pg {
     pub net: Net,
     pub clock: HostClock,
     pub history: History,
+    pub transcript: Transcript,
     pub rng: Arc<Mutex<SmallRng>>,
     pub archiving: bool,
     /// What this node has applied of the log, once its Raft runs: the oracle's
@@ -440,28 +450,13 @@ impl Pg {
         Ok(statement(&mut pg))
     }
 
-    /// Commit `write`, `size` bytes of WAL, as a client would, returning once
-    /// it is acknowledged, refused, or its session is gone.
-    pub(super) async fn write(&self, write: u64, size: u64) {
-        let committed = self.query(|pg| {
-            if !pg.client_writable() {
-                return None;
-            }
-            let end = pg.wal.commit(write, size);
-            let (committed, acknowledged) = oneshot::channel();
-            let server = pg.server.as_mut()?;
-            server.waiting.push(Commit {
-                write,
-                end,
-                committed,
-            });
-            server.wal_moved.notify_waiters();
-            self.acknowledge(pg);
-            Some(acknowledged)
-        });
-        if let Ok(Some(acknowledged)) = committed.await {
-            drop(acknowledged.await);
-        }
+    /// Whether this node's log promises a write to no standby. Two voters
+    /// promise none, whatever it says of the mode yet.
+    fn by_async(&self) -> bool {
+        self.log_state.get().is_some_and(|log| {
+            let log = log.read();
+            log.sync_replication_active == Some(false) || log.voter_ids.len() == 2
+        })
     }
 
     /// Answer every commit the sync list is satisfied for.
@@ -476,12 +471,7 @@ impl Pg {
             .waiting
             .extract_if(.., |commit| commit.end <= lsn)
             .collect();
-        let log = self.log_state.get();
-        // Two voters promise a write to no standby, whatever the log says yet.
-        let by_async = log.is_some_and(|log| {
-            let log = log.read();
-            log.sync_replication_active == Some(false) || log.voter_ids.len() == 2
-        });
+        let by_async = self.by_async();
         for commit in done {
             let at = self.clock.elapsed();
             if pg.said.is_some() {
@@ -541,6 +531,7 @@ impl Pg {
         let upstream = pg.upstream.filter(|_| pg.standby);
         pg.server = Some(Server {
             standbys: BTreeMap::new(),
+            clients: Clients::new(self.sabotage),
             waiting: Vec::new(),
             commits_wait: !pg.sync_names.is_empty(),
             started: self.clock.elapsed(),
@@ -552,6 +543,7 @@ impl Pg {
             alone_since: self.clock.elapsed(),
             sampled: self.clock.elapsed(),
         });
+        self.recover(pg);
     }
 
     /// The WAL a primary writes unasked, fenced or not. One `SELECT count(*)`
@@ -599,6 +591,9 @@ impl Pg {
             };
             return self.send_wal(connection, stream, standby, from).await;
         }
+        if matches!(ask, Ask::Session) {
+            return self.serve_client(connection, stream).await;
+        }
         let answer = {
             let pg = self.data.0.lock();
             match ask {
@@ -607,7 +602,7 @@ impl Pg {
                     wal: pg.wal.clone(),
                     newest_history: pg.newest_history,
                 },
-                Ask::History | Ask::Follow { .. } => {
+                Ask::History | Ask::Follow { .. } | Ask::Session => {
                     let WalHistory { left, end } = pg.wal.history();
                     Answer::History { left, end }
                 }
@@ -755,6 +750,10 @@ impl Pg {
                     self.takes(1..3).await;
                     let mut pg = self.data.0.lock();
                     let appended = pg.wal.append(&records);
+                    let end = pg.wal.end().lsn;
+                    if let Some(server) = pg.server.as_mut() {
+                        self.replay_later(server, end);
+                    }
                     let told = pg.said.map(|(leader, _)| leader);
                     drop(pg);
                     if let Some(leader) = told.filter(|leader| *leader != upstream) {
@@ -812,6 +811,7 @@ impl Pg {
             let last = primary.then(|| pg.wal.shutdown_checkpoint(self.archiving));
             pg.end_sessions();
             if let Some(server) = pg.server.as_mut() {
+                server.close_to_clients();
                 server.housekeeper.abort();
                 server.wal_moved.notify_waiters();
             }
@@ -999,6 +999,8 @@ impl PgControl for Pg {
         self.takes(50..300).await;
         self.history.ends(self.node, Situation::PromotionCutShort);
         let mut pg = self.data.0.lock();
+        // Recovery ends once all of the WAL is replayed.
+        self.replay_all(&mut pg);
         pg.newest_history += 1;
         let timeline = pg.newest_history;
         pg.wal.begin_timeline(timeline);
@@ -1241,7 +1243,7 @@ impl PgControl for Pg {
 
     async fn released_wal_end(&self) -> Result<Option<u64>> {
         self.query(|pg| {
-            let committing = pg.server.as_ref().is_some_and(|s| !s.waiting.is_empty());
+            let committing = pg.server.as_ref().is_some_and(Server::is_committing);
             (!committing).then(|| pg.wal.end().lsn)
         })
         .await

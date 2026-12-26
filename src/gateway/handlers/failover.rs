@@ -32,7 +32,7 @@ mod proofs;
 /// away, so no relay while authority is elsewhere means no route: hold. The
 /// local leader is a route only once its primary is open in this term: until
 /// then it runs a standby, and every write sent there fails with 25006.
-pub(super) const fn route(fence: &FenceState, leader: Option<SocketAddr>) -> Option<SocketAddr> {
+pub(crate) const fn route(fence: &FenceState, leader: Option<SocketAddr>) -> Option<SocketAddr> {
     if let Some(addr) = fence.authority_pg_addr {
         return Some(addr);
     }
@@ -44,7 +44,7 @@ pub(super) const fn route(fence: &FenceState, leader: Option<SocketAddr>) -> Opt
 
 /// Whether a session's open backend no longer matches its route, on any
 /// node: forwarding there could reach a deposed primary.
-pub(super) fn backend_stale(
+pub(crate) fn backend_stale(
     fence: &FenceState,
     leader: Option<SocketAddr>,
     backend: Option<SocketAddr>,

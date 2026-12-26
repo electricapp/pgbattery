@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use tokio::time::{sleep, sleep_until, timeout};
 
 use super::Sabotage;
 use super::boundary::Boundary;
+use super::clients::{Client, Routing};
 use super::coverage::Situation;
 use super::history::{History, Observation};
 use super::net::{Net, mgmt_addr, node_at, pg_addr, raft_addr};
@@ -30,7 +31,7 @@ use super::postgres::{DataDirectory, FenceSession, PEER_TIMEOUT, Pg};
 use super::runtime::HostClock;
 use super::schedule::FOUNDER_LEADS_BY;
 use super::swarm::Timings;
-use super::wal::RECORD;
+use super::transcript::Transcript;
 use crate::config::PeerConfig;
 use crate::config::constants::{
     LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, QUORUM_TIMEOUT_MS, REPLICA_CHECK_INTERVAL_MS,
@@ -57,15 +58,14 @@ pub(super) struct Seat {
     pub members: Vec<NodeId>,
     pub net: Net,
     pub history: History,
+    pub transcript: Transcript,
     pub rng: Arc<Mutex<SmallRng>>,
-    /// The next client write, unique across the cluster.
-    pub writes: Arc<AtomicU64>,
+    /// The next client transaction, unique across the cluster.
+    pub transactions: Arc<AtomicU64>,
     pub timings: Timings,
-    /// Client sessions on this host, each writing straight to its own server:
-    /// a gateway would hide a second primary, which is what they are there to
-    /// find.
+    /// Clients on this host.
     pub clients: usize,
-    /// The longest one waits between two writes.
+    /// The longest one waits between two transactions.
     pub pause_ms: u64,
     /// Whether `PostgreSQL` archives its WAL (`wal_archive_dir`).
     pub archiving: bool,
@@ -153,6 +153,7 @@ impl Host {
             net: self.seat.net.clone(),
             clock,
             history: self.seat.history.clone(),
+            transcript: self.seat.transcript.clone(),
             rng: Arc::clone(&self.seat.rng),
             archiving: self.seat.archiving,
             log_state: Arc::default(),
@@ -210,6 +211,13 @@ impl Host {
             if lease.is_leader() {
                 let now = lease.now();
                 lease.update_from_raft(true, Some(now));
+            }
+        }
+        if self.seat.sabotage == Some(Sabotage::ReturnedLeaseServes) {
+            let mut lease = parts.lease.write();
+            if lease.is_valid() {
+                let exposures = lease.exposures();
+                lease.saw_writes_open(exposures);
             }
         }
         let committed_mode = parts.cluster_state.read().sync_replication_active;
@@ -441,10 +449,6 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
             .await
             .unwrap();
     }
-    for _ in 0..seat.clients {
-        let writes = Arc::clone(&seat.writes);
-        drop(tokio::spawn(client(pg.clone(), writes, seat.pause_ms)));
-    }
     let lease = Arc::new(RwLock::new(LeaseState::with_clock_and_duration(
         Arc::new(clock),
         DEFAULT_LEASE_DURATION,
@@ -452,6 +456,19 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
     let (leader_tx, leader_rx) = watch::channel(None);
     let (fence_tx, fence_rx) = watch::channel(FenceState::unfenced());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    for _ in 0..seat.clients {
+        let client = Client {
+            host: pg.clone(),
+            routing: Routing {
+                leader: leader_rx.clone(),
+                fence: fence_rx.clone(),
+                lease: Arc::clone(&lease),
+            },
+            transactions: Arc::clone(&seat.transactions),
+            pause_ms: seat.pause_ms,
+        };
+        drop(tokio::spawn(client.run()));
+    }
     let governor = Governor::new(
         node,
         raft_addr(node),
@@ -564,17 +581,6 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage, started: Arc<OnceLock<Pa
         shutdown_tx,
     };
     assert!(started.set(parts).is_ok(), "a node starts once");
-}
-
-/// One session after another, each committing one write.
-async fn client(pg: Pg, writes: Arc<AtomicU64>, pause_ms: u64) {
-    loop {
-        pg.takes(pause_ms / 8..pause_ms).await;
-        let write = writes.fetch_add(1, Ordering::Relaxed);
-        // Of any size, so two histories do not line up by accident.
-        let size = RECORD << pg.rng.lock().random_range(0..6);
-        pg.write(write, size).await;
-    }
 }
 
 /// The Raft RPC server without its socket.

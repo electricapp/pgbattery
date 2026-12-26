@@ -39,6 +39,7 @@
 //! failure that was found into `corpus/`.
 
 mod boundary;
+mod clients;
 mod corpus;
 mod coverage;
 mod faults;
@@ -48,9 +49,11 @@ mod net;
 mod postgres;
 mod runtime;
 mod schedule;
+mod serializability;
 mod shrink;
 mod swarm;
 mod sweep;
+mod transcript;
 mod wal;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,6 +120,18 @@ enum Sabotage {
     /// A crashed primary that recovers in place does not put on record where its
     /// WAL ended, and claims what it wrote since.
     RecoversUnsaid,
+    /// A lease that comes back vouches at once for all its primary shows.
+    ReturnedLeaseServes,
+    /// The gateway sends sessions to whoever its node last saw lead: stale
+    /// reads.
+    RouteIsNeverChecked,
+    /// An update overwrites what was committed since its snapshot: lost
+    /// updates.
+    LastUpdaterWins,
+    /// SERIALIZABLE forgets what a transaction read: write skew.
+    ReadsTakeNoLocks,
+    /// A standby replays a part of a transaction.
+    ReplayTearsTransactions,
 }
 
 /// Those that drawn schedules catch. A kept failure names each of the others.
