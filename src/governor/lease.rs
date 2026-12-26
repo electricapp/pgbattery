@@ -57,6 +57,10 @@ pub struct LeaseState {
     /// How long each lease grant lasts
     duration: Duration,
 
+    /// When the lease was last granted to a node that held none
+    /// ([`Self::held_for`]).
+    held_since: Instant,
+
     /// Is this node currently the Raft leader?
     /// Updated by Governor, used for metrics/logging
     is_leader: bool,
@@ -99,6 +103,7 @@ impl std::fmt::Debug for LeaseState {
         f.debug_struct("LeaseState")
             .field("expires_at", &self.expires_at)
             .field("duration", &self.duration)
+            .field("held_since", &self.held_since)
             .field("is_leader", &self.is_leader)
             .field("handing_over", &self.handing_over)
             .field("promised_until", &self.promised_until)
@@ -133,6 +138,7 @@ impl LeaseState {
             clock,
             expires_at,
             duration: DEFAULT_LEASE_DURATION,
+            held_since: now,
             is_leader: false,
             handing_over: HandingOver::No,
             promised_until: now,
@@ -166,6 +172,17 @@ impl LeaseState {
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.is_leader && self.clock.now() < self.expires_at
+    }
+
+    /// For how long the lease has held without a lapse. A node that slept, or
+    /// was cut off, held none meanwhile.
+    #[must_use]
+    pub fn held_for(&self) -> Duration {
+        if self.is_valid() {
+            self.clock.now().saturating_duration_since(self.held_since)
+        } else {
+            Duration::ZERO
+        }
     }
 
     /// This lease's monotonic now.
@@ -218,6 +235,7 @@ impl LeaseState {
         if !was_valid {
             // The fence may have acted on the lapse already, or be about to.
             self.expose();
+            self.held_since = self.clock.now();
         }
         let has_quorum = quorum_acked_at.is_some();
         self.renew(is_leader, quorum_acked_at);

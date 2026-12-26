@@ -427,7 +427,6 @@ pub(crate) struct NodeReconciler {
     client_fence: ClientFenceConfig,
     disconnect_timeout: Duration,
     replicas: Replicas,
-    /// Also the leadership tenure the async-fallback grace measures.
     watchdog: PromotionWatchdog,
     lsn: LsnCadence,
     wal_positions: SharedWalPositions,
@@ -833,10 +832,7 @@ impl NodeReconciler {
             now,
             self.disconnect_timeout,
         );
-        let in_grace = self
-            .watchdog
-            .leader_for(now)
-            .is_some_and(|tenure| tenure < self.disconnect_timeout);
+        let in_grace = self.lease.read().held_for() < self.disconnect_timeout;
         let (plan, degraded) = if durability.stays_async {
             (SyncPlan::AsyncFallback, true)
         } else {
@@ -1506,6 +1502,34 @@ mod tests {
             !pg.is_readonly(),
             "the committed fallback did not open writes"
         );
+    }
+
+    /// It was suspended, or cut off, for longer than a standby may be away. They
+    /// stream again a moment after it leads on.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_whose_lease_lapsed_gives_its_standbys_time_to_come_back() {
+        let away = Duration::from_secs(5);
+        let mut node = reconciler(away);
+        (node.lease, _) = crate::governor::lease::tests::promising_leader();
+        let renew = |node: &NodeReconciler| {
+            let mut lease = node.lease.write();
+            let now = lease.now();
+            lease.update_from_raft(true, Some(now));
+        };
+        let mut pg = ModelPg::default();
+        node.pass(&mut pg, &leading()).await;
+
+        tokio::time::sleep(away * 2).await;
+        renew(&node);
+        let out = node.pass(&mut pg, &leading()).await;
+        assert!(sync_commits(&out).is_empty(), "gave them up as it woke");
+
+        for _ in 0..away.as_secs() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            renew(&node);
+        }
+        let out = node.pass(&mut pg, &leading()).await;
+        assert_eq!(sync_commits(&out), vec![&Effect::CommitSyncMode(false)]);
     }
 
     #[tokio::test]
