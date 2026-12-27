@@ -500,25 +500,12 @@ impl NodeReconciler {
         }
     }
 
-    /// Comes once this node sees another leader than the one that `view` names,
-    /// or another term. A leader that has gone silent may come back.
+    /// The end of the leadership that `view` names.
     fn deposal(&self, view: &View) -> Deposal {
-        let (Some(raft), Role::Follower { leader, .. }) = (&self.raft, view.role) else {
-            return Deposal::never();
-        };
-        let (term, mut metrics) = (view.term, raft.metrics());
-        Deposal::new(async move {
-            loop {
-                let leads = {
-                    let now = metrics.borrow_watched();
-                    let still = now.current_leader.is_none_or(|other| other == leader);
-                    now.current_term == term && still
-                };
-                if !leads || metrics.changed().await.is_err() {
-                    return;
-                }
-            }
-        })
+        match (&self.raft, view.role) {
+            (Some(raft), Role::Follower { leader, .. }) => deposal(raft, view.term, Some(leader)),
+            _ => Deposal::never(),
+        }
     }
 
     async fn pass<P: PgControl>(&mut self, pg: &mut P, view: &View) -> Outcome {
@@ -1140,6 +1127,24 @@ impl NodeReconciler {
             out.effects.push(Effect::ReportLsn { lsn, to });
         }
     }
+}
+
+/// Comes once this node sees another leader than `leader`, or another term. A
+/// leader that has gone silent may come back.
+pub(crate) fn deposal(raft: &Raft, term: u64, leader: Option<NodeId>) -> Deposal {
+    let mut metrics = raft.metrics();
+    Deposal::new(async move {
+        loop {
+            let leads = {
+                let now = metrics.borrow_watched();
+                let still = now.current_leader.is_none_or(|now| Some(now) == leader);
+                now.current_term == term && still
+            };
+            if !leads || metrics.changed().await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 /// Publish the write gate's evidence for `doctor` and the harness settle

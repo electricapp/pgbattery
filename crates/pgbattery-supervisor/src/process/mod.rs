@@ -18,6 +18,7 @@ mod config_files;
 mod controldata;
 mod cut_short;
 pub mod data_dir;
+mod disk;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -33,8 +34,10 @@ mod padding;
 mod postmaster;
 mod replication;
 mod rewind;
+mod room;
 mod server_process;
 mod settle;
+mod spaces;
 mod standing;
 mod timelines;
 mod upstream;

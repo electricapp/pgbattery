@@ -1090,7 +1090,7 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
     clippy::unwrap_used,
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
-mod tests {
+pub(crate) mod tests {
     use super::{
         App, Arc, HttpPeers, JoinOptions, Place, RedbLogStorage, Supervisor, data_dir, startup,
         watch,
@@ -1124,7 +1124,7 @@ mod tests {
 
     /// Write `script` as a program. By another process: a file this one has open
     /// for writing cannot run while a child of another test holds it too.
-    fn stand_in(program: &Path, script: &str) {
+    pub(crate) fn stand_in(program: &Path, script: &str) {
         let write = "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\" && chmod +x \"$0\"";
         let written = Command::new("sh")
             .args(["-c", write])

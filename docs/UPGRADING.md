@@ -315,6 +315,8 @@ gateway while the primary is upgraded.
 - Every standby has room for a second copy of the database. Its rejoin clones the
   upgraded primary beside what it holds, and replaces that once the clone is
   whole. Without the room the rejoin is refused, and the standby stays as it was.
+  So it does if the source is not the primary that the cluster has on record since
+  the upgrade, or stops leading meanwhile: run `--resume` then.
 - Each node's config file is writable. When a node moves between majors,
   pgbattery rewrites `pg_bin_dir` and `pg_data_dir` in it. Configuration
   management that rewrites those files must follow, or the next restart boots

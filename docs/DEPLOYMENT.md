@@ -13,7 +13,8 @@
   with SQLSTATE 08006 instead of moving it. `CREATE TEMP TABLE … AS` over a
   query with `IGNORE NULLS` is one. `REPACK` is not: it leaves nothing behind.
   The startup log and `pgbattery doctor` report a server newer than the parser.
-- Room on every node's data disk for the database twice. A node whose WAL runs
+- Room on every node's data disk for the database twice, and on the disk of each
+  tablespace for that one twice. A node whose WAL runs
   past the new leader's history after a failover, or that lacks WAL the leader no
   longer has, is cloned. What it holds may be the last copy of an acknowledged
   write, so the clone is written beside it and takes its place once it is whole.

@@ -1337,7 +1337,13 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
         let dir = tempfile::tempdir().unwrap();
         let programs = [
             ("pg_basebackup", CLONE),
-            ("psql", "echo '00000001|0/3000060'"),
+            (
+                "psql",
+                "case \"$*\" in\n\
+                 *pg_tablespace_size*) echo '1663|1000|' ;;\n\
+                 *) echo '00000001|0/3000060' ;;\n\
+                 esac",
+            ),
             (
                 "pg_controldata",
                 "echo 'Database cluster state: in production'\n\
@@ -1398,6 +1404,7 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
                     "psql",
                     "case \"$*\" in\n\
                      *history*) echo '00000001|0/3000060' ;;\n\
+                     *pg_tablespace_size*) echo '1663|1000|' ;;\n\
                      *) echo 7000 ;;\n\
                      esac",
                 ),

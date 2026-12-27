@@ -23,8 +23,8 @@ use crate::cluster::ClusterClient;
 use crate::commands::doctor::{AFTER_UPGRADE, BEFORE_UPGRADE, await_doctor_strict};
 use crate::config::Config;
 use crate::governor::state_machine::PgUpgradeState;
-use crate::observability::management_api::UpgradeRecordStep;
-use crate::supervisor::data_dir;
+use crate::observability::management_api::{PostgresUpgradeRejoinRequest, UpgradeRecordStep};
+use crate::supervisor::{Deposal, LineageTerm};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_CONFIG_PATH: &str = "pgbattery.toml";
@@ -691,7 +691,7 @@ async fn rejoin_standbys(
             node_id = n.node_id,
             major, "Re-basebacking standby from the primary"
         );
-        let body = crate::observability::management_api::PostgresUpgradeRejoinRequest {
+        let body = PostgresUpgradeRejoinRequest {
             to_major: major,
             leader_pg_host: host.clone(),
             leader_pg_port: port,
@@ -2908,26 +2908,34 @@ async fn probe_primary_major(
 }
 
 /// `pg_basebackup` from the primary beside local PGDATA, and put that in its
-/// place once it is whole (standby rejoin).
+/// place once it is whole (standby rejoin). The server here is stopped for no
+/// more than that, so whatever refuses the rejoin leaves this standby as it was.
 ///
-/// Binaries are selected by the major the primary actually serves, probed
-/// before anything is stopped — see [`rejoin_bindir_for_primary`].
+/// The primary shows that it is the upgraded one by the `lineage` that the
+/// cluster committed with the release of its clients. Binaries are selected by
+/// the major it actually serves: see [`rejoin_bindir_for_primary`].
 ///
 /// # Errors
-/// Unprobeable primary, missing bindir for its major, no room for a second
-/// copy, stop, basebackup, or start failures.
+/// Unprobeable primary, missing bindir for its major, another lineage, no room
+/// for a second copy, a leader `deposed` meanwhile, basebackup, stop, or start
+/// failures.
 pub async fn run_standby_rebasebackup(
     supervisor: &mut crate::supervisor::Supervisor,
     bin_dirs: &BTreeMap<String, PathBuf>,
-    requested_major: u32,
-    leader_host: &str,
-    leader_port: u16,
-    pg_user: &str,
+    request: &PostgresUpgradeRejoinRequest,
     node_id: u64,
+    lineage: LineageTerm,
+    deposed: &mut Deposal,
 ) -> Result<()> {
+    let PostgresUpgradeRejoinRequest {
+        to_major: requested_major,
+        leader_pg_host: leader_host,
+        leader_pg_port: leader_port,
+        pg_user,
+    } = request;
+    let (requested_major, leader_port) = (*requested_major, *leader_port);
     // Probe with the binaries this node is already running; psql speaks to
-    // every server major. The probe and bindir selection precede the stop and
-    // wipe so a refusal leaves the standby exactly as it was.
+    // every server major.
     let primary_major = probe_primary_major(
         &supervisor.bin_dir().join("psql"),
         leader_host,
@@ -2938,19 +2946,8 @@ pub async fn run_standby_rebasebackup(
     let new_bindir =
         rejoin_bindir_for_primary(primary_major, requested_major, bin_dirs)?.to_path_buf();
     let new_bindir = new_bindir.as_path();
-
-    supervisor
-        .stop()
-        .await
-        .map_err(|e| anyhow::anyhow!("stop before rebasebackup: {e}"))?;
-
-    let source = tokio::net::lookup_host((leader_host, leader_port)).await?;
-    let source = source.into_iter().next();
-    supervisor
-        .refuse_without_room(source.context("the primary has no address")?)
-        .await?;
-    let data = supervisor.data_dir().to_path_buf();
-    let incoming = data_dir::begin(&data).await?;
+    let mut addresses = tokio::net::lookup_host((leader_host.as_str(), leader_port)).await?;
+    let source = addresses.next().context("the primary has no address")?;
 
     // After pg_upgrade the primary has no physical slots. Create the
     // canonical replica_<id> slot before pg_basebackup -S requires it.
@@ -2981,36 +2978,15 @@ pub async fn run_standby_rebasebackup(
         }
     }
 
-    let output = Command::new(new_bindir.join("pg_basebackup"))
-        .args([
-            "-w",
-            "-h",
-            leader_host,
-            "-p",
-            &leader_port.to_string(),
-            "-U",
-            pg_user,
-            "-D",
-            &incoming.display().to_string(),
-            "-Fp",
-            "-Xs",
-            "-P",
-            "-R",
-            "-S",
-            &slot,
-        ])
-        .output()
+    let incoming = supervisor
+        .clone_beside(new_bindir, source, lineage, deposed)
+        .await?;
+    supervisor
+        .stop()
         .await
-        .context("pg_basebackup rejoin")?;
-    if !output.status.success() {
-        data_dir::abandon(&data).await?;
-        bail!(
-            "pg_basebackup rejoin failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+        .map_err(|e| anyhow::anyhow!("stop to put the clone in place: {e}"))?;
     supervisor.replace_with(&incoming).await?;
+    let data = supervisor.data_dir().to_path_buf();
     supervisor.retarget_paths(new_bindir.to_path_buf(), data);
 
     supervisor
@@ -3023,7 +2999,14 @@ pub async fn run_standby_rebasebackup(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 mod tests {
+    use std::sync::Arc;
+
+    use pgbattery_core::{PgAuthMode, WalLevel};
+    use pgbattery_supervisor::InMemory;
+
     use super::*;
+    use crate::app::tests::stand_in;
+    use crate::supervisor::{Supervisor, SupervisorConfig};
 
     /// The preflight copies the whole data directory beside the live primary
     /// (the restore proof, then `pg_upgrade --check`'s basebackup). A gate
@@ -3459,6 +3442,71 @@ backup_dir = \"/var/backups/pgbattery\"
             err.to_string().contains("16"),
             "error names the major: {err}"
         );
+    }
+
+    /// The request names the source, and any server may listen there by then.
+    /// There is no `pg_ctl` here: were the server stopped first, that would fail.
+    #[tokio::test]
+    async fn a_rejoin_that_is_refused_stops_nothing_and_keeps_the_data() {
+        let room = "1663|1000|";
+        let none = "1663|9223372036854775807|";
+        for (lineage, size, because) in [(9, room, "serves lineage"), (7, none, "NO ROOM")] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            fs::create_dir_all(data.join("pg_wal")).unwrap();
+            fs::write(data.join("PG_VERSION"), "17").unwrap();
+            for file in ["standby.signal", "postgresql.conf", "pg_hba.conf"] {
+                fs::write(data.join(file), "").unwrap();
+            }
+            let primary = format!(
+                "case \"$*\" in *server_version*) echo 18.1 ;; *system_identifier*) echo 7 ;; \
+                 *pg_tablespace_size*) echo '{size}' ;; esac"
+            );
+            for (program, script) in [
+                ("psql", primary.as_str()),
+                (
+                    "postgres",
+                    "case \"$*\" in *' -C '*) ;; *) exec sleep 600 ;; esac",
+                ),
+                ("pg_isready", ""),
+            ] {
+                stand_in(&dir.path().join(program), script);
+            }
+            let config = SupervisorConfig {
+                pg_bin_dir: dir.path().to_path_buf(),
+                pg_data_dir: data.clone(),
+                // Nobody listens there.
+                pg_port: 1,
+                pg_user: PG_SUPERUSER.to_string(),
+                wal_level: WalLevel::Replica,
+                node_id: 2,
+                pg_auth_mode: PgAuthMode::Trust,
+                wal_archive_dir: None,
+            };
+            let mut supervisor = Supervisor::new(config, Arc::new(InMemory::default()));
+            supervisor.start().await.unwrap();
+            let request = PostgresUpgradeRejoinRequest {
+                to_major: 18,
+                leader_pg_host: "127.0.0.1".to_string(),
+                leader_pg_port: 5434,
+                pg_user: PG_SUPERUSER.to_string(),
+            };
+            let programs = BTreeMap::from([("18".to_string(), dir.path().to_path_buf())]);
+            let lineage = LineageTerm::Committed(Some(lineage));
+            let mut stays = Deposal::never();
+            let rejoins = run_standby_rebasebackup(
+                &mut supervisor,
+                &programs,
+                &request,
+                2,
+                lineage,
+                &mut stays,
+            );
+            let refused = rejoins.await.unwrap_err().to_string();
+            assert!(refused.contains(because), "{refused}");
+            assert!(supervisor.has_postmaster(), "{because}");
+            assert_eq!(fs::read_to_string(data.join("PG_VERSION")).unwrap(), "17");
+        }
     }
 
     /// `pg_upgrade` emits `update_extensions.sql` as SQL; running it with

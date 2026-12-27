@@ -348,7 +348,7 @@ Rules that apply to every task, so they are not repeated per line:
   where the account of the work goes.
 
 Tasks carry no size estimate: every one of them is in scope now. The first
-nine are contracts that can be broken today or are not shown to hold, and go
+eight are contracts that can be broken today or are not shown to hold, and go
 before all others.
 
 - [ ] **Destroy no confirmed copy before another exists** (W1). A clone is made
@@ -362,14 +362,6 @@ before all others.
       stands beside the old one; a node rewinds in place where the log says that
       one does; `tla/` has that protocol; the simulation checks the rule after
       every step, and a planted bug on each path is caught.
-
-- [ ] **Clone a database that has tablespaces** (V2). `pg_basebackup` writes each
-      to the path it has on the leader, which on this node is the old one, and
-      refuses it because it is not empty. A node that has to be cloned never
-      comes back.
-      **Done when** a clone writes them beside the old ones, a replacement cut
-      short anywhere leaves either all of the old or all of the new, the room is
-      checked on each of their disks, and a test on a real server has one.
 
 - [ ] **Let nothing hold the fence up** (L1, L2). It ends last and kills a server
       it cannot close, but it shares its threads with everything else: on a host

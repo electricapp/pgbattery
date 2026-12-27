@@ -202,7 +202,7 @@ mod tests {
         data_dir::give_up(data).unwrap();
         let settled = supervisor.settled_wal(leader).await.unwrap();
         assert_eq!(settled, SettledWal::Gone(None));
-        data_dir::begin(data).await.unwrap();
+        data_dir::begin(data, Vec::new()).await.unwrap();
         let settled = supervisor.settled_wal(leader).await.unwrap();
         assert_eq!(settled, SettledWal::Gone(None));
 

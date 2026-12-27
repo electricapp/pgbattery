@@ -7,24 +7,23 @@
 //! where its WAL ended when it was asked has all that this node gave its word
 //! for, whatever becomes of the leader meanwhile.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::net::SocketAddr;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 
 use pgbattery_core::{Error, ReplicationSlot, Result, WalEnd, parse_lsn};
-use rustix::fs::{StatVfs, statvfs};
 use tokio::process::Command;
 
 use super::controldata::read_last_checkpoint;
+use super::data_dir::Incoming;
 use super::follow::{LineageTerm, serves_cluster_lineage};
+use super::spaces::{self, Space};
 use super::{Supervisor, bounded_peer_conninfo, data_dir};
 use crate::program::Running;
-
-/// How many bytes a clone takes: the databases, and the WAL that is there.
-const SIZE_SQL: &str = "SELECT (SELECT sum(pg_database_size(oid)) FROM pg_database) \
-                        + (SELECT sum(size) FROM pg_ls_waldir());";
 
 /// How long a clone that is given up may take to be gone.
 const REAP_BUDGET: Duration = Duration::from_secs(5);
@@ -59,13 +58,6 @@ impl fmt::Debug for Deposal {
     }
 }
 
-/// How many bytes `disk` has left; `None` if it does not say. Not every file
-/// system in user space or on a network counts its blocks: it says that it has
-/// none at all.
-fn room_on(disk: &StatVfs) -> Option<u64> {
-    (disk.f_blocks > 0).then(|| disk.f_bavail.saturating_mul(disk.f_frsize))
-}
-
 impl Supervisor {
     /// Replace this node's data directory with a clone of `source`'s, the
     /// primary of a cleared leader, and follow that.
@@ -86,7 +78,34 @@ impl Supervisor {
         lineage: LineageTerm,
         deposed: &mut Deposal,
     ) -> Result<()> {
-        let data = self.config.pg_data_dir.clone();
+        let programs = &self.config.pg_bin_dir;
+        let incoming = self.clone_beside(programs, source, lineage, deposed);
+        let incoming = incoming.await?;
+        self.stop().await?;
+        self.replace_with(&incoming).await?;
+        metrics::counter!("pgbattery_data_dir_replaced").increment(1);
+        self.start_on(source, lineage).await?;
+        tracing::info!(%source, "Re-provisioned from the leader and restarted as a standby");
+        Ok(())
+    }
+
+    /// Clone `source` into an empty directory within this node's, with the
+    /// `programs` of its major version, and name it once it is whole, synced, and
+    /// known to lack nothing. [`Self::replace_with`] takes it from there. This
+    /// node confirms nothing from the moment the clone begins, and its server may
+    /// run on.
+    ///
+    /// # Errors
+    /// Nothing is left of the clone. There is no room for one, `source` serves no
+    /// database of this cluster or was `deposed`, or the copy failed.
+    pub async fn clone_beside(
+        &self,
+        programs: &Path,
+        source: SocketAddr,
+        lineage: LineageTerm,
+        deposed: &mut Deposal,
+    ) -> Result<PathBuf> {
+        let data = &self.config.pg_data_dir;
         // A stale leader view can name an address now serving a fresh initdb,
         // and "a different cluster" then describes the source, not this node.
         let source_lineage = self.peer_lineage(source).await;
@@ -104,39 +123,41 @@ impl Supervisor {
             data_dir = %data.display(),
             "Cloning the leader's data directory beside this one, to replace it"
         );
+        let spaces = tokio::select! {
+            biased;
+            spaces = self.spaces_with_room(source) => spaces?,
+            () = deposed.comes() => return Err(Error::Deposed(source)),
+        };
         // A write confirmed from here on might not be in the clone. A node with
         // something on record confirms none, and its server may not answer.
         if self.on_record().await?.is_none() {
             self.take_wal_only_from(None).await?;
         }
-        let incoming = match self.clone_beside(source, deposed).await {
-            Ok(incoming) => incoming,
-            Err(e) => {
-                // It has the room that the database here may need.
-                data_dir::abandon(&data).await?;
-                return Err(e);
-            }
-        };
-        self.stop().await?;
-        self.replace_with(&incoming).await?;
-        metrics::counter!("pgbattery_data_dir_replaced").increment(1);
-        self.start_on(source, lineage).await?;
-        tracing::info!(%source, "Re-provisioned from the leader and restarted as a standby");
-        Ok(())
+        let whole = self.copy(programs, source, spaces, deposed).await;
+        if whole.is_err() {
+            // It has the room that the database here may need.
+            data_dir::abandon(data).await?;
+        }
+        whole
     }
 
-    /// Clone `source` into an empty directory within this node's, and name it
-    /// once it is whole, synced, and known to lack nothing.
-    async fn clone_beside(&self, source: SocketAddr, deposed: &mut Deposal) -> Result<PathBuf> {
+    async fn copy(
+        &self,
+        programs: &Path,
+        source: SocketAddr,
+        spaces: Vec<Space>,
+        deposed: &mut Deposal,
+    ) -> Result<PathBuf> {
         let had = self.history_of(source).await.ok_or_else(|| {
             Error::Postgres(format!(
                 "{source} does not say where its WAL ends, so nothing would show what a clone lacks"
             ))
         })?;
-        self.refuse_without_room(source).await?;
-        let incoming = data_dir::begin(&self.config.pg_data_dir).await?;
-        self.run_pg_basebackup(source, &incoming, deposed).await?;
-        let last = read_last_checkpoint(&self.config.pg_bin_dir, &incoming).await?;
+        let incoming = data_dir::begin(&self.config.pg_data_dir, spaces).await?;
+        let copying = self.run_pg_basebackup(programs, source, &incoming, deposed);
+        copying.await?;
+        spaces::all_beside(&incoming.dir)?;
+        let last = read_last_checkpoint(programs, &incoming.dir).await?;
         let begins = last.timeline.parse().ok().zip(parse_lsn(&last.redo));
         let begins = begins.map(|(timeline, lsn)| WalEnd { timeline, lsn });
         if begins.is_none_or(|begins| begins < had.end) {
@@ -146,39 +167,12 @@ impl Supervisor {
                 had.end
             )));
         }
-        Ok(incoming)
+        Ok(incoming.dir)
     }
 
-    /// Refuse a clone for which there is no room beside what is here.
-    ///
-    /// # Errors
-    /// There is none, or `source` does not say how much it takes.
-    pub async fn refuse_without_room(&self, source: SocketAddr) -> Result<()> {
-        let data = &self.config.pg_data_dir;
-        if !data_dir::holds_database(data)? {
-            return Ok(());
-        }
-        let size = self.query_peer(source, SIZE_SQL).await;
-        let needed: u64 = size
-            .and_then(|size| size.trim().parse().ok())
-            .ok_or_else(|| Error::Postgres(format!("{source} does not say how large it is")))?;
-        let disk = statvfs(data).map_err(std::io::Error::from)?;
-        // Without an answer the clone finds out. What is here stays either way.
-        let Some(free) = room_on(&disk).filter(|free| *free <= needed) else {
-            return Ok(());
-        };
-        metrics::counter!("pgbattery_clone_refused_no_room").increment(1);
-        Err(Error::Postgres(format!(
-            "NO ROOM to replace {}: a clone of {source} takes {needed} bytes beside it, and {free} \
-             are free. What is there stays, because it may be the last copy of an acknowledged \
-             write, and this node follows nobody until there is room",
-            data.display()
-        )))
-    }
-
-    /// Put the whole database in `incoming`, a directory that
-    /// [`data_dir::begin`] named, in the place of this node's. It has all that
-    /// was on record as given up. No server may run here.
+    /// Put the whole database in `incoming`, which [`Self::clone_beside`] named,
+    /// in the place of this node's. It has all that was on record as given up. No
+    /// server may run here.
     ///
     /// # Errors
     /// It is not in place, and [`Self::complete_replacement`] may go on.
@@ -202,7 +196,7 @@ impl Supervisor {
         data_dir::complete(data).await
     }
 
-    /// Clone `source`'s database into `dir`.
+    /// Clone `source`'s database into `incoming`.
     ///
     /// Streams WAL (`-Xs`) against this node's own replication slot, so the
     /// source cannot recycle WAL the copy still needs. The copy is a standby
@@ -210,18 +204,25 @@ impl Supervisor {
     /// crash right then would start it as a second primary.
     async fn run_pg_basebackup(
         &self,
+        programs: &Path,
         source: SocketAddr,
-        dir: &Path,
+        incoming: &Incoming,
         deposed: &mut Deposal,
     ) -> Result<()> {
         let slot = ReplicationSlot::for_node(self.config.node_id).to_string();
-        let mut clone = Command::new(self.config.pg_bin_dir.join("pg_basebackup"));
+        let mut clone = Command::new(programs.join("pg_basebackup"));
+        for (at, here) in &incoming.spaces {
+            let mut both = escaped(at);
+            both.push("=");
+            both.push(escaped(here));
+            clone.arg("-T").arg(both);
+        }
         clone
             .arg("-w")
             .arg("-d")
             .arg(bounded_peer_conninfo(source, &self.config.pg_user))
             .arg("-D")
-            .arg(dir)
+            .arg(&incoming.dir)
             .arg("-Fp")
             // At once, not over the leader's next checkpoint interval.
             .arg("--checkpoint=fast")
@@ -253,6 +254,16 @@ impl Supervisor {
     }
 }
 
+/// `path` as one side of a `pg_basebackup -T old=new`.
+fn escaped(path: &Path) -> OsString {
+    let bytes = path.as_os_str().as_bytes();
+    let escaped = bytes.iter().flat_map(|byte| {
+        let equals = (*byte == b'=').then_some(b'\\');
+        equals.into_iter().chain([*byte])
+    });
+    OsString::from_vec(escaped.collect())
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -270,7 +281,7 @@ mod tests {
     const LEADER: &str = "bin=$(dirname \"$0\")\n\
         case \"$*\" in\n\
         *history*) printf '00000002|0/5000000\\n1\\t0/4001EF0\\treason\\n' ;;\n\
-        *pg_database_size*) cat \"$bin/size\" ;;\n\
+        *pg_tablespace_size*) [ ! -e \"$bin/slow\" ] || sleep 2; cat \"$bin/size\" ;;\n\
         *) echo 7000 ;;\n\
         esac";
 
@@ -281,10 +292,12 @@ mod tests {
         echo \"Latest checkpoint's TimeLineID: 2\"";
 
     /// Copies a database. After half of it, it hangs or fails if there is a file
-    /// that says so.
+    /// that says so. A file may also say where it has a tablespace.
     const CLONE: &str = "bin=$(dirname \"$0\")\n\
         while [ \"$1\" != -D ]; do shift; done\n\
         echo new > \"$2/PG_VERSION\"\n\
+        [ ! -e \"$bin/space\" ] || { mkdir \"$2/pg_tblspc\"; \
+          ln -s \"$(cat \"$bin/space\")\" \"$2/pg_tblspc/16384\"; }\n\
         [ ! -e \"$bin/hangs\" ] || { touch \"$bin/half\"; exec sleep 60; }\n\
         [ ! -e \"$bin/fails\" ]";
 
@@ -295,7 +308,7 @@ mod tests {
             ("pg_basebackup", CLONE),
         ];
         let supervisor = supervisor_running(dir, &programs);
-        fs::write(dir.join("size"), "1000").unwrap();
+        fs::write(dir.join("size"), "1663|1000|").unwrap();
         fs::write(dir.join("redo"), "0/5000028").unwrap();
         fs::write(supervisor.config.pg_data_dir.join("PG_VERSION"), "old\n").unwrap();
         supervisor
@@ -312,8 +325,9 @@ mod tests {
         let leader = "127.0.0.1:5434".parse().unwrap();
         for (file, says, because) in [
             ("fails", "", "exit code"),
-            ("size", "9223372036854775807", "NO ROOM"),
+            ("size", "1663|9223372036854775807|", "NO ROOM"),
             ("size", "", "how large"),
+            ("space", "/created/meanwhile", "tablespace was created"),
             // Taken of a node that had been put back by then.
             ("redo", "0/4FFFFFF", "may lack"),
             // Its server would serve the clone to the end all the same.
@@ -339,25 +353,13 @@ mod tests {
         }
     }
 
-    /// A node on such a disk could never be cloned.
-    #[test]
-    fn a_disk_that_counts_no_blocks_is_not_a_full_one() {
-        let disk = |f_blocks, f_bavail| StatVfs {
-            f_blocks,
-            f_bavail,
-            f_frsize: 4_096,
-            ..statvfs("/").unwrap()
-        };
-        assert_eq!(room_on(&disk(0, 0)), None);
-        assert_eq!(room_on(&disk(10, 0)), Some(0));
-        assert_eq!(room_on(&disk(10, 3)), Some(12_288));
-    }
-
-    /// There is no server here to start on it.
+    /// There is no server here to start on it. The leader asks its disk about
+    /// every file before it can say how large it is, which takes it a while.
     #[tokio::test]
     async fn a_whole_clone_takes_the_place_of_what_was_there() {
         let dir = tempfile::tempdir().unwrap();
         let mut supervisor = node(dir.path());
+        fs::write(dir.path().join("slow"), "").unwrap();
         let end = WalEnd {
             timeline: 1,
             lsn: 7,
@@ -381,7 +383,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let supervisor = node(dir.path());
         let data = &supervisor.config.pg_data_dir;
-        let incoming = data_dir::begin(data).await.unwrap();
+        let incoming = data_dir::begin(data, Vec::new()).await.unwrap().dir;
         fs::write(incoming.join("PG_VERSION"), "new\n").unwrap();
         data_dir::commit(data, &incoming).await.unwrap();
         let end = WalEnd {

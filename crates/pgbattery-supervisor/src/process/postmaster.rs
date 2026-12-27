@@ -239,9 +239,9 @@ impl Supervisor {
     /// # Errors
     /// The directory could not be cleared or `initdb` failed.
     pub async fn initialize(&mut self) -> Result<()> {
-        let incoming = data_dir::begin(&self.config.pg_data_dir).await?;
-        self.init_db(&incoming).await?;
-        self.replace_with(&incoming).await
+        let incoming = data_dir::begin(&self.config.pg_data_dir, Vec::new()).await?;
+        self.init_db(&incoming.dir).await?;
+        self.replace_with(&incoming.dir).await
     }
 
     /// Start `PostgreSQL` on an existing data directory. A primary that did not

@@ -10,15 +10,20 @@
 )]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use openraft::async_runtime::WatchReceiver as _;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use super::ManagementApiState;
 use crate::commands::upgrade::blue_green::run_local_blue_green_preflight;
-use crate::commands::upgrade::postgres::{probe_local_bins, run_local_preflight};
+use crate::commands::upgrade::postgres::{
+    probe_local_bins, run_local_preflight, run_standby_rebasebackup,
+};
 use crate::commands::{SelfUpgradeRequest, perform_self_upgrade};
+use crate::governor::reconciler::deposal;
 use crate::governor::state_machine::{ClusterCommand, NodeId, PgUpgradeState};
 
 // Re-export Track B / C DTOs so HTTP clients import from management_api.
@@ -673,10 +678,15 @@ fn apply_refusal(record: &PgUpgradeState, is_leader: bool, node_id: NodeId) -> O
 }
 
 /// Why this node may not be rejoined, if it may not: the rejoin wipes the
-/// data directory, so only a standby the committed record awaits may.
+/// data directory, so only a standby the committed record awaits may, and only
+/// once the log says which primary the cluster goes on with.
 fn rejoin_refusal(record: &PgUpgradeState, node_id: NodeId) -> Option<String> {
-    (!record.leaves_stopped(node_id))
-        .then(|| "the upgrade record does not list this node for rejoin".to_string())
+    if !record.leaves_stopped(node_id) {
+        return Some("the upgrade record does not list this node for rejoin".into());
+    }
+    record
+        .frozen
+        .then(|| "the upgraded primary has not been released to clients".into())
 }
 
 /// Stop the local postmaster cleanly (standbys during Track B freeze).
@@ -858,6 +868,11 @@ pub struct PostgresUpgradeRejoinResponse {
     pub message: Option<String>,
 }
 
+/// How long a rejoin waits for this node to apply the release, and how often it
+/// looks.
+const RELEASE_BUDGET: Duration = Duration::from_secs(10);
+const RELEASE_POLL: Duration = Duration::from_millis(50);
+
 /// Standby re-basebackup from the upgraded primary.
 pub(super) async fn postgres_upgrade_rejoin(
     State(state): State<Arc<ManagementApiState>>,
@@ -885,6 +900,14 @@ pub(super) async fn postgres_upgrade_rejoin(
             }),
         );
     };
+    // Asked for once the leader has committed the release. This node may apply
+    // that a little later.
+    let released = async {
+        while state.cluster_state.read().pg_upgrade.frozen {
+            tokio::time::sleep(RELEASE_POLL).await;
+        }
+    };
+    drop(tokio::time::timeout(RELEASE_BUDGET, released).await);
     let refusal = rejoin_refusal(&state.cluster_state.read().pg_upgrade, state.node_id);
     if let Some(why) = refusal {
         return (
@@ -904,15 +927,20 @@ pub(super) async fn postgres_upgrade_rejoin(
             }),
         );
     };
+    let mut deposed = {
+        let metrics = state.raft.metrics();
+        let now = metrics.borrow_watched();
+        deposal(&state.raft, now.current_term, now.current_leader)
+    };
+    let lineage = state.cluster_state.read().follow_terms().lineage;
     let mut guard = pg.lock().await;
-    match crate::commands::upgrade::postgres::run_standby_rebasebackup(
+    match run_standby_rebasebackup(
         &mut guard,
         &paths.bin_dirs,
-        body.to_major,
-        &body.leader_pg_host,
-        body.leader_pg_port,
-        &body.pg_user,
+        &body,
         state.node_id,
+        lineage,
+        &mut deposed,
     )
     .await
     {
@@ -958,7 +986,7 @@ pub struct PostgresStatusResponse {
 /// apply answers `None` instead of pinning the caller. Anything but `t`/`f`
 /// is `None`, never a guess.
 async fn probe_in_recovery(state: &ManagementApiState) -> Option<bool> {
-    const IN_RECOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+    const IN_RECOVERY_BUDGET: Duration = Duration::from_secs(2);
     let pg = state.postgres_manager.as_ref()?;
     let raw = tokio::time::timeout(IN_RECOVERY_BUDGET, async {
         pg.lock()
@@ -1264,9 +1292,15 @@ mod tests {
     /// healthy standby or the primary.
     #[test]
     fn only_a_standby_the_record_awaits_may_be_rejoined() {
-        assert_eq!(rejoin_refusal(&frozen_with(&[2]), 2), None);
-        assert!(rejoin_refusal(&frozen_with(&[2]), 3).is_some());
+        let released = PgUpgradeState {
+            frozen: false,
+            ..frozen_with(&[2])
+        };
+        assert_eq!(rejoin_refusal(&released, 2), None);
+        assert!(rejoin_refusal(&released, 3).is_some());
         assert!(rejoin_refusal(&PgUpgradeState::default(), 2).is_some());
+        // The apply may still fail, and the standbys are the way back from that.
+        assert!(rejoin_refusal(&frozen_with(&[2]), 2).is_some());
     }
 
     /// The wire shape the orchestrator and harnesses send.

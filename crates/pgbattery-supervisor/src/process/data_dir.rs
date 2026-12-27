@@ -15,9 +15,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pgbattery_core::{Error, Result};
 
-const VERSION: &str = "PG_VERSION";
+use super::disk::{entries, make_dir, remove, rename, sync};
+use super::spaces::{self, Space};
+
+pub(super) const VERSION: &str = "PG_VERSION";
 /// `PG_VERSION` of a database that a rewind left half done.
-const VERSION_ASIDE: &str = ".pgbattery-version-aside";
+pub(super) const VERSION_ASIDE: &str = ".pgbattery-version-aside";
 /// How the directory a new database is written in begins: inside PGDATA, which
 /// is often a mount of its own, so that moving it into place is a rename. No
 /// two are called the same, since a program that outlived its process may
@@ -75,38 +78,49 @@ pub fn give_up(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Name an empty directory to write a new database in, whole and synced. What
-/// `dir` holds stays.
-///
-/// # Errors
-/// The directory could not be made.
-pub async fn begin(dir: &Path) -> Result<PathBuf> {
-    on_disk(dir, |dir| {
-        fs::create_dir_all(dir)?;
-        place(dir)?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let now = now.map_err(io::Error::other)?.as_nanos();
-        let incoming = dir.join(format!("{INCOMING}{now}"));
-        fs::create_dir(&incoming)?;
-        sync(dir)?;
-        Ok(incoming)
-    })
-    .await
+/// The empty directories that a new database is written in.
+#[derive(Debug)]
+pub(super) struct Incoming {
+    pub(super) dir: PathBuf,
+    /// Where the source has each tablespace, and the directory for it here.
+    pub(super) spaces: Vec<(PathBuf, PathBuf)>,
 }
 
-/// Remove what was written since [`begin`]: it takes the room of the database
-/// that stays, and of whatever else is on its disk.
+/// Make empty directories to write a new database with `spaces` in, whole and
+/// synced. What `dir` holds stays, and so does what it has elsewhere.
 ///
 /// # Errors
-/// Some of it could not be removed. The next [`begin`] tries again.
+/// They could not be made.
+pub(super) async fn begin(dir: &Path, spaces: Vec<Space>) -> Result<Incoming> {
+    on_disk(dir, move |dir| make(dir, &spaces)).await
+}
+
+fn make(dir: &Path, spaces: &[Space]) -> io::Result<Incoming> {
+    make_dir(dir)?;
+    place(dir)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_err(io::Error::other)?.as_nanos();
+    let spaces = spaces::make(dir, spaces, now)?;
+    let dir = dir.join(format!("{INCOMING}{now}"));
+    make_dir(&dir)?;
+    Ok(Incoming { dir, spaces })
+}
+
+/// Remove what is there of a database that never was whole: it takes the room
+/// of the one that stays, and of whatever else is on its disk.
+///
+/// # Errors
+/// Some of it could not be removed. The next clone tries again.
 pub async fn abandon(dir: &Path) -> Result<()> {
-    on_disk(dir, |dir| {
-        if dir.try_exists()? {
-            remove_incoming(dir)?;
-        }
-        Ok(())
-    })
-    .await
+    on_disk(dir, unmake).await
+}
+
+fn unmake(dir: &Path) -> io::Result<()> {
+    // Once it is whole, nothing of it is to go.
+    if dir.try_exists()? && !is_committed(dir)? {
+        remove_incoming(dir)?;
+    }
+    Ok(())
 }
 
 /// The database in `incoming`, which [`begin`] named, is whole, and replaces
@@ -116,12 +130,13 @@ pub async fn abandon(dir: &Path) -> Result<()> {
 /// It may not have been said. The next [`complete`] goes by what is there.
 pub(super) async fn commit(dir: &Path, incoming: &Path) -> Result<()> {
     let incoming = incoming.to_path_buf();
-    on_disk(dir, move |dir| {
-        sync(&incoming)?;
-        fs::rename(&incoming, dir.join(WHOLE))?;
-        sync(dir)
-    })
-    .await
+    on_disk(dir, move |dir| say_whole(dir, &incoming)).await
+}
+
+fn say_whole(dir: &Path, incoming: &Path) -> io::Result<()> {
+    sync(incoming)?;
+    rename(incoming, &dir.join(WHOLE))?;
+    sync(dir)
 }
 
 /// Put a committed database in place, going on from wherever that was cut
@@ -146,28 +161,33 @@ pub(super) async fn complete(dir: &Path) -> Result<()> {
 fn place(dir: &Path) -> io::Result<()> {
     let (whole, placing) = (dir.join(WHOLE), dir.join(PLACING));
     if whole.try_exists()? {
+        spaces::remove_old(dir)?;
         for entry in entries(dir)? {
-            if entry != whole {
+            if entry != whole && !spaces::is_beside(&entry) {
                 remove(&entry)?;
             }
         }
         sync(dir)?;
-        fs::rename(&whole, &placing)?;
+        rename(&whole, &placing)?;
         sync(dir)?;
     }
     if placing.try_exists()? {
         for entry in entries(&placing)? {
             let name = entry.strip_prefix(&placing).map_err(io::Error::other)?;
-            fs::rename(&entry, dir.join(name))?;
+            rename(&entry, &dir.join(name))?;
         }
         sync(dir)?;
-        fs::remove_dir(&placing)?;
+        spaces::place(dir)?;
+        remove(&placing)?;
         sync(dir)?;
     }
     remove_incoming(dir)
 }
 
+/// Remove what [`begin`] made, with no new database committed or all of it in
+/// place.
 fn remove_incoming(dir: &Path) -> io::Result<()> {
+    spaces::collect(dir)?;
     for entry in entries(dir)? {
         let name = entry.file_name().unwrap_or_default();
         if name.to_string_lossy().starts_with(INCOMING) {
@@ -175,23 +195,6 @@ fn remove_incoming(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let entries = fs::read_dir(dir)?;
-    entries.map(|entry| Ok(entry?.path())).collect()
-}
-
-fn remove(entry: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(entry)?.is_dir() {
-        fs::remove_dir_all(entry)
-    } else {
-        fs::remove_file(entry)
-    }
-}
-
-fn sync(dir: &Path) -> io::Result<()> {
-    fs::File::open(dir)?.sync_all()
 }
 
 /// Off the runtime's threads: a PGDATA can hold gigabytes, and unlinking them
@@ -213,8 +216,11 @@ async fn on_disk<T: Send + 'static>(
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
 
+    use super::super::disk::cuts::cut;
+    use super::super::disk::symlink;
     use super::*;
 
     /// A database whose one table holds `rows`.
@@ -238,7 +244,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_database(dir.path(), "old");
         fs::write(dir.path().join("stray"), "").unwrap();
-        let incoming = begin(dir.path()).await.unwrap();
+        let incoming = begin(dir.path(), Vec::new()).await.unwrap().dir;
         write_database(&incoming, "new");
         commit(dir.path(), &incoming).await.unwrap();
         complete(dir.path()).await.unwrap();
@@ -251,7 +257,8 @@ mod tests {
         for died in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             write_database(dir.path(), "old");
-            write_database(&begin(dir.path()).await.unwrap(), "half");
+            let incoming = begin(dir.path(), Vec::new()).await.unwrap().dir;
+            write_database(&incoming, "half");
             assert_eq!(entries(dir.path()).unwrap().len(), 3);
             if died {
                 complete(dir.path()).await.unwrap();
@@ -262,47 +269,188 @@ mod tests {
         }
     }
 
-    /// What a power cut can leave from the rename that commits on: how much of
-    /// the old database is gone, or how much of the new one is moved.
-    #[tokio::test]
-    async fn a_replacement_cut_short_is_completed_from_the_new_database() {
-        let cuts: [(&str, &[&str]); 9] = [
-            (WHOLE, &[]),
-            (WHOLE, &[VERSION]),
-            (WHOLE, &["base/1"]),
-            (WHOLE, &["base/1", "base"]),
-            (WHOLE, &[VERSION, "base/1", "base"]),
-            (PLACING, &[]),
-            (PLACING, &[VERSION]),
-            (PLACING, &["base"]),
-            (PLACING, &[VERSION, "base"]),
-        ];
-        for (stage, done) in cuts {
-            let dir = tempfile::tempdir().unwrap();
-            let new = dir.path().join(stage);
-            fs::create_dir(&new).unwrap();
-            write_database(&new, "new");
-            if stage == WHOLE {
-                write_database(dir.path(), "old");
+    /// A machine whose data directory is reached by a link, on a volume of its
+    /// own, and holds a database with tablespaces.
+    struct Machine {
+        root: tempfile::TempDir,
+        dir: PathBuf,
+        /// Whether the new database was whole.
+        whole: Cell<bool>,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("data");
+            fs::create_dir_all(root.path().join("volume/data")).unwrap();
+            symlink(&root.path().join("volume/data"), &dir).unwrap();
+            let machine = Self {
+                root,
+                dir,
+                whole: Cell::new(false),
+            };
+            let old = [
+                ("1", "disk/space"),
+                ("2", "moved"),
+                ("3", "dropped"),
+                ("4", "volume/data/within"),
+                ("7", "busy/.pgbattery-space-5-7"),
+            ];
+            let old = old.map(|(oid, at)| (oid, machine.at(at)));
+            Self::write(&machine.dir, &old, "old").unwrap();
+            for others in ["disk/space/PG_17_5", "taken/PG_18_7", "busy/PG_18_7"] {
+                fs::create_dir_all(machine.at(others)).unwrap();
+                fs::write(machine.at(others).join("1"), "another").unwrap();
             }
-            for name in done {
-                if stage == WHOLE {
-                    match dir.path().join(name) {
-                        file if file.is_file() => fs::remove_file(file).unwrap(),
-                        empty => fs::remove_dir(empty).unwrap(),
+            machine
+        }
+
+        fn at(&self, path: &str) -> PathBuf {
+            self.root.path().join(path)
+        }
+
+        /// What `pg_basebackup` writes, the links last.
+        fn write(dir: &Path, spaces: &[(&str, PathBuf)], rows: &str) -> io::Result<()> {
+            for (_, at) in spaces {
+                fs::create_dir_all(at.join("PG_18_7"))?;
+                fs::write(at.join("PG_18_7/1"), rows)?;
+            }
+            write_database(dir, rows);
+            // The source has a tablespace there, of which the main part of a
+            // clone has the directory alone.
+            fs::create_dir_all(dir.join("within"))?;
+            let mut control = vec![0; 12];
+            control.extend(7_u32.to_ne_bytes());
+            fs::create_dir(dir.join("global"))?;
+            fs::write(dir.join("global/pg_control"), control)?;
+            fs::create_dir(dir.join("pg_tblspc"))?;
+            for (oid, at) in spaces {
+                symlink(at, &dir.join("pg_tblspc").join(oid))?;
+            }
+            Ok(())
+        }
+
+        fn replace(&self) -> io::Result<()> {
+            // The third is gone there, the fifth is new, and the second is on
+            // another disk than here. Others use the last two places.
+            let places = [
+                ("1", "disk/space"),
+                ("2", "elsewhere"),
+                ("4", "volume/data/within"),
+                ("5", "not/there/yet"),
+                ("6", "taken"),
+                ("7", "busy"),
+            ];
+            let spaces = places.map(|(oid, at)| Space {
+                oid: oid.to_string(),
+                at: self.at(at),
+            });
+            let incoming = make(&self.dir, &spaces)?;
+            let places = places.iter().zip(&incoming.spaces);
+            let places: Vec<_> = places
+                .map(|((oid, _), (_, at))| (*oid, at.clone()))
+                .collect();
+            Self::write(&incoming.dir, &places, "new")?;
+            say_whole(&self.dir, &incoming.dir)?;
+            self.whole.set(true);
+            place(&self.dir)
+        }
+
+        /// What a node does with the directory when it starts.
+        fn start(&self) -> io::Result<()> {
+            unmake(&self.dir)?;
+            place(&self.dir)
+        }
+
+        /// Every file, and every link with where it leads. When a clone began is
+        /// left out.
+        fn holds(&self) -> BTreeMap<String, String> {
+            let root = self.root.path().to_str().unwrap();
+            let name = |path: &Path| {
+                let path = path.to_str().unwrap().replace(root, "");
+                match path.split_once(".pgbattery-space-") {
+                    Some((before, after)) => {
+                        let (_, after) = after.split_once('-').unwrap();
+                        format!("{before}beside-{after}")
                     }
+                    None => path,
+                }
+            };
+            let mut files = BTreeMap::new();
+            let mut left = vec![self.root.path().to_path_buf()];
+            while let Some(entry) = left.pop() {
+                let kind = fs::symlink_metadata(&entry).unwrap();
+                if kind.is_dir() {
+                    left.extend(entries(&entry).unwrap());
+                } else if kind.is_symlink() {
+                    files.insert(name(&entry), name(&fs::read_link(&entry).unwrap()));
                 } else {
-                    fs::rename(new.join(name), dir.path().join(name)).unwrap();
+                    let holds = String::from_utf8_lossy(&fs::read(&entry).unwrap()).into_owned();
+                    files.insert(name(&entry), holds);
                 }
             }
-            assert!(holds_database(dir.path()).unwrap(), "{stage} {done:?}");
-            // Cut short again, by a disk that takes no change, and then not.
-            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
-            complete(dir.path()).await.unwrap_err();
-            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-            assert!(holds_database(dir.path()).unwrap(), "{stage} {done:?}");
-            complete(dir.path()).await.unwrap();
-            assert_eq!(rows(dir.path()), "new", "{stage} {done:?}");
+            files
+        }
+    }
+
+    #[test]
+    fn every_tablespace_is_replaced_and_nothing_else_is_touched() {
+        let machine = Machine::new();
+        machine.replace().unwrap();
+        let mut holds = machine.holds();
+        holds.retain(|file, _| !file.ends_with("pg_control"));
+        let expected = [
+            ("/busy/PG_18_7/1", "another"),
+            ("/busy/beside-7/PG_18_7/1", "new"),
+            ("/data", "/volume/data"),
+            ("/disk/space/PG_17_5/1", "another"),
+            ("/disk/space/PG_18_7/1", "new"),
+            ("/moved/PG_18_7/1", "new"),
+            ("/not/there/yet/PG_18_7/1", "new"),
+            ("/taken/PG_18_7/1", "another"),
+            ("/taken/beside-6/PG_18_7/1", "new"),
+            ("/volume/data/PG_VERSION", "18\n"),
+            ("/volume/data/base/1", "new"),
+            ("/volume/data/pg_tblspc/1", "/disk/space"),
+            ("/volume/data/pg_tblspc/2", "/moved"),
+            ("/volume/data/pg_tblspc/4", "/data/within"),
+            ("/volume/data/pg_tblspc/5", "/not/there/yet"),
+            ("/volume/data/pg_tblspc/6", "/taken/beside-6"),
+            ("/volume/data/pg_tblspc/7", "/busy/beside-7"),
+            ("/volume/data/within/PG_18_7/1", "new"),
+        ];
+        let expected = expected.map(|(file, holds)| (file.to_string(), holds.to_string()));
+        assert_eq!(holds, BTreeMap::from(expected));
+    }
+
+    /// After every change that it makes. The starts that go on from there each
+    /// make so many changes and are cut short too. All of the old database is
+    /// there in the end, or all of the new one from the moment that is whole.
+    #[test]
+    fn a_replacement_cut_short_anywhere_leaves_one_whole_database() {
+        let machine = Machine::new();
+        let old = machine.holds();
+        machine.replace().unwrap();
+        let new = machine.holds();
+        for after in 0.. {
+            let mut all = true;
+            for each in [1, 2, 3, usize::MAX] {
+                let machine = Machine::new();
+                all &= cut(after, || machine.replace()).is_some();
+                let there = || assert!(holds_database(&machine.dir).unwrap(), "{after} {each}");
+                there();
+                let mut starts = 1;
+                while cut(each, || machine.start()).is_none() {
+                    there();
+                    starts += 1;
+                    assert!(starts < 1_000, "{after} {each}: it gets nowhere");
+                }
+                let whole = if machine.whole.get() { &new } else { &old };
+                assert_eq!(&machine.holds(), whole, "{after} {each}");
+            }
+            if all {
+                return;
+            }
         }
     }
 
@@ -318,7 +466,7 @@ mod tests {
         assert!(!holds_database(dir.path()).unwrap());
         assert!(!is_empty(dir.path()));
 
-        let incoming = begin(dir.path()).await.unwrap();
+        let incoming = begin(dir.path(), Vec::new()).await.unwrap().dir;
         write_database(&incoming, "new");
         assert!(!holds_database(dir.path()).unwrap());
         commit(dir.path(), &incoming).await.unwrap();

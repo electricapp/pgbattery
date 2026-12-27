@@ -135,11 +135,12 @@ If a follower is up but follows nobody, and `pgbattery_pg_rewind_refused_data_lo
 
 If a follower is up but follows nobody, and its log says `NO ROOM to replace`
 (`pgbattery_clone_refused_no_room`), it has to clone the leader and lacks the space
-for that beside its own directory. It keeps that, because it may be the last copy
-of an acknowledged write, and commits that need this standby wait. Make room, and
-it goes on by itself. Empty its data directory only while another standby is in
-sync with the leader (`pg_stat_replication` there): with this node's copy gone,
-that one is the only other.
+for that beside its own directory, or beside a tablespace: the log names the disk.
+It keeps what it has, because it may be the last copy of an acknowledged write, and
+commits that need this standby wait. Make room, and it goes on by itself. Empty its
+data directory only while another standby is in sync with the leader
+(`pg_stat_replication` there): with this node's copy gone, that one is the only
+other.
 
 ## 6. Management API Hints
 
