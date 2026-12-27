@@ -88,6 +88,40 @@ async fn until_shown(primary: &Supervisor, list: &str) -> CommitsWait {
     unreachable!("the checkpointer has read {list}, and commits do not wait");
 }
 
+/// A connection by the name of a standby shows no position before it has reported
+/// one. A base backup never does.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL"]
+async fn a_standby_that_has_reported_nothing_is_not_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut primary, address) = node(&dir, 1);
+    primary.initialize().await.unwrap();
+    primary.start().await.unwrap();
+    let mut connected = Command::new(
+        std::path::PathBuf::from(std::env::var("PGBATTERY_PG_BIN_DIR").unwrap())
+            .join("pg_basebackup"),
+    )
+    .env("PGAPPNAME", "pgbattery_node_2")
+    .args(["-h", "127.0.0.1", "-U", "postgres", "--max-rate=32", "-p"])
+    .arg(address.port().to_string())
+    .arg("-D")
+    .arg(dir.path().join("copy"))
+    .spawn()
+    .unwrap();
+    let silent = "SELECT count(*) FROM pg_stat_replication \
+                  WHERE application_name = 'pgbattery_node_2' AND flush_lsn IS NULL";
+    while primary.execute_sql(silent).await.unwrap().trim() == "0" {
+        assert!(connected.try_wait().unwrap().is_none(), "it did not stay");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let trails = primary.fence_session().standby_trails(2).await.unwrap();
+    assert_eq!(trails, None);
+    connected.kill().unwrap();
+    connected.wait().unwrap();
+    primary.stop().await.unwrap();
+}
+
 async fn sessions_left_waiting(primary: &Supervisor) -> String {
     let waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'";
     primary.execute_sql(waiting).await.unwrap()
