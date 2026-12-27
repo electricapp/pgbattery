@@ -1,0 +1,5 @@
+{
+  "broke": "R3, by a check that asked too much: as in r3-half-a-vote-then-a-lost-write.json, for the vote node 3 casts while node 1 is suspended.",
+  "seed": 221742466788,
+  "schedule": {"over_ms":2480,"strikes":[[700,{"Suspend":1},800],[1200,{"Storage":[3,{"Glitch":{"after":8,"glitch":"FailedSync"}}]},830],[2480,{"Storage":[3,{"SpoiltStore":{"damage":"LostWrite","stopped":true}}]},1]],"timings":{"copy_ms":1500,"disconnect_ms":null,"election_ms":300,"heartbeat_ms":100}}
+}

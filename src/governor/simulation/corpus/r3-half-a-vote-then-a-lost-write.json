@@ -1,0 +1,5 @@
+{
+  "broke": "R3, by a check that asked too much: the sync fails that puts the vote of node 3 into the second of redb's commit slots, so save_vote fails and Raft answers nobody. The store itself answers with that vote until the node ends, and the write of the first slot is then lost. It opens with the vote before, which is the last one it acknowledged. The check now goes by what each write returned.",
+  "seed": 346619362470,
+  "schedule": {"over_ms":690,"strikes":[[0,{"Storage":[3,{"Glitch":{"after":8,"glitch":"FailedSync"}}]},1],[0,{"Transfer":{"to":2}},0],[690,{"Storage":[3,{"SpoiltStore":{"damage":"LostWrite","stopped":true}}]},1]]}
+}

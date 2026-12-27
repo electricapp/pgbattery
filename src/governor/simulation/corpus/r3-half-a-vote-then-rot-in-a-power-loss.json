@@ -1,0 +1,5 @@
+{
+  "broke": "R3, by a check that asked too much: as in r3-half-a-vote-then-a-lost-write.json, but a bit of the first slot rots, and node 3 loses power instead of stopping.",
+  "seed": 597323894908,
+  "schedule": {"over_ms":5010,"strikes":[[500,{"Bounce":2},7],[850,{"Cut":{"inbound":false,"node":1,"outbound":true}},689],[920,{"Storage":[1,{"SpoiltStore":{"damage":"Rot","stopped":true}}]},300],[1600,{"Storage":[1,{"Glitch":{"after":1,"glitch":"FailedRead"}}]},1],[2963,{"Cut":{"inbound":true,"node":2,"outbound":true}},200],[3054,{"Transfer":{"to":2}},0],[3516,{"Storage":[3,{"Glitch":{"after":10,"glitch":"FailedSync"}}]},990],[5010,{"Storage":[3,{"SpoiltStore":{"damage":"Rot","stopped":false}}]},1]],"timings":{"copy_ms":1500,"disconnect_ms":null,"election_ms":300,"heartbeat_ms":100}}
+}

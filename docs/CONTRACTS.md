@@ -410,7 +410,10 @@ What each store vouches with:
 
 - The Raft store is read from the disk once and checked whole as it opens, and
   every write is in both of redb's commit slots before it is acknowledged. It
-  opens with exactly what it acknowledged, or not at all.
+  opens with what it acknowledged, and perhaps the one write that failed or was
+  under way, or not at all. What it opens with it owes from then on, also what
+  only the page cache still had: an open commits that to both slots anew, and
+  checksums tell a later one if the disk lacks some of it.
 - PostgreSQL reads a page whose checksum fails as an error. Its WAL carries a
   CRC, but crash recovery ends at a damaged record as it does at the end of the
   log, so only another copy shows that WAL is gone. A crashed primary therefore

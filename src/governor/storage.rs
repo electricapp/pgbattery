@@ -195,9 +195,13 @@ pub(crate) fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String
         .unwrap_or_else(|| "panic carried no message".to_owned())
 }
 
+/// A redb transaction, which returns whether its caller was told that it is
+/// done.
+pub(crate) type Transaction = Box<dyn FnOnce() -> bool + Send>;
+
 /// Where redb transactions run: each fsyncs, so never on an async thread.
 pub(crate) trait Disk: std::fmt::Debug + Send + Sync {
-    fn run(&self, transaction: Box<dyn FnOnce() + Send>);
+    fn run(&self, transaction: Transaction);
 }
 
 /// Tokio's blocking pool.
@@ -205,7 +209,7 @@ pub(crate) trait Disk: std::fmt::Debug + Send + Sync {
 struct BlockingPool;
 
 impl Disk for BlockingPool {
-    fn run(&self, transaction: Box<dyn FnOnce() + Send>) {
+    fn run(&self, transaction: Transaction) {
         drop(tokio::task::spawn_blocking(transaction));
     }
 }
@@ -315,6 +319,12 @@ impl RedbLogStorage {
 
     /// Open the database and ensure every table exists, then check/migrate
     /// the store schema version.
+    ///
+    /// Raft goes by what is found here, and writes no vote again that it finds.
+    /// Some of it may be in the page cache only: the last process had an error
+    /// from the sync of it, and the kernel holds those pages for clean. The
+    /// commits below put it into both slots, whether there is anything to add or
+    /// not. So a later open finds as much or, by a checksum, that it is gone.
     ///
     /// Split out so a single `catch_unwind` covers both halves; it must not be
     /// called outside that guard.

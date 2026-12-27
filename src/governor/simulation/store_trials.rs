@@ -4,13 +4,13 @@
 use rand::rngs::SmallRng;
 use rand::{RngExt as _, SeedableRng as _};
 
-use super::drive::{Damage, Drive, Ending, Harm};
+use super::drive::{Damage, Drive, Ending, Glitch, Harm};
 use super::history::History;
 use super::raft_store::{Contents, Owed};
 use crate::error::Result;
 use crate::governor::storage::{
     Disk, LastAppliedState, LocalStoredMembership, LogEntry, LogEntryPayload, PurgedLogId,
-    RedbLogStorage, SnapshotMeta, Vote,
+    RedbLogStorage, SnapshotMeta, Transaction, Vote,
 };
 
 /// Runs a transaction where it is called: these tests have no runtime.
@@ -18,7 +18,7 @@ use crate::governor::storage::{
 struct Inline;
 
 impl Disk for Inline {
-    fn run(&self, transaction: Box<dyn FnOnce() + Send>) {
+    fn run(&self, transaction: Transaction) {
         transaction();
     }
 }
@@ -28,19 +28,16 @@ fn open(drive: &Drive) -> Result<RedbLogStorage> {
 }
 
 /// One write of the kinds Raft makes, drawn against what the store holds.
-fn write(store: &RedbLogStorage, rng: &mut SmallRng, term: u64) {
-    let last = store
-        .last_entry()
-        .unwrap()
-        .map_or(term, |entry| entry.index);
-    let purged = store.load_last_purged().unwrap();
+fn write(store: &RedbLogStorage, rng: &mut SmallRng, term: u64) -> Result<()> {
+    let last = store.last_entry()?.map_or(term, |entry| entry.index);
+    let purged = store.load_last_purged()?;
     let first = purged.map_or(0, |purged| purged.index).min(last);
     let applied = LastAppliedState {
         last_applied_term: Some(term),
         last_applied_index: Some(last),
         last_applied_leader_node_id: 1,
     };
-    let written = match rng.random_range(0..10) {
+    match rng.random_range(0..10) {
         0..3 => store.save_vote(&Vote {
             term,
             voted_for: Some(rng.random_range(1..=3)),
@@ -78,8 +75,7 @@ fn write(store: &RedbLogStorage, rng: &mut SmallRng, term: u64) {
             let data: Vec<u8> = (0..size).map(|_| rng.random()).collect();
             store.save_installed_snapshot(&meta, &data)
         }
-    };
-    written.unwrap();
+    }
 }
 
 const ENDINGS: [Ending; 3] = [Ending::PowerLoss, Ending::Killed, Ending::CleanStop];
@@ -89,13 +85,13 @@ fn ended(rng: &mut SmallRng, ending: Ending) -> (Drive, Owed) {
     let drive = Drive::new(rng.random(), History::default());
     let store = open(&drive).unwrap();
     for term in 1..rng.random_range(3..40) {
-        write(&store, rng, term);
+        write(&store, rng, term).unwrap();
     }
     let mut allowed = vec![Contents::of(&store).unwrap()];
     match ending {
         Ending::PowerLoss => {
             drive.watch();
-            write(&store, rng, 100);
+            write(&store, rng, 100).unwrap();
             allowed.push(Contents::of(&store).unwrap());
             if drive.lose_power() {
                 allowed.remove(0);
@@ -152,6 +148,126 @@ fn a_store_that_opens_answers_with_what_it_acknowledged() {
         assert!(bitten > 30, "{harm:?} bit {bitten} times");
         assert!(refused > 0, "no store ever refused {harm:?}");
     }
+}
+
+/// A store on whose drive a sync failed in the middle of a write, and what it
+/// held before that. The first of a write's two commits may have landed by then,
+/// or be in the page cache only, and the store answers with it.
+fn half_written(rng: &mut SmallRng) -> (Drive, RedbLogStorage, Contents) {
+    let drive = Drive::new(rng.random(), History::default());
+    let store = open(&drive).unwrap();
+    for term in 1..rng.random_range(3..20) {
+        write(&store, rng, term).unwrap();
+    }
+    drive.arm(Glitch::FailedSync, rng.random_range(0..12));
+    let mut term = 20;
+    loop {
+        let before = Contents::of(&store).unwrap();
+        if write(&store, rng, term).is_err() {
+            return (drive, store, before);
+        }
+        term += 1;
+    }
+}
+
+/// The process ends, or its server does cleanly, and the power goes, over damage
+/// or none. Says whether there was any.
+fn goes_dark(drive: &Drive, store: RedbLogStorage, rng: &mut SmallRng) -> String {
+    if rng.random_bool(0.5) {
+        drive.abandon();
+    }
+    drop(store);
+    let damage = Damage::ALL.get(rng.random_range(0..=Damage::ALL.len()));
+    let damaged = damage.is_some_and(|damage| drive.damage(*damage));
+    drive.lose_power();
+    format!("{damage:?}, {damaged}")
+}
+
+/// A write that failed was acknowledged to nobody. What the store answers of it
+/// is in one commit slot, and damage takes it back. So nobody may act on what a
+/// store answers after an error, and none does before the node has restarted.
+#[test]
+fn a_write_that_failed_is_owed_to_nobody() {
+    let mut taken_back = 0;
+    for seed in 0..1_500 {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let (drive, store, before) = half_written(&mut rng);
+        let answered = Contents::of(&store).unwrap();
+        let what = format!("{}, seed {seed}", goes_dark(&drive, store, &mut rng));
+        let owed = Owed::About(before);
+        if answers(&drive, &owed, &what) {
+            let read = Contents::of(&open(&drive).unwrap()).unwrap();
+            taken_back += usize::from(read != answered);
+        }
+    }
+    println!("{taken_back} taken back");
+    assert!(taken_back > 0, "nothing took back what a failed write left");
+}
+
+/// The check this rests on, taken away: a store that does not hear of a failed
+/// sync acknowledges half a write.
+#[test]
+fn a_failed_sync_that_goes_unseen_is_caught() {
+    let caught = (0..1_500).find_map(|seed| {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let drive = Drive::new(rng.random(), History::default());
+        drive.hide_failed_syncs();
+        let store = open(&drive).unwrap();
+        drive.arm(Glitch::FailedSync, rng.random_range(0..40));
+        for term in 1..40 {
+            if drive.errors() == 0 {
+                write(&store, &mut rng, term).unwrap();
+            }
+        }
+        let acknowledged = Contents::of(&store).unwrap();
+        goes_dark(&drive, store, &mut rng);
+        let read = open(&drive).and_then(|store| Contents::of(&store)).ok()?;
+        Some((seed, Owed::OneOf(vec![acknowledged]).broken_by(&read)?))
+    });
+    println!("{caught:?}");
+    assert!(caught.is_some(), "no store answered without half a write");
+}
+
+/// The next process finds that half write, and may find it in the page cache
+/// only, where a kernel holds for clean what never reached the platter. Raft
+/// goes by it at once, and writes a vote no second time that it has already. So
+/// a store owes what it answers as it opens, though nothing is written after.
+///
+/// An open makes two commits of its own. So both slots name what it found, and
+/// none what was there before. If the platter lacks some of that, neither passes
+/// its checksums, and the store refuses.
+#[test]
+fn a_store_owes_what_it_answers_as_it_opens() {
+    let (mut found, mut kept, mut refused) = (0, 0, 0);
+    for seed in 0..6_000 {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let (drive, store, before) = half_written(&mut rng);
+        drive.abandon();
+        drop(store);
+        let newest = drive.slots().into_iter().max();
+        let store = open(&drive).unwrap();
+        let slots = drive.slots();
+        assert!(
+            slots.into_iter().min() > newest,
+            "{slots:?} after {newest:?}"
+        );
+        let mut held = Contents::of(&store).unwrap();
+        let (is_found, writes) = (held != before, rng.random_range(0..=2));
+        for term in 40..40 + writes {
+            write(&store, &mut rng, term).unwrap();
+            held = Contents::of(&store).unwrap();
+        }
+        let what = goes_dark(&drive, store, &mut rng);
+        let what = format!("{writes} writes, {what}, seed {seed}");
+        let answered = answers(&drive, &Owed::OneOf(vec![held]), &what);
+        if is_found && writes == 0 {
+            found += 1;
+            kept += usize::from(answered);
+            refused += usize::from(!answered);
+        }
+    }
+    println!("{found} found half a write and wrote nothing: {kept} kept it, {refused} refused");
+    assert!(kept > 0 && refused > 0);
 }
 
 /// The check this rests on, taken away: redb opens a store that was closed

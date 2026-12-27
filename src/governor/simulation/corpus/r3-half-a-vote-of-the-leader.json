@@ -1,0 +1,5 @@
+{
+  "broke": "R3, by a check that asked too much: as in r3-half-a-vote-then-a-lost-write.json, for the word that the term is node 1's, which it has won.",
+  "seed": 317571757362,
+  "schedule": {"over_ms":5890,"strikes":[[0,{"Storage":[1,{"LostBackend":{"lost":0}}]},0],[4000,{"Storage":[1,{"Glitch":{"after":10,"glitch":"FailedSync"}}]},1300],[5890,{"Storage":[1,{"SpoiltStore":{"damage":"Rot","stopped":true}}]},1]]}
+}

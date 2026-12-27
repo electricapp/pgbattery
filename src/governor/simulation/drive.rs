@@ -38,6 +38,15 @@ pub(super) enum Damage {
     MisdirectedWrite,
 }
 
+impl Damage {
+    pub(super) const ALL: [Self; 4] = [
+        Self::Rot,
+        Self::LostWrite,
+        Self::TornWrite,
+        Self::MisdirectedWrite,
+    ];
+}
+
 /// What the drive does wrong while it is used, once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) enum Glitch {
@@ -124,6 +133,8 @@ struct Platter {
     full: bool,
     /// Syncs return, and leave what they cover to the page cache.
     holds_syncs: bool,
+    /// Nobody hears of a sync that failed.
+    hides_failed_syncs: bool,
     /// Operations that went wrong.
     errors: usize,
     history: History,
@@ -157,6 +168,7 @@ impl Drive {
             glitch: None,
             full: false,
             holds_syncs: false,
+            hides_failed_syncs: false,
             errors: 0,
             history,
         })))
@@ -217,6 +229,12 @@ impl Drive {
         self.0.lock().glitch = None;
     }
 
+    /// Whether the next write may go wrong.
+    pub(super) fn may_fail(&self) -> bool {
+        let platter = self.0.lock();
+        platter.full || platter.glitch.is_some()
+    }
+
     pub(super) fn set_full(&self, full: bool) {
         self.0.lock().full = full;
     }
@@ -230,6 +248,10 @@ impl Drive {
         }
     }
 
+    pub(super) fn hide_failed_syncs(&self) {
+        self.0.lock().hides_failed_syncs = true;
+    }
+
     /// How many syncs there were since [`Self::watch`].
     pub(super) fn syncs(&self) -> usize {
         self.0.lock().watched.as_ref().map_or(0, Vec::len)
@@ -238,6 +260,13 @@ impl Drive {
     /// How many operations went wrong.
     pub(super) fn errors(&self) -> usize {
         self.0.lock().errors
+    }
+
+    /// The transactions that redb's two commit slots are of, as a machine that
+    /// runs reads them.
+    pub(super) fn slots(&self) -> [u64; 2] {
+        let header = &self.0.lock().bytes.cached;
+        [168, 296].map(|at| u64::from_le_bytes(header[at..at + 8].try_into().unwrap()))
     }
 
     /// The same bytes on another drive, with the bit `bit` places in changed.
@@ -459,7 +488,8 @@ impl StorageBackend for OpenFile {
         let mut platter = self.platter()?;
         if platter.goes_wrong(&[Glitch::FailedSync]).is_some() {
             platter.bytes.unsynced.clear();
-            return Err(failed("sync error"));
+            let unseen = platter.hides_failed_syncs.then_some(());
+            return unseen.ok_or_else(|| failed("sync error"));
         }
         if !platter.holds_syncs {
             platter.sync();

@@ -17,9 +17,7 @@ use super::pg_disk::DiskHealth;
 use super::raft_store::{Contents, Owed};
 use crate::error::Result;
 use crate::governor::state_machine::NodeId;
-use crate::governor::storage::{Disk, RedbLogStorage};
-
-type Transaction = Box<dyn FnOnce() + Send>;
+use crate::governor::storage::{Disk, RedbLogStorage, Transaction};
 
 /// Runs redb transactions on the host's own thread, after as long as the seed
 /// says an fsync takes.
@@ -33,6 +31,29 @@ struct SimDisk {
     waiting: Arc<Mutex<BTreeMap<u64, Transaction>>>,
     /// Sync a transaction only as the next one is made.
     answers_first: bool,
+    /// The store that is open.
+    store: Arc<Mutex<Option<RedbLogStorage>>>,
+    /// What it held before the first transaction that failed.
+    acknowledged: Arc<Mutex<Option<Contents>>>,
+}
+
+impl SimDisk {
+    /// Run `transaction`. One that fails can land by half, and the store then
+    /// answers with that, though it told nobody.
+    fn commit(&self, transaction: Transaction) {
+        if self.answers_first {
+            self.drive.hold_syncs(false);
+            self.drive.hold_syncs(true);
+        }
+        let before = self.drive.may_fail().then(|| {
+            let store = self.store.lock().clone();
+            Contents::of(&store?).ok()
+        });
+        if !transaction() {
+            let mut acknowledged = self.acknowledged.lock();
+            *acknowledged = acknowledged.take().or_else(|| before.flatten());
+        }
+    }
 }
 
 impl std::fmt::Debug for SimDisk {
@@ -45,29 +66,19 @@ impl Disk for SimDisk {
     fn run(&self, transaction: Transaction) {
         let slowest = u64::try_from(self.slowest.lock().as_millis()).unwrap();
         let fsync = Duration::from_millis(self.rng.lock().random_range(1..=slowest));
-        let transaction = if self.answers_first {
-            let drive = self.drive.clone();
-            Box::new(move || {
-                drive.hold_syncs(false);
-                drive.hold_syncs(true);
-                transaction();
-            })
-        } else {
-            transaction
-        };
         let ticket = {
             let mut waiting = self.waiting.lock();
             let ticket = waiting.last_key_value().map_or(0, |(last, _)| last + 1);
             waiting.insert(ticket, transaction);
             ticket
         };
-        let (waiting, health) = (Arc::clone(&self.waiting), self.health.clone());
+        let disk = self.clone();
         drop(tokio::spawn(async move {
             sleep(fsync).await;
-            health.writes().await;
-            let transaction = waiting.lock().remove(&ticket);
+            disk.health.writes().await;
+            let transaction = disk.waiting.lock().remove(&ticket);
             if let Some(transaction) = transaction {
-                transaction();
+                disk.commit(transaction);
             }
         }));
     }
@@ -75,7 +86,6 @@ impl Disk for SimDisk {
 
 pub(super) struct RaftDisk {
     disk: SimDisk,
-    store: Option<RedbLogStorage>,
     owed: Owed,
     /// How often the drive had gone wrong when the store opened.
     errors: usize,
@@ -95,8 +105,9 @@ impl RaftDisk {
                 drive,
                 waiting: Arc::default(),
                 answers_first: seat.sabotage == Some(Sabotage::AnswersBeforeSync),
+                store: Arc::default(),
+                acknowledged: Arc::default(),
             },
-            store: None,
             owed: Owed::Unknown,
             errors: 0,
         }
@@ -114,6 +125,7 @@ impl RaftDisk {
     /// not start.
     pub(super) fn open(&mut self) -> Result<RedbLogStorage> {
         self.errors = self.disk.drive.errors();
+        *self.disk.acknowledged.lock() = None;
         let file = self.disk.drive.open();
         let builder = RedbLogStorage::builder();
         let store = RedbLogStorage::on(self.disk.clone(), &builder, file);
@@ -122,14 +134,14 @@ impl RaftDisk {
             drop(super::runtime::SimulationThread::panic());
         }
         let store = store?;
-        self.store = Some(store.clone());
+        *self.disk.store.lock() = Some(store.clone());
         Ok(store)
     }
 
     /// What the store that just opened answers and should not, if anything.
     pub(super) fn lie(&self) -> Option<String> {
         // A node that cannot read its store does not answer from it.
-        let read = Contents::of(self.store.as_ref()?).ok()?;
+        let read = Contents::of(self.disk.store.lock().as_ref()?).ok()?;
         self.owed.broken_by(&read)
     }
 
@@ -141,7 +153,8 @@ impl RaftDisk {
     /// Where the log ends, as `(term, leader, index)`; at the start of it, for
     /// a store that is not open.
     pub(super) fn log_end(&self) -> (u64, NodeId, u64) {
-        let last = self.store.as_ref().and_then(|s| s.last_entry().unwrap());
+        let store = self.disk.store.lock();
+        let last = store.as_ref().and_then(|s| s.last_entry().unwrap());
         last.map_or((0, 0, 0), |entry| {
             (entry.term, entry.leader_node_id, entry.index)
         })
@@ -152,7 +165,7 @@ impl RaftDisk {
         let went_wrong = self.went_wrong();
         let drive = &self.disk.drive;
         let mut waiting = std::mem::take(&mut *self.disk.waiting.lock());
-        let Some(store) = self.store.take() else {
+        let Some(store) = self.disk.store.lock().clone() else {
             if ending == Ending::PowerLoss {
                 drive.lose_power();
             }
@@ -163,7 +176,7 @@ impl RaftDisk {
             Ending::PowerLoss => {
                 drive.watch();
                 if let Some((_, transaction)) = waiting.pop_first() {
-                    transaction();
+                    self.disk.commit(transaction);
                 }
                 allowed.push(Contents::of(&store));
                 if drive.lose_power() {
@@ -174,10 +187,13 @@ impl RaftDisk {
             Ending::CleanStop => {}
         }
         let allowed: Result<Vec<Contents>> = allowed.into_iter().collect();
-        self.owed = match allowed {
-            Ok(allowed) if !went_wrong => Owed::OneOf(allowed),
-            Ok(mut allowed) => Owed::About(allowed.swap_remove(0)),
-            Err(_) => Owed::Unknown,
+        *self.disk.store.lock() = None;
+        let acknowledged = self.disk.acknowledged.lock().take();
+        self.owed = match (acknowledged, allowed) {
+            (Some(acknowledged), _) => Owed::About(acknowledged),
+            (None, Ok(allowed)) if !went_wrong => Owed::OneOf(allowed),
+            (None, Ok(mut allowed)) => Owed::About(allowed.swap_remove(0)),
+            (None, Err(_)) => Owed::Unknown,
         };
     }
 }

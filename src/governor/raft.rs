@@ -1755,9 +1755,11 @@ where
     let store = storage.clone();
     storage.disk().run(Box::new(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&store)));
+        let is_done = matches!(outcome, Ok(Ok(_)));
         // A dropped receiver is a caller that stopped waiting; the
         // transaction stands.
         drop(done.send(outcome));
+        is_done
     }));
     match outcome.await {
         Ok(Ok(result)) => result,
