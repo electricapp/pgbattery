@@ -57,6 +57,7 @@ use super::state_machine::{
 use super::storage::RedbLogStorage;
 use super::voter_change::SharedVoterChange;
 use super::wal_positions::SharedWalPositions;
+use crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
 use crate::observability::spec_trace::{self, SpecEvent};
 use crate::supervisor::{
     CommitsWait, FollowTerms, Followed, LineageTerm, PostmasterState, Supervisor,
@@ -758,7 +759,7 @@ impl NodeReconciler {
             .leader_for(now)
             .unwrap_or_default()
             .as_millis();
-        let threshold = self.cluster_state.read().lsn_catchup_threshold_bytes();
+        let threshold = LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
         let candidates: Vec<YieldCandidate> = view
             .raft_voters
             .iter()
@@ -912,7 +913,7 @@ impl NodeReconciler {
         if has.len() >= required || self.lease.read().held_for() < stranded::PATIENCE {
             return Vec::new();
         }
-        let threshold = self.cluster_state.read().lsn_catchup_threshold_bytes();
+        let threshold = LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
         has.retain(|id| self.wal_positions.caught_up(*id, threshold, now).0);
         has.sort_by_key(|id| std::cmp::Reverse(self.wal_positions.fresh(*id, now)));
         let idle = &view.answering - &streamed;

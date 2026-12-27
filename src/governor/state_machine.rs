@@ -36,22 +36,20 @@ pub struct ClusterState {
     /// non-empty value, i.e. recent writes are protected by sync replication.
     ///
     /// Tri-state so that "we don't yet know" is distinct from "known async":
-    /// - `Some(true)`  — sync replication is active (tight catch-up threshold):
-    ///   every acknowledged commit is on the standbys, those from before the
-    ///   return to sync included.
-    /// - `Some(false)` — known async (loose 16 MB threshold, the published RPO).
+    /// - `Some(true)`  — sync replication is active: every acknowledged commit
+    ///   is on the standbys, those from before the return to sync included.
+    /// - `Some(false)` — known async (a rewind may discard 16 MB, the published
+    ///   RPO).
     /// - `None`        — unknown. This is the post-restart state before any
     ///   `SetSyncMode` has been observed (the applied state machine is not
     ///   durable beyond `last_applied`, and a snapshot may predate the last
-    ///   transition). We **fail safe to the tight threshold** here. Self-heals
-    ///   the moment the leader re-commits `SetSyncMode`.
+    ///   transition). It counts as sync. Self-heals the moment the leader
+    ///   re-commits `SetSyncMode`.
     ///
     /// Updated by the leader via `ClusterCommand::SetSyncMode` whenever the
     /// underlying `PostgreSQL` GUC transitions, then replicated to every
-    /// follower through normal Raft apply. Read only through
-    /// [`ClusterState::lsn_catchup_threshold_bytes`] and
-    /// [`ClusterState::follow_terms`], which each apply the fail-safe rule. No
-    /// election and no promotion reads it (`governor::settlement`).
+    /// follower through normal Raft apply. No election and no promotion reads
+    /// it (`governor::settlement`).
     #[serde(default)]
     pub sync_replication_active: Option<bool>,
 
@@ -995,18 +993,6 @@ impl ClusterState {
                 crate::supervisor::LineageTerm::Unenforced
             },
         }
-    }
-
-    /// How far a sampled report may trail the leader's book for the advisory
-    /// transfer, promote and yield gates, applying the fail-safe rule for
-    /// [`ClusterState::sync_replication_active`]: only a
-    /// *positively known* async mode (`Some(false)`) gets the loose threshold;
-    /// sync (`Some(true)`) and unknown (`None`, e.g. just after restart) both
-    /// use the tight one.
-    #[must_use]
-    pub fn lsn_catchup_threshold_bytes(&self) -> u64 {
-        let use_tight = self.sync_replication_active != Some(false);
-        crate::config::constants::lsn_catchup_threshold_for(use_tight)
     }
 
     /// Whether async is committed and nothing in `unapplied`, the rest of this

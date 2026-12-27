@@ -106,30 +106,13 @@ pub const QUORUM_TIMEOUT_MS: u64 = 1_000;
 /// Maximum Raft message size (64MB)
 pub const MAX_RAFT_MESSAGE_SIZE: u64 = 64 * 1024 * 1024;
 
-/// How far a sampled position may trail and count as caught up under sync.
-///
-/// One `PostgreSQL` WAL block, for what the leader wrote and its sync standby
-/// has yet to report. A leader may lack none of it when it opens.
-pub const LSN_CATCHUP_THRESHOLD_BYTES_SYNC: u64 = 8_192;
-
 /// The published RPO of a committed async fallback, 16 MB.
 ///
-/// How far a sampled position may trail, and how much a rewind may discard of a
-/// timeline that ran async. Looser would extend the published RPO.
+/// How much a rewind may discard of a timeline that ran async: looser would
+/// extend the published RPO. Also how far a node may trail and be handed the
+/// leadership or promoted, which is advice only: what a leader or a new set of
+/// voters holds is judged apart (`settlement`, `voter_change`).
 pub const LSN_CATCHUP_THRESHOLD_BYTES_ASYNC: u64 = 16_000_000;
-
-/// How far a sampled position may trail under each replication mode.
-///
-/// Advice for a learner promotion or a yield; a transfer and a leader's opening
-/// go by live positions (`transfer`, `settlement::judge`).
-#[must_use]
-pub const fn lsn_catchup_threshold_for(sync_active: bool) -> u64 {
-    if sync_active {
-        LSN_CATCHUP_THRESHOLD_BYTES_SYNC
-    } else {
-        LSN_CATCHUP_THRESHOLD_BYTES_ASYNC
-    }
-}
 
 /// Metrics sync interval in milliseconds.
 /// Batches atomic counter updates to Prometheus gauges.
@@ -255,39 +238,17 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::similar_names,
-        reason = "binding names mirror the constant names they wrap (sync vs async)"
-    )]
     fn test_replication_thresholds() {
         let sync_lag_threshold_bytes = black_box(SYNC_LAG_THRESHOLD_BYTES);
-        let lsn_catchup_threshold_bytes_sync = black_box(LSN_CATCHUP_THRESHOLD_BYTES_SYNC);
         let lsn_catchup_threshold_bytes_async = black_box(LSN_CATCHUP_THRESHOLD_BYTES_ASYNC);
         let max_replication_lag_bytes = black_box(MAX_REPLICATION_LAG_BYTES);
 
         // Sync lag threshold should be less than max replication lag
         assert!(sync_lag_threshold_bytes < max_replication_lag_bytes);
 
-        // The sync-mode catch-up threshold must be much tighter than the
-        // async one — otherwise an async-lagged replica can win an
-        // election while a sync replica with the actual ack'd data is
-        // still recoverable. Both thresholds drifting toward each other
-        // reopens that silent data-loss window.
-        assert!(lsn_catchup_threshold_bytes_sync < lsn_catchup_threshold_bytes_async / 100);
-
         // Async catch-up threshold should be reasonable (not larger than
         // max lag), matching the published RPO under async durability.
         assert!(lsn_catchup_threshold_bytes_async <= max_replication_lag_bytes);
-
-        // Helper picks the right one per mode.
-        assert_eq!(
-            lsn_catchup_threshold_for(true),
-            lsn_catchup_threshold_bytes_sync,
-        );
-        assert_eq!(
-            lsn_catchup_threshold_for(false),
-            lsn_catchup_threshold_bytes_async,
-        );
     }
 
     #[test]

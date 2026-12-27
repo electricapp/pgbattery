@@ -4,9 +4,10 @@
 //! A node records its own position from the reconciler's probe; the leader
 //! also records each follower's from its reports. Clearing a leader does not
 //! read this: it asks each member where its WAL ends for good (`settlement`).
-//! What reads it is the leader deciding whom to promote or to yield to, and the
-//! lag endpoint. A transfer reads how far its target trails from `PostgreSQL`
-//! (`transfer`). A new leader learns positions within a report interval.
+//! What reads it is a leader that cannot serve, to decide whom to yield to, and
+//! the lag endpoint. A transfer and a promotion ask `PostgreSQL` how far a node
+//! trails (`transfer::within_reach`). A new leader learns positions within a
+//! report interval.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

@@ -800,13 +800,13 @@ impl App {
             cluster_state: cluster_state.clone(),
             lease: lease.clone(),
             wal_positions,
+            primary: Box::new(drain),
             voter_change,
             lock: tokio::sync::Mutex::new(()),
         };
         Arc::new(ManagementApiState {
             node_id: self.config.node_id,
             roster: Arc::new(roster),
-            drain: Box::new(drain),
             raft: raft.clone(),
             cluster_state: cluster_state.clone(),
             lease: lease.clone(),

@@ -4987,7 +4987,7 @@
       "contracts": [
         "L3"
       ],
-      "description": "A forged or buggy follower LSN report far beyond any possible write position must be rejected by the leader before it reaches its book of WAL positions. An accepted over-report would make every legitimate transfer target and yield candidate look 'too far behind', wedging planned leadership changes (clearing a leader never reads the book: it asks each voter). The leader rejects with HTTP 400 because the value exceeds its current write position, and increments pgbattery_lsn_report_rejected_*. Followers would return 421 (misdirected); only the leader applies the guard.",
+      "description": "A forged or buggy follower LSN report far beyond any possible write position must be rejected by the leader before it reaches its book of WAL positions. An accepted over-report would make every node that the leader could yield to look 'too far behind' (a transfer, a promotion and clearing a leader never read the book). The leader rejects with HTTP 400 because the value exceeds its current write position, and increments pgbattery_lsn_report_rejected_*. Followers would return 421 (misdirected); only the leader applies the guard.",
       "actions": [
         {
           "type": "wait_cluster",

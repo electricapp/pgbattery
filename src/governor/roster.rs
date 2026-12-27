@@ -16,9 +16,11 @@ use tracing::{debug, info, warn};
 
 use super::SharedLeaseState;
 use super::membership::{self, Standing};
+use super::pg_control::DrainSession;
 use super::propose::{ProposeError, propose};
 use super::raft::{Raft, TypeConfig, known_leader};
 use super::state_machine::{ClusterCommand, ClusterState, NodeId, NodeInfo, NodeRole};
+use super::transfer::within_reach;
 use super::voter_change::{Held, SharedVoterChange};
 use super::wal_positions::SharedWalPositions;
 use crate::cluster::{AdvertisedAddresses, JoinRequest};
@@ -85,6 +87,8 @@ pub struct Roster {
     pub lease: SharedLeaseState,
     /// Members' WAL positions as this node last heard them (soft state).
     pub wal_positions: SharedWalPositions,
+    /// This node's own server, which knows how far each standby trails.
+    pub primary: Box<dyn DrainSession>,
     /// Where a change of voters waits for the reconciler to allow it.
     pub voter_change: SharedVoterChange,
     /// One change at a time. A newcomer commits its addresses and then its
@@ -233,18 +237,8 @@ impl Roster {
             .map(drop)
     }
 
-    /// Whether `node`'s last reported WAL position is fresh and within the
-    /// committed sync mode's threshold of every fresh position this leader
-    /// holds. Advisory: the voters' live check decides any election that
-    /// follows.
-    fn wal_caught_up(&self, node: NodeId) -> (bool, &'static str) {
-        let threshold = self.cluster_state.read().lsn_catchup_threshold_bytes();
-        let now = self.lease.read().now();
-        self.wal_positions.caught_up(node, threshold, now)
-    }
-
-    /// Make members whose WAL is within the catch-up threshold voters, all in
-    /// one change.
+    /// Make members that are not far behind voters, all in one change. Whether
+    /// the new voters hold enough is up to the voter change (`hold`).
     ///
     /// # Errors
     /// One of them may not vote yet, or the change did not commit.
@@ -252,18 +246,15 @@ impl Roster {
         let _guard = self.lock.lock().await;
         let membership = self.led()?;
         for &id in ids {
-            let (caught_up, reason) = self.wal_caught_up(id);
-            if !caught_up {
-                return Err(Refusal::Conflict(format!(
-                    "Node {id} is too far behind cluster WAL position ({reason}). Wait for \
-                     replication to catch up before promoting."
-                )));
-            }
             if Role::of(membership.membership(), id) == Role::Removed {
                 return Err(Refusal::Conflict(format!(
                     "Node {id} is not a member of the cluster; call POST /api/v1/cluster/join first"
                 )));
             }
+            let near = within_reach(id, &*self.primary).await;
+            near.map_err(|behind| {
+                Refusal::Conflict(format!("{behind}. Promote it once it has caught up."))
+            })?;
         }
         let voters = membership.voter_ids().chain(ids.iter().copied());
         let held = self.hold(voters.collect(), false).await?;
@@ -299,10 +290,12 @@ impl Roster {
             };
             let learners = membership.membership().non_write_voter_ids().collect();
             let intent = self.cluster_state.read().voter_intent.clone();
-            let ready = intended_learners(&intent, &learners)
-                .into_iter()
-                .filter(|id| self.wal_caught_up(*id).0)
-                .collect();
+            let mut ready = Vec::new();
+            for id in intended_learners(&intent, &learners) {
+                if within_reach(id, &*self.primary).await.is_ok() {
+                    ready.push(id);
+                }
+            }
             let ready = next_voters(membership.voter_ids().count(), ready);
             if ready.is_empty() {
                 continue;

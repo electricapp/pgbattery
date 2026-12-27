@@ -187,7 +187,7 @@ pub(super) async fn report_lsn(
     // A follower physically cannot hold WAL the leader has not written, so its
     // reported LSN must not exceed the leader's current write position. A
     // bogus high value (buggy node, bit-flip, or a token-holder) would make
-    // every transfer target and yield candidate look "too far behind".
+    // every node that this one could yield to look "too far behind".
     match leader_current_write_lsn(&state).await {
         Some(leader_write_lsn) if req.lsn_bytes > leader_write_lsn => {
             tracing::warn!(

@@ -80,11 +80,10 @@ fuzz_target!(|data: &[u8]| {
 
     // The snapshot body a peer sends. `ClusterState` holds HashMap/HashSet
     // fields whose serialization order is not stable across instances, so the
-    // byte-level round-trip above does not apply; the policy reads do.
+    // byte-level round-trip above does not apply; what a follower reads does.
     let Ok(state) = postcard::from_bytes::<ClusterState>(data) else {
         return;
     };
 
-    assert!(state.lsn_catchup_threshold_bytes() > 0);
     let _ = state.follow_terms();
 });

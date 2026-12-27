@@ -209,17 +209,14 @@ pub(super) async fn transfer_leadership(
         &state.raft,
         &state.lease,
         &state.fence_tx,
-        &*state.drain,
+        &*state.roster.primary,
     )
     .await;
     match handed_over {
         Ok(new_leader) => transfer_outcome(target_node_id, new_leader),
-        Err(StillLeading::Behind(trails)) => {
-            let how = trails.map_or_else(
-                || "does not stream from this node".to_string(),
-                |bytes| format!("is behind on WAL by {bytes} bytes"),
-            );
-            let why = format!("Target node {target_node_id} {how}; retry once it has caught up");
+        Err(StillLeading::Behind(target)) => {
+            let why =
+                format!("The target cannot take over yet: {target}. Retry once it has caught up");
             transfer_refused(&state, StatusCode::CONFLICT, why)
         }
         Err(StillLeading::NotDrained) => transfer_refused(
