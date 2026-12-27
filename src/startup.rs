@@ -135,8 +135,9 @@ pub(crate) async fn join(
     Ok(Start::Joined)
 }
 
-/// Have the leader that the peer names take this node in again, if it does not
-/// list it: it was removed.
+/// Have the leader that the peer names take this node in again if it does not
+/// list it: it was removed. And have it note that a learner is to vote, which the
+/// node may not have asked for when it was taken in.
 async fn ask_back_in(
     peers: &impl Peers,
     remains: &impl Remains,
@@ -145,7 +146,8 @@ async fn ask_back_in(
 ) -> Result<()> {
     let leader = tokio::time::timeout(PATIENCE, peers.leader(&told.peer)).await??;
     let members = listing(peers, &leader).await?;
-    if members.iter().any(|m| m.node_id == node_id) {
+    let listed = members.iter().find(|m| m.node_id == node_id);
+    if listed.is_some_and(|m| m.role == MemberRole::Voter || !told.voter) {
         return Ok(());
     }
     // The real cluster is still out there, and this node is still in it.
@@ -582,6 +584,27 @@ mod tests {
             let start = join(&peer, &whole, 2, &told, &[]).await;
             assert!(matches!(start, Ok(Start::Resume)), "{start:?}");
             assert_eq!(peer.took_in.lock().unwrap().len(), usize::from(asks));
+        }
+    }
+
+    /// Taken in without a wish to vote, it is started with one.
+    #[tokio::test(start_paused = true)]
+    async fn a_learner_that_is_started_to_vote_says_so() {
+        for voter in [false, true] {
+            let peer = Peer {
+                voters: vec![1, 3],
+                learners: vec![2],
+                leads_after: Mutex::new(Some(0)),
+                ..Peer::default()
+            };
+            let whole = Disks { have_the_log: true };
+            let told = JoinOptions {
+                voter,
+                ..through("peer")
+            };
+            let start = join(&peer, &whole, 2, &told, &[]).await;
+            assert!(matches!(start, Ok(Start::Resume)), "{start:?}");
+            assert_eq!(peer.took_in.lock().unwrap().contains(&true), voter);
         }
     }
 
