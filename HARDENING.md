@@ -24,9 +24,8 @@ different problems, and only the first is a testing problem:
 2. **Design properties no amount of green testing answers.** Fencing is
    SQL-level, the internal PostgreSQL port trusts the cluster network, and a
    deposed leader holding a quorum that excludes the election winner is a
-   documented open window. These need either a design change or an explicit
-   published stance. They are tracked in "Accepted risks" and in the README's
-   Known Limits, because a reviewer will otherwise write that section for us.
+   documented open window. These need a design change, and are the first tasks of
+   the execution plan.
 
 ## Why a bug would escape today
 
@@ -180,9 +179,9 @@ itself stops existing.
 | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | RW-1  | Deposed leader retains a quorum excluding the election winner, so its last ack can be later than the winner's first sight of leaderlessness                     | L1       | `lease_fencing.tla` with explicit quorum sets, and its counterexample model; live in `five_node_suite.py` Phase 2d with the prober running, nightly in `ha-ci.yml` (`five-node-nightly`)                                                                                                               |
 | RW-2  | Post-promotion window: a freshly promoted primary acknowledging commits with zero standby acks                                                                  | W1, R2   | `post_promotion_sync_gap.py`, which enters the window on protocol state rather than a sleep; the commit is refused                                                                                                                                                                                     |
-| RW-3  | Async fallback then `pg_rewind` discarding genuinely acked WAL                                                                                                  | W1       | `rewind_loss.py` forces the fallback and counts the survivors. The loss is real and accepted — see Accepted risks                                                                                                                                                                                      |
+| RW-3  | Async fallback then `pg_rewind` discarding genuinely acked WAL                                                                                                  | W1       | `rewind_loss.py` forces the fallback and counts the survivors. The loss is real: the fallback has to be asked for (task below)                                                                                                                                                                         |
 | RW-4  | Fencing failure tail: wedged postmaster, exhausted connection slots, or a backend in uninterruptible I/O surviving `pg_terminate_backend`                       | L1, L2   | `fencing_tail.py` wedges PostgreSQL, costs the node quorum, and races the prober across the whole window                                                                                                                                                                                               |
-| RW-5  | Direct writers on the internal PostgreSQL port bypassing the gateway's lease check entirely                                                                     | L1       | `dual_writability_prober.py` writes every internal port at 50 ms resolution. The `trust` perimeter itself is an accepted risk                                                                                                                                                                          |
+| RW-5  | Direct writers on the internal PostgreSQL port bypassing the gateway's lease check entirely                                                                     | L1       | `dual_writability_prober.py` writes every internal port at 50 ms resolution. The `trust` perimeter itself is open (task below)                                                                                                                                                                         |
 | RW-6  | Follower gateway routing writes to a deposed primary during the Raft detection interval, stopped only by the old leader's own lease                             | W1       | `follower_gateway_routing.py` (`follower-gateway-deposed-primary`) cuts the leader's Raft port both ways with its PostgreSQL reachable, writes through every follower gateway, and asserts from each row's accepting server and commit time that no deposed-side write follows the new primary's first |
 | RW-7  | A node restored from an old backup, Raft directory intact, standing for election after a long leaderless window                                                 | L3       | It may win, and does not open: a leader needs all the WAL a majority settled on in its own term (`settlement::judge`), and hands over to the voter with the most                                                                                                                                       |
 | RW-8  | Failover-anchor lifecycle under coalesced watch transitions: a missed clear or missed re-stamp makes the hold-down read an ancient anchor                       | L1       | `failover_anchor.py` (`failover-anchor-lifecycle`, nightly) drives the live lifecycle and asserts on the anchor's age from `/debug/state`; `trace-validation` checks every write-gate open against its anchor and against the instant its node first saw the term                                      |
@@ -285,42 +284,16 @@ decisions that carry the contracts are small pure functions, which is what
 `proofs/README.md` gives the rules. A new decision of that kind gets a row there
 and a proof in the commit that adds it.
 
-## Accepted risks
+## No accepted risks
 
-Deliberate, documented, and not scheduled. Revisit if the deployment model
-changes.
-
-- **Fencing is SQL-level.** `default_transaction_read_only` plus client-backend
-  termination requires PostgreSQL to still answer its supervisor. A wedged
-  postmaster escalates to process exit and container restart, so the container
-  runtime is the real backstop. Outside a restart-policy environment, a writable
-  zombie primary can persist.
-- **`trust` auth on the internal port.** The fencing perimeter assumes only the
-  gateway and cluster peers reach PostgreSQL directly. This is a deployment
-  requirement, not a guarantee the binary enforces.
-- **Async fallback trades RPO for availability.** With no standby streaming for the
-  disconnect timeout, the leader drops to asynchronous replication and the
-  published RPO becomes non-zero. Measured rather than asserted: `rewind_loss.py`
-  forces the fallback and counts the survivors.
-- **A new leader waits for a voter that cannot say where its WAL ends**, since
-  that one may hold acknowledged writes. It opens once a majority has answered,
-  so of three nodes with one lost, both others have to: a PostgreSQL that hangs,
-  does not start or has yet to replay its WAL keeps the cluster closed (V1).
-- **A node that lost flushed writes still counts.** Of three nodes, an
-  acknowledged write is sure to be on two. If the disk of one loses it, and its
-  Raft store with it, that node does not know. Back before the others have a
-  leader, it says where its WAL ends now, and with the third, which may never
-  have had the write, that is a majority: a leader opens without it (W1). Raft
-  assumes the same of its own log. `fsync_drop` keeps the node down until the
-  survivors have a leader, so it does not test this.
-- **A function body that leaves session state is migrated.** `SELECT my_func()`
-  parses to a `SelectStmt`, which has its own `classify_statement` arm, so a
-  function that creates a temp table or takes a session advisory lock is
-  classified migratable and the gateway will move the connection. Closing this
-  needs catalog introspection of the target function on the hot read path, which
-  is the one place the design deliberately keeps off `libpg_query`. Note this is
-  _not_ reachable by changing the `_ => Unmodeled` fallback polarity: a
-  `SelectStmt` never reaches that arm.
+A schedule that breaks a contract is a defect, however rare. How likely it is
+decides nothing, and no case is closed by writing it down. Two things may stand
+here instead of a fix: a boundary of the fault model, with the argument that no
+protocol can do better, and a mode an operator has to ask for by name. What
+stood here as a risk and is neither is a task below: a restarted node whose disk
+lost what it confirmed, writers on the internal port, the async fallback, a
+function that leaves session state, and a fence that needs an answer from
+PostgreSQL.
 
 ## Exit criteria
 
@@ -342,8 +315,8 @@ The roadmap is done when:
    every night. The suites over real servers print the command that repeats
    their faults, and cannot repeat the cluster's timing: a failure there that
    does not come back is reproduced by teaching the simulation the fault.
-4. Every risk window is either covered by a test, closed by design, or listed in
-   Accepted risks with a rationale. **Met.**
+4. Every risk window is closed by design, with an invariant that a planted bug
+   can break. **Not met**: the first tasks below.
 5. The specs are checked against traces from the running binary. **Met.**
    `trace-validation` checks a failover's trace against `lease_fencing`,
    `clearance` and `timeline_verification`, and the completed blue-green
@@ -374,7 +347,72 @@ Rules that apply to every task, so they are not repeated per line:
   the register if it retires or changes a risk window. The commit message is
   where the account of the work goes.
 
-Tasks carry no size estimate: every one of them is in scope now.
+Tasks carry no size estimate: every one of them is in scope now. The first
+eight are contracts that can be broken today or are not shown to hold, and go
+before all others.
+
+- [ ] **Destroy no confirmed copy before another exists** (W1). After a hand-over
+      the old primary is rewound and gives up a complete copy. If the new leader
+      is lost for good before that is done, and the third node lags, the write is
+      gone. Shown on a real cluster.
+      **Done when** no path gives up a directory with writes this node gave its
+      word for, unless a voter besides the leader has them or a complete new copy
+      stands beside the old one; the simulation checks that after every step, and
+      a planted bug on each path is caught.
+
+- [ ] **Let nothing hold the fence up** (L1, L2). It ends last and kills a server
+      it cannot close, but it shares its threads with everything else: on a host
+      with one CPU a call that blocks stops the fence too. And a program that an
+      upgrade started goes on when the node ends.
+      **Done when** the fence has a thread and a runtime of its own, a planted
+      call that blocks every other thread does not delay it, and no program this
+      process started outlives it.
+
+- [ ] **Hand over only to one that ends up better** (V1). A voter whose disk hangs
+      is silent to its leader and answers another node's plain question, so that
+      one looks better placed: with one of five dead and one like that the
+      leadership goes round, and nobody takes a write.
+      **Done when** both sides of the comparison ask the same question, and the
+      schedule of seed 100031208 is in the corpus and holds.
+
+- [ ] **Take no restarted node at its word alone** (W1, L3). A disk can lose what
+      its node had confirmed, and its Raft store with it. That node cannot know.
+      Back before the others have a leader, it counts for the majority that
+      clears one, though the write is on the node that is away. A node that has
+      restarted counts fully again once a cleared leader has compared it. Until
+      then a leader needs the word of every voter, or an operator's for those
+      that are lost.
+      **Done when** the simulation has a disk lose confirmed writes and its Raft
+      store at any moment, with any one other node away, no write is lost without
+      an operator's word, `tla/clearance.tla` says the same, and a cluster that
+      lost power as a whole still opens by itself.
+
+- [ ] **Let nobody but the cluster write on the internal port** (L1, T1). It
+      trusts whoever reaches it, and what is written there goes past the lease.
+      **Done when** a client that is not a member's gateway or supervisor is
+      refused by PostgreSQL itself, on every node and in every role, and
+      `dual_writability_prober.py` shows that.
+
+- [ ] **Acknowledge nothing that one failure can lose, unless asked to** (W1).
+      With no standby streaming for `replica_disconnect_timeout_ms` the leader
+      turns to async by itself, and a client is told of commits that one more
+      failure loses.
+      **Done when** the fallback happens only where an operator configured it by
+      name, and commits wait otherwise.
+
+- [ ] **Move no session whose state the gateway cannot vouch for** (S1).
+      `SELECT my_func()` counts as movable, though the function may have made a
+      temporary table or taken a session's advisory lock. The client goes on
+      without either, and is not told.
+      **Done when** a session that has called a function PostgreSQL does not ship
+      is moved only if the server it leaves says that nothing is left, and is
+      ended otherwise; the oracle against real servers has such functions.
+
+- [ ] **Close or refute the split-brain window the README names** (L1): a deposed
+      leader that keeps a quorum without the winner of the election.
+      **Done when** it is shown closed for every quorum, by the proof of the
+      lease and the settlement and with a planted bug that opens it, or is
+      closed. The README's other known limits go by the rule above.
 
 - [ ] **Run the supervisor's own decisions in the simulation** instead of the
       model's copy of them: what a demotion does, and what a rewind may discard.

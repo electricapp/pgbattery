@@ -33,9 +33,9 @@ rely on the async promise only.
 A disk fails a node by losing what it reported flushed, or by changing it. The
 write is then on the others, so the node must take what it lost from them, and
 must neither lead without it nor hand a client a value nobody wrote. One disk at
-a time: if every copy of a write is lost, no contract covers it. Nor is the
-promise kept if the node is back before the others have a leader; that is an
-accepted risk (`HARDENING.md`).
+a time: if every copy of a write is lost, no contract covers it. The promise is
+not kept yet if the node is back before the others have a leader (`HARDENING.md`,
+"Take no restarted node at its word alone").
 
 **Violation**: data loss or duplicate write after failover; a damaged value
 served as though it were good.
