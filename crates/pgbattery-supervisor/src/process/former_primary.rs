@@ -18,6 +18,7 @@ use super::Supervisor;
 use super::config_files::without_upstream;
 use super::controldata::{Checkpoint, read_last_checkpoint};
 use super::postmaster::data_directory_fault;
+use crate::program;
 
 /// How long recovery may take, and whatever else reads the same WAL.
 const RECOVERY_BUDGET: Duration = Duration::from_mins(10);
@@ -107,14 +108,14 @@ impl Supervisor {
 
     /// Run crash recovery and shut down, on a server that takes no connection.
     async fn recover_in_place(&self) -> Result<()> {
-        let recovery = Command::new(self.config.pg_bin_dir.join("postgres"))
+        let mut recovery = Command::new(self.config.pg_bin_dir.join("postgres"));
+        recovery
             .env("LC_ALL", "C")
             .args(["--single", "-D"])
             .arg(&self.config.pg_data_dir)
             .arg("template1")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output();
+            .stdin(Stdio::null());
+        let recovery = program::output(&mut recovery);
         let recovery = tokio::time::timeout(RECOVERY_BUDGET, recovery).await;
         let recovery = recovery
             .map_err(|_| Error::Postgres("recovery in place exceeded its budget".to_string()))??;
@@ -197,16 +198,14 @@ async fn waldump_from(
     (timeline, start): (&str, &str),
     options: &[&str],
 ) -> Option<String> {
-    let output = Command::new(bin.join("pg_waldump"))
+    let mut waldump = Command::new(bin.join("pg_waldump"));
+    waldump
         .env("LC_ALL", "C")
         .args(["-t", timeline, "-s", start])
         .args(options)
         .arg("-p")
-        .arg(data.join("pg_wal"))
-        .kill_on_drop(true)
-        .output()
-        .await
-        .ok()?;
+        .arg(data.join("pg_wal"));
+    let output = program::output(&mut waldump).await.ok()?;
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 

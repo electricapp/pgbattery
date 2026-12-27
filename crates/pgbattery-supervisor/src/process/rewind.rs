@@ -15,6 +15,7 @@ use tokio::process::Command;
 use tokio::time::sleep;
 
 use super::{FollowTerms, Supervisor, bounded_peer_conninfo};
+use crate::program::{self, Running};
 
 #[cfg(kani)]
 mod proofs;
@@ -501,10 +502,9 @@ impl Supervisor {
     /// and reap it if the budget runs out mid-copy. Returns the exit status
     /// alongside the stderr the caller classifies the failure from.
     ///
-    /// Spawned explicitly rather than through `Command::output()` so the
-    /// timeout path can `start_kill()` and then `wait()` the child.
-    /// `kill_on_drop(true)` SIGKILLs on drop but does not await, leaving an
-    /// orphan that could race a later `start()` on the same data directory.
+    /// Started explicitly rather than through `program::output` so the timeout
+    /// path can wait for it once killed. A drop does not, and what is left for
+    /// that moment could race a later `start()` on the same data directory.
     async fn run_pg_rewind_attempt(
         &self,
         pg_rewind: &Path,
@@ -522,21 +522,18 @@ impl Supervisor {
             // Its stderr is classified and parsed as English.
             .env("LC_ALL", "C")
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
         if dry_run {
             command.arg("--dry-run");
         }
-        let mut child = command
-            .spawn()
+        let mut running = Running::start(&mut command)
             .map_err(|e| rewind_untouched(format!("could not spawn pg_rewind: {e}")))?;
 
-        // Drain stderr concurrently with the wait, but keep the `child` handle
-        // (only borrowed by `wait`) so the timeout path can kill it.
-        // `wait_with_output` would move the child and leave nothing to reap.
-        // Draining the pipe also prevents a full pipe buffer from deadlocking
-        // pg_rewind against our wait.
-        let mut stderr_pipe = child.stderr.take();
+        // Drain stderr concurrently with the wait, but keep the handle (only
+        // borrowed by `wait`) so the timeout path can kill it. Draining the
+        // pipe also prevents a full pipe buffer from deadlocking pg_rewind
+        // against our wait.
+        let mut stderr_pipe = running.child.stderr.take();
         let mut stderr_buf = Vec::new();
         let collect = async {
             let drain_err = async {
@@ -546,7 +543,7 @@ impl Supervisor {
                     Ok(0)
                 }
             };
-            let (status, _) = tokio::join!(child.wait(), drain_err);
+            let (status, _) = tokio::join!(running.wait(), drain_err);
             status
         };
 
@@ -564,8 +561,8 @@ impl Supervisor {
                 // Budget exceeded mid-run. Reap the child before returning so
                 // no orphaned pg_rewind keeps writing into the data dir and
                 // races a later start().
-                child.start_kill().ok();
-                tokio::time::timeout(PG_REWIND_REAP_BUDGET, child.wait())
+                running.kill();
+                tokio::time::timeout(PG_REWIND_REAP_BUDGET, running.wait())
                     .await
                     .ok();
                 // Compromised: the budget can expire with a copy in flight.
@@ -739,8 +736,8 @@ impl Supervisor {
         // meaningful.
         let probe_timeout = Duration::from_millis(PG_REWIND_RETRY_DELAY_MS);
         loop {
-            let cmd = Command::new(&psql)
-                .arg("-h")
+            let mut cmd = Command::new(&psql);
+            cmd.arg("-h")
                 .arg(source_addr.ip().to_string())
                 .arg("-p")
                 .arg(source_addr.port().to_string())
@@ -750,13 +747,9 @@ impl Supervisor {
                 .arg("postgres")
                 .arg("-tAXq")
                 .arg("-c")
-                .arg("SELECT pg_is_in_recovery();")
-                // Reap the psql when the probe timeout drops this future —
-                // each 1 s probe would otherwise leak a hung psql.
-                .kill_on_drop(true)
-                .output();
+                .arg("SELECT pg_is_in_recovery();");
 
-            match tokio::time::timeout(probe_timeout, cmd).await {
+            match tokio::time::timeout(probe_timeout, program::output(&mut cmd)).await {
                 Ok(Ok(output)) => {
                     if output.status.success() {
                         let answer = String::from_utf8_lossy(&output.stdout);

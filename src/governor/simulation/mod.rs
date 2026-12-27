@@ -152,12 +152,15 @@ enum Sabotage {
     PagesUnchecked,
     /// A leader whose disk takes no writes leads on.
     HungDiskIsKept,
+    /// The fence ends with the shutdown signal, before the server it fences.
+    FenceEndsFirst,
 }
 
 /// Those that drawn schedules catch. A kept failure names each of the others.
-const SABOTAGES: [(Sabotage, &str); 19] = [
+const SABOTAGES: [(Sabotage, &str); 20] = [
     (Sabotage::LeaseIgnoresQuorum, "L1"),
     (Sabotage::FenceClosesNothing, "L2"),
+    (Sabotage::FenceEndsFirst, "L2"),
     (Sabotage::OpensWithoutAsking, "L3"),
     (Sabotage::SettlesWhileStreaming, "L3"),
     (Sabotage::CommitWaitsForNobody, "R2"),

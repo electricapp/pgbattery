@@ -33,7 +33,7 @@ use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{ManagementApiState, start_management_api};
 use crate::startup::http::{HttpPeers, management_client};
 use crate::startup::{self, JoinOptions, Place, Remains, Start};
-use crate::supervisor::{BackupManager, FenceSession, Supervisor, data_dir};
+use crate::supervisor::{BackupManager, FenceSession, ServerGuard, Supervisor, data_dir};
 
 use openraft::BasicNode;
 
@@ -183,6 +183,7 @@ impl App {
 
         let mut supervisor =
             Supervisor::new(self.config.supervisor_config(), Arc::new(storage.clone()));
+        let server = supervisor.server_guard();
         let found_primary = self.start_supervisor(&mut supervisor, place).await?;
 
         let raft_tls_config = self.setup_raft_tls()?;
@@ -240,7 +241,7 @@ impl App {
         }
 
         let reason = self.wait_for_shutdown(shutdown_rx.clone()).await;
-        self.shutdown_data_node(shutdown_tx, handles).await?;
+        Self::shutdown_data_node(shutdown_tx, handles, server).await?;
         match reason {
             ShutdownReason::ExternalSignal => Ok(()),
             ShutdownReason::InternalFailure => {
@@ -718,13 +719,15 @@ impl App {
     /// Shut down all data node components.
     ///
     /// Components shut down concurrently via a shared signal. This is safe because:
-    /// - The lease expires immediately on shutdown, so the gateway rejects new writes
+    /// - The lease ends at once, so the gateway rejects new writes and the fence closes them
     /// - Each component handles its own cleanup (drain connections, stop PG, etc.)
-    /// - The 30s timeout prevents hung components from blocking indefinitely
+    /// - The fence ends last, and leaves no PostgreSQL behind
+    /// - The 30s timeout prevents hung components from blocking indefinitely,
+    ///   and `server` ends what they did not
     async fn shutdown_data_node(
-        &self,
         shutdown_tx: watch::Sender<bool>,
         components: Vec<JoinHandle<()>>,
+        server: ServerGuard,
     ) -> Result<()> {
         info!("Shutting down data node...");
         shutdown_tx.send(true)?;
@@ -743,6 +746,7 @@ impl App {
             error!("Data node shutdown timeout after 30s");
             error!("Some components may still be running - check for hung tasks");
         }
+        drop(server);
         info!("Data node shutdown complete");
         Ok(())
     }
@@ -1080,6 +1084,7 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
 mod tests {
     use super::{
         App, Arc, HttpPeers, JoinOptions, Place, RedbLogStorage, Supervisor, data_dir, startup,
+        watch,
     };
     use crate::observability::management_api::{ClusterIdentityResponse, LeaderResponse};
     use crate::supervisor::GivenUpStore as _;
@@ -1106,6 +1111,60 @@ mod tests {
         );
         std::fs::write(&file, toml).unwrap();
         App::new(crate::config::Config::load_from(file.to_str().unwrap()).unwrap())
+    }
+
+    /// Write `script` as a program. By another process: a file this one has open
+    /// for writing cannot run while a child of another test holds it too.
+    fn stand_in(program: &Path, script: &str) {
+        let write = "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\" && chmod +x \"$0\"";
+        let written = Command::new("sh")
+            .args(["-c", write])
+            .arg(program)
+            .arg(script)
+            .status();
+        assert!(written.unwrap().success());
+    }
+
+    /// What has the supervisor may never return, and then nobody stops it.
+    #[tokio::test]
+    async fn no_server_is_left_behind_by_a_component_that_never_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("pg_wal")).unwrap();
+        std::fs::write(data.join("PG_VERSION"), "18").unwrap();
+        for file in ["standby.signal", "postgresql.conf", "pg_hba.conf"] {
+            std::fs::write(data.join(file), "").unwrap();
+        }
+        // `postgres -C` only names a setting.
+        let postgres = "case \"$*\" in *' -C '*) ;; *) echo $$ > \"$0.pid\"; exec sleep 600;; esac";
+        stand_in(&dir.path().join("postgres"), postgres);
+        let is_ready = "test -s \"$(dirname \"$0\")/postgres.pid\"";
+        stand_in(&dir.path().join("pg_isready"), is_ready);
+        let store = Arc::new(RedbLogStorage::new(dir.path().join("raft.db")).unwrap());
+        let config = app_in(dir.path()).config.supervisor_config();
+        let mut supervisor = Supervisor::new(config, store);
+        supervisor.start().await.unwrap();
+        let pid = std::fs::read_to_string(dir.path().join("postgres.pid")).unwrap();
+        let runs = || {
+            let asked = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output();
+            let state = String::from_utf8(asked.unwrap().stdout).unwrap();
+            !state.trim().is_empty() && !state.contains('Z')
+        };
+        assert!(runs());
+
+        let server = supervisor.server_guard();
+        let never_ends = tokio::spawn(async move {
+            let _supervisor = supervisor;
+            std::future::pending::<()>().await;
+        });
+        tokio::time::pause();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        App::shutdown_data_node(shutdown_tx, vec![never_ends], server)
+            .await
+            .unwrap();
+        assert!(!runs());
     }
 
     /// A member whose clone was cut short starts again, and mints no lineage of
@@ -1215,17 +1274,8 @@ mod tests {
             std::fs::write(data.join("PG_VERSION"), "18").unwrap();
             if let Some(lineage) = lineage {
                 std::fs::write(data.join("global/pg_control"), "").unwrap();
-                // By another process: a file this one has open for writing
-                // cannot run while a child of another test holds it too.
-                let script = "printf '#!/bin/sh\\necho Database system identifier: %s\\n' \
-                              \"$1\" > \"$0\" && chmod +x \"$0\"";
-                let written = Command::new("sh")
-                    .args(["-c", script])
-                    .arg(dir.path().join("pg_controldata"))
-                    .arg(lineage.to_string())
-                    .status()
-                    .unwrap();
-                assert!(written.success());
+                let says = format!("echo Database system identifier: {lineage}");
+                stand_in(&dir.path().join("pg_controldata"), &says);
             }
             let (leader, asked) = leader_answering(status).await;
             let app = app_in(dir.path());

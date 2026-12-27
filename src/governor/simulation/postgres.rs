@@ -12,6 +12,7 @@ mod transactions;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use pgbattery_core::{Error, ReplicationSlot, Result, WalEnd};
 use rand::RngExt as _;
 use rand::rngs::SmallRng;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout, timeout_at};
 
@@ -202,7 +203,8 @@ impl Postgres {
     }
 
     pub(super) fn client_writable(&self) -> bool {
-        self.is_primary() && !self.readonly
+        let open = |server: &Server| !server.is_closed_to_clients();
+        self.is_primary() && !self.readonly && self.server.as_ref().is_some_and(open)
     }
 
     /// End the client sessions, answering none. The commits they waited on are
@@ -339,6 +341,10 @@ impl DataDirectory {
         self.0.lock().client_writable()
     }
 
+    pub(super) fn has_server(&self) -> bool {
+        self.0.lock().server.is_some()
+    }
+
     /// Whether it has no `standby.signal`.
     pub(super) fn is_a_primarys(&self) -> bool {
         !self.0.lock().standby
@@ -431,6 +437,8 @@ pub(super) struct Pg {
     pub disk: DiskHealth,
     /// The longest that copying a directory takes.
     pub copy_ms: u64,
+    /// This process starts no server any more.
+    pub over: Arc<AtomicBool>,
     pub archiving: bool,
     /// What this node has applied of the log, once its Raft runs: the oracle's
     /// view of which mode an acknowledgement was given under.
@@ -871,6 +879,9 @@ impl Pg {
     async fn start_up(&self, named: bool) -> Result<()> {
         self.takes(200..600).await;
         self.disk.takes_writes().await?;
+        if self.over.load(Ordering::Relaxed) {
+            return Err(Error::Postgres("model: shutting down".to_string()));
+        }
         let mut pg = self.data.0.lock();
         pg.readonly = true;
         pg.named = named;
@@ -1430,28 +1441,57 @@ impl PgControl for Pg {
 }
 
 /// The fence's own session with the same server.
-#[derive(Debug, Clone)]
-pub(super) struct FenceSession(pub Pg);
+#[derive(Debug)]
+pub(super) struct FenceSession {
+    pub pg: Pg,
+    /// Whether the process shuts down.
+    pub ending: watch::Receiver<bool>,
+}
+
+impl FenceSession {
+    fn has_ended(&self) -> bool {
+        self.pg.sabotage == Some(Sabotage::FenceEndsFirst) && *self.ending.borrow()
+    }
+}
 
 impl PgFence for FenceSession {
     async fn probe(&self) -> Result<PgWriteState> {
-        self.0.probe_role_and_readonly().await
+        if self.has_ended() {
+            return Err(not_running());
+        }
+        self.pg.probe_role_and_readonly().await
     }
 
     async fn close(&self) -> Result<()> {
-        if self.0.sabotage == Some(Sabotage::FenceClosesNothing) {
+        if self.pg.sabotage == Some(Sabotage::FenceClosesNothing) {
             return Ok(());
         }
-        self.0.history.reached(Situation::LapsedLeaseFenced);
-        self.0.set_readonly(true).await
+        self.pg.history.reached(Situation::LapsedLeaseFenced);
+        self.pg.set_readonly(true).await
     }
 
     async fn terminate_client_backends(&self) -> Result<String> {
-        let ended = self.0.query(Postgres::end_sessions).await?;
+        let ended = self.pg.query(Postgres::end_sessions).await?;
         if ended > 0 {
-            self.0.history.reached(Situation::OutcomeUnknown);
+            self.pg.history.reached(Situation::OutcomeUnknown);
         }
         Ok(ended.to_string())
+    }
+
+    fn end_server_for_good(&self) -> bool {
+        if self.has_ended() {
+            return false;
+        }
+        self.pg.over.store(true, Ordering::Relaxed);
+        let mut pg = self.pg.data.0.lock();
+        let Some(server) = pg.server.take() else {
+            return false;
+        };
+        server.abort();
+        pg.exited = true;
+        self.pg.history.reached(Situation::ServerKilled);
+        self.pg.log("PostgreSQL killed by the fence");
+        true
     }
 }
 

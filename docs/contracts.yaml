@@ -48,6 +48,7 @@ contracts:
     inversions:
       - test_contained_ack_is_fatal_i5
       - test_fence_failure_signal_flags_l2
+      - every_sabotage_is_caught
 
   L3:
     severity: FATAL

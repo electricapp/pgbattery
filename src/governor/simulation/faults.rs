@@ -36,6 +36,12 @@ pub(super) enum Fault {
     /// A crash that is back at once, inside every lease it held or honoured.
     Bounce(NodeId),
     Suspend(NodeId),
+    /// The process is told to shut down. `held`: an operation has the lock that
+    /// a stop needs, for longer than the process has.
+    Shutdown {
+        node: NodeId,
+        held: bool,
+    },
     Reset(NodeId, NodeId),
     Storm,
     SlowDisk(NodeId),
@@ -74,6 +80,7 @@ impl Fault {
             Self::Crash(node) => ("crash", Reach::Node(node)),
             Self::Bounce(node) => ("bounce", Reach::Node(node)),
             Self::Suspend(node) => ("suspend", Reach::Node(node)),
+            Self::Shutdown { .. } => ("shutdown", Reach::Moment),
             Self::Reset(..) => ("reset", Reach::Moment),
             Self::Storm => ("storm", Reach::Cluster),
             Self::SlowDisk(node) => ("slow-disk", Reach::Node(node)),
@@ -95,6 +102,7 @@ impl Fault {
             | Self::Crash(node)
             | Self::Bounce(node)
             | Self::Suspend(node)
+            | Self::Shutdown { node, .. }
             | Self::SlowDisk(node)
             | Self::Transfer { to: node }
             | Self::HintBits(node)
@@ -157,6 +165,15 @@ pub(super) const KINDS: &[Kind] = &[
         weight: 1,
         lasts: None,
         draw: |_, node| Fault::Suspend(node),
+    },
+    Kind {
+        name: "shutdown",
+        weight: 1,
+        lasts: None,
+        draw: |world, node| Fault::Shutdown {
+            node,
+            held: world.pick(&[1, 1]) == 1,
+        },
     },
     Kind {
         name: "reset",
@@ -237,6 +254,9 @@ impl World {
                 }
                 self.host(node).suspend(now);
             }
+            Fault::Shutdown { node, held } => {
+                return self.members().contains(&node) && self.host(node).shut_down(held);
+            }
             Fault::Reset(a, b) => return self.net.reset(a, b) > 0,
             Fault::Storm => self.net.set_weather(Weather {
                 max_latency: Duration::from_millis(250),
@@ -304,6 +324,7 @@ impl World {
             Fault::HintBits(node) => return self.queried.remove(&node),
             Fault::Storage(node, what) => return self.mend(node, what),
             Fault::Reset(..)
+            | Fault::Shutdown { .. }
             | Fault::Transfer { .. }
             | Fault::Lose(_)
             | Fault::Remove(_)

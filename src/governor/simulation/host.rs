@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use rand::RngExt as _;
 use rand::rngs::SmallRng;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, sleep_until, timeout};
 
 use super::Sabotage;
@@ -114,6 +115,10 @@ struct Parts {
     drain: Pg,
     voter_change: SharedVoterChange,
     shutdown_tx: watch::Sender<bool>,
+    /// The supervisor's lock.
+    postgres: Arc<tokio::sync::Mutex<Pg>>,
+    /// Whether every component has ended since the shutdown signal.
+    ended: Arc<AtomicBool>,
 }
 
 impl Host {
@@ -206,6 +211,7 @@ impl Host {
             rng: Arc::clone(&self.seat.rng),
             disk: self.seat.disk.clone(),
             copy_ms: self.seat.timings.copy_ms,
+            over: Arc::default(),
             archiving: self.seat.archiving,
             log_state: Arc::default(),
             sabotage: self.seat.sabotage,
@@ -228,8 +234,42 @@ impl Host {
         self.stop(now, Ending::PowerLoss);
     }
 
+    /// Tell the process to shut down, as SIGTERM does. If `held`, once a pass
+    /// waits for the supervisor's lock, which an operation keeps. False if it
+    /// does not run, or was told already.
+    pub(super) fn shut_down(&self, held: bool) -> bool {
+        let running = self.running.as_ref().filter(|_| self.is_running());
+        let (Some(up), Some(parts)) = (running, self.parts()) else {
+            return false;
+        };
+        if *parts.shutdown_tx.borrow() {
+            return false;
+        }
+        let (postgres, shutdown_tx) = (Arc::clone(&parts.postgres), parts.shutdown_tx.clone());
+        up.runtime.spawn(async move {
+            let lock = if held {
+                let lock = postgres.lock_owned().await;
+                sleep(Duration::from_millis(1_500)).await;
+                Some(lock)
+            } else {
+                None
+            };
+            shutdown_tx.send_replace(true);
+            std::future::pending::<()>().await;
+            drop(lock);
+        });
+        true
+    }
+
     /// The process is gone while its machine runs on, one way or the other.
     pub(super) fn exit(&mut self, now: Duration) {
+        if self.parts().is_some() && self.data.has_server() {
+            self.seat.history.violate(
+                now,
+                "L2",
+                format_args!("node{} left its server running", self.seat.node),
+            );
+        }
         let killed = self.seat.rng.lock().random_bool(0.5);
         self.stop(
             now,
@@ -285,6 +325,9 @@ impl Host {
     /// Run this host until the simulation is `until` old.
     pub(super) fn step(&self, until: Duration) -> Option<Observation> {
         let up = self.running.as_ref().filter(|_| self.is_running())?;
+        let was_told = self
+            .parts()
+            .is_some_and(|parts| *parts.shutdown_tx.borrow());
         up.runtime
             .block_on(async { sleep_until(up.clock.instant(until)).await });
         let _reads_its_clock = up.runtime.enter();
@@ -312,6 +355,14 @@ impl Host {
         };
         let lease_valid = parts.lease.read().is_valid();
         let history = &self.seat.history;
+        if was_told && lease_valid {
+            let node = self.seat.node;
+            history.violate(
+                until,
+                "L1",
+                format_args!("node{node} shuts down under a lease"),
+            );
+        }
         if let Some(term) = led_term
             && history.newly_elected(term, self.seat.node)
         {
@@ -390,8 +441,9 @@ impl Host {
     pub(super) fn relays_to(&self) -> Option<NodeId> {
         let up = self.running.as_ref().filter(|_| self.is_running())?;
         let _reads_its_clock = up.runtime.enter();
-        let lease = self.parts()?.lease.read();
-        if !lease.relays() {
+        let parts = self.parts()?;
+        let lease = parts.lease.read();
+        if !lease.relays() || *parts.shutdown_tx.borrow() {
             None
         } else if lease.is_leader() {
             Some(self.seat.node)
@@ -415,7 +467,7 @@ impl Host {
         self.start == Start::Failed
             || started.is_some_and(|started| {
                 let parts = started.as_ref().ok();
-                parts.is_none_or(|parts| *parts.shutdown_tx.borrow())
+                parts.is_none_or(|parts| parts.ended.load(Ordering::Relaxed))
             })
     }
 
@@ -531,6 +583,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
                 leader: leader_rx.clone(),
                 fence: fence_rx.clone(),
                 lease: Arc::clone(&lease),
+                ending: shutdown_rx.clone(),
             },
             transactions: Arc::clone(&seat.transactions),
             pause_ms: seat.pause_ms,
@@ -589,6 +642,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
     drop(tokio::spawn(management.clone().serve()));
     let following: SharedFollowing = Arc::default();
     let voter_change = SharedVoterChange::default();
+    let postgres = Arc::new(tokio::sync::Mutex::new(pg.clone()));
     let core = Core {
         governor,
         reconciler: Driver {
@@ -607,7 +661,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
                 Arc::clone(&voter_change),
                 Arc::clone(&following),
             ),
-            postgres: Arc::new(tokio::sync::Mutex::new(pg.clone())),
+            postgres: Arc::clone(&postgres),
             raft: Arc::clone(&raft),
             log: store,
             leader_rx,
@@ -618,7 +672,10 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
             peers: RaftRpcClient::over(seat.net.dialer(node, clock)),
             found_primary,
         },
-        fence_session: FenceSession(pg.clone()),
+        fence_session: FenceSession {
+            pg: pg.clone(),
+            ending: shutdown_rx.clone(),
+        },
         lease: Arc::clone(&lease),
         rpc_server: answer_peers(
             seat.net.listen(raft_addr(node), clock),
@@ -628,13 +685,20 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
                 lease: Arc::clone(&lease),
                 peers: RaftRpcClient::over(seat.net.dialer(node, clock)),
             },
+            shutdown_rx.clone(),
         ),
         disks: Watched {
             disk: seat.disk.clone(),
             sabotage: seat.sabotage,
         },
     };
-    drop(core.spawn(&shutdown_tx, shutdown_rx));
+    let components = core.spawn(&shutdown_tx, shutdown_rx.clone());
+    let ended = Arc::new(AtomicBool::new(false));
+    drop(tokio::spawn(leave(
+        shutdown_rx,
+        components,
+        Arc::clone(&ended),
+    )));
     drop(tokio::spawn(raise_feature_level(
         seat.members.clone(),
         Arc::clone(&raft),
@@ -650,17 +714,41 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
         drain: pg,
         voter_change,
         shutdown_tx,
+        postgres,
+        ended,
     })
 }
 
-/// The Raft RPC server without its socket.
+/// The process is gone once its components are, as `App::shutdown_data_node`
+/// has it.
+async fn leave(
+    mut shutdown_rx: watch::Receiver<bool>,
+    components: Vec<JoinHandle<()>>,
+    ended: Arc<AtomicBool>,
+) {
+    drop(shutdown_rx.wait_for(|ending| *ending).await);
+    let all = async {
+        for component in components {
+            drop(component.await);
+        }
+    };
+    drop(timeout(Duration::from_secs(30), all).await);
+    ended.store(true, Ordering::Relaxed);
+}
+
+/// The Raft RPC server without its socket, until shutdown.
 async fn answer_peers(
     listener: super::net::Listener,
     service: RpcService,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> crate::error::Result<()> {
     let service = Arc::new(service);
     loop {
-        let (stream, from) = listener.accept().await;
+        let (stream, from) = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|ending| *ending) => return Ok(()),
+            accepted = listener.accept() => accepted,
+        };
         let service = Arc::clone(&service);
         drop(tokio::spawn(async move {
             drop(serve_peer(stream, raft_addr(from), &service).await);

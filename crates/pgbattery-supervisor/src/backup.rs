@@ -20,6 +20,7 @@ use chrono::{DateTime, Local};
 use tokio::process::Command;
 
 use crate::process::{LockOwner, lock_owner, lock_pid};
+use crate::program;
 use pgbattery_core::{BackupConfig, BackupType, Error, Result};
 
 /// Wall-clock budget for a single `pg_basebackup` / `pg_dumpall` /
@@ -1006,9 +1007,7 @@ async fn run_with_timeout<F>(
 where
     F: FnOnce(),
 {
-    cmd.kill_on_drop(true);
-    let child_future = cmd.output();
-    tokio::time::timeout(budget, child_future)
+    tokio::time::timeout(budget, program::output(&mut cmd))
         .await
         .map_or_else(
             |_| {

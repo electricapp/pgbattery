@@ -97,6 +97,10 @@ impl Server {
         self.clients.closed = true;
     }
 
+    pub(super) const fn is_closed_to_clients(&self) -> bool {
+        self.clients.closed
+    }
+
     /// Whether a commit has its WAL record and has yet to show.
     pub(super) fn is_committing(&self) -> bool {
         self.clients.database.is_committing()

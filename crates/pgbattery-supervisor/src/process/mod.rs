@@ -32,6 +32,7 @@ mod padding;
 mod postmaster;
 mod replication;
 mod rewind;
+mod server_process;
 mod settle;
 mod standing;
 mod timelines;
@@ -44,6 +45,8 @@ pub use list_in_force::CommitsWait;
 pub(crate) use locks::{LockOwner, lock_owner, lock_pid};
 pub use postmaster::PostmasterState;
 pub use replication::{ReplicationStat, ReplicationState, SyncState};
+pub use server_process::ServerGuard;
+pub(crate) use server_process::ServerProcess;
 pub use settle::{NO_STANDBY, SettledWal};
 pub use standing::WalHistory;
 
@@ -167,6 +170,8 @@ pub struct TimelineInfo {
 pub struct Supervisor {
     config: SupervisorConfig,
     child: Option<Child>,
+    /// The same process, for whoever cannot wait for this supervisor.
+    server: ServerGuard,
     /// The running postmaster's stderr relay, which ends with the last line
     /// that named a data-directory fault.
     log_relay: Option<tokio::task::JoinHandle<Option<String>>>,
@@ -197,6 +202,7 @@ impl Supervisor {
         Self {
             config,
             child: None,
+            server: ServerGuard::default(),
             log_relay: None,
             wal_recycled: Arc::default(),
             exited: None,
@@ -309,10 +315,18 @@ impl Supervisor {
         self.session.execute_transaction(statements).await
     }
 
-    /// An independent session to the local server for the lease loop's fence.
+    /// An independent session to the local server for the lease loop's fence,
+    /// and the means to end that server without one.
     #[must_use]
     pub fn fence_session(&self) -> FenceSession {
-        FenceSession::new(Arc::clone(self.session.target()))
+        FenceSession::new(Arc::clone(self.session.target()), self.server.0.clone())
+    }
+
+    /// Ends the server, stopped or not, with whoever holds it. This supervisor
+    /// does so too, but an operation that never returns may keep it for good.
+    #[must_use]
+    pub fn server_guard(&self) -> ServerGuard {
+        ServerGuard(self.server.0.clone())
     }
 
     /// A probe that opens a fresh connection each time, for the liveness

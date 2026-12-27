@@ -46,12 +46,22 @@ fn load_config(path: Option<&str>) -> Result<Config> {
     Ok(config)
 }
 
-#[tokio::main]
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let ended = runtime.block_on(run());
+    // Ends the tasks, and the programs they wait for with them. Bounded, as a
+    // thread may wait for a disk that hangs.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    ended
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "flat command dispatch; splitting obscures the routing"
 )]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let cli = pgbattery::cli::parse();
 
     init_globals(GlobalFlags {

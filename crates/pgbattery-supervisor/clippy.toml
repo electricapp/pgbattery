@@ -1,0 +1,6 @@
+# A program started by these goes on when whoever waited for it is cut short.
+disallowed-methods = [
+  { path = "tokio::process::Command::spawn", reason = "use `program`, which ends it with whoever waits" },
+  { path = "tokio::process::Command::status", reason = "use `program::status`" },
+  { path = "tokio::process::Command::output", reason = "use `program::output`" },
+]

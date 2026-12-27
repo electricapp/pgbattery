@@ -68,6 +68,9 @@ pub struct LeaseState {
     /// How far this leader is in giving leadership away ([`HandOver`]).
     handing_over: HandingOver,
 
+    /// This node shuts down, and holds no lease again ([`Self::end`]).
+    ended: bool,
+
     /// When the last answer to a follower runs out ([`Self::promise`]).
     promised_until: Instant,
 
@@ -106,6 +109,7 @@ impl std::fmt::Debug for LeaseState {
             .field("held_since", &self.held_since)
             .field("is_leader", &self.is_leader)
             .field("handing_over", &self.handing_over)
+            .field("ended", &self.ended)
             .field("promised_until", &self.promised_until)
             .field("failover_anchor", &self.failover_anchor)
             .field("leader_lease", &self.leader_lease)
@@ -141,6 +145,7 @@ impl LeaseState {
             held_since: now,
             is_leader: false,
             handing_over: HandingOver::No,
+            ended: false,
             promised_until: now,
             failover_anchor: None,
             leader_lease: None,
@@ -210,10 +215,9 @@ impl LeaseState {
     /// renewal grants only what is left of it.
     fn renew(&mut self, is_leader: bool, quorum_acked_at: Option<Instant>) {
         self.is_leader = is_leader;
+        let renews = is_leader && !self.ended && self.handing_over != HandingOver::Begun;
         self.expires_at = match quorum_acked_at {
-            Some(acked_at) if is_leader && self.handing_over != HandingOver::Begun => {
-                acked_at + self.duration
-            }
+            Some(acked_at) if renews => acked_at + self.duration,
             _ => just_past(self.clock.now()),
         };
     }
@@ -256,6 +260,15 @@ impl LeaseState {
             }
         }
         metrics::gauge!("pgbattery_has_lease").set(f64::from(u8::from(is_valid_now)));
+    }
+
+    /// End this node's lease for as long as the process still runs. The fence
+    /// goes by that as by any lapse: it closes writes at once, and ends the
+    /// sessions once the last answer given to a follower has run out.
+    pub(super) fn end(&mut self) {
+        self.ended = true;
+        self.expires_at = just_past(self.clock.now());
+        metrics::gauge!("pgbattery_has_lease").set(0.0);
     }
 
     /// Force lease expiry (for testing or emergency fence)
@@ -639,6 +652,22 @@ pub(super) mod tests {
         let _handing_over = handing_over.await;
         assert!(tokio::time::Instant::now() >= runs_out);
         assert!(!lease.read().is_valid());
+    }
+
+    /// A quorum may still answer, and a hand-over still end, after the signal.
+    #[test]
+    fn a_node_that_shuts_down_holds_no_lease_again() {
+        let lease = new_shared_lease();
+        let is_granted = || {
+            let mut lease = lease.write();
+            let now = lease.now();
+            lease.update_from_raft(true, Some(now));
+            lease.is_valid()
+        };
+        assert!(is_granted());
+        lease.write().end();
+        drop(HandOver(Arc::clone(&lease)));
+        assert!(!is_granted());
     }
 
     /// The lease coming back says nothing of the commits its lapse released.

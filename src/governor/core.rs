@@ -1,8 +1,9 @@
 //! The components a node's write authority rests on, and what ends with them.
 
+use std::convert::Infallible;
 use std::fmt::Display;
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info};
 
@@ -45,22 +46,25 @@ where
             rpc_server,
             disks,
         } = self;
+        // Dropped with the reconciler, however that ends.
+        let (until_it_ends, its_end) = oneshot::channel::<Infallible>();
         vec![
             spawn_component(
                 "disk-watch",
                 shutdown_tx,
-                disk_watch::run(disks, lease.clone(), shutdown_rx.clone()),
+                disk_watch::run(disks, lease.clone(), shutdown_rx),
             ),
             spawn_component("governor", shutdown_tx, async move { governor.run().await }),
             spawn_component("reconciler", shutdown_tx, async move {
+                let _until_it_ends = until_it_ends;
                 reconciler.run().await;
-                Ok::<(), std::convert::Infallible>(())
+                Ok::<(), Infallible>(())
             }),
             spawn_component("raft-rpc", shutdown_tx, rpc_server),
             spawn_component(
                 "lease-fence",
                 shutdown_tx,
-                fence::run(fence_session, lease, shutdown_rx),
+                fence::run(fence_session, lease, async { drop(its_end.await) }),
             ),
         ]
     }

@@ -113,11 +113,18 @@ acknowledge until its lease runs out, one lease after it last heard a quorum.
 Those writes carry the async mode's loss bound (L3), like every other one it
 acknowledges. After that lease, none may be acknowledged in either mode.
 
+A node that shuts down gives its lease up, and is held to the same: the fence
+runs until PostgreSQL is gone, and kills it if it can be neither fenced nor
+stopped, whatever hangs.
+
 **Violation**: with sync in force, an acked write inside a majority-loss window;
-in async fallback, one acked more than a lease into it.
+in async fallback, one acked more than a lease into it; a server left running by
+a process that has shut down.
 
 **Tests**: `majority-loss`, `async-degraded-durability`, I5 in
-`correctness-lite-invariants`.
+`correctness-lite-invariants`. In `src/governor/simulation/`, clients of the
+internal port write on through every lapse and every shutdown, also one that
+finds the supervisor's lock taken.
 
 An ack whose lifespan only _overlaps_ the quorum-loss window is outside this
 contract's letter and is reported as the non-fatal `I5-WARN` observation rather

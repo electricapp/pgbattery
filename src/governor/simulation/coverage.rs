@@ -97,6 +97,8 @@ situations! {
     WriteFoundNoRoom,
     /// More Raft stores went bad than a quorum does without.
     QuorumsStoresBad,
+    /// A server was still there as the fence of its node ended.
+    ServerKilled,
 }
 
 impl Claim {

@@ -1153,14 +1153,28 @@ impl<P, M> std::fmt::Debug for Driver<P, M> {
 }
 
 impl<P: PgControl, M: Management> Driver<P, M> {
-    /// Run passes until shutdown: every `PASS_INTERVAL`, on every leader or
-    /// fence change, and every `OPENING_INTERVAL` while a primary waits to
-    /// open writes.
+    /// Run passes until shutdown, then stop `PostgreSQL`.
+    ///
+    /// A pass is cut short wherever it is, as a crash would: what it waits for
+    /// may never answer, and it holds the lock that a stop needs.
+    pub(crate) async fn run(mut self) {
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|ending| *ending) => {}
+            () = self.passes() => {}
+        }
+        stop_postgres(&self.postgres, &self.reconciler.lease).await;
+    }
+
+    /// One pass after another, for as long as there is a governor: every
+    /// `PASS_INTERVAL`, on every leader or fence change, and every
+    /// `OPENING_INTERVAL` while a primary waits to open writes.
     #[allow(
         clippy::significant_drop_tightening,
         reason = "the supervisor guard spans the pass so it decides after the wait"
     )]
-    pub(crate) async fn run(mut self) {
+    async fn passes(&mut self) {
         if self.found_primary {
             self.start_found_primary().await;
         }
@@ -1171,16 +1185,14 @@ impl<P: PgControl, M: Management> Driver<P, M> {
         let answered = self.reconciler.clearance.news();
         loop {
             // A closed channel is a governor that is gone.
-            let ending = tokio::select! {
+            let gone = tokio::select! {
                 biased;
-                _ = self.shutdown_rx.changed() => *self.shutdown_rx.borrow(),
                 changed = self.leader_rx.changed() => changed.is_err(),
                 changed = self.fence_rx.changed() => changed.is_err(),
                 () = answered.notified() => false,
                 () = tokio::time::sleep(wait) => false,
             };
-            if ending {
-                stop_postgres(&self.postgres, &self.reconciler.lease).await;
+            if gone {
                 return;
             }
             let (outcome, probe_target) = {
@@ -1447,8 +1459,9 @@ impl<P: PgControl, M: Management> Driver<P, M> {
     }
 }
 
-/// Stop PG on shutdown, bounded: a hung postmaster (the very thing being
-/// recovered from) must not pin the exit.
+/// Give up the lease, and stop PG. Bounded: a hung postmaster (the very thing
+/// being recovered from) must not pin the exit. The fence goes on until this
+/// ends, and kills what it leaves.
 ///
 /// It ends every session, which shows the commits they waited on. No gateway
 /// may relay here by then: this node's stops at once, and a follower's when the
@@ -1457,7 +1470,7 @@ async fn stop_postgres<P: PgControl>(postgres: &tokio::sync::Mutex<P>, lease: &S
     info!("Supervisor shutting down");
     let promised = {
         let mut lease = lease.write();
-        lease.expose();
+        lease.end();
         lease.promised_for()
     };
     tokio::time::sleep(promised).await;
@@ -1466,8 +1479,8 @@ async fn stop_postgres<P: PgControl>(postgres: &tokio::sync::Mutex<P>, lease: &S
         Ok(Ok(())) => {}
         Ok(Err(e)) => error!(error = %e, "Failed to stop PostgreSQL during shutdown"),
         Err(_) => warn!(
-            "pg.stop() timed out during shutdown (postmaster hung?); \
-             proceeding without graceful PG stop"
+            "pg.stop() timed out during shutdown (postmaster hung, or its lock held?); \
+             leaving PostgreSQL to the fence"
         ),
     }
 }

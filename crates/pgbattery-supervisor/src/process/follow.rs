@@ -17,6 +17,7 @@ use super::rewind::{RewindOutcome, RewindRecovery, former_primary_rewound, rewin
 use super::settle::NO_STANDBY;
 use super::standing::{Divergence, WalStanding};
 use super::{PostmasterState, Supervisor, SupervisorConfig, bounded_peer_conninfo};
+use crate::program;
 
 #[cfg(kani)]
 mod proofs;
@@ -340,20 +341,18 @@ impl Supervisor {
         // `-w` asks pg_ctl to wait until promotion is effective before
         // returning. Trust pg_ctl's own wait semantics; do not poll on top.
         // The outer timeout sits above pg_ctl's own 60 s wait so it only
-        // catches a wedged pg_ctl itself; `kill_on_drop(true)` reaps the
-        // wrapper if this future is dropped (pg_ctl only signals then
-        // waits, so killing the wrapper leaves the postmaster unharmed).
+        // catches a wedged pg_ctl itself, which is killed then (pg_ctl only
+        // signals then waits, so that leaves the postmaster unharmed).
         let promotion_start = Instant::now();
-        let promote_cmd = Command::new(&pg_ctl)
+        let mut promote_cmd = Command::new(&pg_ctl);
+        promote_cmd
             .arg("promote")
             .arg("-D")
             .arg(&self.config.pg_data_dir)
-            .arg("-w")
-            .kill_on_drop(true)
-            .status();
+            .arg("-w");
         let status = match tokio::time::timeout(
             Duration::from_millis(PG_CTL_PROMOTE_TIMEOUT_MS),
-            promote_cmd,
+            program::status(&mut promote_cmd),
         )
         .await
         {
@@ -1179,16 +1178,10 @@ impl Supervisor {
             addr.port(),
             self.config.pg_user
         );
-        // `kill_on_drop(true)` so a timeout reaps the spawned psql.
-        let fut = Command::new(&psql)
-            .arg("-w")
-            .arg("-tAXq")
-            .arg("-c")
-            .arg(sql)
-            .arg(&conninfo)
-            .kill_on_drop(true)
-            .output();
-        let output = tokio::time::timeout(budget, fut).await.ok()?.ok()?;
+        let mut psql = Command::new(&psql);
+        psql.args(["-w", "-tAXq", "-c", sql]).arg(&conninfo);
+        let answer = program::output(&mut psql);
+        let output = tokio::time::timeout(budget, answer).await.ok()?.ok()?;
         if !output.status.success() {
             return None;
         }
@@ -1305,7 +1298,8 @@ impl Supervisor {
     /// crash right then would start it as a second primary.
     async fn run_pg_basebackup(&self, source_addr: SocketAddr, dir: &Path) -> Result<()> {
         let slot = ReplicationSlot::for_node(self.config.node_id).to_string();
-        let status = Command::new(self.config.pg_bin_dir.join("pg_basebackup"))
+        let mut clone = Command::new(self.config.pg_bin_dir.join("pg_basebackup"));
+        clone
             .arg("-w")
             .arg("-d")
             .arg(bounded_peer_conninfo(source_addr, &self.config.pg_user))
@@ -1317,9 +1311,8 @@ impl Supervisor {
             .arg("-Xs")
             .arg("-R")
             .arg("-S")
-            .arg(&slot)
-            .kill_on_drop(true)
-            .status()
+            .arg(&slot);
+        let status = program::status(&mut clone)
             .await
             .map_err(|e| Error::Postgres(format!("Failed to run pg_basebackup: {e}")))?;
         if !status.success() {
@@ -1334,6 +1327,7 @@ impl Supervisor {
 
 #[cfg(test)]
 #[allow(
+    clippy::disallowed_methods,
     clippy::unwrap_used,
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]

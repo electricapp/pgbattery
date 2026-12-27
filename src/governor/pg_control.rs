@@ -180,6 +180,11 @@ pub trait PgFence: Send + Sync {
 
     /// Sever every client backend; pgbattery's own sessions are spared.
     fn terminate_client_backends(&self) -> impl Future<Output = Result<String>> + Send;
+
+    /// Kill the server if one runs, and let nobody start another. Waits for
+    /// nothing: neither the server nor the supervisor's lock. Whether there was
+    /// one.
+    fn end_server_for_good(&self) -> bool;
 }
 
 impl PgFence for crate::supervisor::FenceSession {
@@ -193,6 +198,10 @@ impl PgFence for crate::supervisor::FenceSession {
 
     async fn terminate_client_backends(&self) -> Result<String> {
         Self::terminate_client_backends(self).await
+    }
+
+    fn end_server_for_good(&self) -> bool {
+        Self::end_server_for_good(self)
     }
 }
 
@@ -235,6 +244,11 @@ impl PgFence for std::sync::Arc<tokio::sync::Mutex<ModelPg>> {
     async fn terminate_client_backends(&self) -> Result<String> {
         self.lock().await.note("terminate_client_backends");
         Ok("0".to_string())
+    }
+
+    fn end_server_for_good(&self) -> bool {
+        self.try_lock()
+            .is_ok_and(|mut pg| std::mem::take(&mut pg.has_postmaster))
     }
 }
 

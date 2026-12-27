@@ -10,6 +10,7 @@
 pub mod backup;
 mod identify;
 mod process;
+mod program;
 mod session;
 
 /// Allocation-budget tests need the counting allocator installed in this
@@ -22,7 +23,8 @@ static ALLOC: pgbattery_core::alloc_meter::CountingAllocator =
 pub use backup::BackupManager;
 pub use process::{
     CommitsWait, FollowTerms, Followed, GivenUpStore, InMemory, LineageTerm, NO_STANDBY,
-    PostmasterState, ReplicationStat, ReplicationState, SettledWal, Supervisor, SupervisorConfig,
-    SyncState, TimelineInfo, Timelines, WalHistory, data_dir, read_system_identifier,
+    PostmasterState, ReplicationStat, ReplicationState, ServerGuard, SettledWal, Supervisor,
+    SupervisorConfig, SyncState, TimelineInfo, Timelines, WalHistory, data_dir,
+    read_system_identifier,
 };
 pub use session::{FenceSession, LivenessProbe, PgWriteState, ReadOnlyGuc, one_statement};

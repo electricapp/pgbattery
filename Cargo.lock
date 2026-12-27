@@ -2781,6 +2781,7 @@ dependencies = [
  "pg_query",
  "pgbattery-core",
  "postgres-protocol",
+ "rustix 1.1.6",
  "tar",
  "tempfile",
  "tokio",

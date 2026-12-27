@@ -17,6 +17,7 @@ use super::Supervisor;
 use super::config_files::without_sync_name;
 use super::data_dir;
 use super::locks::release_if_stale;
+use crate::program;
 
 /// How long a start waits for a server to be consistent on a directory that was
 /// put in place of this node's. The next pass looks again.
@@ -301,15 +302,20 @@ impl Supervisor {
             "Starting PostgreSQL"
         );
 
-        let mut child = Command::new(&postgres_path)
-            .arg("-D")
-            .arg(&self.config.pg_data_dir)
-            .arg("-p")
-            .arg(self.config.pg_port.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Error::Postgres(format!("Failed to start postgres: {e}")))?;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "it runs on after the operation that started it"
+        )]
+        let mut child = self.server.0.start(|| {
+            Command::new(&postgres_path)
+                .arg("-D")
+                .arg(&self.config.pg_data_dir)
+                .arg("-p")
+                .arg(self.config.pg_port.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+        })?;
 
         // PostgreSQL's own log is the only account of why a start refused, why
         // recovery stopped, or why a walsender rejected a standby. Discarding
@@ -382,13 +388,12 @@ impl Supervisor {
     /// socket directory, which `postgres -C` names without starting.
     async fn lock_files(&self) -> Vec<PathBuf> {
         let mut locks = vec![self.config.pg_data_dir.join("postmaster.pid")];
-        let named = Command::new(self.config.pg_bin_dir.join("postgres"))
+        let mut named = Command::new(self.config.pg_bin_dir.join("postgres"));
+        named
             .arg("-D")
             .arg(&self.config.pg_data_dir)
-            .args(["-C", "unix_socket_directories"])
-            .output()
-            .await;
-        if let Ok(named) = named {
+            .args(["-C", "unix_socket_directories"]);
+        if let Ok(named) = program::output(&mut named).await {
             let dirs = String::from_utf8_lossy(&named.stdout);
             let dirs = dirs.split(',').map(str::trim).filter(|d| !d.is_empty());
             let lock = format!(".s.PGSQL.{}.lock", self.config.pg_port);
@@ -406,7 +411,8 @@ impl Supervisor {
             "Initializing PostgreSQL database"
         );
 
-        let status = Command::new(&initdb_path)
+        let mut initdb = Command::new(&initdb_path);
+        initdb
             .arg("-D")
             .arg(dir)
             .arg("--encoding=UTF8")
@@ -416,8 +422,8 @@ impl Supervisor {
             .arg("--auth-host=trust")
             .arg("--auth-local=trust")
             .arg("--username")
-            .arg(&self.config.pg_user)
-            .status()
+            .arg(&self.config.pg_user);
+        let status = program::status(&mut initdb)
             .await
             .map_err(|e| Error::InitDb(format!("Failed to run initdb: {e}")))?;
 
@@ -469,13 +475,14 @@ impl Supervisor {
         let mut elapsed_secs_last_log: u64 = u64::MAX;
 
         loop {
-            let status = Command::new(&pg_isready)
+            let mut asked = Command::new(&pg_isready);
+            asked
                 .arg("-h")
                 .arg("127.0.0.1")
                 .arg("-p")
                 .arg(self.config.pg_port.to_string())
-                .arg("-q")
-                .status()
+                .arg("-q");
+            let status = program::status(&mut asked)
                 .await
                 .map_err(|e| Error::Postgres(format!("Failed to run pg_isready: {e}")))?;
 
@@ -553,23 +560,21 @@ impl Supervisor {
         // `pg_ctl stop -w` waits for the postmaster to finish shutting down.
         // A SIGSTOP'd / disk-frozen postmaster makes that wait unbounded and
         // pins the supervisor mutex, starving the lease-enforcement loop.
-        // Bound it with `kill_on_drop(true)` so the dropped future actually
-        // kills the wrapper. The wait is for `pg_ctl` itself — if pg_ctl is
-        // killed, the postmaster keeps doing whatever it was doing
-        // (pg_ctl only sends a signal then waits; killing the wrapper is
-        // safe).
-        let stop_cmd = Command::new(&pg_ctl)
+        // Bounded, it is killed when the time is up. The wait is for `pg_ctl`
+        // itself — if pg_ctl is killed, the postmaster keeps doing whatever it
+        // was doing (pg_ctl only sends a signal then waits; killing the
+        // wrapper is safe).
+        let mut stop_cmd = Command::new(&pg_ctl);
+        stop_cmd
             .arg("stop")
             .arg("-D")
             .arg(&self.config.pg_data_dir)
             .arg("-m")
             .arg("fast")
-            .arg("-w") // Wait for shutdown
-            .kill_on_drop(true)
-            .status();
+            .arg("-w"); // Wait for shutdown
         let status = match tokio::time::timeout(
             Duration::from_millis(PG_CTL_STOP_TIMEOUT_MS),
-            stop_cmd,
+            program::status(&mut stop_cmd),
         )
         .await
         {
@@ -649,7 +654,7 @@ impl Supervisor {
     /// the wrapper itself is wedged (e.g. unable to read the PID file off a
     /// frozen disk), which fails loud rather than pin the lock.
     async fn signal_server(&self, what: &str, mut pg_ctl: Command) -> Result<()> {
-        let status = pg_ctl.kill_on_drop(true).status();
+        let status = program::status(&mut pg_ctl);
         let budget = Duration::from_millis(PG_CTL_RELOAD_TIMEOUT_MS);
         match tokio::time::timeout(budget, status).await {
             Ok(Ok(status)) if status.success() => Ok(()),
@@ -665,18 +670,9 @@ impl Supervisor {
     }
 }
 
-impl Drop for Supervisor {
-    fn drop(&mut self) {
-        // Try to stop PostgreSQL on drop
-        if let Some(mut child) = self.child.take() {
-            // Send SIGTERM
-            child.start_kill().ok();
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(
+    clippy::disallowed_methods,
     clippy::unwrap_used,
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]

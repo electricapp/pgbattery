@@ -11,6 +11,7 @@ use pgbattery_core::{Error, Result, WalEnd, parse_lsn};
 use tokio::process::Command;
 
 use super::{Supervisor, TimelineInfo, data_dir};
+use crate::program;
 
 /// The `pg_controldata` field naming the lineage a data directory belongs to.
 const CONTROLDATA_SYSTEM_IDENTIFIER: &str = "Database system identifier";
@@ -123,15 +124,11 @@ pub(super) async fn read_last_checkpoint(
 /// `pg_controldata`'s report on `pg_data_dir`, bounded: a pure read of the
 /// control file, so a timeout means the volume is frozen.
 async fn run_pg_controldata(pg_bin_dir: &Path, pg_data_dir: &Path) -> Result<String> {
-    let command = Command::new(pg_bin_dir.join("pg_controldata"))
-        .env("LC_ALL", "C")
-        .arg("-D")
-        .arg(pg_data_dir)
-        .kill_on_drop(true)
-        .output();
+    let mut command = Command::new(pg_bin_dir.join("pg_controldata"));
+    command.env("LC_ALL", "C").arg("-D").arg(pg_data_dir);
     let output = match tokio::time::timeout(
         Duration::from_millis(PG_CONTROLDATA_TIMEOUT_MS),
-        command,
+        program::output(&mut command),
     )
     .await
     {

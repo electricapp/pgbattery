@@ -1,0 +1,5 @@
+{
+  "broke": "L2: a leader is told to shut down while an operation has the supervisor's lock. The fence ended with the signal and the server with the stop, which waits for that lock: clients of the internal port committed on for up to 30 s, under a new primary. A shutdown ends the lease, and the fence ends after the server (governor/fence.rs).",
+  "planted": ["FenceEndsFirst", "L2"],
+  "schedule": {"strikes":[[1000,{"Shutdown":{"node":1,"held":true}},0]],"over_ms":1000}
+}

@@ -13,7 +13,7 @@ use pgbattery_core::{Error, Result, WalEnd, parse_lsn, quote_literal};
 use tokio::time::sleep;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
-use crate::process::SupervisorConfig;
+use crate::process::{ServerProcess, SupervisorConfig};
 
 /// How long opening a session waits on the local server, handshake included:
 /// a hung postmaster accepts the TCP connection and never answers.
@@ -474,6 +474,7 @@ impl SqlSession {
 /// is the lock holder's, so nothing opens them in the middle of an operation.
 pub struct FenceSession {
     session: SqlSession,
+    server: ServerProcess,
 }
 
 impl std::fmt::Debug for FenceSession {
@@ -483,10 +484,18 @@ impl std::fmt::Debug for FenceSession {
 }
 
 impl FenceSession {
-    pub(crate) fn new(target: Arc<SessionTarget>) -> Self {
+    pub(crate) fn new(target: Arc<SessionTarget>, server: ServerProcess) -> Self {
         Self {
             session: SqlSession::new(target),
+            server,
         }
+    }
+
+    /// Kill the server if one runs, and let nobody start another. Needs neither
+    /// the server's answer nor the supervisor's lock. Whether there was one.
+    #[must_use]
+    pub fn end_server_for_good(&self) -> bool {
+        self.server.end_for_good()
     }
 
     /// Role, read-only default and sync delivery in one round trip.

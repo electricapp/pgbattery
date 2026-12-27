@@ -35,32 +35,38 @@ pub(super) struct Routing {
     pub leader: watch::Receiver<Option<SocketAddr>>,
     pub fence: watch::Receiver<FenceState>,
     pub lease: SharedLeaseState,
+    /// Whether the process shuts down, and its gateway with it.
+    pub ending: watch::Receiver<bool>,
 }
 
 impl Routing {
     /// Where a new session goes, `None` while the gateway holds it.
     fn target(&self) -> Option<SocketAddr> {
         let fence = *self.fence.borrow();
-        route(&fence, *self.leader.borrow()).filter(|_| !fence.fenced)
+        let holds = fence.fenced || *self.ending.borrow();
+        route(&fence, *self.leader.borrow()).filter(|_| !holds)
     }
 
     /// Whether the gateway refuses to forward another message to `backend`:
     /// `ConnectionHandler::process_client_data`.
     fn refuses(&self, backend: SocketAddr) -> bool {
-        backend_stale(&self.fence.borrow(), *self.leader.borrow(), Some(backend))
+        *self.ending.borrow()
+            || backend_stale(&self.fence.borrow(), *self.leader.borrow(), Some(backend))
     }
 
     /// Whether the leader's lease is shown to hold. The gateway keeps back a
     /// message until it is, and withholds an answer that comes when it is not:
     /// `lease_gate`.
     fn relays(&self) -> bool {
-        self.lease.read().relays()
+        !*self.ending.borrow() && self.lease.read().relays()
     }
 
     /// Whether it ends a transaction still waiting for `backend`'s answer:
     /// `wait_for_fence_if_needed` and `follow_route`.
     fn severs(&self, backend: SocketAddr) -> bool {
-        self.fence.borrow().fenced || self.target().is_some_and(|target| target != backend)
+        self.fence.borrow().fenced
+            || *self.ending.borrow()
+            || self.target().is_some_and(|target| target != backend)
     }
 }
 

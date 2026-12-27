@@ -8,13 +8,14 @@
 //!
 //! Re-probes live state every tick and keeps no cache of it (per
 //! `docs/STATE_MACHINE.md` §8). If `PostgreSQL` refuses to go read-only for
-//! `FENCE_FAILURE_SHUTDOWN_THRESHOLD` consecutive ticks the process shuts
-//! down: a node that lost its lease and cannot fence itself is the worst state
-//! there is.
+//! `FENCE_FAILURE_SHUTDOWN_THRESHOLD` consecutive ticks it is killed and the
+//! process shuts down: a node that lost its lease and cannot fence itself is
+//! the worst state there is.
+//!
+//! A shutdown ends the lease, and is fenced like any other lapse. The fence
+//! ends last.
 
 use std::time::Duration;
-
-use tokio::sync::watch;
 
 use super::SharedLeaseState;
 use super::lease::LEASE_CHECK_INTERVAL;
@@ -49,7 +50,10 @@ pub(crate) fn budget_ms() -> u64 {
     u64::try_from(TICK_SQL_BUDGET.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Run the fence on `session`, a connection of its own, until shutdown.
+/// Run the fence on `session`, a connection of its own, until `stopped`: the
+/// reconciler has ended, and with it whatever it could do to stop the server.
+///
+/// No server outlives the fence. One that is still there is killed.
 ///
 /// # Errors
 /// A lease lapsed and `PostgreSQL` would not go read-only: the process must
@@ -57,8 +61,27 @@ pub(crate) fn budget_ms() -> u64 {
 pub(crate) async fn run<F: PgFence>(
     session: F,
     lease: SharedLeaseState,
-    mut shutdown_rx: watch::Receiver<bool>,
+    stopped: impl Future<Output = ()> + Send,
 ) -> pgbattery_core::Result<()> {
+    tracing::info!("Lease fence started");
+    let ended = tokio::select! {
+        biased;
+        () = stopped => Ok(()),
+        () = until_it_cannot_land(&session, &lease) => Err(pgbattery_core::Error::Postgres(
+            "fence failures exceeded the threshold; shutting down to prevent split-brain writes"
+                .to_string(),
+        )),
+    };
+    if session.end_server_for_good() {
+        tracing::error!("PostgreSQL was neither fenced nor stopped; killed it");
+        metrics::counter!("pgbattery_fence_kills").increment(1);
+    }
+    tracing::info!("Lease fence ended");
+    ended
+}
+
+/// Fence every tick until that has failed too often.
+async fn until_it_cannot_land<F: PgFence>(session: &F, lease: &SharedLeaseState) {
     let mut interval = tokio::time::interval(LEASE_CHECK_INTERVAL);
     // A tick slower than the interval (a probe at its budget) is followed
     // by one catch-up tick, never a burst.
@@ -66,25 +89,10 @@ pub(crate) async fn run<F: PgFence>(
     let mut failures: u32 = 0;
     // The last write state traced, so only changes are recorded.
     let mut traced = None;
-    tracing::info!("Lease fence started");
     loop {
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    tracing::info!("Lease fence shutting down");
-                    return Ok(());
-                }
-            }
-            _ = interval.tick() => {
-                if tick(&session, &lease, &mut failures, &mut traced).await {
-                    return Err(pgbattery_core::Error::Postgres(
-                        "fence failures exceeded the threshold; shutting down to prevent \
-                         split-brain writes"
-                            .to_string(),
-                    ));
-                }
-            }
+        interval.tick().await;
+        if tick(session, lease, &mut failures, &mut traced).await {
+            return;
         }
     }
 }
@@ -428,6 +436,25 @@ mod tests {
             !pg.lock().await.is_readonly(),
             "the model was supposed to refuse the fence"
         );
+    }
+
+    /// Whether a server that refuses every fence, or takes it, is still there
+    /// once the fence has ended.
+    async fn outlives_the_fence(refuses: bool, stopped: impl Future<Output = ()> + Send) -> bool {
+        let (pg, lease) = expired_lease_over(ModelPg {
+            fails: refuses.then_some(ModelOp::SetReadonly),
+            ..ModelPg::default()
+        });
+        assert_eq!(run(pg.clone(), lease, stopped).await.is_err(), refuses);
+        pg.lock().await.has_postmaster
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_server_outlives_the_fence() {
+        let stopped = tokio::time::sleep(Duration::from_secs(6));
+        assert!(!outlives_the_fence(false, stopped).await, "not stopped");
+        let never = std::future::pending();
+        assert!(!outlives_the_fence(true, never).await, "not fenced");
     }
 
     #[tokio::test]

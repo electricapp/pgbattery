@@ -26,6 +26,7 @@ fn any_lease(now: Duration) -> LeaseState {
         held_since: epoch() + any_uptime(),
         is_leader: kani::any(),
         handing_over,
+        ended: kani::any(),
         promised_until: epoch() + any_uptime(),
         failover_anchor: None,
         leader_lease: None,
@@ -64,7 +65,7 @@ fn a_lease_ends_one_lease_after_its_quorum_ack() {
     lease.clock = at(read);
 
     let running = read - acked < DEFAULT_LEASE_DURATION;
-    let given_up = lease.handing_over == HandingOver::Begun;
+    let given_up = lease.ended || lease.handing_over == HandingOver::Begun;
     let valid = lease.is_valid();
     assert!(valid == (leads && quorum && running && !given_up));
     assert!(lease.remaining() <= DEFAULT_LEASE_DURATION);
