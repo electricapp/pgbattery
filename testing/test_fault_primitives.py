@@ -27,7 +27,7 @@ import threading
 import tomllib
 import unittest
 from collections.abc import Sequence
-from contextlib import ExitStack, suppress
+from contextlib import AbstractContextManager, ExitStack, suppress
 from pathlib import Path
 from typing import TypeVar
 from unittest import mock
@@ -444,8 +444,16 @@ class FaketimeLiteralTests(unittest.TestCase):
         self.assertEqual(faketime_offset_literal(-100), "-0.100s")
         self.assertEqual(faketime_offset_literal(0), "+0.000s")
 
-    def test_write_command_targets_the_timestamp_file(self) -> None:
-        self.assertEqual(faketime_write_cmd(2000), "echo '+2.000s' > /tmp/faketime")
+    def test_the_timestamp_file_is_never_seen_empty(self) -> None:
+        self.assertEqual(
+            faketime_write_cmd(2000),
+            "echo '+2.000s' > /tmp/faketime.new && mv /tmp/faketime.new /tmp/faketime",
+        )
+
+    def test_no_case_rewrites_the_timestamp_file_in_place(self) -> None:
+        matrix = (Path(__file__).parent / "ci_matrix.yaml").read_text()
+        self.assertIn("mv /tmp/faketime.new /tmp/faketime", matrix)
+        self.assertNotRegex(matrix, r"> ?/tmp/faketime(?!\.new)")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1000,6 +1008,33 @@ class PartitionLossyTests(RunnerFixture):
         self.assertEqual(close["primitive"], "partition_lossy")
         self.assertEqual(close["residue"], [])
         self.assertIn("held_ms", close)
+
+
+class UnseenEffectTests(RunnerFixture):
+    """A fault that was put in place and not seen to work is taken back. Left
+    there, a one-sided partition cut a cluster off for the rest of a storm."""
+
+    def test_every_fault_is_undone(self) -> None:
+        cases: list[tuple[str, AbstractContextManager[object], list[tuple[str, CommandResult]]]] = [
+            (
+                "qdisc del",
+                partition_lossy("node2", drop_pct=30.0, latency_ms=200),
+                [("tc -s qdisc show", ok(NO_QDISC)), ("curl", ok("0.004"))],
+            ),
+            ("filter del", fp.partition_asymmetric("node1", "node2"), []),
+            ("kill -CONT 25", sigstop_checkpointer("node1"), [("ps -eo", ok(PS_LEADER))]),
+            (
+                "rm -f",
+                disk_full_during_wal("node1"),
+                [("df -k -P", ok(DF_BOUNDED_EMPTY)), ("SHOW wal_segment_size", ok("16MB\n"))],
+            ),
+        ]
+        for undo, fault, answers in cases:
+            with self.subTest(undo=undo):
+                runner = self.install(ScriptedRunner(answers))
+                with self.assertRaises(FaultEffectNotObserved), fault:
+                    self.fail("body must not run")
+                self.assertTrue(runner.matching(undo), runner.calls)
 
 
 class SigstopCheckpointerTests(RunnerFixture):

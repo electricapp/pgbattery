@@ -3127,7 +3127,7 @@ class CIRunner:
             self._probe(probe, self._verify_log(step_log, "faketime-before")).stdout
         )
 
-        write_cmd = f"{exec_prefix} sh -c \"echo '{offset_text}' > /tmp/faketime\""
+        write_cmd = f'{exec_prefix} sh -c "{fp.faketime_replace_cmd(offset_text)}"'
         self._run_shell(write_cmd, step_log, timeout_sec=FAULT_PROBE_TIMEOUT_SEC)
 
         after = parse_faketime_probe(

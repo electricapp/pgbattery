@@ -1032,7 +1032,7 @@
       "assertions": [
         {
           "type": "cmd",
-          "cmd": "docker compose exec -T node1 sh -c 'ahead() { perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,CLOCK_REALTIME -e \"printf(qq{%.0f}, clock_gettime(CLOCK_REALTIME) - clock_gettime(CLOCK_MONOTONIC))\"; }; echo \"+0s\" > /tmp/faketime; BEFORE=$(ahead); echo \"+30s\" > /tmp/faketime; AFTER=$(ahead); echo \"+0s\" > /tmp/faketime; MOVED=$((AFTER-BEFORE)); echo \"wall clock moved ${MOVED}s against the monotonic one\"; [ \"$MOVED\" -ge 29 ] && [ \"$MOVED\" -le 31 ] || { echo \"FAIL: faketime moved neither clock, or both \u2014 no clock-skew case tests what it says\"; exit 1; }'"
+          "cmd": "docker compose exec -T node1 sh -c 'ahead() { perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,CLOCK_REALTIME -e \"printf(qq{%.0f}, clock_gettime(CLOCK_REALTIME) - clock_gettime(CLOCK_MONOTONIC))\"; }; to() { echo \"$1\" > /tmp/faketime.new; mv /tmp/faketime.new /tmp/faketime; }; to +0s; BEFORE=$(ahead); to +30s; AFTER=$(ahead); to +0s; MOVED=$((AFTER-BEFORE)); echo \"wall clock moved ${MOVED}s against the monotonic one\"; [ \"$MOVED\" -ge 29 ] && [ \"$MOVED\" -le 31 ] || { echo \"FAIL: faketime moved neither clock, or both \u2014 no clock-skew case tests what it says\"; exit 1; }'"
         }
       ]
     },
@@ -2534,7 +2534,7 @@
         {
           "type": "cmd",
           "comment": "The prober skews the clock itself, once it has seen one writable node round after round, and its exit code is the assertion.",
-          "cmd": "mkdir -p testing/artifacts/dual-writability-leader-clock-skew && ./testing/dual_writability_prober.py --inject 'docker compose exec -T node1 sh -c \"echo +300s > /tmp/faketime\"' --json testing/artifacts/dual-writability-leader-clock-skew/result.json"
+          "cmd": "mkdir -p testing/artifacts/dual-writability-leader-clock-skew && ./testing/dual_writability_prober.py --inject 'docker compose exec -T node1 sh -c \"echo +300s > /tmp/faketime.new && mv /tmp/faketime.new /tmp/faketime\"' --json testing/artifacts/dual-writability-leader-clock-skew/result.json"
         },
         {
           "type": "clock_heal",
@@ -5033,7 +5033,7 @@
         {
           "type": "cmd",
           "comment": "Start the ramp on both candidates, detached, so it keeps running until it is killed.",
-          "cmd": "for n in node2 node3; do docker compose exec -T -d $n sh -c 'ramp=0; while true; do ramp=$((ramp+3)); echo \"+${ramp}s\" > /tmp/faketime; sleep 1; done' || exit 1; done"
+          "cmd": "for n in node2 node3; do docker compose exec -T -d $n sh -c 'ramp=0; while true; do ramp=$((ramp+3)); echo \"+${ramp}s\" > /tmp/faketime.new; mv /tmp/faketime.new /tmp/faketime; sleep 1; done' || exit 1; done"
         },
         {
           "type": "cmd",

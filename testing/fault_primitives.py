@@ -1166,7 +1166,14 @@ def faketime_offset_literal(offset_ms: int) -> str:
 
 
 def faketime_write_cmd(offset_ms: int) -> str:
-    return f"echo '{faketime_offset_literal(offset_ms)}' > {FAKETIME_FILE}"
+    return faketime_replace_cmd(faketime_offset_literal(offset_ms))
+
+
+def faketime_replace_cmd(literal: str) -> str:
+    """Put `literal` in the timestamp file by a rename. Every program in the
+    container reads that file whenever it asks for the time, and libfaketime
+    ends the one that finds it empty: a server too."""
+    return f"echo '{literal}' > {FAKETIME_FILE}.new && mv {FAKETIME_FILE}.new {FAKETIME_FILE}"
 
 
 def container_unix_ms_cmd() -> str:
@@ -2454,56 +2461,57 @@ def _partition_lossy_locked(
             f"another primitive already owns dev {dev} root — heal it or call scrub()."
         )
 
-    handle = NetemHandle(
-        container=container,
-        drop_pct=drop_pct,
-        latency_ms=latency_ms,
-        jitter_ms=jitter_ms,
-        state=verify_netem_applied(
-            read_qdiscs(container, dev=dev),
-            target=container,
-            expect_delay_ms=latency_ms,
-            expect_jitter_ms=jitter_ms,
-            expect_loss_pct=drop_pct,
-        ),
-    )
-
-    if latency_ms >= MIN_VERIFIABLE_LATENCY_MS:
-        probe_timeout = max(2.0, (latency_ms * 4) / 1000.0 + 2.0)
-        _, observed_s = probe_peer(container, peer, timeout_s=probe_timeout)
-        handle.added_latency_ms = verify_added_latency(
-            target=container,
-            baseline_s=baseline_s,
-            observed_s=observed_s,
-            expected_delay_ms=latency_ms,
-        )
-    if drop_pct >= MIN_VERIFIABLE_LOSS_PCT:
-        _generate_probe_traffic(container, peer, attempts=4)
-        state = parse_netem(read_qdiscs(container, dev=dev))
-        if state is None or state.dropped_packets <= 0:
-            raise FaultEffectNotObserved(
-                f"partition_lossy({container}): netem dropped 0 packets at "
-                f"{drop_pct}% loss after probe traffic; the qdisc is installed but "
-                "not dropping"
-            )
-        handle.dropped_packets = state.dropped_packets
-
     opened_at = time.monotonic()
-    _emit(
-        "fault.open",
-        "partition_lossy",
-        container,
-        {
-            "detail": {
-                "drop_pct": drop_pct,
-                "latency_ms": latency_ms,
-                "jitter_ms": jitter_ms,
-                "added_latency_ms": handle.added_latency_ms,
-                "dropped_packets": handle.dropped_packets,
-            }
-        },
-    )
+    # From here on, or a fault whose effect was not seen would stay.
     try:
+        handle = NetemHandle(
+            container=container,
+            drop_pct=drop_pct,
+            latency_ms=latency_ms,
+            jitter_ms=jitter_ms,
+            state=verify_netem_applied(
+                read_qdiscs(container, dev=dev),
+                target=container,
+                expect_delay_ms=latency_ms,
+                expect_jitter_ms=jitter_ms,
+                expect_loss_pct=drop_pct,
+            ),
+        )
+
+        if latency_ms >= MIN_VERIFIABLE_LATENCY_MS:
+            probe_timeout = max(2.0, (latency_ms * 4) / 1000.0 + 2.0)
+            _, observed_s = probe_peer(container, peer, timeout_s=probe_timeout)
+            handle.added_latency_ms = verify_added_latency(
+                target=container,
+                baseline_s=baseline_s,
+                observed_s=observed_s,
+                expected_delay_ms=latency_ms,
+            )
+        if drop_pct >= MIN_VERIFIABLE_LOSS_PCT:
+            _generate_probe_traffic(container, peer, attempts=4)
+            state = parse_netem(read_qdiscs(container, dev=dev))
+            if state is None or state.dropped_packets <= 0:
+                raise FaultEffectNotObserved(
+                    f"partition_lossy({container}): netem dropped 0 packets at "
+                    f"{drop_pct}% loss after probe traffic; the qdisc is installed but "
+                    "not dropping"
+                )
+            handle.dropped_packets = state.dropped_packets
+
+        _emit(
+            "fault.open",
+            "partition_lossy",
+            container,
+            {
+                "detail": {
+                    "drop_pct": drop_pct,
+                    "latency_ms": latency_ms,
+                    "jitter_ms": jitter_ms,
+                    "added_latency_ms": handle.added_latency_ms,
+                    "dropped_packets": handle.dropped_packets,
+                }
+            },
+        )
         yield handle
     finally:
         failures = _heal_steps("partition_lossy", container, [(container, netem_del_cmd(dev))])
@@ -2611,83 +2619,84 @@ def _partition_asymmetric_held(
             f"tc rejected the rule: {install.stderr.strip() or install.stdout.strip()}"
         )
 
-    # Counting rule on the surviving direction (`to -> from`): counts without
-    # dropping, so "the other direction still arrives" is a measurement.
-    exec_in(from_container, ingress_qdisc_add_cmd(dev))
-    exec_in(
-        from_container,
-        ingress_filter_add_cmd(to_ip, prio=count_prio, action="pass", dev=dev),
-    )
+    opened_at = time.monotonic()
+    # From here on, or a fault whose effect was not seen would stay: one did
+    # when the third node was down, and cut the other two off for good.
+    try:
+        # Counting rule on the surviving direction (`to -> from`): counts without
+        # dropping, so "the other direction still arrives" is a measurement.
+        exec_in(from_container, ingress_qdisc_add_cmd(dev))
+        exec_in(
+            from_container,
+            ingress_filter_add_cmd(to_ip, prio=count_prio, action="pass", dev=dev),
+        )
 
-    drop_before = verify_filter_present(
-        read_drop_filters(), target=drop_side, ip=drop_key_ip, prio=drop_prio
-    )
-    count_before = verify_filter_present(
-        read_ingress_filters(from_container, dev=dev),
-        target=from_container,
-        ip=to_ip,
-        prio=count_prio,
-    )
-
-    # Drive traffic through both directions so the counters have something to
-    # count, then require both to have advanced.
-    blocked_rc = _generate_probe_traffic(from_container, to_container, attempts=2)
-    _generate_probe_traffic(to_container, from_container, attempts=2)
-    verify_probe_blackholed(target=from_container, rc=blocked_rc, peer=to_container)
-
-    dropped = verify_packets_matched(
-        drop_before,
-        verify_filter_present(
+        drop_before = verify_filter_present(
             read_drop_filters(), target=drop_side, ip=drop_key_ip, prio=drop_prio
-        ),
-        target=drop_side,
-        what=f"{direction.value} DROP rule for {drop_key_ip}",
-    )
-    delivered = verify_packets_matched(
-        count_before,
-        verify_filter_present(
+        )
+        count_before = verify_filter_present(
             read_ingress_filters(from_container, dev=dev),
             target=from_container,
             ip=to_ip,
             prio=count_prio,
-        ),
-        target=from_container,
-        what=f"counting rule for {to_ip} (surviving direction)",
-    )
+        )
 
-    scope_peer = next(
-        (node for node in NODES if node not in {from_container, to_container}),
-        None,
-    )
-    if scope_peer is not None:
-        scope_rc, _ = probe_peer(from_container, scope_peer, timeout_s=2.0)
-        verify_probe_reachable(target=from_container, rc=scope_rc, peer=scope_peer)
+        # Drive traffic through both directions so the counters have something to
+        # count, then require both to have advanced.
+        blocked_rc = _generate_probe_traffic(from_container, to_container, attempts=2)
+        _generate_probe_traffic(to_container, from_container, attempts=2)
+        verify_probe_blackholed(target=from_container, rc=blocked_rc, peer=to_container)
 
-    handle = AsymmetricHandle(
-        from_container=from_container,
-        to_container=to_container,
-        direction=direction,
-        drop_side=drop_side,
-        dropped_packets=dropped,
-        delivered_packets=delivered,
-    )
-    opened_at = time.monotonic()
-    _emit(
-        "fault.open",
-        "partition_asymmetric",
-        f"{from_container}->{to_container}",
-        {
-            "detail": {
-                "direction": direction.value,
-                "drop_side": drop_side,
-                "dropped_packets": dropped,
-                "delivered_packets": delivered,
-                "scope_peer_reachable": scope_peer,
-            }
-        },
-    )
-    try:
-        yield handle
+        dropped = verify_packets_matched(
+            drop_before,
+            verify_filter_present(
+                read_drop_filters(), target=drop_side, ip=drop_key_ip, prio=drop_prio
+            ),
+            target=drop_side,
+            what=f"{direction.value} DROP rule for {drop_key_ip}",
+        )
+        delivered = verify_packets_matched(
+            count_before,
+            verify_filter_present(
+                read_ingress_filters(from_container, dev=dev),
+                target=from_container,
+                ip=to_ip,
+                prio=count_prio,
+            ),
+            target=from_container,
+            what=f"counting rule for {to_ip} (surviving direction)",
+        )
+
+        scope_peer = next(
+            (node for node in NODES if node not in {from_container, to_container}),
+            None,
+        )
+        if scope_peer is not None:
+            scope_rc, _ = probe_peer(from_container, scope_peer, timeout_s=2.0)
+            verify_probe_reachable(target=from_container, rc=scope_rc, peer=scope_peer)
+
+        _emit(
+            "fault.open",
+            "partition_asymmetric",
+            f"{from_container}->{to_container}",
+            {
+                "detail": {
+                    "direction": direction.value,
+                    "drop_side": drop_side,
+                    "dropped_packets": dropped,
+                    "delivered_packets": delivered,
+                    "scope_peer_reachable": scope_peer,
+                }
+            },
+        )
+        yield AsymmetricHandle(
+            from_container=from_container,
+            to_container=to_container,
+            direction=direction,
+            drop_side=drop_side,
+            dropped_packets=dropped,
+            delivered_packets=delivered,
+        )
     finally:
         steps: list[tuple[str, str]] = [
             (from_container, ingress_filter_del_cmd(prio=count_prio, dev=dev)),
@@ -2745,19 +2754,20 @@ def sigstop_checkpointer(container: str) -> Iterator[StoppedProcessHandle]:
             f"{primitive}({container}): kill -STOP failed: {stop.stderr.strip()}"
         )
 
-    after = read_processes(container)
-    stopped = verify_processes_stopped(after, target=container, expected_pids=pids)
-    verify_scope_unaffected(after, target=container, stopped_pids=pids)
-
-    handle = StoppedProcessHandle(container=container, processes=stopped)
     opened_at = time.monotonic()
-    _emit(
-        "fault.open",
-        primitive,
-        container,
-        {"detail": {"pids": pids, "titles": handle.titles}},
-    )
+    # From here on, or a process whose stop was not seen would stay stopped.
     try:
+        after = read_processes(container)
+        stopped = verify_processes_stopped(after, target=container, expected_pids=pids)
+        verify_scope_unaffected(after, target=container, stopped_pids=pids)
+
+        handle = StoppedProcessHandle(container=container, processes=stopped)
+        _emit(
+            "fault.open",
+            primitive,
+            container,
+            {"detail": {"pids": pids, "titles": handle.titles}},
+        )
         yield handle
     finally:
         failures = _heal_steps(
@@ -3527,48 +3537,47 @@ def disk_full_during_wal(
                 f"{fill.output.strip()}"
             )
 
-    usage_after = read_disk_usage(container)
-    verify_out_of_space(usage_after, target=container, need_bytes=segment_bytes)
-
-    # The load-bearing assertion: one more WAL segment must not fit.
     probe_path = f"{filler_path}.segment_probe"
-    probe = exec_in(container, fallocate_cmd(probe_path, segment_kb))
-    exec_in(container, f"rm -f {probe_path}")
-    if probe.ok:
-        exec_in(container, f"rm -f {filler_path}")
-        raise FaultEffectNotObserved(
-            f"disk_full_during_wal({container}): a {segment_kb} KiB WAL segment still "
-            f"allocated successfully on {usage_after.mount} with "
-            f"{usage_after.avail_kb} KiB reported free — the filesystem is not out of "
-            "space and the fault would have passed vacuously."
-        )
-
-    handle = DiskFullHandle(
-        container=container,
-        filler_path=filler_path,
-        filled_kb=fill_kb,
-        wal_segment_bytes=segment_bytes,
-        usage_before=usage_before,
-        usage_after=usage_after,
-    )
     opened_at = time.monotonic()
-    _emit(
-        "fault.open",
-        "disk_full_during_wal",
-        container,
-        {
-            "detail": {
-                "mount": usage_after.mount,
-                "fs_total_kb": usage_after.total_kb,
-                "filled_kb": fill_kb,
-                "avail_kb_after": usage_after.avail_kb,
-                "wal_segment_bytes": segment_bytes,
-                "segment_alloc_rc": probe.rc,
-            }
-        },
-    )
+    # From here on, or a disk that was not seen to be full would keep the filler.
     try:
-        yield handle
+        usage_after = read_disk_usage(container)
+        verify_out_of_space(usage_after, target=container, need_bytes=segment_bytes)
+
+        # The load-bearing assertion: one more WAL segment must not fit.
+        probe = exec_in(container, fallocate_cmd(probe_path, segment_kb))
+        exec_in(container, f"rm -f {probe_path}")
+        if probe.ok:
+            raise FaultEffectNotObserved(
+                f"disk_full_during_wal({container}): a {segment_kb} KiB WAL segment still "
+                f"allocated successfully on {usage_after.mount} with "
+                f"{usage_after.avail_kb} KiB reported free — the filesystem is not out of "
+                "space and the fault would have passed vacuously."
+            )
+
+        _emit(
+            "fault.open",
+            "disk_full_during_wal",
+            container,
+            {
+                "detail": {
+                    "mount": usage_after.mount,
+                    "fs_total_kb": usage_after.total_kb,
+                    "filled_kb": fill_kb,
+                    "avail_kb_after": usage_after.avail_kb,
+                    "wal_segment_bytes": segment_bytes,
+                    "segment_alloc_rc": probe.rc,
+                }
+            },
+        )
+        yield DiskFullHandle(
+            container=container,
+            filler_path=filler_path,
+            filled_kb=fill_kb,
+            wal_segment_bytes=segment_bytes,
+            usage_before=usage_before,
+            usage_after=usage_after,
+        )
     finally:
         failures = _heal_steps(
             "disk_full_during_wal",
