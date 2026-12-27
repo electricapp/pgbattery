@@ -226,11 +226,9 @@ def run_orphan_slot() -> Result:
         )
         if rc != 0:
             return Result(Case.ORPHAN_SLOT, f"could not create {slot}: {out}", ok=False)
-    present = slot_names(leader) or []
-    if orphan not in present or FOREIGN_SLOT not in present:
-        return Result(Case.ORPHAN_SLOT, f"slots were never created: {present}", ok=False)
 
-    survivors: list[str] = present
+    # Created, as `psql` says. The sweep may have dropped one by now.
+    survivors: list[str] = [orphan, FOREIGN_SLOT]
     deadline = time.monotonic() + SLOT_DROP_TIMEOUT_S
     while orphan in survivors and time.monotonic() < deadline:
         time.sleep(2.0)
