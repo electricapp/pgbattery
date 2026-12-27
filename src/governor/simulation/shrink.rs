@@ -58,6 +58,8 @@ fn smaller(schedule: &Schedule) -> Vec<Schedule> {
             offer(&|s| {
                 s.nodes = ordinary.nodes;
                 s.quorum = quorum.to_vec();
+                s.strikes
+                    .retain(|(_, fault, _)| fault.highest() <= ordinary.nodes);
             });
         }
     } else {
@@ -151,10 +153,13 @@ mod tests {
                 (103, Fault::Crash(1), 2_345),
                 (103, Fault::Storm, 1),
                 (3_999, Fault::CutPair(1, 2), 77),
+                (3_999, Fault::Reset(1, schedule.nodes), 0),
             ];
             for smaller in smaller(&schedule) {
                 let (from, to) = (size(&schedule), size(&smaller));
                 assert!(to < from, "{smaller} is no smaller than {schedule}");
+                let mut named = smaller.strikes.iter().map(|(_, fault, _)| fault.highest());
+                assert!(named.all(|node| node <= smaller.nodes), "{smaller}");
             }
         }
     }

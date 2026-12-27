@@ -85,6 +85,25 @@ impl Fault {
             Self::Storage(node, what) => what.describe(node),
         }
     }
+
+    /// The highest node it names, 0 for none.
+    pub(super) fn highest(self) -> NodeId {
+        match self {
+            Self::Storm => 0,
+            Self::CutPair(one, other) | Self::Reset(one, other) => one.max(other),
+            Self::Cut { node, .. }
+            | Self::Crash(node)
+            | Self::Bounce(node)
+            | Self::Suspend(node)
+            | Self::SlowDisk(node)
+            | Self::Transfer { to: node }
+            | Self::HintBits(node)
+            | Self::Lose(node)
+            | Self::Remove(node)
+            | Self::Restore(node)
+            | Self::Storage(node, _) => node,
+        }
+    }
 }
 
 /// One kind of fault, and its switch.
