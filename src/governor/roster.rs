@@ -390,12 +390,12 @@ fn intended_learners(intent: &[NodeId], learners: &BTreeSet<NodeId>) -> Vec<Node
 
 /// Which of `ready` to promote in one change, of a cluster of so many voters.
 ///
-/// One or two elect nobody without the leader and may grow at once: one at a
-/// time, a lone voter passes through two, which need both. Three or more take
-/// one: a second new voter raises the copies a write needs, and those would all
-/// have to be among the old ones, a dead one perhaps with them.
+/// A lone voter needs no copies and may grow at once: one at a time it passes
+/// through two, which need both. Any more take one: a second new voter raises
+/// the copies a write needs, and those would all have to be among the old ones,
+/// a dead one perhaps with them.
 fn next_voters(voters: usize, ready: Vec<NodeId>) -> BTreeSet<NodeId> {
-    let at_once = if voters <= 2 { ready.len() } else { 1 };
+    let at_once = if voters <= 1 { ready.len() } else { 1 };
     ready.into_iter().take(at_once).collect()
 }
 

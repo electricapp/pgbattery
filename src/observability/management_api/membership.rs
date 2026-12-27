@@ -188,9 +188,7 @@ pub(super) async fn remove_node(
 /// What the operator who took a voter out of three has now, for the answer.
 const fn what_two_voters_mean(voters_left: Option<usize>) -> &'static str {
     if matches!(voters_left, Some(2)) {
-        ". Two voters are left: writes stop when either is down, and the leader now acknowledges \
-         them without waiting for the other, so losing the leader's disk loses what the other \
-         had yet to receive. Add a voter to get both back"
+        ". Two voters are left: writes stop when either is down. Add a voter to have one to spare"
     } else {
         ""
     }
@@ -302,7 +300,7 @@ mod tests {
     /// is the last place to say so.
     #[test]
     fn whoever_is_left_with_two_voters_is_told_what_that_means() {
-        assert!(what_two_voters_mean(Some(2)).contains("without waiting"));
+        assert!(what_two_voters_mean(Some(2)).contains("either is down"));
         assert_eq!(what_two_voters_mean(Some(3)), "");
         assert_eq!(what_two_voters_mean(None), "");
     }

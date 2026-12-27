@@ -158,7 +158,7 @@ pub fn init_metrics(addr: SocketAddr) -> Result<()> {
     );
     describe_gauge!(
         SYNC_STANDBYS_REQUIRED_GAUGE,
-        "Sync standbys this voter set requires for a commit to survive any majority (0 for one or two voters)"
+        "Sync standbys this voter set requires for a commit to survive any majority (0 for a lone voter)"
     );
     describe_gauge!(
         "pgbattery_sync_standbys",

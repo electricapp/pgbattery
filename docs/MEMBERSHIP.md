@@ -62,14 +62,15 @@ out the other standby would stop the cluster until the first is back. The leader
 refuses that with a 409 which names who does not answer. The node that is down
 can always be removed.
 
-**A removal can be refused.** An acknowledged write is on two servers of three or
-four voters and on three of five or six. Out of three or five one copy may leave,
-so a leader that has opened can always take a dead node out of those, whatever
-state the others are in. Out of four it may not, unless one of the other two
-standbys holds everything: if none does within 10 s, the answer is a 409 that
-names each node that is behind and by how many bytes, and nothing has changed.
-Bring one of the named nodes back, or wait for it to catch up, and remove again.
-Promoting a fifth voter waits in the same way until three servers hold
+**A removal can be refused.** An acknowledged write is on a majority of the
+voters: on two servers of two or three, on three of four or five. Out of an even
+number one copy may leave, so a leader that has opened can always take a dead
+node out of two or four voters, whatever state the others are in. Out of three it
+may not, unless the other standby holds everything, and out of five unless two of
+the others do: if they do not within 10 s, the answer is a 409 that names each
+node that is behind and by how many bytes, and nothing has changed. Bring one of
+the named nodes back, or wait for it to catch up, and remove again. Promoting a
+second or a fourth voter waits in the same way until one more server holds
 everything.
 
 **A leader that has not opened refuses every change of voters.** It stays closed
@@ -87,11 +88,9 @@ Writes that only the leader and the removed node hold are then on one voter: if
 the leader fails before another voter has them, they are gone. Remove a voter in
 that state only if none of the others can come back.
 
-**From three voters to two, synchronous replication ends.** Two voters need each
-other to elect a leader, so the leader acknowledges without waiting for the
-other: losing its disk loses what the other had yet to receive, and losing either
-node stops writes. The answer to the removal says so. A third voter restores both,
-and is promoted once it or the other one has everything the leader acknowledged.
+**With two voters, writes stop when either is down.** Each needs the other to
+elect a leader and to confirm a write, so nothing is lost with one of them, and
+nothing is written without it. The answer to the removal of the third says so.
 
 ## Bringing a Removed Node Back
 

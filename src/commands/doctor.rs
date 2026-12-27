@@ -626,8 +626,7 @@ fn sync_durability_verdict(confirmed: Option<u64>, required: Option<u64>) -> (Ch
     match (confirmed, required) {
         (_, Some(0)) => (
             CheckStatus::Pass,
-            "Replication is asynchronous by design: one or two voters require no \
-             synchronous standby"
+            "Replication is asynchronous by design: a lone voter has no standby to wait for"
                 .to_string(),
         ),
         (Some(confirmed), Some(required)) if confirmed >= required => (
@@ -1029,8 +1028,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_check_passes_two_voters_as_async_by_design() {
-        // Two voters require no sync standby, so the plan gauge reads 0 forever.
+    fn sync_check_passes_a_lone_voter_as_async_by_design() {
+        // It requires no sync standby, so the plan gauge reads 0 forever.
         let check = sync_check(&[
             ("pgbattery_replication_sync", 0.0),
             ("pgbattery_sync_standbys_confirmed", 0.0),

@@ -56,29 +56,19 @@ pub struct ReplicaStatus {
     pub sync_state: SyncState,
 }
 
-/// Number of synchronous standbys required for RPO=0, given
-/// `other_voter_count` (total voters minus this leader).
+/// How many of the `other_voter_count` voters besides this leader a commit
+/// waits for: with it they are a majority.
 ///
-/// `other_voter_count / 2`, i.e. `ceil(N/2) - 1`: the leader plus this many
-/// acks form a write set of `ceil(N/2)`, which intersects every Raft majority
-/// (`floor(N/2) + 1`) because their sizes sum to more than `N`. So an acked
-/// write is held by a member of any quorum that could elect the next leader.
-///
-/// | N (voters) | other | required |
-/// |-----------:|------:|---------:|
-/// | 1          | 0     | 0        |
-/// | 2          | 1     | 0 (losing a node loses quorum, so no lossy failover) |
-/// | 3          | 2     | 1        |
-/// | 5          | 4     | 2        |
-/// | 7          | 6     | 3        |
+/// So an acknowledged write is on a member of every quorum that could elect the
+/// next leader, and it outlives as many disks as Raft outlives nodes. It costs
+/// no writes: with fewer voters than that this leader has no quorum either.
 pub(crate) const fn required_sync_standbys(other_voter_count: usize) -> usize {
-    other_voter_count / 2
+    other_voter_count.div_ceil(2)
 }
 
-/// The `synchronous_standby_names` that makes this leader's write set
-/// intersect every Raft majority. Empty only when no ack is required, which is
-/// what keeps a freshly promoted primary of three or more voters from
-/// acknowledging a commit no standby holds.
+/// The `synchronous_standby_names` that puts this leader's writes on a
+/// majority. Empty only for a lone voter, which is what keeps a freshly
+/// promoted primary from acknowledging a commit no standby holds.
 pub(crate) fn sync_standby_list(peer_names: &[String]) -> String {
     first(required_sync_standbys(peer_names.len()), peer_names)
 }
@@ -849,18 +839,8 @@ mod tests {
 
         proptest! {
             #[test]
-            fn prop_write_set_intersects_every_majority(n in 1usize..=1024) {
-                let k = required_sync_standbys(n - 1);
-                prop_assert!(k + 1 + majority(n) > n);
-            }
-
-            /// Over-requiring acks costs availability for no durability gain.
-            #[test]
-            fn prop_required_sync_standbys_is_minimal(n in 1usize..=1024) {
-                let k = required_sync_standbys(n - 1);
-                if k > 0 {
-                    prop_assert!(k + majority(n) <= n);
-                }
+            fn prop_a_write_is_on_a_majority_and_waits_for_no_more(n in 1usize..=1024) {
+                prop_assert_eq!(1 + required_sync_standbys(n - 1), majority(n));
             }
 
             /// Promotion installs exactly the list steady state would choose:
@@ -874,7 +854,7 @@ mod tests {
 
             /// RW-2: with an ack owed, promotion's list is never empty.
             #[test]
-            fn prop_promotion_list_is_never_empty_when_an_ack_is_required(others in 2usize..=64) {
+            fn prop_promotion_list_is_never_empty_when_an_ack_is_required(others in 1usize..=64) {
                 prop_assert!(!sync_standby_list(&voter_names(others)).is_empty());
             }
 

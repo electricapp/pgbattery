@@ -886,7 +886,6 @@ impl NodeReconciler {
                 out.effects.push(Effect::Relieve(successors));
             }
         }
-        // Two voters are async too, and have given no standby up.
         let fell_back = committed_async && plan == SyncPlan::AsyncFallback;
         self.voter_watch.answer(
             self.node_id,
@@ -1722,7 +1721,7 @@ mod tests {
         assert!(confirmed(1));
     }
 
-    /// A voter may leave five at once, because the list serves the four that
+    /// A voter may leave four at once, because the list serves the three that
     /// stay. One that commits do not wait for serves nobody.
     #[tokio::test]
     async fn a_voter_leaves_only_once_commits_wait_for_the_list() {
@@ -1733,15 +1732,15 @@ mod tests {
         };
         let mut node = reconciler(Duration::from_secs(5));
         let mut view = leading();
-        view.voters = (1..=5).collect();
-        view.voter_sets = vec![(1..=5).collect()];
+        view.voters = (1..=4).collect();
+        view.voter_sets = vec![(1..=4).collect()];
         let change = SharedVoterChange::default();
         change.ask(Asked {
             by: LeaderId {
                 term: view.term,
                 node_id: 1,
             },
-            voters: (1..=4).collect(),
+            voters: (1..=3).collect(),
             accept_write_loss: false,
         });
         node.voter_watch = VoterWatch::new(Arc::clone(&change));
@@ -1753,11 +1752,24 @@ mod tests {
         assert!(change.is_allowed());
     }
 
-    /// Two voters acknowledge without a standby, since neither can elect without
-    /// the leader. With a third the two others can, and the stream of whoever
-    /// has the writes may have broken a moment ago.
+    /// Node 2 as the standby commits wait for, with everything there is.
+    fn node_2_has_it_all() -> ReplicationStat {
+        ReplicationStat {
+            application_name: "pgbattery_node_2".to_string(),
+            state: ReplicationState::Streaming,
+            lag_bytes: 0,
+            lag_seconds: 0.0,
+            sync_state: SyncState::Sync,
+            flushed: 100,
+            primary_flushed: 100,
+        }
+    }
+
+    /// The leader acknowledged alone before there was a second voter, and that
+    /// one does not stream yet. With a third the two others can elect one of
+    /// them.
     #[tokio::test]
-    async fn a_third_voter_waits_for_the_wal_though_two_need_no_standby() {
+    async fn a_third_voter_waits_until_the_second_has_what_a_lone_one_acknowledged() {
         let change = SharedVoterChange::default();
         let asked = Asked {
             by: LeaderId {
@@ -1781,15 +1793,7 @@ mod tests {
         node.pass(&mut pg, &view).await;
         assert!(!change.is_allowed(), "with writes only this node has");
         pg.sync_standbys = 1;
-        pg.replication_stats = vec![ReplicationStat {
-            application_name: "pgbattery_node_2".to_string(),
-            state: ReplicationState::Streaming,
-            lag_bytes: 0,
-            lag_seconds: 0.0,
-            sync_state: SyncState::Sync,
-            flushed: 100,
-            primary_flushed: 100,
-        }];
+        pg.replication_stats = vec![node_2_has_it_all()];
         for _ in 0..2 {
             node.pass(&mut pg, &view).await;
         }
@@ -2543,6 +2547,15 @@ mod tests {
             timeline: 2,
         });
         node.pass(&mut pg, &view).await;
+        assert!(
+            !change.is_allowed(),
+            "node 2 has been cloned from nobody yet"
+        );
+        pg.sync_standbys = 1;
+        pg.replication_stats = vec![node_2_has_it_all()];
+        for _ in 0..2 {
+            node.pass(&mut pg, &view).await;
+        }
         assert!(change.is_allowed(), "{:?}", pg.calls());
 
         // The next leader was told nothing.

@@ -472,8 +472,8 @@ impl Host {
     }
 
     /// Whether this node leads a primary that takes writes under sync, which
-    /// two voters do without, with every other voter streaming from it but the
-    /// `refused`.
+    /// only a lone voter does without, with every other voter streaming from it
+    /// but the `refused`.
     pub(super) fn serves_whole_cluster(&self, refused: usize) -> bool {
         let Some(parts) = self.parts() else {
             return false;
@@ -482,7 +482,7 @@ impl Host {
         let voters = state.voter_ids.len();
         self.serves()
             && state.feature_level == FEATURE_LEVEL
-            && state.sync_replication_active == Some(voters > 2)
+            && state.sync_replication_active == Some(voters > 1)
             && self.data.standbys() + 1 + refused == voters
     }
 

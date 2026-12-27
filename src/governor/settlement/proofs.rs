@@ -87,8 +87,7 @@ fn cleared_over_a_write<const N: usize>(holders: usize) -> (bool, bool) {
     (own >= write, still_there)
 }
 
-/// The leader and the standbys it waits for: `ceil(N / 2)` nodes, which is not
-/// a majority of an even number and still meets every one.
+/// The leader and the standbys it waits for: a majority.
 const fn acknowledged_by(voters: usize) -> usize {
     1 + required_sync_standbys(voters - 1)
 }

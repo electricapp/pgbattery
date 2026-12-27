@@ -393,13 +393,11 @@ before all others.
       refused by PostgreSQL itself, on every node and in every role, and
       `dual_writability_prober.py` shows that.
 
-- [ ] **Have the leader of two voters wait for the other** (W1). It acknowledges
-      alone, since neither elects without it, and losing its disk loses what the
-      other had yet to receive. Waiting costs nothing: without the other there is
-      no quorum, and no write either.
-      **Done when** a commit of two voters waits for both, through every change
-      from one to three voters and back, and the simulation loses the disk of
-      either without losing a write.
+- [ ] **Lose the disk of one of two voters in the simulation** (W1). A write is on
+      a majority of the voters, of two on both. The proofs say so for every
+      number of them, and no run has yet lost a disk while there were two.
+      **Done when** the simulation does, through every change from one to three
+      voters and back, and a leader of two that waits for nobody is caught.
 
 - [ ] **Move no session whose state the gateway cannot vouch for** (S1).
       `SELECT my_func()` counts as movable, though the function may have made a

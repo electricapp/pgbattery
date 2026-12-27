@@ -1,10 +1,10 @@
 //! Whose copies a commit waits for, also while the voters change.
 //!
-//! An acknowledged write is on the leader and on as many standbys as put it in
-//! every majority of the voters ([`required_sync_standbys`]): on two servers of
-//! three or four voters, on three of five or six. So a voter that leaves three
-//! or five can take a copy along, and one that leaves four or six can not. In
-//! the same way a fifth or seventh voter needs one more copy.
+//! An acknowledged write is on a majority of the voters
+//! ([`required_sync_standbys`]): on two servers of two or three voters, on three
+//! of four or five. So a voter that leaves four can take a copy along, and one
+//! that leaves three or five may take one that the others need. In the same way
+//! a second, fourth or sixth voter needs one more copy.
 
 use std::collections::BTreeSet;
 
@@ -302,25 +302,26 @@ mod tests {
             }
         }
 
-        /// Taking a voter out of an odd number needs no other list and no
-        /// proof; out of an even number above two it does.
+        /// Taking a voter out of an even number needs no other list and no
+        /// proof, as a majority of the rest is one less; out of an odd number it
+        /// does.
         #[test]
-        fn prop_only_an_even_number_of_voters_pays_for_a_removal(voters in 3u64..=9, gone in 2u64..=9) {
+        fn prop_only_an_odd_number_of_voters_pays_for_a_removal(voters in 2u64..=9, gone in 2u64..=9) {
             prop_assume!(gone <= voters);
             let before: BTreeSet<NodeId> = (1..=voters).collect();
             let mut after = before.clone();
             after.remove(&gone);
             let costless = SyncQuorum::of(1, &before).serves(1, &after);
-            prop_assert_eq!(costless, voters % 2 == 1);
+            prop_assert_eq!(costless, voters % 2 == 0);
         }
 
         /// While one change has yet to commit, some list serves the voters
-        /// before it and after it: one more or less, or any number from one or
-        /// two, which need no copies.
+        /// before it and after it: one more or less, or any number from one, which
+        /// needs no copies.
         #[test]
         fn prop_one_change_at_a_time_always_has_a_list(voters in 1u64..=9, more in 1u64..=6) {
             let before: BTreeSet<NodeId> = (1..=voters).collect();
-            let more = if voters <= 2 { more } else { 1 };
+            let more = if voters == 1 { more } else { 1 };
             let after: BTreeSet<NodeId> = (1..=voters + more).collect();
             prop_assert!(!SyncQuorum::serving(1, &[before.clone(), after.clone()]).is_empty());
             prop_assert!(!SyncQuorum::serving(1, &[after, before]).is_empty());
@@ -415,36 +416,26 @@ mod tests {
         assert!(!may_leave(&[1, 2, 3, 4], 2, &[3, 4]));
     }
 
-    /// One voter of four leaves with a copy of what nodes 4 and 5 lack. Without
-    /// it they can elect a leader that never had the write.
+    /// One voter of three leaves with a copy of what node 4 lacks. Without it the
+    /// leader's disk is the only one that has the write.
     #[test]
-    fn a_voter_leaves_four_once_one_of_the_rest_holds_the_wal() {
-        let mut leader = Leader::asked(&[1, 3, 4, 5], &[1, 4, 5]);
-        let lagging = |sync| {
-            [
-                standby(4, sync, 50, 100),
-                standby(5, SyncState::Async, 40, 100),
-            ]
-        };
-        assert!(!leader.pass(&lagging(SyncState::Async)));
+    fn a_voter_leaves_three_once_the_other_holds_the_wal() {
+        let mut leader = Leader::asked(&[1, 3, 4], &[1, 4]);
+        assert!(!leader.pass(&[standby(4, SyncState::Async, 50, 100)]));
         assert_eq!(
-            leader.list, "FIRST 1 (pgbattery_node_4, pgbattery_node_5)",
+            leader.list, "FIRST 1 (pgbattery_node_4)",
             "node 3 may no longer acknowledge alone"
         );
-        assert!(!leader.pass(&lagging(SyncState::Sync)));
+        assert!(!leader.pass(&[standby(4, SyncState::Sync, 50, 100)]));
         // What the primary has written since is waited for by the new list.
-        let caught_up = [
-            standby(4, SyncState::Sync, 100, 120),
-            standby(5, SyncState::Async, 40, 120),
-        ];
-        assert!(leader.pass(&caught_up));
+        assert!(leader.pass(&[standby(4, SyncState::Sync, 100, 120)]));
     }
 
     /// As long as `PostgreSQL` still goes by the list with node 3 on it, the
     /// next commit can be on nodes 1 and 3 alone.
     #[test]
     fn a_list_not_yet_in_force_proves_nothing() {
-        let mut leader = Leader::asked(&[1, 3, 4, 5], &[1, 4, 5]);
+        let mut leader = Leader::asked(&[1, 3, 4], &[1, 4]);
         let old = [
             standby(3, SyncState::Sync, 100, 100),
             standby(4, SyncState::Async, 100, 100),
@@ -454,46 +445,50 @@ mod tests {
         }
     }
 
-    /// Two of five are gone for good, then a third loses its server: writes
-    /// wait for two standbys, and taking a dead voter out is what ends that.
+    /// Two of five are gone for good. The first leaves once two of the others
+    /// hold everything, the second at once: three voters need one copy less.
     #[test]
     fn dead_voters_leave_five_and_then_four() {
-        let up = [standby(2, SyncState::Sync, 100, 100)];
-        assert!(Leader::asked(&[1, 2, 3, 4, 5], &[1, 2, 3, 4]).pass(&up));
-        let mut leader = Leader::asked(&[1, 2, 3, 4], &[1, 2, 3]);
-        assert!(!leader.pass(&up));
-        assert!(leader.pass(&up), "node 2 holds everything");
+        let one = [standby(2, SyncState::Sync, 100, 100)];
+        let two = [
+            standby(2, SyncState::Sync, 100, 100),
+            standby(3, SyncState::Sync, 100, 100),
+        ];
+        let mut leader = Leader::asked(&[1, 2, 3, 4, 5], &[1, 2, 3, 4]);
+        for _ in 0..3 {
+            assert!(!leader.pass(&one), "on two of four voters");
+        }
+        assert!(!leader.pass(&two));
+        assert!(leader.pass(&two), "nodes 2 and 3 hold everything");
+        assert!(Leader::asked(&[1, 2, 3, 4], &[1, 2, 3]).pass(&one));
     }
 
     #[test]
-    fn a_dead_voter_leaves_three_though_no_standby_streams() {
-        assert!(Leader::asked(&[1, 2, 3], &[1, 2]).pass(&[]));
+    fn a_dead_voter_leaves_four_though_no_standby_streams() {
+        assert!(Leader::asked(&[1, 2, 3, 4], &[1, 2, 3]).pass(&[]));
     }
 
     /// Nobody streams to prove anything, and the change is not refused for
-    /// good: the leader falls back to async, which promises no standby.
+    /// good where the leader falls back to async, which promises no standby.
     #[test]
     fn async_lets_every_change_go() {
-        let mut leader = Leader::asked(&[1, 2, 3, 4], &[1, 2, 3]);
+        let mut leader = Leader::asked(&[1, 2, 3], &[1, 2]);
         assert!(!leader.pass(&[]));
-        assert_eq!(
-            leader.list,
-            "FIRST 1 (pgbattery_node_2, pgbattery_node_3, pgbattery_node_4)"
-        );
+        assert_eq!(leader.list, "FIRST 1 (pgbattery_node_2, pgbattery_node_3)");
         leader.committed_async = true;
         assert!(leader.pass(&[]));
     }
 
-    /// Four voters need a write on two of them, and five on three. The fifth
+    /// Three voters need a write on two of them, and four on three. The fourth
     /// may be one of the three: whoever replaces a dead voter does not wait for
     /// it.
     #[test]
-    fn a_fifth_voter_raises_the_list_first() {
-        let mut leader = Leader::asked(&[1, 2, 3, 4], &[1, 2, 3, 4, 5]);
+    fn a_fourth_voter_raises_the_list_first() {
+        let mut leader = Leader::asked(&[1, 2, 3], &[1, 2, 3, 4]);
         let node_3 = |sync| {
             [
                 standby(3, SyncState::Sync, 100, 100),
-                standby(5, sync, 100, 100),
+                standby(4, sync, 100, 100),
             ]
         };
         assert!(!leader.pass(&node_3(SyncState::Async)));
@@ -506,8 +501,8 @@ mod tests {
     }
 
     #[test]
-    fn a_fourth_voter_needs_nothing_more() {
-        let mut leader = Leader::asked(&[1, 2, 3], &[1, 2, 3, 4]);
+    fn a_fifth_voter_needs_nothing_more() {
+        let mut leader = Leader::asked(&[1, 2, 3, 4], &[1, 2, 3, 4, 5]);
         assert!(leader.pass(&[standby(3, SyncState::Sync, 40, 100)]));
     }
 
@@ -515,19 +510,19 @@ mod tests {
     /// can still elect, so the list has to go on serving them.
     #[test]
     fn a_change_that_has_not_committed_is_planned_for_both_ways() {
-        let five: BTreeSet<NodeId> = (1..=5).collect();
-        let four: BTreeSet<NodeId> = [1, 3, 4, 5].into();
+        let four: BTreeSet<NodeId> = (1..=4).collect();
+        let three: BTreeSet<NodeId> = [1, 3, 4].into();
         let watch = VoterWatch::default();
         let list = |sets: &[BTreeSet<NodeId>]| {
             let plan = watch.plan(1, sets, TERM, &[], false);
             plan.quorum.list()
         };
-        let both = list(&[five.clone(), four.clone()]);
+        let both = list(&[four.clone(), three.clone()]);
         assert!(both.starts_with("FIRST 2 ("), "{both}");
-        let done = list(std::slice::from_ref(&four));
+        let done = list(std::slice::from_ref(&three));
         assert!(done.starts_with("FIRST 1 ("), "{done}");
         // As in the two halves of a joint membership.
-        let grown = list(&[four, five]);
+        let grown = list(&[three, four]);
         assert!(grown.starts_with("FIRST 2 ("), "{grown}");
     }
 
@@ -535,11 +530,8 @@ mod tests {
     /// weighed none of them.
     #[test]
     fn a_proof_is_worth_nothing_in_a_later_term() {
-        let mut leader = Leader::asked(&[1, 3, 4, 5], &[1, 4, 5]);
-        let caught_up = [
-            standby(4, SyncState::Sync, 100, 100),
-            standby(5, SyncState::Async, 40, 100),
-        ];
+        let mut leader = Leader::asked(&[1, 3, 4], &[1, 4]);
+        let caught_up = [standby(4, SyncState::Sync, 100, 100)];
         assert!(!leader.pass(&caught_up));
         leader.term = TERM + 2;
         for _ in 0..3 {

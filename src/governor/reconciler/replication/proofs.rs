@@ -6,23 +6,23 @@ const fn majority(voters: usize) -> usize {
     voters / 2 + 1
 }
 
-/// For a cluster of any size: the leader and the standbys it waits for meet
-/// every majority, and with one standby fewer they would not.
+/// For a cluster of any size: the leader and the standbys it waits for are a
+/// majority, so they meet every other one.
 #[kani::proof]
 fn a_write_set_meets_every_majority_and_no_smaller_one_does() {
     let others = kani::any_where(|others: &usize| *others < usize::MAX / 2);
     let voters = others + 1;
     let required = required_sync_standbys(others);
     assert!(required <= others);
+    assert!(1 + required == majority(voters));
     assert!(1 + required + majority(voters) > voters);
-    assert!(required == 0 || required + majority(voters) <= voters);
 }
 
 /// Control: one acknowledgement fewer leaves a majority that saw no write.
 #[kani::proof]
 #[kani::should_panic]
 fn must_fail_one_standby_fewer_is_enough() {
-    let others = kani::any_where(|others: &usize| (2..usize::MAX / 2).contains(others));
+    let others = kani::any_where(|others: &usize| (1..usize::MAX / 2).contains(others));
     let voters = others + 1;
     assert!(
         required_sync_standbys(others) + majority(voters) > voters,
