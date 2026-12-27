@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use pgbattery_core::{Error, ReplicationSlot, Result, WalEnd, parse_lsn};
-use rustix::fs::statvfs;
+use rustix::fs::{StatVfs, statvfs};
 use tokio::process::Command;
 
 use super::controldata::read_last_checkpoint;
@@ -57,6 +57,13 @@ impl fmt::Debug for Deposal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Deposal").finish_non_exhaustive()
     }
+}
+
+/// How many bytes `disk` has left; `None` if it does not say. Not every file
+/// system in user space or on a network counts its blocks: it says that it has
+/// none at all.
+fn room_on(disk: &StatVfs) -> Option<u64> {
+    (disk.f_blocks > 0).then(|| disk.f_bavail.saturating_mul(disk.f_frsize))
 }
 
 impl Supervisor {
@@ -156,10 +163,10 @@ impl Supervisor {
             .and_then(|size| size.trim().parse().ok())
             .ok_or_else(|| Error::Postgres(format!("{source} does not say how large it is")))?;
         let disk = statvfs(data).map_err(std::io::Error::from)?;
-        let free = disk.f_bavail.saturating_mul(disk.f_frsize);
-        if free > needed {
+        // Without an answer the clone finds out. What is here stays either way.
+        let Some(free) = room_on(&disk).filter(|free| *free <= needed) else {
             return Ok(());
-        }
+        };
         metrics::counter!("pgbattery_clone_refused_no_room").increment(1);
         Err(Error::Postgres(format!(
             "NO ROOM to replace {}: a clone of {source} takes {needed} bytes beside it, and {free} \
@@ -330,6 +337,20 @@ mod tests {
             let left = fs::read_dir(&supervisor.config.pg_data_dir).unwrap();
             assert!(left.count() <= 2, "{because}: the clone takes room");
         }
+    }
+
+    /// A node on such a disk could never be cloned.
+    #[test]
+    fn a_disk_that_counts_no_blocks_is_not_a_full_one() {
+        let disk = |f_blocks, f_bavail| StatVfs {
+            f_blocks,
+            f_bavail,
+            f_frsize: 4_096,
+            ..statvfs("/").unwrap()
+        };
+        assert_eq!(room_on(&disk(0, 0)), None);
+        assert_eq!(room_on(&disk(10, 0)), Some(0));
+        assert_eq!(room_on(&disk(10, 3)), Some(12_288));
     }
 
     /// There is no server here to start on it.
