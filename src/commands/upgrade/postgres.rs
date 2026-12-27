@@ -9,7 +9,7 @@
     reason = "helpers are pub for management_api; flag bags mirror CLI/API"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1717,8 +1717,10 @@ async fn prove_backup_restore_in(
     scratch: &Path,
 ) -> Result<()> {
     // Prefer creating a fresh dump/full backup, then restore into scratch and
-    // start a throwaway postmaster long enough to accept a write.
+    // start a throwaway postmaster long enough to answer.
     info!("Creating preflight backup for restore-and-start proof");
+    // Before the backup, which has one created meanwhile or has not.
+    let databases = backup.databases().await?;
     let created = backup
         .create_backup()
         .await
@@ -1726,11 +1728,11 @@ async fn prove_backup_restore_in(
     fs::create_dir_all(scratch)?;
 
     // Dump backups restore via psql into a running server — for proof we
-    // initdb a scratch cluster, start it, restore dump, write, stop.
+    // initdb a scratch cluster, start it, restore dump, look, stop.
     // Full backups restore by replacing a datadir — init empty, extract, start.
     match created.backup_type {
         pgbattery_core::BackupType::Dump => {
-            prove_dump_restore(old_bindir, scratch, &created.path).await?;
+            prove_dump_restore(backup, old_bindir, scratch, &created.path, &databases).await?;
         }
         pgbattery_core::BackupType::Full => {
             if !created.path.exists() {
@@ -1776,89 +1778,34 @@ fn free_local_port() -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-async fn prove_dump_restore(bindir: &Path, scratch: &Path, dump_path: &Path) -> Result<()> {
+/// Restore the dump at `dump_path` as an operator would, into an empty server,
+/// and look for each of `databases` there.
+async fn prove_dump_restore(
+    backup: &crate::supervisor::BackupManager,
+    bindir: &Path,
+    scratch: &Path,
+    dump_path: &Path,
+    databases: &BTreeSet<String>,
+) -> Result<()> {
     let data = scratch.join("data");
     initdb_simple(bindir, &data).await?;
     let port = free_local_port()?;
     start_postgres_temp(bindir, &data, port).await?;
-    let psql = bindir.join("psql");
-    // Compressed dumps: gunzip -c | psql. Plain: psql -f.
-    let status = if dump_path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
-    {
-        let decompressed = scratch.join("dump.sql");
-        let gunzip = Command::new("gunzip")
-            .args(["-c", &dump_path.display().to_string()])
-            .output()
-            .await
-            .context("gunzip dump")?;
-        if !gunzip.status.success() {
-            bail!("gunzip failed: {}", String::from_utf8_lossy(&gunzip.stderr));
+    let restored = async {
+        let empty = backup.for_server(bindir.to_path_buf(), data.clone(), port);
+        let name = dump_path.file_name().and_then(|name| name.to_str());
+        let name = name.context("a dump without a name")?;
+        empty.restore_backup(name, None).await?;
+        let there = empty.databases().await?;
+        let missing: Vec<_> = databases.difference(&there).collect();
+        if !missing.is_empty() {
+            bail!("The dump did not bring back {missing:?}");
         }
-        fs::write(&decompressed, &gunzip.stdout)?;
-        Command::new(&psql)
-            .args([
-                "-h",
-                "127.0.0.1",
-                "-p",
-                &port.to_string(),
-                "-U",
-                "postgres",
-                "-d",
-                "postgres",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-f",
-                &decompressed.display().to_string(),
-            ])
-            .status()
-            .await
-            .context("psql restore dump")?
-    } else {
-        Command::new(&psql)
-            .args([
-                "-h",
-                "127.0.0.1",
-                "-p",
-                &port.to_string(),
-                "-U",
-                "postgres",
-                "-d",
-                "postgres",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-f",
-                &dump_path.display().to_string(),
-            ])
-            .status()
-            .await
-            .context("psql restore dump")?
+        Ok(())
     };
-    if !status.success() {
-        drop(stop_postgres_temp(bindir, &data).await);
-        bail!("Dump restore into scratch failed");
-    }
-    let write = Command::new(&psql)
-        .args([
-            "-h",
-            "127.0.0.1",
-            "-p",
-            &port.to_string(),
-            "-U",
-            "postgres",
-            "-d",
-            "postgres",
-            "-c",
-            "CREATE TABLE IF NOT EXISTS pgbattery_upgrade_proof(i int); INSERT INTO pgbattery_upgrade_proof VALUES (1);",
-        ])
-        .status()
-        .await?;
+    let restored = restored.await;
     drop(stop_postgres_temp(bindir, &data).await);
-    if !write.success() {
-        bail!("Scratch cluster did not accept a write after dump restore");
-    }
-    Ok(())
+    restored
 }
 
 /// What [`prove_full_backup_start`] actually proved.

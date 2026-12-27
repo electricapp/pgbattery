@@ -19,7 +19,11 @@ pub(crate) async fn status(command: &mut Command) -> io::Result<ExitStatus> {
 
 /// [`status`], and what it wrote.
 pub(crate) async fn output(command: &mut Command) -> io::Result<Output> {
-    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    piped(command.stdout(Stdio::piped()).stderr(Stdio::piped())).await
+}
+
+/// [`status`], and what it wrote to the pipes it was given.
+pub(crate) async fn piped(command: &mut Command) -> io::Result<Output> {
     let mut running = Running::start(command)?;
     let written = (running.child.stdout.take(), running.child.stderr.take());
     let (status, stdout, stderr) =

@@ -22,7 +22,7 @@ pub mod data_dir;
     clippy::unwrap_used,
     reason = "a fake that cannot be set up is a failed test"
 )]
-mod fakes;
+pub(crate) mod fakes;
 mod follow;
 mod former_primary;
 mod given_up;

@@ -8,23 +8,27 @@ use pgbattery_core::{PgAuthMode, WalLevel};
 
 use super::{InMemory, Supervisor, SupervisorConfig};
 
+/// Write `script` as `program`, by a process of its own: a file this one has
+/// open for writing cannot run while another test's child still holds a copy.
+pub(crate) fn stand_in(program: &Path, script: &str) {
+    let written = Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\" && chmod +x \"$0\"",
+        ])
+        .arg(program)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(written.success());
+}
+
 /// A supervisor on `dir/data` that finds each `(name, script)` as a program.
 pub(super) fn supervisor_running(dir: &Path, programs: &[(&str, &str)]) -> Supervisor {
     let pg_data_dir = dir.join("data");
     std::fs::create_dir(&pg_data_dir).unwrap();
     for (name, script) in programs {
-        // Written by a process of its own: a file this one has open for writing
-        // cannot run while another test's child still holds a copy of it.
-        let written = Command::new("sh")
-            .args([
-                "-c",
-                "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\" && chmod +x \"$0\"",
-            ])
-            .arg(dir.join(name))
-            .arg(script)
-            .status()
-            .unwrap();
-        assert!(written.success());
+        stand_in(&dir.join(name), script);
     }
     let config = SupervisorConfig {
         pg_bin_dir: dir.to_path_buf(),

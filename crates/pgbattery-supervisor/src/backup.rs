@@ -12,6 +12,7 @@
 //! restore; rather than produce a silently inconsistent cluster, backup
 //! creation and restore both refuse when tablespaces are present.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -208,8 +209,7 @@ impl BackupManager {
 
         tracing::info!(path = %backup_path.display(), "Starting pg_basebackup");
 
-        let output_result =
-            run_with_timeout(cmd, BACKUP_SUBPROCESS_BUDGET, "pg_basebackup", || {}).await;
+        let output_result = run_with_timeout(cmd, BACKUP_SUBPROCESS_BUDGET, "pg_basebackup").await;
         if output_result.is_err() {
             // A killed pg_basebackup leaves its partial output behind (it
             // only self-cleans on its own error exit); that can be a
@@ -265,7 +265,7 @@ impl BackupManager {
         tracing::info!(path = %backup_path.display(), "Verifying backup with pg_verifybackup");
 
         let output_result =
-            run_with_timeout(cmd, BACKUP_SUBPROCESS_BUDGET, "pg_verifybackup", || {}).await;
+            run_with_timeout(cmd, BACKUP_SUBPROCESS_BUDGET, "pg_verifybackup").await;
         let verified = matches!(&output_result, Ok(output) if output.status.success());
         if !verified {
             // An invalid backup can be a multi-GB tree; remove it on the
@@ -290,37 +290,9 @@ impl BackupManager {
     /// the restore path cannot relocate tablespace contents, so such a
     /// backup would restore into a silently inconsistent cluster.
     async fn ensure_no_custom_tablespaces(&self) -> Result<()> {
-        let psql = self.pg_bin_dir.join("psql");
-
-        let mut cmd = Command::new(&psql);
-        cmd.arg("-h")
-            .arg("localhost")
-            .arg("-p")
-            .arg(self.pg_port.to_string())
-            .arg("-U")
-            .arg(&self.pg_user)
-            .arg("-d")
-            .arg("postgres")
-            .arg("-tA")
-            .arg("-c")
-            .arg(
-                "SELECT count(*) FROM pg_tablespace \
-                 WHERE spcname NOT IN ('pg_default', 'pg_global')",
-            )
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let output = run_with_timeout(cmd, SQL_PROBE_BUDGET, "tablespace probe", || {}).await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(Error::Postgres(format!(
-                "Tablespace probe failed before backup: {}",
-                stderr.trim()
-            )));
-        }
-
-        let count = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let count = "SELECT count(*) FROM pg_tablespace \
+                     WHERE spcname NOT IN ('pg_default', 'pg_global')";
+        let count = self.ask(count).await?;
         if count != "0" {
             return Err(Error::Postgres(format!(
                 "{count} non-default tablespace(s) present: tablespaces are not supported \
@@ -331,105 +303,106 @@ impl BackupManager {
         Ok(())
     }
 
-    /// Create a logical backup using `pg_dump`.
-    async fn create_dump_backup(
-        &self,
-        timestamp_str: &str,
-        timestamp: DateTime<Local>,
-    ) -> Result<BackupInfo> {
-        let backup_name = if self.config.compress {
-            format!("dump_{timestamp_str}.sql.gz")
-        } else {
-            format!("dump_{timestamp_str}.sql")
-        };
-        let backup_path = self.config.backup_dir.join(&backup_name);
+    /// The databases of the server.
+    ///
+    /// # Errors
+    /// The server did not say.
+    pub async fn databases(&self) -> Result<BTreeSet<String>> {
+        let named = self.ask("SELECT datname FROM pg_database").await?;
+        Ok(named.lines().map(str::to_string).collect())
+    }
 
-        let pg_dumpall = self.pg_bin_dir.join("pg_dumpall");
+    /// The same backups, for restoring one into another server.
+    #[must_use]
+    pub fn for_server(&self, pg_bin_dir: PathBuf, pg_data_dir: PathBuf, pg_port: u16) -> Self {
+        let (config, pg_user) = (self.config.clone(), self.pg_user.clone());
+        Self::new(config, pg_bin_dir, pg_data_dir, pg_port, pg_user)
+    }
 
-        let mut cmd = Command::new(&pg_dumpall);
+    /// The server's answer to `sql`.
+    async fn ask(&self, sql: &str) -> Result<String> {
+        let mut cmd = Command::new(self.pg_bin_dir.join("psql"));
         cmd.arg("-h")
             .arg("localhost")
             .arg("-p")
             .arg(self.pg_port.to_string())
             .arg("-U")
-            .arg(&self.pg_user);
+            .arg(&self.pg_user)
+            .arg("-d")
+            .arg("postgres")
+            .arg("-XtA")
+            .arg("-c")
+            .arg(sql)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let output = run_with_timeout(cmd, SQL_PROBE_BUDGET, "psql").await?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::Postgres(format!("{sql} failed: {}", stderr.trim())));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// Create a logical backup using `pg_dumpall`.
+    async fn create_dump_backup(
+        &self,
+        timestamp_str: &str,
+        timestamp: DateTime<Local>,
+    ) -> Result<BackupInfo> {
+        let compress = self.config.compress;
+        let extension = if compress { "sql.gz" } else { "sql" };
+        let backup_path = self
+            .config
+            .backup_dir
+            .join(format!("dump_{timestamp_str}.{extension}"));
+
+        // Not in memory, where it may not fit, and under the name of a backup
+        // only once it is one.
+        let sql_path = self.config.backup_dir.join(format!(
+            ".dump_{timestamp_str}_{}_{}.sql.tmp",
+            std::process::id(),
+            unix_nanos()
+        ));
+        let sql = std::fs::File::create(&sql_path).map_err(|e| {
+            Error::Postgres(format!(
+                "Failed to create temporary dump file {}: {e}",
+                sql_path.display()
+            ))
+        })?;
+        let _removes_it = PartialFileGuard::new(&sql_path);
+        apply_secret_file_perms(&sql, &sql_path)?;
+
+        let mut cmd = Command::new(self.pg_bin_dir.join("pg_dumpall"));
+        cmd.arg("-h")
+            .arg("localhost")
+            .arg("-p")
+            .arg(self.pg_port.to_string())
+            .arg("-U")
+            .arg(&self.pg_user)
+            .stdout(sql)
+            .stderr(Stdio::piped());
 
         tracing::info!(path = %backup_path.display(), "Starting pg_dumpall");
 
-        if self.config.compress {
-            // Stream pg_dumpall output to a temporary SQL file, then gzip to final path.
-            // This avoids buffering full dumps in memory.
-            let temp_sql_path = self.config.backup_dir.join(format!(
-                ".dump_{timestamp_str}_{}_{}.sql.tmp",
-                std::process::id(),
-                unix_nanos()
-            ));
-
-            let temp_file = std::fs::File::create(&temp_sql_path).map_err(|e| {
-                Error::Postgres(format!(
-                    "Failed to create temporary dump file {}: {}",
-                    temp_sql_path.display(),
-                    e
-                ))
-            })?;
-            apply_secret_file_perms(&temp_file, &temp_sql_path)?;
-            cmd.stdout(temp_file);
-            cmd.stderr(Stdio::piped());
-
-            let temp_sql_for_cleanup = temp_sql_path.clone();
-            let output = run_with_timeout(cmd, BACKUP_SUBPROCESS_BUDGET, "pg_dumpall", || {
-                std::fs::remove_file(&temp_sql_for_cleanup).ok();
-            })
-            .await?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                std::fs::remove_file(&temp_sql_path).ok();
-                return Err(Error::Postgres(format!("pg_dumpall failed: {stderr}")));
-            }
-
-            let temp_sql = temp_sql_path.clone();
-            let dest = backup_path.clone();
-            if let Err(e) = run_blocking("dump compression", move || {
-                compress_file_to_gzip(&temp_sql, &dest)
-            })
-            .await
-            {
-                std::fs::remove_file(&temp_sql_path).ok();
-                return Err(e);
-            }
-
-            if let Err(e) = std::fs::remove_file(&temp_sql_path) {
-                tracing::warn!(
-                    path = %temp_sql_path.display(),
-                    error = %e,
-                    "Failed to remove temporary dump file"
-                );
-            }
-        } else {
-            let file = std::fs::File::create(&backup_path)
-                .map_err(|e| Error::Postgres(format!("Failed to create backup file: {e}")))?;
-            apply_secret_file_perms(&file, &backup_path)?;
-            cmd.stdout(file);
-            cmd.stderr(Stdio::piped());
-
-            let backup_for_cleanup = backup_path.clone();
-            let output = run_with_timeout(cmd, BACKUP_SUBPROCESS_BUDGET, "pg_dumpall", || {
-                std::fs::remove_file(&backup_for_cleanup).ok();
-            })
-            .await?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(Error::Postgres(format!("pg_dumpall failed: {stderr}")));
-            }
-
-            // The compressed branch fsyncs inside `compress_file_to_gzip`;
-            // mirror that durability here so a reported-successful dump
-            // can't vanish in a crash before the page cache flushes.
-            let dump_path = backup_path.clone();
-            run_blocking("dump fsync", move || sync_file_and_dir(&dump_path)).await?;
+        let output = run_with_timeout(cmd, BACKUP_SUBPROCESS_BUDGET, "pg_dumpall").await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::Postgres(format!("pg_dumpall failed: {stderr}")));
         }
+
+        let (sql, made, user) = (sql_path.clone(), backup_path.clone(), self.pg_user.clone());
+        run_blocking("dump completion", move || {
+            require_whole_dump(&sql)?;
+            leave_out_role(&sql, &user)?;
+            if compress {
+                return compress_file_to_gzip(&sql, &made);
+            }
+            std::fs::rename(&sql, &made)?;
+            sync_file_and_dir(&made)
+        })
+        .await?;
 
         let size_bytes = std::fs::metadata(&backup_path).ok().map(|m| m.len());
 
@@ -438,7 +411,7 @@ impl BackupManager {
             timestamp,
             backup_type: BackupType::Dump,
             size_bytes,
-            compressed: self.config.compress,
+            compressed: compress,
         })
     }
 
@@ -662,8 +635,7 @@ impl BackupManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let output_result =
-            run_with_timeout(cmd, BACKUP_SUBPROCESS_BUDGET, "psql restore", || {}).await?;
+        let output_result = run_with_timeout(cmd, BACKUP_SUBPROCESS_BUDGET, "psql restore").await?;
 
         if let Some(path) = temp_restore_path.as_ref()
             && let Err(e) = std::fs::remove_file(path)
@@ -870,8 +842,9 @@ impl BackupManager {
             .arg("-p")
             .arg(self.pg_port.to_string())
             .arg("-U")
-            .arg(&self.pg_user);
-        let output = run_with_timeout(cmd, PG_ISREADY_BUDGET, "pg_isready", || {}).await?;
+            .arg(&self.pg_user)
+            .stdout(Stdio::null());
+        let output = run_with_timeout(cmd, PG_ISREADY_BUDGET, "pg_isready").await?;
 
         // pg_isready:
         // 0 = accepting connections, 1 = rejecting but running, 2 = no response.
@@ -994,24 +967,19 @@ fn restore_compressed_full_backup(backup_path: &Path, target_dir: &Path) -> Resu
 
 /// Run a subprocess to completion under a wall-clock budget.
 ///
-/// On timeout we kill the child, invoke `cleanup` so callers can drop partial
-/// output files, and surface a `Postgres` error naming the subprocess. Without
-/// this, a stuck `pg_basebackup` or `pg_dumpall` pins the management API task
-/// indefinitely.
-async fn run_with_timeout<F>(
+/// On timeout we kill the child and surface a `Postgres` error naming the
+/// subprocess. Without this, a stuck `pg_basebackup` or `pg_dumpall` pins the
+/// management API task indefinitely.
+async fn run_with_timeout(
     mut cmd: Command,
     budget: Duration,
     label: &str,
-    cleanup: F,
-) -> Result<std::process::Output>
-where
-    F: FnOnce(),
-{
-    tokio::time::timeout(budget, program::output(&mut cmd))
+) -> Result<std::process::Output> {
+    // Not `output`: a dump goes to the file it was given.
+    tokio::time::timeout(budget, program::piped(&mut cmd))
         .await
         .map_or_else(
             |_| {
-                cleanup();
                 Err(Error::Postgres(format!(
                     "{label} exceeded {budget_secs}s budget and was killed",
                     budget_secs = budget.as_secs(),
@@ -1445,6 +1413,57 @@ fn get_path_size(path: &Path) -> Result<u64> {
             path.display()
         )))
     }
+}
+
+/// The last thing `pg_dumpall` says, once it has written all the rest.
+const DUMP_COMPLETE: &str = "-- PostgreSQL database cluster dump complete";
+
+/// Refuse the dump at `path` unless it was written to its end. That the program
+/// ended well says nothing of where its output went.
+fn require_whole_dump(path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    const END: u64 = 512;
+
+    let mut dump = std::fs::File::open(path)?;
+    let length = dump.metadata()?.len();
+    dump.seek(SeekFrom::Start(length.saturating_sub(END)))?;
+    let mut end = Vec::new();
+    dump.take(END).read_to_end(&mut end)?;
+    let end = String::from_utf8_lossy(&end);
+    let last = end.lines().rfind(|line| !matches!(*line, "" | "--"));
+    if last == Some(DUMP_COMPLETE) {
+        return Ok(());
+    }
+    Err(Error::Postgres(format!(
+        "pg_dumpall ended well, but its dump of {length} bytes does not end with {DUMP_COMPLETE:?}"
+    )))
+}
+
+/// Have the dump at `path` not create `role`, who restores it and so is there:
+/// a restore ends at its first error. What the dump sets of that role stays.
+fn leave_out_role(path: &Path, role: &str) -> Result<()> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+
+    let quoted = format!("\"{}\"", role.replace('"', "\"\""));
+    let creates = [role, &quoted].map(|role| format!("CREATE ROLE {role};\n"));
+    let dump = std::fs::File::options().read(true).write(true).open(path)?;
+    let mut dump = BufReader::new(dump);
+    let mut line = Vec::new();
+    // Roles come before the first database.
+    while !line.starts_with(b"\\connect ") {
+        line.clear();
+        let begins = dump.stream_position()?;
+        if dump.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if creates.iter().any(|create| create.as_bytes() == line) {
+            let mut dump = dump.into_inner();
+            dump.seek(SeekFrom::Start(begins))?;
+            dump.write_all(b"--")?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Compress a file into gzip format using streaming I/O.
@@ -2295,6 +2314,54 @@ mod tests {
         assert!(pgdata_looks_valid(&data_dir));
         assert!(!new.exists());
         assert!(old.exists());
+    }
+
+    /// Dump by a `pg_dumpall` that writes `sql` and ends well. What the backup
+    /// holds, and nothing is left beside it.
+    async fn dump_of(sql: &str, compress: bool) -> Result<String> {
+        use std::io::Read;
+
+        let dir = tempdir().unwrap();
+        let bin_dir = dir.path().to_path_buf();
+        let dumps = format!("echo a warning >&2; cat <<'END'\n{sql}\nEND");
+        crate::process::fakes::stand_in(&bin_dir.join("pg_dumpall"), &dumps);
+        let config = BackupConfig {
+            enabled: true,
+            backup_dir: dir.path().join("backups"),
+            compress,
+            ..Default::default()
+        };
+        let data = dir.path().join("data");
+        let manager = BackupManager::new(config, bin_dir, data, 5432, "post-gres".to_string());
+        let made = manager.create_backup_with_type(BackupType::Dump).await;
+        let left = std::fs::read_dir(manager.backup_dir()).unwrap().count();
+        assert_eq!(left, usize::from(made.is_ok()), "left behind");
+
+        let file = std::fs::File::open(made?.path).unwrap();
+        let mut held = String::new();
+        if compress {
+            flate2::read::GzDecoder::new(file).read_to_string(&mut held)
+        } else {
+            std::io::BufReader::new(file).read_to_string(&mut held)
+        }
+        .unwrap();
+        Ok(held)
+    }
+
+    #[tokio::test]
+    async fn a_dump_is_all_that_pg_dumpall_wrote_or_none() {
+        let roles = "CREATE ROLE app;\nCREATE ROLE \"post-gres\";\n\\connect template1\n";
+        // The second one is somebody's data.
+        let cut = format!("{roles}CREATE ROLE \"post-gres\";");
+        let whole = format!("{cut}\n--\n{DUMP_COMPLETE}\n--\n");
+        for compress in [false, true] {
+            let held = dump_of(&whole, compress).await.unwrap();
+            let expected = whole.replacen("CREATE ROLE \"p", "--EATE ROLE \"p", 1);
+            assert_eq!(held, format!("{expected}\n"), "compressed: {compress}");
+            for sql in [&cut, ""] {
+                assert!(dump_of(sql, compress).await.is_err(), "took {sql:?}");
+            }
+        }
     }
 
     #[cfg(unix)]
