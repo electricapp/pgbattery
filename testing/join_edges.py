@@ -134,7 +134,7 @@ CLONE: Final[str] = "/usr/lib/postgresql/current/bin/pg_basebackup"
 SLOW_CLONE: Final[str] = wrap(CLONE, 'exec "$0.real" --max-rate=32 "$@"')
 """At 32 kB/s, the least it takes, a clone of any cluster goes on for minutes."""
 
-INCOMING: Final[str] = f"{PGDATA_DIR}/.pgbattery-incoming"
+INCOMING: Final[str] = f"{PGDATA_DIR}/.pgbattery-incoming-*"
 MID_COPY: Final[str] = (
     f'[ -n "$(find {INCOMING}/base -type f)" ] && [ ! -e {INCOMING}/global/pg_control ]'
 )

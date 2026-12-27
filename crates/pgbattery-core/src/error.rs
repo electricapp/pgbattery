@@ -57,6 +57,10 @@ pub enum Error {
     #[error("No leader currently elected")]
     NoLeader,
 
+    /// What was under way for the leader there ended with its leadership.
+    #[error("{0} leads no longer")]
+    Deposed(SocketAddr),
+
     #[error("Connection severed: {reason}")]
     ConnectionSevered { conn_id: u64, reason: String },
 

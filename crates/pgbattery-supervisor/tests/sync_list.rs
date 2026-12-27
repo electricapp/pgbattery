@@ -16,13 +16,14 @@ use std::time::Duration;
 
 use pgbattery_core::{PgAuthMode, WalLevel};
 use pgbattery_supervisor::{
-    CommitsWait, FollowTerms, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor,
+    CommitsWait, Deposal, FollowTerms, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor,
     SupervisorConfig,
 };
 
 const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
     lineage: LineageTerm::Unenforced,
+    in_place: false,
 };
 
 /// No standby exists, so a commit that heeds either never returns.
@@ -233,7 +234,8 @@ async fn a_promotion_waits_for_no_checkpointer() {
     primary.set_readonly(false).await.unwrap();
     primary.create_replication_slot(2).await.unwrap();
     let (mut standby, _) = node(&dir, 2);
-    standby.demote(address, TERMS).await.unwrap();
+    let stays = Deposal::never();
+    standby.demote(address, TERMS, stays).await.unwrap();
 
     checkpointer(&standby, "STOP").await;
     standby.take_wal_only_from(None).await.unwrap();

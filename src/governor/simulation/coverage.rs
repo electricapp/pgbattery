@@ -46,8 +46,9 @@ situations! {
     DeposedBeforeOpening,
     /// The fence closed writes on a lapsed lease.
     LapsedLeaseFenced,
-    Rewind,
-    /// A rewind threw a client's write away.
+    /// A clone of the leader's directory took the place of a node's own.
+    Clone,
+    /// The old one had a client's write that the leader does not have.
     WriteDiscarded,
     AckUnderSync,
     AckUnderAsync,
@@ -64,8 +65,10 @@ situations! {
     HandOverCutShort,
     /// The host died while its server was being promoted.
     PromotionCutShort,
-    /// The host died in the middle of a rewind.
-    RewindCutShort,
+    /// The host died while it cloned the leader's directory.
+    CloneCutShort,
+    /// The leader was deposed while a node cloned it.
+    CloneGivenUp,
     /// A client's session was severed while its commit waited.
     OutcomeUnknown,
     /// A commit whose client had no answer took effect all the same.

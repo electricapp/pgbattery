@@ -231,7 +231,6 @@ brew install uv                                       # or: pipx install uv
 
 Stated explicitly because they bound what the contracts above guarantee. Where one lets a contract be broken it is a defect, and an open task in [HARDENING.md](HARDENING.md):
 
-- **An acknowledged write can be lost after a planned hand-over.** The old primary gives up its copy while it is rewound. If the new leader is lost for good before that is done, and the third node lags, no copy is left. Hand over only while every node has caught up.
 - **Fencing asks PostgreSQL first.** A deposed primary is fenced by `default_transaction_read_only` plus termination of client backends. One that does not take that within five attempts is killed, and so is one that a shutdown leaves behind.
 - **The internal PostgreSQL port trusts the cluster network.** Managed `pg_hba` uses `trust`, so the fencing perimeter assumes only the gateway and cluster peers reach port 5434. Firewall it in production.
 - **A deposed leader that retains a quorum excluding the election winner** is the one split-brain window the promotion hold-down does not close; safety there rests on the quorum-loss self-fence and synchronous replication refusing un-acked commits. `tla/lease_fencing.tla` models it with explicit quorum sets, so it is a reachable state the checker explores; see also `docs/STATE_MACHINE.md` §2.

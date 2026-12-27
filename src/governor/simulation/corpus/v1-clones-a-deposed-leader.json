@@ -1,0 +1,5 @@
+{
+  "broke": "V1: node 1 clones node 2, which hands over to node 3 meanwhile and is cut off from it. Its server goes on serving the clone, and node 1 answered node 3 only once that was whole, though the two of them can talk. A clone ends with the leadership of its source.",
+  "planted": ["ClonesADeposedLeader", "V1"],
+  "schedule": {"timings":{"copy_ms":120000},"strikes":[[500,{"Transfer":{"to":2}},0],[8000,{"Transfer":{"to":3}},0],[11000,{"CutPair":[2,3]},200000]],"over_ms":11001,"quorum":[1,3]}
+}

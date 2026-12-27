@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
 use pgbattery_supervisor::{
-    FollowTerms, Followed, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor,
+    Deposal, FollowTerms, Followed, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor,
     SupervisorConfig,
 };
 use tokio::task::JoinHandle;
@@ -38,6 +38,7 @@ const NEW_LEADER: ([u8; 4], u16) = ([127, 0, 0, 1], 1);
 const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
     lineage: LineageTerm::Unenforced,
+    in_place: true,
 };
 
 fn supervisor(config: SupervisorConfig) -> Supervisor {
@@ -100,7 +101,10 @@ impl Pair {
         primary.start().await.unwrap();
         primary.set_readonly(false).await.unwrap();
         primary.create_replication_slot(2).await.unwrap();
-        standby.demote(primary_addr, TERMS).await.unwrap();
+        standby
+            .demote(primary_addr, TERMS, Deposal::never())
+            .await
+            .unwrap();
         for sql in ["CREATE TABLE acked (id int)", "CREATE TABLE held (id int)"] {
             primary.execute_sql(sql).await.unwrap();
         }
@@ -168,7 +172,11 @@ impl Pair {
     async fn standby_follows_until(&mut self, probe: &str) {
         let follows = async {
             loop {
-                drop(self.standby.demote(self.primary_addr, TERMS).await);
+                drop(
+                    self.standby
+                        .demote(self.primary_addr, TERMS, Deposal::never())
+                        .await,
+                );
                 if matches!(self.standby.execute_sql(probe).await, Ok(rows) if rows.trim() == "t") {
                     return;
                 }
@@ -375,7 +383,10 @@ async fn a_standby_put_back_to_a_backup_answers_with_what_it_confirmed() {
     let backup = data.with_extension("backup");
     pair.standby.stop().await.unwrap();
     copy(&data, &backup);
-    pair.standby.demote(pair.primary_addr, TERMS).await.unwrap();
+    pair.standby
+        .demote(pair.primary_addr, TERMS, Deposal::never())
+        .await
+        .unwrap();
     pair.standby_stops_replaying().await;
     let acked = pair.acknowledged_write().await;
     let behind = "SELECT pg_last_wal_replay_lsn() < pg_last_wal_receive_lsn()";
@@ -414,7 +425,10 @@ async fn a_standby_put_back_to_a_backup_answers_with_what_it_confirmed() {
         if counts.trim() == "t" {
             break;
         }
-        pair.standby.demote(pair.primary_addr, TERMS).await.unwrap();
+        pair.standby
+            .demote(pair.primary_addr, TERMS, Deposal::never())
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(pair.standby.given_up().await.unwrap(), None);
@@ -461,7 +475,10 @@ async fn a_node_rewound_onto_a_lost_leader_answers_the_next_and_is_cloned_from_i
     let (lost, next) = (address(&second), address(&third));
     let mut third = supervisor(third);
     pair.primary.create_replication_slot(3).await.unwrap();
-    third.demote(pair.primary_addr, TERMS).await.unwrap();
+    third
+        .demote(pair.primary_addr, TERMS, Deposal::never())
+        .await
+        .unwrap();
     let acked = pair.acknowledged_write().await;
     eventually(&third, "SELECT count(*) = 1 FROM acked").await;
     third.take_wal_only_from(None).await.unwrap();
@@ -473,7 +490,8 @@ async fn a_node_rewound_onto_a_lost_leader_answers_the_next_and_is_cloned_from_i
     let programs = programs_that_lose_the_source(&first.pg_bin_dir, &second.pg_data_dir, &data);
     let bin = programs.path().to_path_buf();
     pair.primary.retarget_paths(bin, data);
-    let rewound = tokio::time::timeout(PATIENCE, pair.primary.demote(lost, TERMS));
+    let rewound =
+        tokio::time::timeout(PATIENCE, pair.primary.demote(lost, TERMS, Deposal::never()));
     let rewound = rewound.await.expect("holds the supervisor");
     assert_eq!(rewound.unwrap(), Followed::Deferred);
     let session = pair.primary.is_in_recovery().await;
@@ -485,14 +503,21 @@ async fn a_node_rewound_onto_a_lost_leader_answers_the_next_and_is_cloned_from_i
     };
     assert!(end.lsn >= acked, "{end:?} lacks {acked}");
     // The lost one may come back.
-    let waits = pair.primary.demote(lost, TERMS).await.unwrap();
+    let waits = pair
+        .primary
+        .demote(lost, TERMS, Deposal::never())
+        .await
+        .unwrap();
     assert_eq!(waits, Followed::Deferred);
 
     third.prepare_promotion_onto(3).await.unwrap();
     third.promote("").await.unwrap();
     third.set_readonly(false).await.unwrap();
     third.create_replication_slot(1).await.unwrap();
-    pair.primary.demote(next, TERMS).await.unwrap();
+    pair.primary
+        .demote(next, TERMS, Deposal::never())
+        .await
+        .unwrap();
     eventually(&pair.primary, "SELECT count(*) = 1 FROM acked").await;
     assert_eq!(pair.primary.given_up().await.unwrap(), None);
     third
@@ -512,7 +537,10 @@ async fn overtaken(pair: &mut Pair) {
     let leader = SocketAddr::from(([127, 0, 0, 1], third.pg_port));
     let mut third = supervisor(third);
     pair.primary.create_replication_slot(3).await.unwrap();
-    third.demote(pair.primary_addr, TERMS).await.unwrap();
+    third
+        .demote(pair.primary_addr, TERMS, Deposal::never())
+        .await
+        .unwrap();
     // The fork is inside a segment then. At the start of one there is nothing
     // left of the old timeline to send, and node 2 would not be heard.
     let insert = "INSERT INTO held VALUES (1)";
@@ -528,7 +556,10 @@ async fn overtaken(pair: &mut Pair) {
     third.promote("").await.unwrap();
     third.set_readonly(false).await.unwrap();
     third.create_replication_slot(1).await.unwrap();
-    pair.primary.demote(leader, TERMS).await.unwrap();
+    pair.primary
+        .demote(leader, TERMS, Deposal::never())
+        .await
+        .unwrap();
     eventually(&pair.primary, "SELECT count(*) = 0 FROM acked").await;
     third.stop().await.unwrap();
     pair.primary.promote("").await.unwrap();
@@ -609,7 +640,10 @@ async fn a_deposed_primary_confirms_nothing_once_it_counts_no_standby() {
     let SettledWal::Ends(end) = pair.primary.settled_wal(NEW_LEADER.into()).await.unwrap() else {
         panic!("the primary has not settled");
     };
-    pair.standby.demote(pair.primary_addr, TERMS).await.unwrap();
+    pair.standby
+        .demote(pair.primary_addr, TERMS, Deposal::never())
+        .await
+        .unwrap();
     let flushed = "SELECT count(*) = 1 FROM pg_stat_replication \
                    WHERE flush_lsn = pg_current_wal_flush_lsn()";
     eventually(&pair.primary, flushed).await;

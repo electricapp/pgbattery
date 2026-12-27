@@ -225,7 +225,9 @@ impl Supervisor {
         dead
     }
 
-    async fn history_of(&self, leader: SocketAddr) -> Option<WalHistory> {
+    /// The history of the primary at `leader`; `None` if there is none that
+    /// answers.
+    pub(super) async fn history_of(&self, leader: SocketAddr) -> Option<WalHistory> {
         let reply = self.query_peer(leader, WalHistory::SQL).await;
         reply.as_deref().and_then(WalHistory::parse)
     }

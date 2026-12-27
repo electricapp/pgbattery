@@ -1,0 +1,5 @@
+{
+  "broke": "L3: nodes 1 and 3 have acknowledged writes that node 2 was cut off from. Node 1 is down for a while, and node 3 is restored from an older backup. What a node gives up is on record, and the two wait for node 1 rather than serve without.",
+  "planted": ["ForgetsWhatItGaveUp", "L3"],
+  "schedule": {"timings":{"disconnect_ms":60000},"strikes":[[2000,{"Reset":[1,2]},0],[2000,{"Cut":{"node":2,"inbound":true,"outbound":true}},6000],[8000,{"Crash":1},25000],[8000,{"Crash":3},1000],[8001,{"Restore":3},0]],"over_ms":33000}
+}

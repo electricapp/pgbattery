@@ -13,6 +13,7 @@ use crate::session::{
     FenceSession, LivenessProbe, PgWriteState, REPORTABLE_LSN_SQL, SessionTarget, SqlSession,
 };
 
+mod clone;
 mod config_files;
 mod controldata;
 mod cut_short;
@@ -38,6 +39,7 @@ mod standing;
 mod timelines;
 mod upstream;
 
+pub use clone::Deposal;
 pub use controldata::read_system_identifier;
 pub use follow::{FollowTerms, Followed, LineageTerm, Timelines};
 pub use given_up::{GivenUpStore, InMemory};

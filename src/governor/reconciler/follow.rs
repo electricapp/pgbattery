@@ -16,7 +16,7 @@ use crate::governor::SharedLeaseState;
 use crate::governor::pg_control::PgControl;
 use crate::governor::state_machine::{ClusterState, NodeId, TimelineClaim, TimelineTerms};
 use crate::observability::spec_trace::{self, SpecEvent};
-use crate::supervisor::{CommitsWait, Followed, NO_STANDBY, Timelines};
+use crate::supervisor::{CommitsWait, Deposal, Followed, NO_STANDBY, Timelines};
 
 #[cfg(kani)]
 mod proofs;
@@ -314,14 +314,17 @@ pub(super) async fn leave_older_leaders<P: PgControl>(
     true
 }
 
-/// Follow the cleared leader at `leader_addr`. Failures are logged; the next
-/// pass retries. `Deferred` when there is nothing to follow there yet.
+/// Follow the cleared leader at `leader_addr`, or clone it, until it is
+/// `deposed`. Failures are logged; the next pass retries. `Deferred` when there
+/// is nothing to follow there yet, or no longer.
 pub(super) async fn demote_to_leader<P: PgControl>(
     pg: &mut P,
     leader_addr: SocketAddr,
     terms: crate::supervisor::FollowTerms,
+    deposed: Deposal,
 ) -> Followed {
-    let followed = pg.demote(leader_addr, terms).await.unwrap_or_else(|e| {
+    let followed = pg.demote(leader_addr, terms, deposed).await;
+    let followed = followed.unwrap_or_else(|e| {
         metrics::counter!("pgbattery_demote_apply_failures").increment(1);
         error!(error = %e, "Failed to configure standby for new leader");
         Followed::Settled

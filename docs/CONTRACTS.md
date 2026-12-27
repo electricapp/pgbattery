@@ -32,6 +32,13 @@ survives in either mode (L3), so async risks only the others. An acknowledgement
 does not say which it was, so without knowing the committed mode a client can
 rely on the async promise only.
 
+No node gives up a copy that it gave its word for before another whole one exists
+besides the leader's. A node that has to be cloned keeps its directory until the
+clone beside it is whole, so the leader can be lost for good at any moment of
+that. A backup that an operator has restored over a node's directory, and the
+removal of a voter, do not ask yet (`HARDENING.md`, "Destroy no confirmed copy
+before another exists").
+
 A disk fails a node by losing what it reported flushed, or by changing it. The
 write is then on the others, so the node must take what it lost from them, and
 must neither lead without it nor hand a client a value nobody wrote. One disk at
@@ -242,8 +249,9 @@ fault.
 ### V2 — Follower Resync (non-fatal / SLO)
 
 A node that falls behind or whose data directory is corrupted must
-automatically resync from the leader (via pg_basebackup or pg_rewind) and
-rejoin the cluster without operator intervention.
+automatically resync from the leader (via pg_basebackup) and rejoin the cluster
+without operator intervention. It needs room for a second copy: its own stays
+until the new one is whole (W1).
 
 **Violation**: node never rejoins after corruption or extended partition.
 

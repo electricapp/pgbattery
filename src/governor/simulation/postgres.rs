@@ -3,8 +3,9 @@
 //! It keeps the properties the contracts rest on: a commit is acknowledged
 //! once the standbys its sync list names have flushed it, a promotion opens the
 //! timeline after the newest one its directory knows, a standby streams only
-//! from a history it is on, and a rewind discards back to the fork. Every
-//! statement takes time from the seed, so a crash can land inside any of them.
+//! from a history it is on, and a clone replaces a directory once it is whole.
+//! Every statement takes time from the seed, so a crash can land inside any of
+//! them.
 
 mod session;
 mod transactions;
@@ -39,8 +40,9 @@ use super::wal::{Place, RECORD, Record, Wal};
 use crate::governor::pg_control::{DrainSession, MODEL_LINEAGE, PgControl, PgFence};
 use crate::governor::state_machine::{ClusterState, NodeId};
 use crate::supervisor::{
-    CommitsWait, FollowTerms, Followed, NO_STANDBY, PgWriteState, PostmasterState, ReadOnlyGuc,
-    ReplicationStat, ReplicationState, SettledWal, SyncState, TimelineInfo, WalHistory,
+    CommitsWait, Deposal, FollowTerms, Followed, NO_STANDBY, PgWriteState, PostmasterState,
+    ReadOnlyGuc, ReplicationStat, ReplicationState, SettledWal, SyncState, TimelineInfo,
+    WalHistory,
 };
 use session::Clients;
 pub(super) use session::{Reply, Statement};
@@ -511,6 +513,7 @@ impl Pg {
             }
             self.history
                 .acked(at, self.node, commit.write, held, by_async);
+            self.history.gave_word(self.node, [commit.write]);
             // The client may have died with its host.
             commit.committed.send(()).unwrap_or_default();
         }
@@ -773,6 +776,9 @@ impl Pg {
             from.timeline,
             from.lsn
         ));
+        // The request itself said how far it is.
+        let mut told = 0;
+        self.confirm(&mut told, from.lsn);
         loop {
             match timeout(RECEIVER_TIMEOUT, stream.recv()).await?? {
                 Answer::Wal(records) => {
@@ -802,8 +808,18 @@ impl Pg {
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             }
             let flushed = self.data.0.lock().wal.end().lsn;
-            stream.send(&Flushed(flushed));
+            stream.send(&self.confirm(&mut told, flushed));
         }
+    }
+
+    /// The report that this standby has flushed up to `lsn`: its word for every
+    /// write up to there, of which it has `told` this stream before.
+    fn confirm(&self, told: &mut u64, lsn: u64) -> Flushed {
+        let pg = self.data.0.lock();
+        let news = pg.wal.writes_between(*told, lsn);
+        self.history.gave_word(self.node, news);
+        *told = lsn;
+        Flushed(lsn)
     }
 
     /// Point a running standby at `upstream`, or at nothing.
@@ -929,7 +945,82 @@ impl Pg {
         Ok(())
     }
 
-    /// Stop, discard what the leader does not have, and come back following it.
+    /// Clone the leader's directory beside this one, and follow it on that once
+    /// it is whole. False if that one was `deposed` before.
+    async fn clone_beside(&self, leader: SocketAddr, mut deposed: Deposal) -> Result<bool> {
+        {
+            let mut pg = self.data.0.lock();
+            if pg.standby {
+                // What it confirms from here on the clone might not have.
+                self.follow(&mut pg, None);
+            }
+        }
+        if self.sabotage == Some(Sabotage::ClonesADeposedLeader) {
+            deposed = Deposal::never();
+        }
+        self.history.begins(self.node, Situation::CloneCutShort);
+        self.history.clones(self.node, Some(node_at(leader)));
+        let copied = tokio::select! {
+            biased;
+            copied = self.copy_whole(leader) => Some(copied),
+            () = deposed.comes() => None,
+        };
+        self.history.clones(self.node, None);
+        self.history.ends(self.node, Situation::CloneCutShort);
+        let Some(copied) = copied else {
+            self.log(format_args!("gave up a clone of node{}", node_at(leader)));
+            self.history.reached(Situation::CloneGivenUp);
+            return Ok(false);
+        };
+        let (wal, newest_history) = copied?;
+        self.shut_down().await;
+        {
+            let mut pg = self.data.0.lock();
+            let theirs: BTreeSet<u64> = wal.writes().into_iter().collect();
+            if pg.wal.writes().iter().any(|write| !theirs.contains(write)) {
+                self.history.reached(Situation::WriteDiscarded);
+            }
+            let at = self.clock.elapsed();
+            self.history
+                .replaced(at, self.node, node_at(leader), &theirs);
+            pg.wal = wal;
+            pg.newest_history = newest_history;
+            pg.redo = pg.wal.end().lsn;
+            pg.bad_pages.clear();
+            pg.given_up = None;
+            pg.recovered_from = None;
+            pg.standby = true;
+            pg.upstream = Some(leader);
+            pg.said = None;
+            pg.sync_names = NO_STANDBY.to_string();
+        }
+        self.history.reached(Situation::Clone);
+        self.log(format_args!("cloned node{}", node_at(leader)));
+        self.start_up(!self.shows_history()).await?;
+        Ok(true)
+    }
+
+    /// The leader's directory once it is copied, with all the WAL that came
+    /// meanwhile. Refused if it is short of where that ended before.
+    async fn copy_whole(&self, leader: SocketAddr) -> Result<(Wal, u32)> {
+        let gone = || Error::Postgres("model: clone source gone".to_string());
+        let had = self.ask(leader, Ask::History, LEADER_PROBE).await;
+        let Some(Answer::History { end: had, .. }) = had else {
+            return Err(gone());
+        };
+        self.copy_from(leader).await?;
+        self.disk.takes_writes().await?;
+        match self.ask(leader, Ask::Directory, PEER_TIMEOUT).await {
+            Some(Answer::Directory {
+                wal,
+                newest_history,
+            }) if wal.end() >= had => Ok((wal, newest_history)),
+            _ => Err(gone()),
+        }
+    }
+
+    /// What nothing allows ([`Sabotage::RewindsInPlace`]): stop, discard what the
+    /// leader does not have, and come back following it.
     async fn rewind_onto(&self, leader: SocketAddr) -> Result<()> {
         let end = self.data.0.lock().wal.end().lsn;
         self.shut_down().await;
@@ -964,17 +1055,19 @@ impl Pg {
             pg.standby = true;
             pg.upstream = None;
             pg.said = None;
-            let recalls = self.sabotage != Some(Sabotage::ForgetsWhatItGaveUp);
-            pg.given_up = recalls.then_some(fork);
+            pg.given_up = Some(fork);
             pg.recovered_from = None;
+            let (at, leader) = (self.clock.elapsed(), node_at(leader));
+            let nothing = BTreeSet::new();
+            self.history.replaced(at, self.node, leader, &nothing);
             wal
         });
-        self.history.begins(self.node, Situation::RewindCutShort);
+        self.history.begins(self.node, Situation::CloneCutShort);
         let copied = match self.copy_from(leader).await {
             Ok(()) => self.disk.takes_writes().await,
             Err(gone) => Err(gone),
         };
-        self.history.ends(self.node, Situation::RewindCutShort);
+        self.history.ends(self.node, Situation::CloneCutShort);
         copied?;
         {
             let mut pg = self.data.0.lock();
@@ -990,7 +1083,6 @@ impl Pg {
         }
         if let Some(fork) = fork {
             let discarded = end.saturating_sub(fork.lsn);
-            self.history.reached(Situation::Rewind);
             self.log(format_args!(
                 "rewound {discarded} bytes to {}/{:X}",
                 fork.timeline, fork.lsn
@@ -1098,7 +1190,12 @@ impl PgControl for Pg {
     }
 
     /// The supervisor's decision tree, over the model's facts.
-    async fn demote(&mut self, leader: SocketAddr, terms: FollowTerms) -> Result<Followed> {
+    async fn demote(
+        &mut self,
+        leader: SocketAddr,
+        terms: FollowTerms,
+        deposed: Deposal,
+    ) -> Result<Followed> {
         if !self.has_postmaster() {
             {
                 let mut pg = self.data.0.lock();
@@ -1174,7 +1271,12 @@ impl PgControl for Pg {
             }
             return Err(Error::Postgres("model: rewind past the RPO".to_string()));
         }
-        self.rewind_onto(leader).await?;
+        let rewinds = self.sabotage == Some(Sabotage::RewindsInPlace);
+        if terms.in_place || rewinds {
+            self.rewind_onto(leader).await?;
+        } else if !self.clone_beside(leader, deposed).await? {
+            return Ok(Followed::Deferred);
+        }
         Ok(Followed::Settled)
     }
 
@@ -1194,7 +1296,9 @@ impl PgControl for Pg {
         let mut pg = self.data.0.lock();
         let end = pg.wal.end();
         let runs = pg.server.is_some();
-        pg.given_up = pg.given_up.filter(|given_up| !runs || end < *given_up);
+        let recalls = self.sabotage != Some(Sabotage::ForgetsWhatItGaveUp);
+        let short = |given_up: &WalEnd| recalls && (!runs || end < *given_up);
+        pg.given_up = pg.given_up.filter(short);
         Ok(pg.given_up)
     }
 

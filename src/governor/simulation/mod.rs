@@ -128,6 +128,12 @@ enum Sabotage {
     ShortServerUnheard,
     /// What a live voter has goes with the lost node an operator lets go of.
     LiveNodeTakenForLost,
+    /// A node past its leader's history gives its directory up to be rewound,
+    /// whoever else has what is in there.
+    RewindsInPlace,
+    /// A clone goes on to the end though its source leads no longer, and the next
+    /// leader waits for the node that is busy with it.
+    ClonesADeposedLeader,
     /// A crashed primary that recovers in place does not put on record where its
     /// WAL ended, and claims what it wrote since.
     RecoversUnsaid,
@@ -157,12 +163,13 @@ enum Sabotage {
 }
 
 /// Those that drawn schedules catch. A kept failure names each of the others.
-const SABOTAGES: [(Sabotage, &str); 20] = [
+const SABOTAGES: [(Sabotage, &str); 21] = [
     (Sabotage::LeaseIgnoresQuorum, "L1"),
     (Sabotage::FenceClosesNothing, "L2"),
     (Sabotage::FenceEndsFirst, "L2"),
     (Sabotage::OpensWithoutAsking, "L3"),
     (Sabotage::SettlesWhileStreaming, "L3"),
+    (Sabotage::RewindsInPlace, "W1"),
     (Sabotage::CommitWaitsForNobody, "R2"),
     (Sabotage::SyncListNeverLands, "V1"),
     (Sabotage::StandbysTakenAsLevel, "L4"),
@@ -443,20 +450,45 @@ fn a_leader_that_nobody_can_better_stays_until_its_clone_is_done() {
     }
 }
 
-/// The cluster opens with what the others have, and all of that.
+/// What a kept schedule is kept for: the leader that an operator told to let go
+/// dies after that, and before it takes a write.
+#[test]
+fn a_leader_dies_as_it_lets_go() {
+    let kept = corpus::all().into_iter();
+    let mut kept = kept.filter(|(name, _)| name == "v1-dies-as-it-lets-go.json");
+    let (_, kept) = kept.next().unwrap();
+    let gets_there = |seed: &u64| {
+        let verdict = Verdict::of(*seed, Plan::Written(kept.schedule.clone()), None);
+        let text = verdict.history.text();
+        let (_, told) = text.split_once("FAULT Remove(1)").unwrap();
+        let (until, _) = told.split_once("FAULT Crash(2)").unwrap();
+        let (before, _) = text.split_once("FAULT Remove(1)").unwrap();
+        let (_, leader) = before.rsplit_once(" sees node").unwrap();
+        leader.starts_with("2 lead") && !until.contains("writes open")
+    };
+    let runs = (0..20).filter(gets_there).count();
+    assert!(runs >= 15, "only {runs} of 20 runs get there");
+}
+
+/// The cluster opens with what the others gave their word for, and all of that.
+/// Node 1 gave it for all that node 2 had, in the first. In the second it was
+/// lost with that, and the only other copy replaced by a backup.
 #[test]
 fn an_operator_lets_go_of_what_only_the_lost_node_has() {
-    let (_, kept) = corpus::all()
-        .into_iter()
-        .find(|(name, _)| name == "v1-lost-with-what-a-rewind-gave-up.json")
-        .unwrap();
-    let let_go = (0..20).map(|seed| {
-        let verdict = Verdict::of(seed, Plan::Written(kept.schedule.clone()), None);
-        let closed = verdict.coverage.stalemates > 0;
-        assert!(!closed, "seed {seed}:\n{}", verdict.history.summary());
-        verdict.history.let_go()
-    });
-    assert!(let_go.sum::<usize>() > 0, "node 2 took nothing along");
+    for (file, costs) in [
+        ("v1-lost-with-what-a-rewind-gave-up.json", false),
+        ("v2-lost-with-what-a-backup-lacks.json", true),
+    ] {
+        let kept = corpus::all().into_iter().find(|(name, _)| name == file);
+        let (_, kept) = kept.unwrap();
+        let let_go = (0..20).map(|seed| {
+            let verdict = Verdict::of(seed, Plan::Written(kept.schedule.clone()), None);
+            let closed = verdict.coverage.stalemates > 0;
+            assert!(!closed, "seed {seed}:\n{}", verdict.history.summary());
+            verdict.history.let_go()
+        });
+        assert_eq!(let_go.sum::<usize>() > 0, costs, "{file}");
+    }
 }
 
 #[test]

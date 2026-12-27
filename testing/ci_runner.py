@@ -936,7 +936,7 @@ EVENTUALLY_TIMEOUT_SEC: Final[int] = 120
 """Ends the hang of a step whose condition never comes true."""
 
 FORMER_LEADER_TIMEOUT_SEC: Final[int] = 60
-"""A rewind takes a second or two; a rebuild of these small clusters ten."""
+"""A clone of these small clusters takes ten seconds."""
 
 
 def containers_restarted(output: str) -> list[str]:

@@ -41,10 +41,13 @@
  * 4. A standby confirms only what it holds. PostgreSQL's confirms a position,
  *    on whatever timeline it got there, so no standby may be counted whose WAL
  *    runs past the fork of the primary it streams from.
- * 5. No node loses its WAL. One that gives its directory up has it on record
- *    first how far that went (process/given_up.rs), settles on that for as
- *    long as it confirms nothing, and so says what it would say here. That
- *    nobody may have the WAL it names costs V1, not W1. The binary also clears
+ * 5. No node loses its WAL. One that is cloned keeps its directory until the
+ *    clone beside it is whole (process/clone.rs), and that is of a cleared
+ *    leader, which has every acknowledged write. One that a backup is restored
+ *    over has it on record first how far its WAL went (process/given_up.rs),
+ *    settles on that for as long as it confirms nothing, and so says what it
+ *    would say here. That nobody may have the WAL it names costs V1, not W1.
+ *    The binary also clears
  *    a leader that no voter's directory holds more than, short of a majority,
  *    and an operator may let go of a lost voter. The model has neither:
  *    settlement.rs gives the argument, and the simulation runs both.

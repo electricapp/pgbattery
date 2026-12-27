@@ -85,6 +85,13 @@ impl Wal {
         self.push(timeline, lsn + size, None);
     }
 
+    /// The writes committed past `from` and up to `to`, newest first.
+    pub(super) fn writes_between(&self, from: u64, to: u64) -> impl Iterator<Item = u64> {
+        let past = self.0.iter().rev().take_while(move |last| last.end > from);
+        past.filter(move |record| record.end <= to)
+            .filter_map(|record| record.write)
+    }
+
     /// The record a promotion opens its timeline with.
     pub(super) fn begin_timeline(&mut self, timeline: u32) {
         let start = self.end().lsn;

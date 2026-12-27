@@ -25,7 +25,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use pgbattery_core::{NodeId, Result, WalEnd};
 
-use crate::supervisor::{CommitsWait, Followed, PgWriteState, SettledWal, TimelineInfo};
+use crate::supervisor::{CommitsWait, Deposal, Followed, PgWriteState, SettledWal, TimelineInfo};
 
 /// The `PostgreSQL` operations the orchestration layer performs.
 ///
@@ -78,11 +78,13 @@ pub trait PgControl: Send + Sync {
 
     /// Reconfigure as a standby of `leader_addr` on the committed `terms`:
     /// rewind no further than their budget, and stop for nothing that does
-    /// not serve their lineage.
+    /// not serve their lineage. A clone of it that is not whole once it is
+    /// `deposed` is given up.
     fn demote(
         &mut self,
         leader_addr: SocketAddr,
         terms: crate::supervisor::FollowTerms,
+        deposed: Deposal,
     ) -> impl Future<Output = Result<Followed>> + Send;
 
     /// Take WAL from no primary but the one at `leader`, now or after a
@@ -293,8 +295,9 @@ impl PgControl for crate::supervisor::Supervisor {
         &mut self,
         leader_addr: SocketAddr,
         terms: crate::supervisor::FollowTerms,
+        deposed: Deposal,
     ) -> Result<Followed> {
-        Self::demote(self, leader_addr, terms).await
+        Self::demote(self, leader_addr, terms, deposed).await
     }
 
     async fn take_wal_only_from(&mut self, leader: SocketAddr) -> Result<()> {
@@ -707,6 +710,7 @@ impl PgControl for ModelPg {
         &mut self,
         leader_addr: SocketAddr,
         _terms: crate::supervisor::FollowTerms,
+        _deposed: Deposal,
     ) -> Result<Followed> {
         self.note(&format!("demote({leader_addr})"));
         if self.fails == Some(ModelOp::Demote) {

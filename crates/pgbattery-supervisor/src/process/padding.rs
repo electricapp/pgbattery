@@ -101,7 +101,7 @@ mod tests {
 
     use super::super::fakes::supervisor_running;
     use super::super::standing::{Divergence, WalStanding};
-    use super::super::{FollowTerms, InMemory, LineageTerm, SupervisorConfig};
+    use super::super::{Deposal, FollowTerms, InMemory, LineageTerm, SupervisorConfig};
     use super::*;
 
     const SEGMENT: u64 = 16 * 1024 * 1024;
@@ -202,6 +202,7 @@ mod tests {
     const TERMS: FollowTerms = FollowTerms {
         async_through: 1,
         lineage: LineageTerm::Unenforced,
+        in_place: true,
     };
 
     fn real_node(dir: &Path, node_id: u64) -> Supervisor {
@@ -292,7 +293,7 @@ mod tests {
                 old.stop().await.unwrap();
             }
 
-            old.demote(leader, TERMS).await.unwrap();
+            old.demote(leader, TERMS, Deposal::never()).await.unwrap();
             let catches_up = async {
                 while !matches!(
                     old.execute_sql("SELECT v FROM t")
@@ -320,7 +321,7 @@ mod tests {
         assert!(written > PG_REWIND_DIVERGENCE_THRESHOLD_BYTES);
         // The first pass finds a primary, the next a standby of nobody.
         for _ in 0..2 {
-            let refused = old.demote(address(&new), TERMS).await;
+            let refused = old.demote(address(&new), TERMS, Deposal::never()).await;
             let Err(Error::RewindDataLossRisk {
                 divergence_bytes, ..
             }) = refused

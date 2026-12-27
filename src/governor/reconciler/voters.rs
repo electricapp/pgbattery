@@ -135,6 +135,11 @@ impl VoterWatch {
         Some((self.change.as_ref(), asked))
     }
 
+    /// An operator lets go of these voters still, and of no other.
+    pub(super) fn only_accept(&self, let_go: &BTreeSet<NodeId>) {
+        self.change.only_accept(let_go);
+    }
+
     /// Start over: this node leads no primary.
     pub(super) fn reset(&mut self) {
         self.proving = None;

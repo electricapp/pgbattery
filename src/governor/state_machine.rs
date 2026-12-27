@@ -992,6 +992,8 @@ impl ClusterState {
             } else {
                 crate::supervisor::LineageTerm::Unenforced
             },
+            // Nothing in the log says who else holds what a node confirmed.
+            in_place: false,
         }
     }
 

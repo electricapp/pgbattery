@@ -241,7 +241,7 @@ impl Supervisor {
     pub async fn initialize(&mut self) -> Result<()> {
         let incoming = data_dir::begin(&self.config.pg_data_dir).await?;
         self.init_db(&incoming).await?;
-        data_dir::finish(&self.config.pg_data_dir).await
+        self.replace_with(&incoming).await
     }
 
     /// Start `PostgreSQL` on an existing data directory. A primary that did not
@@ -258,6 +258,7 @@ impl Supervisor {
     /// postmaster refused it; otherwise configuration, launch, or readiness
     /// failures.
     pub async fn start(&mut self) -> Result<()> {
+        self.complete_replacement().await?;
         self.rewrite_auto_conf(without_sync_name).await?;
 
         // Always reconnect SQL client after PostgreSQL restarts.

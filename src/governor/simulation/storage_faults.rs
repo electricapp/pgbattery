@@ -167,8 +167,8 @@ impl World {
         self.hosts.iter().filter(|host| host.is_refused()).count()
     }
 
-    /// Whether a node that runs lost WAL to a rewind cut short, which one that
-    /// no restart brings back may be the last to hold.
+    /// Whether a node that runs lost WAL to a backup put in its directory's
+    /// place, which one that no restart brings back may be the last to hold.
     pub(super) fn waits_for_a_refused(&self) -> bool {
         let mut running = self.hosts.iter().filter(|host| !host.is_refused());
         self.refused() > 0 && running.any(|host| host.data().gave_up())
@@ -256,6 +256,8 @@ impl World {
         let mut replays = data.replays().into_iter();
         let confirmed = replays.any(|(at, write)| at >= from && owed.contains(&write));
         data.lose_wal_from(from);
+        let left = data.writes().into_iter().collect();
+        self.history.has_left(node, &left);
         if confirmed {
             self.history.reached(Situation::ConfirmedWalLost);
         }

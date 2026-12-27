@@ -2907,14 +2907,15 @@ async fn probe_primary_major(
     parse_postgres_major(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Wipe local PGDATA and `pg_basebackup` from the primary (standby rejoin).
+/// `pg_basebackup` from the primary beside local PGDATA, and put that in its
+/// place once it is whole (standby rejoin).
 ///
 /// Binaries are selected by the major the primary actually serves, probed
-/// before anything is wiped — see [`rejoin_bindir_for_primary`].
+/// before anything is stopped — see [`rejoin_bindir_for_primary`].
 ///
 /// # Errors
-/// Unprobeable primary, missing bindir for its major, stop, wipe,
-/// basebackup, or start failures.
+/// Unprobeable primary, missing bindir for its major, no room for a second
+/// copy, stop, basebackup, or start failures.
 pub async fn run_standby_rebasebackup(
     supervisor: &mut crate::supervisor::Supervisor,
     bin_dirs: &BTreeMap<String, PathBuf>,
@@ -2942,12 +2943,14 @@ pub async fn run_standby_rebasebackup(
         .stop()
         .await
         .map_err(|e| anyhow::anyhow!("stop before rebasebackup: {e}"))?;
-    supervisor.forget_given_up().await?;
 
+    let source = tokio::net::lookup_host((leader_host, leader_port)).await?;
+    let source = source.into_iter().next();
+    supervisor
+        .refuse_without_room(source.context("the primary has no address")?)
+        .await?;
     let data = supervisor.data_dir().to_path_buf();
     let incoming = data_dir::begin(&data).await?;
-
-    supervisor.retarget_paths(new_bindir.to_path_buf(), data.clone());
 
     // After pg_upgrade the primary has no physical slots. Create the
     // canonical replica_<id> slot before pg_basebackup -S requires it.
@@ -3000,13 +3003,15 @@ pub async fn run_standby_rebasebackup(
         .await
         .context("pg_basebackup rejoin")?;
     if !output.status.success() {
+        data_dir::abandon(&data).await?;
         bail!(
             "pg_basebackup rejoin failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    data_dir::finish(&data).await?;
+    supervisor.replace_with(&incoming).await?;
+    supervisor.retarget_paths(new_bindir.to_path_buf(), data);
 
     supervisor
         .start()

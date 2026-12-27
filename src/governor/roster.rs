@@ -59,6 +59,15 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// What taking a member out came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removed {
+    /// How many voters are left, if it was one.
+    pub voters_left: Option<usize>,
+    /// The acknowledged writes that an operator gave up with it.
+    pub given_up: Option<String>,
+}
+
 /// What a member is after a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -307,16 +316,11 @@ impl Roster {
         }
     }
 
-    /// Take a member out, with its replicated record. Returns how many voters
-    /// are left, if it was one.
+    /// Take a member out, with its replicated record.
     ///
     /// # Errors
     /// It may not be removed, or the change did not commit.
-    pub async fn remove(
-        &self,
-        id: NodeId,
-        accept_write_loss: bool,
-    ) -> Result<Option<usize>, Refusal> {
+    pub async fn remove(&self, id: NodeId, accept_write_loss: bool) -> Result<Removed, Refusal> {
         let _guard = self.lock.lock().await;
         let seen = self.led()?;
         if id == self.node_id {
@@ -348,7 +352,10 @@ impl Roster {
             )));
         }
         self.forget(id).await;
-        Ok(left)
+        Ok(Removed {
+            voters_left: left,
+            given_up: self.voter_change.given_up_with(id),
+        })
     }
 
     /// Drop a removed node's voter intent and any upgrade's wait for its

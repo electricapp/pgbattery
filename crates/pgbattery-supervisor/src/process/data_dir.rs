@@ -1,34 +1,60 @@
-//! Whether PGDATA holds a database, and replacing what it holds.
+//! Whether PGDATA holds a database, and putting another in its place.
 //!
-//! `initdb`, `pg_basebackup` and a recursive delete each work file by file, so
-//! one cut short leaves a directory `PostgreSQL` will not open. Here
-//! `PG_VERSION` is the last file to arrive and the first to go: a directory
-//! without it holds no database, whatever else is in it, and is free to fill.
+//! The one that is there may be the last copy of an acknowledged write but the
+//! leader's. So the new one is written beside it, and one rename says that it is
+//! whole. Until then the old one is as it was, and from then on every start goes
+//! on putting the new one in place, however often it is cut short.
+//!
+//! `initdb` works file by file, and so does a recursive delete. A directory
+//! without `PG_VERSION` holds no database, whatever else is in it.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pgbattery_core::{Error, Result};
 
 const VERSION: &str = "PG_VERSION";
-/// `PG_VERSION` while the directory is between two databases.
+/// `PG_VERSION` of a database that a rewind left half done.
 const VERSION_ASIDE: &str = ".pgbattery-version-aside";
-/// Where a new database is written: inside PGDATA, which is often a mount of
-/// its own, so that moving it into place is a rename.
-const INCOMING: &str = ".pgbattery-incoming";
+/// How the directory a new database is written in begins: inside PGDATA, which
+/// is often a mount of its own, so that moving it into place is a rename. No
+/// two are called the same, since a program that outlived its process may
+/// still write to the last one.
+const INCOMING: &str = ".pgbattery-incoming-";
+/// The new database once it is whole, with the old one still around it.
+const WHOLE: &str = ".pgbattery-whole";
+/// What is yet to be moved of it, once the old one is gone.
+const PLACING: &str = ".pgbattery-placing";
 
-/// Whether `dir` holds a database.
+/// Whether `dir` holds a database, be it one that has yet to be put in place.
 ///
 /// # Errors
 /// The directory could not be read. That is no evidence of an empty one, which
 /// a clone would replace.
 pub fn holds_database(dir: &Path) -> io::Result<bool> {
-    dir.join(VERSION).try_exists()
+    Ok(dir.join(VERSION).try_exists()? || is_committed(dir)?)
 }
 
-/// Whether there is nothing in `dir`, or no `dir`. One between two databases
-/// is not empty.
+/// Whether a new database is whole in `dir` and has yet to be put in place.
+///
+/// # Errors
+/// The directory could not be read.
+pub(super) fn is_committed(dir: &Path) -> io::Result<bool> {
+    Ok(dir.join(WHOLE).try_exists()? || dir.join(PLACING).try_exists()?)
+}
+
+/// Where the control file is of the database that `dir` holds, or is to hold
+/// once [`complete`] is through; `None` without one.
+pub(super) fn with_control_file(dir: &Path) -> Option<PathBuf> {
+    let places = [dir.join(WHOLE), dir.join(PLACING), dir.to_path_buf()];
+    let mut places = places.into_iter();
+    places.find(|place| place.join("global/pg_control").exists())
+}
+
+/// Whether there is nothing in `dir`, or no `dir`. One with a new database on
+/// its way is not empty.
 pub(crate) fn is_empty(dir: &Path) -> bool {
     match fs::read_dir(dir) {
         Ok(mut entries) => entries.next().is_none(),
@@ -36,77 +62,132 @@ pub(crate) fn is_empty(dir: &Path) -> bool {
     }
 }
 
-/// Give up the database in `dir`, if it holds one. Its files stay until
-/// [`begin`].
+/// Say that what is in `dir` is no database any more. Its files stay until
+/// another is in place.
 ///
 /// # Errors
-/// It could not be given up, and the directory may still hold it.
+/// It could not be said, and the directory may still pass for one.
 pub fn give_up(dir: &Path) -> io::Result<()> {
-    if holds_database(dir)? {
+    if dir.join(VERSION).try_exists()? {
         fs::rename(dir.join(VERSION), dir.join(VERSION_ASIDE))?;
         sync(dir)?;
     }
     Ok(())
 }
 
-/// Clear `dir` for a new database, and name the empty directory to write it
-/// in, whole and synced. It is in place once [`finish`] returns.
+/// Name an empty directory to write a new database in, whole and synced. What
+/// `dir` holds stays.
 ///
 /// # Errors
-/// Something could not be removed; what is left holds no database.
+/// The directory could not be made.
 pub async fn begin(dir: &Path) -> Result<PathBuf> {
-    on_disk(dir, make_room).await?;
-    Ok(dir.join(INCOMING))
+    on_disk(dir, |dir| {
+        fs::create_dir_all(dir)?;
+        place(dir)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_err(io::Error::other)?.as_nanos();
+        let incoming = dir.join(format!("{INCOMING}{now}"));
+        fs::create_dir(&incoming)?;
+        sync(dir)?;
+        Ok(incoming)
+    })
+    .await
 }
 
-/// Move the database written since [`begin`] into place.
+/// Remove what was written since [`begin`]: it takes the room of the database
+/// that stays, and of whatever else is on its disk.
 ///
 /// # Errors
-/// It could not be moved; the directory holds no database.
-pub async fn finish(dir: &Path) -> Result<()> {
-    on_disk(dir, publish).await
-}
-
-/// `dir` itself stays, since a volume may be mounted there, and is never empty
-/// on the way.
-fn make_room(dir: &Path) -> io::Result<()> {
-    let incoming = dir.join(INCOMING);
-    fs::create_dir_all(dir)?;
-    give_up(dir)?;
-    fs::create_dir_all(&incoming)?;
-    sync(dir)?;
-    remove_entries(dir, Some(INCOMING))?;
-    remove_entries(&incoming, None)
-}
-
-fn remove_entries(dir: &Path, except: Option<&str>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if except.is_some_and(|kept| entry.file_name() == kept) {
-            continue;
+/// Some of it could not be removed. The next [`begin`] tries again.
+pub async fn abandon(dir: &Path) -> Result<()> {
+    on_disk(dir, |dir| {
+        if dir.try_exists()? {
+            remove_incoming(dir)?;
         }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
+        Ok(())
+    })
+    .await
+}
+
+/// The database in `incoming`, which [`begin`] named, is whole, and replaces
+/// what `dir` holds.
+///
+/// # Errors
+/// It may not have been said. The next [`complete`] goes by what is there.
+pub(super) async fn commit(dir: &Path, incoming: &Path) -> Result<()> {
+    let incoming = incoming.to_path_buf();
+    on_disk(dir, move |dir| {
+        sync(&incoming)?;
+        fs::rename(&incoming, dir.join(WHOLE))?;
+        sync(dir)
+    })
+    .await
+}
+
+/// Put a committed database in place, going on from wherever that was cut
+/// short, and remove what is left of one that never was whole. No server may
+/// run in `dir`.
+///
+/// # Errors
+/// It is still not done.
+pub(super) async fn complete(dir: &Path) -> Result<()> {
+    on_disk(dir, |dir| {
+        if dir.try_exists()? {
+            place(dir)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// `dir` itself stays, since a volume may be mounted there. Each step may be
+/// the last before a power cut, and is taken again after one: whatever is
+/// around [`WHOLE`] is old, and whatever is around [`PLACING`] is new.
+fn place(dir: &Path) -> io::Result<()> {
+    let (whole, placing) = (dir.join(WHOLE), dir.join(PLACING));
+    if whole.try_exists()? {
+        for entry in entries(dir)? {
+            if entry != whole {
+                remove(&entry)?;
+            }
+        }
+        sync(dir)?;
+        fs::rename(&whole, &placing)?;
+        sync(dir)?;
+    }
+    if placing.try_exists()? {
+        for entry in entries(&placing)? {
+            let name = entry.strip_prefix(&placing).map_err(io::Error::other)?;
+            fs::rename(&entry, dir.join(name))?;
+        }
+        sync(dir)?;
+        fs::remove_dir(&placing)?;
+        sync(dir)?;
+    }
+    remove_incoming(dir)
+}
+
+fn remove_incoming(dir: &Path) -> io::Result<()> {
+    for entry in entries(dir)? {
+        let name = entry.file_name().unwrap_or_default();
+        if name.to_string_lossy().starts_with(INCOMING) {
+            remove(&entry)?;
         }
     }
     Ok(())
 }
 
-/// Each rename may be the last before a power cut.
-fn publish(dir: &Path) -> io::Result<()> {
-    let incoming = dir.join(INCOMING);
-    let version = dir.join(VERSION_ASIDE);
-    fs::rename(incoming.join(VERSION), &version)?;
-    let rest = fs::read_dir(&incoming)?.collect::<io::Result<Vec<_>>>()?;
-    for entry in rest {
-        fs::rename(entry.path(), dir.join(entry.file_name()))?;
+fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = fs::read_dir(dir)?;
+    entries.map(|entry| Ok(entry?.path())).collect()
+}
+
+fn remove(entry: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(entry)?.is_dir() {
+        fs::remove_dir_all(entry)
+    } else {
+        fs::remove_file(entry)
     }
-    fs::remove_dir(&incoming)?;
-    sync(dir)?;
-    fs::rename(version, dir.join(VERSION))?;
-    sync(dir)
 }
 
 fn sync(dir: &Path) -> io::Result<()> {
@@ -115,10 +196,10 @@ fn sync(dir: &Path) -> io::Result<()> {
 
 /// Off the runtime's threads: a PGDATA can hold gigabytes, and unlinking them
 /// there would stall the lease tick.
-async fn on_disk(
+async fn on_disk<T: Send + 'static>(
     dir: &Path,
-    work: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
-) -> Result<()> {
+    work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+) -> Result<T> {
     let owned = dir.to_path_buf();
     tokio::task::spawn_blocking(move || work(&owned))
         .await
@@ -136,58 +217,127 @@ mod tests {
 
     use super::*;
 
-    fn write_database(dir: &Path) {
+    /// A database whose one table holds `rows`.
+    fn write_database(dir: &Path, rows: &str) {
         fs::write(dir.join(VERSION), "18\n").unwrap();
         fs::create_dir(dir.join("base")).unwrap();
-        fs::write(dir.join("base/1"), "rows").unwrap();
+        fs::write(dir.join("base/1"), rows).unwrap();
+    }
+
+    /// `dir` holds one database and nothing else; its rows.
+    fn rows(dir: &Path) -> String {
+        assert!(holds_database(dir).unwrap());
+        let mut there = entries(dir).unwrap();
+        there.sort();
+        assert_eq!(there, [dir.join(VERSION), dir.join("base")]);
+        fs::read_to_string(dir.join("base/1")).unwrap()
     }
 
     #[tokio::test]
-    async fn a_replaced_directory_holds_the_new_database_and_nothing_else() {
+    async fn a_new_database_replaces_the_old_one_and_all_that_was_there() {
         let dir = tempfile::tempdir().unwrap();
-        write_database(dir.path());
-        fs::write(dir.path().join("old"), "").unwrap();
-        write_database(&begin(dir.path()).await.unwrap());
-        finish(dir.path()).await.unwrap();
-        let mut names: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        names.sort();
-        assert_eq!(names, [VERSION, "base"]);
+        write_database(dir.path(), "old");
+        fs::write(dir.path().join("stray"), "").unwrap();
+        let incoming = begin(dir.path()).await.unwrap();
+        write_database(&incoming, "new");
+        commit(dir.path(), &incoming).await.unwrap();
+        complete(dir.path()).await.unwrap();
+        assert_eq!(rows(dir.path()), "new");
     }
 
-    /// A move that stops at any file, here at one it cannot make, must not
-    /// leave what is there looking whole.
-    #[test]
-    fn a_move_into_place_cut_short_leaves_no_database() {
-        let dir = tempfile::tempdir().unwrap();
-        let incoming = dir.path().join(INCOMING);
-        fs::create_dir(&incoming).unwrap();
-        write_database(&incoming);
-        fs::create_dir_all(dir.path().join("base/in-the-way")).unwrap();
-        publish(dir.path()).unwrap_err();
-        assert!(!holds_database(dir.path()).unwrap());
-        assert!(!is_empty(dir.path()));
+    /// Whether the copy failed, or the process died in it.
+    #[tokio::test]
+    async fn a_new_database_that_never_was_whole_leaves_the_old_one() {
+        for died in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_database(dir.path(), "old");
+            write_database(&begin(dir.path()).await.unwrap(), "half");
+            assert_eq!(entries(dir.path()).unwrap().len(), 3);
+            if died {
+                complete(dir.path()).await.unwrap();
+            } else {
+                abandon(dir.path()).await.unwrap();
+            }
+            assert_eq!(rows(dir.path()), "old");
+        }
     }
 
-    /// Nor may it read as empty: a voter would grant every candidate, for
-    /// writes that it has just deleted.
-    #[test]
-    fn an_emptying_cut_short_leaves_no_database_and_no_empty_directory() {
+    /// What a power cut can leave from the rename that commits on: how much of
+    /// the old database is gone, or how much of the new one is moved.
+    #[tokio::test]
+    async fn a_replacement_cut_short_is_completed_from_the_new_database() {
+        let cuts: [(&str, &[&str]); 9] = [
+            (WHOLE, &[]),
+            (WHOLE, &[VERSION]),
+            (WHOLE, &["base/1"]),
+            (WHOLE, &["base/1", "base"]),
+            (WHOLE, &[VERSION, "base/1", "base"]),
+            (PLACING, &[]),
+            (PLACING, &[VERSION]),
+            (PLACING, &["base"]),
+            (PLACING, &[VERSION, "base"]),
+        ];
+        for (stage, done) in cuts {
+            let dir = tempfile::tempdir().unwrap();
+            let new = dir.path().join(stage);
+            fs::create_dir(&new).unwrap();
+            write_database(&new, "new");
+            if stage == WHOLE {
+                write_database(dir.path(), "old");
+            }
+            for name in done {
+                if stage == WHOLE {
+                    match dir.path().join(name) {
+                        file if file.is_file() => fs::remove_file(file).unwrap(),
+                        empty => fs::remove_dir(empty).unwrap(),
+                    }
+                } else {
+                    fs::rename(new.join(name), dir.path().join(name)).unwrap();
+                }
+            }
+            assert!(holds_database(dir.path()).unwrap(), "{stage} {done:?}");
+            // Cut short again, by a disk that takes no change, and then not.
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+            complete(dir.path()).await.unwrap_err();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(holds_database(dir.path()).unwrap(), "{stage} {done:?}");
+            complete(dir.path()).await.unwrap();
+            assert_eq!(rows(dir.path()), "new", "{stage} {done:?}");
+        }
+    }
+
+    /// One that a rewind left half done is there still, and holds no database.
+    /// Nor does it read as empty: a voter would grant every candidate, for
+    /// writes that it has just lost.
+    #[tokio::test]
+    async fn what_is_given_up_is_no_database_and_no_empty_directory() {
         let dir = tempfile::tempdir().unwrap();
         assert!(is_empty(dir.path()));
-        write_database(dir.path());
-        let base = dir.path().join("base");
-        fs::set_permissions(&base, fs::Permissions::from_mode(0o500)).unwrap();
-        make_room(dir.path()).unwrap_err();
-        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(base.join("1").exists());
+        write_database(dir.path(), "half old, half new");
+        give_up(dir.path()).unwrap();
         assert!(!holds_database(dir.path()).unwrap());
         assert!(!is_empty(dir.path()));
 
-        make_room(dir.path()).unwrap();
-        assert!(!is_empty(dir.path()));
+        let incoming = begin(dir.path()).await.unwrap();
+        write_database(&incoming, "new");
+        assert!(!holds_database(dir.path()).unwrap());
+        commit(dir.path(), &incoming).await.unwrap();
+        complete(dir.path()).await.unwrap();
+        assert_eq!(rows(dir.path()), "new");
+    }
+
+    /// A node asks to join by the lineage of what it holds, before anything puts
+    /// that in place.
+    #[test]
+    fn the_control_file_is_the_new_databases_from_the_commit_on() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(with_control_file(dir.path()), None);
+        for place in ["", PLACING, WHOLE] {
+            let place = dir.path().join(place);
+            fs::create_dir_all(place.join("global")).unwrap();
+            fs::write(place.join("global/pg_control"), "").unwrap();
+            assert_eq!(with_control_file(dir.path()), Some(place));
+        }
     }
 
     #[test]

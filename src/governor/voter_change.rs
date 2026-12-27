@@ -10,12 +10,13 @@
 //! Whoever changes the membership asks here. The leader's reconciler, which
 //! sets the sync list and sees what the standbys flush, answers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::raft::Precondition;
+use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::raft::TypeConfig;
@@ -72,9 +73,11 @@ impl std::fmt::Display for Refused {
                 return write!(
                     f,
                     "Nothing was changed: this leader has not opened, because it may lack \
-                     acknowledged writes. {known} A lost node may be the last to hold them: bring \
-                     it back if its disk is intact. Only if it is gone for good, remove it with \
-                     --accept-write-loss."
+                     acknowledged writes. {known} Any of these nodes may be the last to hold them: \
+                     bring back every one whose disk is intact. Only if one is gone for good, \
+                     remove it with --accept-write-loss. That gives up all that was confirmed past \
+                     the end of this leader's WAL, whichever of them confirmed it, and that no node \
+                     still has."
                 );
             }
             Answer::Closed {
@@ -143,6 +146,9 @@ enum Answer {
 pub struct VoterChange {
     asked: watch::Sender<Option<Asked>>,
     answer: watch::Sender<Answer>,
+    /// What was given up with each voter an operator let go of here, for
+    /// whoever takes it out in the end.
+    accepted: Mutex<BTreeMap<NodeId, String>>,
 }
 
 /// Shared handle.
@@ -221,6 +227,23 @@ impl VoterChange {
         if !self.is_allowed() {
             self.answer(asked, Answer::NoQuorum(silent));
         }
+    }
+
+    /// An operator lets go of `node`, and of what `given_up` says.
+    pub(super) fn accept(&self, node: NodeId, given_up: &str) {
+        self.accepted.lock().insert(node, given_up.to_string());
+    }
+
+    /// Only `let_go` are let go of still: one that answered after all was not
+    /// lost, nor what it held.
+    pub(super) fn only_accept(&self, let_go: &BTreeSet<NodeId>) {
+        let mut accepted = self.accepted.lock();
+        accepted.retain(|node, _| let_go.contains(node));
+    }
+
+    /// What was given up with `node`, which is taken out. Said once.
+    pub(super) fn given_up_with(&self, node: NodeId) -> Option<String> {
+        self.accepted.lock().remove(&node)
     }
 
     /// Say what a leader that is not cleared knows of the writes it may lack.

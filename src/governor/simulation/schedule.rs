@@ -25,6 +25,7 @@ use super::swarm::{self, MAX_TIMED, Mix, Schedule, Timings};
 use super::transcript::Transcript;
 use super::{STEP, Sabotage, switched_on};
 use crate::governor::DEFAULT_LEASE_DURATION;
+use crate::governor::reconciler::replication::required_sync_standbys;
 use crate::governor::state_machine::NodeId;
 
 /// Longer than the model takes to start a server.
@@ -87,6 +88,8 @@ pub(super) struct World {
     served: Option<Duration>,
     /// The nodes whose tables are read for the first time.
     pub(super) queried: BTreeSet<NodeId>,
+    /// The nodes that are lost for good, with their disks.
+    pub(super) lost: BTreeSet<NodeId>,
     _thread: SimulationThread,
 }
 
@@ -148,6 +151,7 @@ impl World {
             atlas: Atlas::default(),
             served: None,
             queried: BTreeSet::new(),
+            lost: BTreeSet::new(),
             _thread: thread,
         }
     }
@@ -258,7 +262,7 @@ impl World {
     /// V1: a quorum that can talk elects, opens and serves, whatever has
     /// become of the rest.
     ///
-    /// Unless one of it was replacing its directory. What it gave up may be the
+    /// Unless one of it holds less than it gave up, on a backup: that may be the
     /// last copy of a write but for one outside, which the others wait for. Nor
     /// is it owed by a quorum one of whose Raft stores is bad.
     fn quorum_serves(&mut self) {
@@ -268,11 +272,11 @@ impl World {
         let bound = service_bound(self.schedule.timings);
         let began = self.now;
         let quorum = self.schedule.quorum.clone();
-        let copies = |world: &Self| {
+        let gave_up = |world: &Self| {
             let mut members = world.hosts.iter().zip(world.members());
             members.any(|(host, id)| quorum.contains(&id) && host.data().gave_up())
         };
-        // A copy takes the time it takes.
+        // A clone takes the time it takes, but no more than nobody can spare.
         let mut waived = Duration::ZERO;
         let longest = Duration::from_millis(self.schedule.timings.copy_ms);
         while self.history.last_acked() <= from && self.history.violation().is_none() {
@@ -280,9 +284,9 @@ impl World {
             if at >= began + bound + waived {
                 break;
             }
-            let is_copying = copies(self);
+            let waits = self.waits_for_a_clone(&quorum);
             self.step();
-            if is_copying && waived < longest {
+            if waits && waived < longest {
                 waived += self.now.saturating_sub(at);
             }
         }
@@ -294,8 +298,8 @@ impl World {
             return;
         }
         let held: Vec<_> = quorum.iter().map(|id| self.host(*id).holds()).collect();
-        if !copies(self) {
-            let bound = bound.as_secs();
+        if !gave_up(self) {
+            let bound = (bound + waived).as_secs();
             self.verdict(
                 "V1",
                 format_args!(
@@ -307,6 +311,20 @@ impl World {
             self.history
                 .fault(self.now, format_args!("stalemate: {held:?}"));
         }
+    }
+
+    /// Whether the leader of `quorum` has too few standbys in it without those
+    /// that are cloning that very leader. One that clones anybody else is only
+    /// held up.
+    fn waits_for_a_clone(&self, quorum: &[NodeId]) -> bool {
+        let needed = required_sync_standbys(self.hosts.len() - 1);
+        let mut members = self.members().zip(&self.hosts);
+        members.any(|(leader, host)| {
+            let clones = self.history.cloning(leader);
+            let others = quorum.iter().filter(|id| **id != leader);
+            let free = others.filter(|id| !clones.contains(id)).count();
+            quorum.contains(&leader) && host.leads() && !clones.is_empty() && free < needed
+        })
     }
 
     /// A liveness verdict, unless a safety one already ended the run.

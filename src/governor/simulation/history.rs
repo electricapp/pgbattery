@@ -59,6 +59,10 @@ struct Record {
     /// Writes no failover may lose: each was acknowledged with a standby
     /// holding it, whatever mode the log names then or later.
     durable: BTreeSet<u64>,
+    /// The writes each node gave its word for and still has: it acknowledged
+    /// them, or said that it has flushed them. What a copy of another's
+    /// directory holds counts once its own server has said so.
+    word: BTreeMap<NodeId, BTreeSet<u64>>,
     /// The nodes whose applied log says async.
     committed_async: BTreeSet<NodeId>,
     /// Whether writes opened or a node's log changed mode since last asked.
@@ -85,6 +89,8 @@ struct Record {
     unopened: Option<NodeId>,
     /// What each node is in the middle of, by what its death would make of it.
     under_way: BTreeSet<(NodeId, Situation)>,
+    /// Whom each node is cloning that clones one.
+    cloning: BTreeMap<NodeId, NodeId>,
     coverage: Coverage,
 }
 
@@ -114,9 +120,24 @@ impl History {
         self.0.lock().under_way.remove(&(node, cut_short));
     }
 
+    /// `node` begins to clone `source`, or is done with it.
+    pub(super) fn clones(&self, node: NodeId, source: Option<NodeId>) {
+        let cloning = &mut self.0.lock().cloning;
+        cloning.remove(&node);
+        cloning.extend(source.map(|source| (node, source)));
+    }
+
+    /// Who is cloning `source`.
+    pub(super) fn cloning(&self, source: NodeId) -> BTreeSet<NodeId> {
+        let record = self.0.lock();
+        let of_it = record.cloning.iter().filter(|(_, from)| **from == source);
+        of_it.map(|(node, _)| *node).collect()
+    }
+
     pub(super) fn died(&self, node: NodeId) {
         self.stopped_running(node);
         let mut record = self.0.lock();
+        record.cloning.remove(&node);
         let cut_short = record.under_way.extract_if(.., |(on, _)| *on == node);
         for (_, situation) in cut_short.collect::<Vec<_>>() {
             record.coverage.reached(situation);
@@ -214,10 +235,54 @@ impl History {
         });
     }
 
-    /// An operator accepts to lose the writes that are not `kept`: those no
-    /// node has that is still there.
-    pub(super) fn let_go_of_all_but(&self, at: Duration, kept: &BTreeSet<u64>) {
+    /// `node` says to somebody that it holds `writes`.
+    pub(super) fn gave_word(&self, node: NodeId, writes: impl IntoIterator<Item = u64>) {
+        self.0.lock().word.entry(node).or_default().extend(writes);
+    }
+
+    /// `node` has a directory with `writes` in the place of its own, while
+    /// `leader` leads. What it no longer has of what it gave its word for has to
+    /// be with a third.
+    pub(super) fn replaced(
+        &self,
+        at: Duration,
+        node: NodeId,
+        leader: NodeId,
+        writes: &BTreeSet<u64>,
+    ) {
+        let last = {
+            let mut record = self.0.lock();
+            let word = record.word.entry(node).or_default();
+            let gone: BTreeSet<u64> = word
+                .extract_if(.., |write| !writes.contains(write))
+                .collect();
+            let elsewhere = record.given_by_others(&[node, leader]);
+            let owed = gone.intersection(&record.durable);
+            owed.copied().find(|write| !elsewhere.contains(write))
+        };
+        if let Some(write) = last {
+            let what = format!(
+                "node{node} gave up write {write}, which nobody but node{leader}, the leader, has"
+            );
+            self.violate(at, "W1", what);
+        }
+    }
+
+    /// The disk of `node` lost all but `writes`, by no doing of its own.
+    pub(super) fn has_left(&self, node: NodeId, writes: &BTreeSet<u64>) {
+        if let Some(word) = self.0.lock().word.get_mut(&node) {
+            word.retain(|write| writes.contains(write));
+        }
+    }
+
+    /// An operator lets go of `lost`, and with it of the writes that no other
+    /// node has: neither gave its word for, nor holds on one of the `disks`
+    /// that are left. A node whose clone has just taken its place has yet to say
+    /// a word.
+    pub(super) fn let_go_of(&self, at: Duration, lost: NodeId, disks: BTreeSet<u64>) {
         let mut record = self.0.lock();
+        let mut kept = record.given_by_others(&[lost]);
+        kept.extend(disks);
         record.let_go_at = at;
         let before = record.durable.len();
         record.durable.retain(|write| kept.contains(write));
@@ -453,6 +518,12 @@ impl History {
 }
 
 impl Record {
+    /// What a node other than `these` has and gave its word for.
+    fn given_by_others(&self, these: &[NodeId]) -> BTreeSet<u64> {
+        let others = self.word.iter().filter(|(node, _)| !these.contains(node));
+        others.flat_map(|(_, writes)| writes).copied().collect()
+    }
+
     fn line(&mut self, at: Duration, what: &dyn Display) {
         let line = format!("{:>7} ms  {what}", at.as_millis());
         self.digest(line.bytes().map(u64::from));

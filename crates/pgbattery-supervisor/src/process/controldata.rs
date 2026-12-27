@@ -29,10 +29,10 @@ const CONTROLDATA_SYSTEM_IDENTIFIER: &str = "Database system identifier";
 /// cannot read; an absent data directory is `Ok(None)`, since a node that has
 /// not been provisioned yet has no lineage rather than a broken one.
 pub async fn read_system_identifier(pg_bin_dir: &Path, pg_data_dir: &Path) -> Result<Option<u64>> {
-    if !pg_data_dir.join("global/pg_control").exists() {
+    let Some(database) = data_dir::with_control_file(pg_data_dir) else {
         return Ok(None);
-    }
-    let stdout = run_pg_controldata(pg_bin_dir, pg_data_dir).await?;
+    };
+    let stdout = run_pg_controldata(pg_bin_dir, &database).await?;
     parse_controldata_fields(&stdout)
         .get(CONTROLDATA_SYSTEM_IDENTIFIER)
         .and_then(|raw| raw.parse::<u64>().ok())

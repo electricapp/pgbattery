@@ -348,17 +348,28 @@ Rules that apply to every task, so they are not repeated per line:
   where the account of the work goes.
 
 Tasks carry no size estimate: every one of them is in scope now. The first
-eight are contracts that can be broken today or are not shown to hold, and go
+nine are contracts that can be broken today or are not shown to hold, and go
 before all others.
 
-- [ ] **Destroy no confirmed copy before another exists** (W1). After a hand-over
-      the old primary is rewound and gives up a complete copy. If the new leader
-      is lost for good before that is done, and the third node lags, the write is
-      gone. Shown on a real cluster.
+- [ ] **Destroy no confirmed copy before another exists** (W1). A clone is made
+      beside what a node holds, so a diverged node is safe and slow: it copies the
+      whole database, and needs room for two. Two paths still ask nobody. A backup
+      restored over a node's directory is older than what the node confirmed. And
+      the removal of a voter takes its copy away by what `pg_stat_replication`
+      says of the others, where a dead connection stays listed for a while.
       **Done when** no path gives up a directory with writes this node gave its
       word for, unless a voter besides the leader has them or a complete new copy
-      stands beside the old one; the simulation checks that after every step, and
-      a planted bug on each path is caught.
+      stands beside the old one; a node rewinds in place where the log says that
+      one does; `tla/` has that protocol; the simulation checks the rule after
+      every step, and a planted bug on each path is caught.
+
+- [ ] **Clone a database that has tablespaces** (V2). `pg_basebackup` writes each
+      to the path it has on the leader, which on this node is the old one, and
+      refuses it because it is not empty. A node that has to be cloned never
+      comes back.
+      **Done when** a clone writes them beside the old ones, a replacement cut
+      short anywhere leaves either all of the old or all of the new, the room is
+      checked on each of their disks, and a test on a real server has one.
 
 - [ ] **Let nothing hold the fence up** (L1, L2). It ends last and kills a server
       it cannot close, but it shares its threads with everything else: on a host

@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use pgbattery_core::{Error, GivenUp, Result, Rewind, WalEnd};
 
-use super::standing::{Divergence, WalStanding};
 use super::{Supervisor, data_dir};
 
 /// Where a supervisor keeps its [`GivenUp`].
@@ -137,32 +136,6 @@ impl Supervisor {
         }
     }
 
-    /// Before this directory is cleared for a copy of `leader`'s: give up what
-    /// both hold. Past the point where the two part nothing was acknowledged,
-    /// or that leader would not have been cleared.
-    ///
-    /// Without a record this node says nothing until the copy is whole. That is
-    /// so where it cannot tell: a stopped standby knows what it replayed and not
-    /// what it had received, and a crashed primary not what it lost.
-    pub(super) async fn give_up_for(&self, leader: SocketAddr) -> Result<()> {
-        if !data_dir::holds_database(&self.config.pg_data_dir)? || self.on_record().await?.is_some()
-        {
-            return Ok(());
-        }
-        self.take_wal_only_from(None).await?;
-        let shared = match self.standing_against(leader).await {
-            WalStanding::Past(Divergence { fork, .. }) => Some(fork),
-            WalStanding::On if self.has_postmaster() => self.session.wal_end().await?,
-            WalStanding::On | WalStanding::Short | WalStanding::Unplaced | WalStanding::Unknown => {
-                None
-            }
-        };
-        match shared {
-            Some(end) => self.give_up(end, Rewind::None).await,
-            None => Ok(()),
-        }
-    }
-
     /// Stop, to have a backup put in this directory's place, which may be older
     /// than what this node confirmed.
     ///
@@ -211,74 +184,18 @@ impl Supervisor {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
-    use super::super::LineageTerm;
     use super::super::fakes::supervisor_running;
     use super::*;
 
-    /// A disk that takes no more writes.
-    #[derive(Debug)]
-    struct Full;
-
-    impl GivenUpStore for Full {
-        fn load(&self) -> Result<Option<GivenUp>> {
-            Ok(None)
-        }
-
-        fn save(&self, _: Option<GivenUp>) -> Result<()> {
-            Err(Error::Storage("no space left on device".to_string()))
-        }
-    }
-
-    /// The directory may hold the last copy of an acknowledged write but the
-    /// leader's, and nothing would say so.
+    /// Whatever is given up later was not confirmed since.
     #[tokio::test]
-    async fn no_directory_is_cleared_that_is_not_on_record() {
+    async fn the_first_record_says_how_much_was_given_up() {
         let dir = tempfile::tempdir().unwrap();
-        // It stopped on timeline 1, 272 bytes past where the leader left that.
-        let mut supervisor = supervisor_running(
-            dir.path(),
-            &[
-                (
-                    "pg_controldata",
-                    "echo 'Database cluster state: shut down'\n\
-                     echo 'Latest checkpoint location: 0/4002000'\n\
-                     echo \"Latest checkpoint's TimeLineID: 1\"",
-                ),
-                (
-                    "psql",
-                    "case \"$*\" in\n\
-                     *history*) printf '00000002|0/5003A10\\n1\\t0/4001EF0\\treason\\n' ;;\n\
-                     *) echo 7000 ;;\n\
-                     esac",
-                ),
-                ("pg_basebackup", "exit 1"),
-            ],
-        );
-        let data = supervisor.config.pg_data_dir.clone();
-        std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
-        let leader = "127.0.0.1:5434".parse().unwrap();
-
-        let kept = std::mem::replace(&mut supervisor.given_up, Arc::new(Full));
-        let clone = supervisor.reprovision_from(leader, LineageTerm::Unenforced);
-        clone.await.unwrap_err();
-        assert!(data_dir::holds_database(&data).unwrap());
-
-        supervisor.given_up = kept;
-        let (timeline, lsn) = (1, 0x0400_1EF0);
-        let shared = WalEnd { timeline, lsn };
-        // The second finds the directory that the first emptied.
-        for _ in 0..2 {
-            let clone = supervisor.reprovision_from(leader, LineageTerm::Unenforced);
-            clone.await.unwrap_err();
-            assert!(!data_dir::holds_database(&data).unwrap());
-            assert_eq!(supervisor.given_up().await.unwrap(), Some(shared));
-        }
-
-        // Whatever is given up next was not confirmed since.
-        for lsn in [0, u64::MAX] {
-            let next = WalEnd { timeline, lsn };
-            supervisor.give_up(next, Rewind::None).await.unwrap();
-            assert_eq!(supervisor.given_up().await.unwrap(), Some(shared));
+        let supervisor = supervisor_running(dir.path(), &[]);
+        let at = |lsn| WalEnd { timeline: 1, lsn };
+        for lsn in [700, 0, u64::MAX] {
+            supervisor.give_up(at(lsn), Rewind::None).await.unwrap();
+            assert_eq!(supervisor.given_up().await.unwrap(), Some(at(700)));
         }
     }
 

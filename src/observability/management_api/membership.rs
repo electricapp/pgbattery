@@ -166,8 +166,8 @@ pub(super) async fn remove_node(
 ) -> MembershipHttpResponse {
     info!(node_id, "Processing remove request");
     let removed = state.roster.remove(node_id, query.accept_write_loss).await;
-    let voters_left = match removed {
-        Ok(left) => left,
+    let removed = match removed {
+        Ok(removed) => removed,
         Err(refusal) => return refused(&state, &refusal),
     };
     if let Some(postgres) = &state.postgres_manager
@@ -179,10 +179,16 @@ pub(super) async fn remove_node(
     done(
         &state,
         format!(
-            "Node {node_id} removed from cluster{}",
-            what_two_voters_mean(voters_left)
+            "Node {node_id} removed from cluster{}{}",
+            what_two_voters_mean(removed.voters_left),
+            what_it_cost(removed.given_up.as_deref())
         ),
     )
+}
+
+/// What the operator gave up who let go of a lost voter, for the answer.
+fn what_it_cost(given_up: Option<&str>) -> String {
+    given_up.map_or_default(|given_up| format!(". {given_up}"))
 }
 
 /// What the operator who took a voter out of three has now, for the answer.

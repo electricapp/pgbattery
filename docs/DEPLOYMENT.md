@@ -13,6 +13,11 @@
   with SQLSTATE 08006 instead of moving it. `CREATE TEMP TABLE … AS` over a
   query with `IGNORE NULLS` is one. `REPACK` is not: it leaves nothing behind.
   The startup log and `pgbattery doctor` report a server newer than the parser.
+- Room on every node's data disk for the database twice. A node whose WAL runs
+  past the new leader's history after a failover, or that lacks WAL the leader no
+  longer has, is cloned. What it holds may be the last copy of an acknowledged
+  write, so the clone is written beside it and takes its place once it is whole.
+  Without the room the node stays out, and says so ([RUNBOOK.md](RUNBOOK.md) §5).
 - Ports open between nodes: `5432` (clients), `5433` (Raft), `5434`
   (internal PG), `9090` (metrics), `9091` (management).
 - Set a shared management API token on every node:

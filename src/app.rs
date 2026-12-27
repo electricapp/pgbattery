@@ -168,6 +168,9 @@ impl App {
             fence_rx,
         } = Self::create_runtime_channels();
 
+        // A clone that the last process died in may have filled the disk, and the
+        // Raft store may be on the same one.
+        data_dir::abandon(&self.config.pg_data_dir).await?;
         let (storage, storage_path) = self.init_raft_storage()?;
         self.warn_if_storage_contends(&storage_path)?;
         self.validate_management_api_security()?;
@@ -176,13 +179,17 @@ impl App {
             .has_membership()
             .map_err(|e| anyhow::anyhow!("Failed to read Raft membership from storage: {e}"))?;
 
+        let mut supervisor =
+            Supervisor::new(self.config.supervisor_config(), Arc::new(storage.clone()));
+        // Whatever reads the directory from here on finds one database there, and
+        // no record of the one before.
+        supervisor.complete_replacement().await?;
+
         let place = {
             let (peers, addrs) = (HttpPeers::new(&self.config)?, self.peer_addrs());
             startup::place(&peers, &addrs, self.config.node_id, is_member, start).await?
         };
 
-        let mut supervisor =
-            Supervisor::new(self.config.supervisor_config(), Arc::new(storage.clone()));
         let server = supervisor.server_guard();
         let found_primary = self.start_supervisor(&mut supervisor, place).await?;
 

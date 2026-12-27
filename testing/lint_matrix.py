@@ -85,7 +85,7 @@ DEFAULT_TRANSFER_RETRY_SEC = 60
 """`ci_runner.py`'s default `retry_sec` for a transfer_leadership step."""
 
 MIN_TRANSFER_RETRY_SEC = 30
-"""Floor for that budget: a demote stops PostgreSQL, may run pg_rewind, and
+"""Floor for that budget: a demote clones the leader, stops PostgreSQL, and
 restarts into recovery, and the target refuses the transfer throughout."""
 
 # Optional scripts are checked only if they exist (skeletons during build-out).

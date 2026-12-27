@@ -2,21 +2,21 @@
 //! and the probes of the leader and of local replay that decide which.
 
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::constants::PG_CTL_PROMOTE_TIMEOUT_MS;
-use pgbattery_core::{Error, ReplicationSlot, Result, Rewind, parse_hex32, parse_lsn};
+use pgbattery_core::{Error, ReplicationSlot, Result, parse_hex32, parse_lsn};
 use tokio::fs;
 use tokio::process::Command;
 
+use super::clone::Deposal;
 use super::config_files::{SYNC_NAME, conninfo_address, with_auto_conf_setting};
 use super::data_dir;
 use super::rewind::{RewindOutcome, RewindRecovery, former_primary_rewound, rewind_recovery};
 use super::settle::NO_STANDBY;
 use super::standing::{Divergence, WalStanding};
-use super::{PostmasterState, Supervisor, SupervisorConfig, bounded_peer_conninfo};
+use super::{PostmasterState, Supervisor, SupervisorConfig};
 use crate::program;
 
 #[cfg(kani)]
@@ -83,6 +83,10 @@ pub struct FollowTerms {
     pub async_through: u32,
     /// Which lineage a followed or cloned source must serve.
     pub lineage: LineageTerm,
+    /// Whether enough others hold what this node confirmed for it to rewind
+    /// its directory in place, which leaves it without a copy until that is
+    /// done. Otherwise it clones the leader's beside it.
+    pub in_place: bool,
 }
 
 /// Which `PostgreSQL` lineage a standby may follow or clone.
@@ -101,7 +105,7 @@ pub enum LineageTerm {
 /// The address a leader view names is a proxy for "this cluster's primary";
 /// the lineage is the fact. Unknown on either side proves nothing, and a
 /// node that cannot prove it waits rather than stops or discards.
-const fn serves_cluster_lineage(term: LineageTerm, source: Option<u64>) -> bool {
+pub(super) const fn serves_cluster_lineage(term: LineageTerm, source: Option<u64>) -> bool {
     match term {
         LineageTerm::Unenforced => true,
         LineageTerm::Committed(committed) => {
@@ -660,6 +664,7 @@ impl Supervisor {
         &mut self,
         new_leader_addr: SocketAddr,
         terms: FollowTerms,
+        deposed: &mut Deposal,
     ) -> Result<Followed> {
         self.take_wal_only_from(Some(new_leader_addr)).await?;
         let (action, followed) = self
@@ -679,7 +684,7 @@ impl Supervisor {
                 return Ok(Followed::Deferred);
             }
             StandbyAction::Reprovision => {
-                self.reprovision_from(new_leader_addr, terms.lineage)
+                self.reprovision_from(new_leader_addr, terms.lineage, deposed)
                     .await?;
                 return Ok(followed);
             }
@@ -711,6 +716,11 @@ impl Supervisor {
                     self.take_wal_only_from(None).await?;
                     return Err(refused);
                 }
+                if !terms.in_place {
+                    self.reprovision_from(new_leader_addr, terms.lineage, deposed)
+                        .await?;
+                    return Ok(followed);
+                }
                 // Both read while PG is still up: the divergence gate's local
                 // LSN, and where replay goes next, which decides what to do
                 // with a directory pg_rewind finds nothing to discard in.
@@ -722,7 +732,7 @@ impl Supervisor {
                     "Standby is past the leader's history - running pg_rewind"
                 );
                 match self
-                    .rewind_onto_leader(new_leader_addr, pre_stop_lsn, terms)
+                    .rewind_onto_leader(new_leader_addr, pre_stop_lsn, terms, deposed)
                     .await?
                 {
                     RewindOutcome::Reprovisioned => return Ok(followed),
@@ -733,9 +743,7 @@ impl Supervisor {
                         if streaming_gap_action(can_continue) == StandbyAction::Reprovision =>
                     {
                         report_wal_hole(new_leader_addr);
-                        // Its control file does not say it received this much.
-                        self.give_up(fork, Rewind::None).await?;
-                        self.reprovision_from(new_leader_addr, terms.lineage)
+                        self.reprovision_from(new_leader_addr, terms.lineage, deposed)
                             .await?;
                         return Ok(followed);
                     }
@@ -774,7 +782,11 @@ impl Supervisor {
     /// Start as a standby of `leader`, and give it its sync name at once if it
     /// can show in time that it may have it: until then commits may wait for
     /// this standby alone. Anything else is left to the next pass.
-    async fn start_on(&mut self, leader: SocketAddr, lineage: LineageTerm) -> Result<()> {
+    pub(super) async fn start_on(
+        &mut self,
+        leader: SocketAddr,
+        lineage: LineageTerm,
+    ) -> Result<()> {
         // A crashed primary follows nobody before it has shown that it lost
         // nothing.
         if !self.crashed_as_primary().await {
@@ -802,6 +814,7 @@ impl Supervisor {
         &mut self,
         leader: SocketAddr,
         lineage: LineageTerm,
+        deposed: &mut Deposal,
     ) -> Result<Followed> {
         let recycled = self.wal_recycled.load(Ordering::Acquire);
         if recycled || self.lost_its_source(leader).await? {
@@ -810,7 +823,7 @@ impl Supervisor {
             } else {
                 tracing::warn!(%leader, "The leader this node was rewound onto leads no longer");
             }
-            self.reprovision_from(leader, lineage).await?;
+            self.reprovision_from(leader, lineage, deposed).await?;
             return Ok(Followed::Settled);
         }
         self.attach_without_sync_name(leader).await?;
@@ -824,6 +837,7 @@ impl Supervisor {
         new_leader_addr: SocketAddr,
         Divergence { held, fork }: Divergence,
         terms: FollowTerms,
+        deposed: &mut Deposal,
     ) -> Result<()> {
         if let Err(refused) = self
             .judge_discard(held.lsn, fork, terms.async_through)
@@ -832,8 +846,13 @@ impl Supervisor {
             self.follow_nobody().await?;
             return Err(refused);
         }
+        if !terms.in_place {
+            return self
+                .reprovision_from(new_leader_addr, terms.lineage, deposed)
+                .await;
+        }
         let outcome = self
-            .rewind_onto_leader(new_leader_addr, Some(held.lsn), terms)
+            .rewind_onto_leader(new_leader_addr, Some(held.lsn), terms, deposed)
             .await?;
         if outcome != RewindOutcome::Reprovisioned {
             self.start_on(new_leader_addr, terms.lineage).await?;
@@ -855,19 +874,22 @@ impl Supervisor {
         &mut self,
         new_leader_addr: SocketAddr,
         terms: FollowTerms,
+        deposed: &mut Deposal,
     ) -> Result<()> {
         let lineage = terms.lineage;
         if !data_dir::holds_database(&self.config.pg_data_dir)?
             || self.lost_its_source(new_leader_addr).await?
         {
-            return self.reprovision_from(new_leader_addr, lineage).await;
+            return self
+                .reprovision_from(new_leader_addr, lineage, deposed)
+                .await;
         }
         let check = self.check_timeline_state(new_leader_addr, lineage).await;
         if former_primary_action(check) == FormerPrimaryAction::Rewind
             && let WalStanding::Past(divergence) = self.standing_against(new_leader_addr).await
         {
             return self
-                .rewind_stopped_node(new_leader_addr, divergence, terms)
+                .rewind_stopped_node(new_leader_addr, divergence, terms, deposed)
                 .await;
         }
         // A clean stop says where a standby's replay ended and not what it had
@@ -896,7 +918,8 @@ impl Supervisor {
             new_leader = %new_leader_addr,
             "PostgreSQL will not open on this data directory — rebuilding it from the leader"
         );
-        self.reprovision_from(new_leader_addr, lineage).await
+        self.reprovision_from(new_leader_addr, lineage, deposed)
+            .await
     }
 
     /// Demote this node to standby of `new_leader_addr` (idempotent).
@@ -905,11 +928,15 @@ impl Supervisor {
     /// - Already a standby of the right leader on a matching timeline →
     ///   no-op (no file write, no PG restart).
     /// - Already a standby but config is stale or timeline diverged →
-    ///   reload with the new conninfo, or stop, `pg_rewind` and start.
-    /// - Currently a primary → full demote with `pg_rewind`.
+    ///   reload with the new conninfo, or replace the directory.
+    /// - Currently a primary → replace the directory.
     ///
-    /// `terms` bound how much divergent WAL a rewind may discard and name the
-    /// lineage a leader must serve before this node stops to follow it.
+    /// `terms` bound how much divergent WAL may be discarded, name the lineage
+    /// a leader must serve before this node stops to follow it, and say whether
+    /// the directory may be rewound in place.
+    ///
+    /// A clone of a leader that is `deposed` meanwhile is given up, and this
+    /// node is as it was.
     ///
     /// # Errors
     /// Returns an error if the recovery-state probe fails, or the node cannot
@@ -918,16 +945,36 @@ impl Supervisor {
         &mut self,
         new_leader_addr: SocketAddr,
         terms: FollowTerms,
+        mut deposed: Deposal,
+    ) -> Result<Followed> {
+        match self.follow(new_leader_addr, terms, &mut deposed).await {
+            Err(Error::Deposed(leader)) => {
+                metrics::counter!("pgbattery_clone_given_up").increment(1);
+                tracing::info!(%leader, "Gave up a clone: that one leads no longer");
+                Ok(Followed::Deferred)
+            }
+            followed => followed,
+        }
+    }
+
+    async fn follow(
+        &mut self,
+        new_leader_addr: SocketAddr,
+        terms: FollowTerms,
+        deposed: &mut Deposal,
     ) -> Result<Followed> {
         if self.postmaster_state()? == PostmasterState::NotRunning {
-            self.restart_or_repair_standby(new_leader_addr, terms)
+            self.complete_replacement().await?;
+            self.restart_or_repair_standby(new_leader_addr, terms, deposed)
                 .await?;
             return Ok(Followed::Settled);
         }
         let in_recovery = match self.is_in_recovery().await {
             Ok(in_recovery) => in_recovery,
             Err(_) if self.on_record().await?.is_some() => {
-                return self.await_consistency(new_leader_addr, terms.lineage).await;
+                return self
+                    .await_consistency(new_leader_addr, terms.lineage, deposed)
+                    .await;
             }
             Err(e) => {
                 return Err(Error::Postgres(format!(
@@ -936,9 +983,19 @@ impl Supervisor {
             }
         };
         if in_recovery {
-            return self.repoint_standby(new_leader_addr, terms).await;
+            self.repoint_standby(new_leader_addr, terms, deposed).await
+        } else {
+            self.demote_primary(new_leader_addr, terms, deposed).await
         }
+    }
 
+    /// Demote's other half: this node was the primary, and is fenced.
+    async fn demote_primary(
+        &mut self,
+        new_leader_addr: SocketAddr,
+        terms: FollowTerms,
+        deposed: &mut Deposal,
+    ) -> Result<Followed> {
         tracing::info!(
             new_leader = %new_leader_addr,
             "Demoting to replica (may require pg_rewind for timeline sync)"
@@ -970,6 +1027,12 @@ impl Supervisor {
             }
             WalStanding::Unplaced | WalStanding::Unknown => return Ok(Followed::Deferred),
         }
+        if !terms.in_place {
+            // Fenced, it stays up until the clone is whole.
+            self.reprovision_from(new_leader_addr, terms.lineage, deposed)
+                .await?;
+            return Ok(check.followed());
+        }
 
         // For demoting a former primary:
         // 1. Capture the divergence gate's local-LSN input while PG is
@@ -993,7 +1056,7 @@ impl Supervisor {
                 RewindRecovery::Reprovision => {
                     metrics::counter!("pgbattery_pg_rewind_target_compromised").increment(1);
                     tracing::error!(error = %e, "This directory cannot be rewound; rebuilding it from the leader");
-                    self.reprovision_from(new_leader_addr, terms.lineage)
+                    self.reprovision_from(new_leader_addr, terms.lineage, deposed)
                         .await?;
                     return Ok(check.followed());
                 }
@@ -1149,7 +1212,7 @@ impl Supervisor {
     }
 
     /// A peer server's lineage, or `None` when it does not answer.
-    async fn peer_lineage(&self, addr: SocketAddr) -> Option<u64> {
+    pub(super) async fn peer_lineage(&self, addr: SocketAddr) -> Option<u64> {
         self.query_peer(addr, "SELECT system_identifier FROM pg_control_system();")
             .await?
             .parse()
@@ -1239,90 +1302,6 @@ impl Supervisor {
         .await
         .map_err(|e| Error::Postgres(format!("fsync task panicked: {e}")))?
     }
-
-    /// Replace this node's data directory with one taken from `source_addr`.
-    ///
-    /// For a directory this leader cannot be followed from in place: one with
-    /// no database, another lineage, a copy a rewind left half-written, or a
-    /// standby whose WAL the leader no longer holds. A lineage this cluster
-    /// never wrote to cannot hold a write it acknowledged, and the others hold
-    /// nothing the leader lacks; anything else — a diverged but related history
-    /// — goes through the rewind gate, which refuses rather than discards.
-    ///
-    /// The caller holds the supervisor lock, so no lease tick can observe a
-    /// half-replaced directory.
-    pub(super) async fn reprovision_from(
-        &mut self,
-        source_addr: SocketAddr,
-        lineage: LineageTerm,
-    ) -> Result<()> {
-        // The one place local data is discarded: only for a copy of the
-        // cluster's committed lineage, read from the source itself. A stale
-        // leader view can name an address now serving a fresh initdb, and
-        // "a different cluster" then describes the source, not this node.
-        let source_lineage = self.peer_lineage(source_addr).await;
-        if !serves_cluster_lineage(lineage, source_lineage) {
-            metrics::counter!("pgbattery_reprovision_refused_foreign_source").increment(1);
-            return Err(Error::Postgres(format!(
-                "refusing to discard {} for a copy of {source_addr}: it serves lineage \
-                 {source_lineage:?}, the cluster's committed lineage is {lineage:?}",
-                self.config.pg_data_dir.display()
-            )));
-        }
-        metrics::counter!("pgbattery_reprovision_foreign_data_dir").increment(1);
-        tracing::warn!(
-            source = %source_addr,
-            data_dir = %self.config.pg_data_dir.display(),
-            "Replacing what this data directory holds with a clone of the leader's"
-        );
-        self.give_up_for(source_addr).await?;
-        self.stop().await?;
-        let incoming = data_dir::begin(&self.config.pg_data_dir).await?;
-        // The copy brings all the WAL it needs.
-        self.set_rewind(Rewind::None).await?;
-        self.run_pg_basebackup(source_addr, &incoming).await?;
-        data_dir::finish(&self.config.pg_data_dir).await?;
-        self.start_on(source_addr, lineage).await?;
-        tracing::info!(
-            source = %source_addr,
-            "Re-provisioned from the leader and restarted as a standby"
-        );
-        Ok(())
-    }
-
-    /// Clone `source_addr`'s database into `dir`.
-    ///
-    /// Streams WAL (`-Xs`) against this node's own replication slot, so the
-    /// source cannot recycle WAL the copy still needs. The copy is a standby
-    /// (`-R` writes `standby.signal`) from the moment it is in place, or a
-    /// crash right then would start it as a second primary.
-    async fn run_pg_basebackup(&self, source_addr: SocketAddr, dir: &Path) -> Result<()> {
-        let slot = ReplicationSlot::for_node(self.config.node_id).to_string();
-        let mut clone = Command::new(self.config.pg_bin_dir.join("pg_basebackup"));
-        clone
-            .arg("-w")
-            .arg("-d")
-            .arg(bounded_peer_conninfo(source_addr, &self.config.pg_user))
-            .arg("-D")
-            .arg(dir)
-            .arg("-Fp")
-            // At once, not over the leader's next checkpoint interval.
-            .arg("--checkpoint=fast")
-            .arg("-Xs")
-            .arg("-R")
-            .arg("-S")
-            .arg(&slot);
-        let status = program::status(&mut clone)
-            .await
-            .map_err(|e| Error::Postgres(format!("Failed to run pg_basebackup: {e}")))?;
-        if !status.success() {
-            return Err(Error::Postgres(format!(
-                "pg_basebackup from {source_addr} failed with exit code {:?}",
-                status.code()
-            )));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1334,7 +1313,7 @@ impl Supervisor {
 mod tests {
     use std::path::PathBuf;
 
-    use pgbattery_core::{GivenUp, PgAuthMode, WalEnd, WalLevel};
+    use pgbattery_core::{GivenUp, PgAuthMode, Rewind, WalEnd, WalLevel};
 
     use super::super::config_files::{
         follows_another, with_writes_fenced, without_sync_name, without_upstream,
@@ -1356,7 +1335,17 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
     #[tokio::test]
     async fn a_clone_cut_short_is_no_database_and_the_next_one_replaces_it() {
         let dir = tempfile::tempdir().unwrap();
-        let mut supervisor = supervisor_running(dir.path(), &[("pg_basebackup", CLONE)]);
+        let programs = [
+            ("pg_basebackup", CLONE),
+            ("psql", "echo '00000001|0/3000060'"),
+            (
+                "pg_controldata",
+                "echo 'Database cluster state: in production'\n\
+                 echo \"Latest checkpoint's REDO location: 0/3000088\"\n\
+                 echo \"Latest checkpoint's TimeLineID: 1\"",
+            ),
+        ];
+        let mut supervisor = supervisor_running(dir.path(), &programs);
         let data = dir.path().join("data");
         std::fs::write(data.join("standby.signal"), "crashed as a primary\n").unwrap();
         assert!(supervisor.crashed_as_primary().await);
@@ -1364,16 +1353,18 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
         let terms = FollowTerms {
             async_through: 0,
             lineage: LineageTerm::Unenforced,
+            in_place: false,
         };
         let copying = async {
             while !dir.path().join("half").exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        tokio::select! {
-            ended = supervisor.demote(leader, terms) => panic!("the copy ended: {ended:?}"),
-            () = copying => {}
-        }
+        let ended = tokio::select! {
+            ended = supervisor.demote(leader, terms, Deposal::never()) => Some(ended),
+            () = copying => None,
+        };
+        assert!(ended.is_none(), "the copy ended: {ended:?}");
         let started = supervisor.start().await;
         assert!(
             matches!(started, Err(Error::PostgresRefusedToOpen(_))),
@@ -1382,7 +1373,8 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
 
         std::fs::write(dir.path().join("whole"), "").unwrap();
         // There is no server here to start on it.
-        supervisor.demote(leader, terms).await.unwrap_err();
+        let clone = supervisor.demote(leader, terms, Deposal::never());
+        clone.await.unwrap_err();
         for file in ["PG_VERSION", "global/pg_control", "standby.signal"] {
             assert!(data.join(file).exists(), "{file} is missing");
         }
@@ -1402,7 +1394,13 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
                     "pg_ctl",
                     "[ \"$1\" != stop ] || kill \"$(cat \"$(dirname \"$0\")/pid\")\"",
                 ),
-                ("psql", "echo 7000"),
+                (
+                    "psql",
+                    "case \"$*\" in\n\
+                     *history*) echo '00000001|0/3000060' ;;\n\
+                     *) echo 7000 ;;\n\
+                     esac",
+                ),
                 (
                     "pg_basebackup",
                     "echo \"$@\" >> \"$(dirname \"$0\")/clones\"; exit 1",
@@ -1423,17 +1421,20 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
         let terms = FollowTerms {
             async_through: 0,
             lineage: LineageTerm::Unenforced,
+            in_place: true,
         };
         let clones = || std::fs::read_to_string(dir.path().join("clones")).unwrap_or_default();
 
-        let followed = supervisor.demote(source, terms).await.unwrap();
+        let waits = supervisor.demote(source, terms, Deposal::never());
+        let followed = waits.await.unwrap();
         assert_eq!((followed, clones()), (Followed::Deferred, String::new()));
         assert!(supervisor.is_alive().unwrap());
 
-        supervisor.demote(next, terms).await.unwrap_err();
+        let clone = supervisor.demote(next, terms, Deposal::never());
+        clone.await.unwrap_err();
         assert!(clones().contains("port=3 "), "{}", clones());
-        // A clone brings its WAL along, and waits for nobody.
-        let rewind = Rewind::None;
+        // It failed, so what was there is as it was, and so is the record.
+        let rewind = onto;
         let on_record = supervisor.on_record().await.unwrap();
         assert_eq!(on_record, Some(GivenUp { end, rewind }));
     }

@@ -80,15 +80,28 @@ impl Heard {
     /// What a leader whose WAL ends at `own` can tell an operator of the writes
     /// it may lack.
     fn known(&self, own: Option<WalEnd>, others: &[NodeId]) -> Vec<String> {
-        let at = |WalEnd { timeline, lsn }| {
-            let (high, low) = (lsn >> 32, lsn & 0xFFFF_FFFF);
-            format!("{high:X}/{low:X} on timeline {timeline}")
-        };
         let own = own.map_or_else(
             || "It cannot say where its own WAL ends.".to_string(),
             |end| format!("Its own WAL ends at {}.", at(end)),
         );
-        let others = others.iter().map(|id| {
+        std::iter::once(own).chain(self.said(others)).collect()
+    }
+
+    /// What is given up for good if a leader whose WAL ends at `own` opens, and
+    /// whose word it was.
+    fn given_up(&self, own: WalEnd, others: &[NodeId]) -> String {
+        let said: Vec<String> = self.said(others).collect();
+        format!(
+            "Every acknowledged write past {} is given up, where the WAL of the leader ended that \
+             opened without them. Whose word that was: {}",
+            at(own),
+            said.join(" ")
+        )
+    }
+
+    /// What each of `others` said it has or had.
+    fn said(&self, others: &[NodeId]) -> impl Iterator<Item = String> {
+        others.iter().map(|id| {
             let said = match self.answers.get(id) {
                 Some(Answer::Settled(Some(end))) => format!("holds WAL up to {}", at(*end)),
                 Some(Answer::Settled(None)) => "holds nothing that counts".to_string(),
@@ -99,12 +112,18 @@ impl Heard {
                     "gave up its data and cannot say what it had confirmed".to_string()
                 }
                 Some(Answer::NotYet(why)) => format!("has yet to say what it holds ({why:?})"),
-                Some(Answer::Silent) | None => "does not answer".to_string(),
+                Some(Answer::Silent) | None => {
+                    "does not answer, and nobody knows what it had confirmed".to_string()
+                }
             };
             format!("Node {id} {said}.")
-        });
-        std::iter::once(own).chain(others).collect()
+        })
     }
+}
+
+fn at(WalEnd { timeline, lsn }: WalEnd) -> String {
+    let (high, low) = (lsn >> 32, lsn & 0xFFFF_FFFF);
+    format!("{high:X}/{low:X} on timeline {timeline}")
 }
 
 #[derive(Debug, Default)]
@@ -160,6 +179,11 @@ impl Clearance {
         }
         self.handed_to.extend(target.map(|target| (term, *target)));
         target.copied()
+    }
+
+    /// Whom an operator said is lost for good, and who has not answered since.
+    pub(super) fn let_go(&self) -> BTreeSet<NodeId> {
+        self.heard.lock().let_go.clone()
     }
 
     /// Whether the leader of `term` told this node it is cleared.
@@ -223,11 +247,16 @@ impl Clearance {
             known.extend(answer);
         }
         let known = known.join(" ");
-        let let_go = asked.accept_write_loss && own.is_some() && there.is_empty();
-        for node in lost.into_iter().filter(|_| let_go) {
-            if heard.let_go.insert(node) {
-                warn!(node, %known, "An operator lets go of the writes only this node holds");
-                metrics::counter!("pgbattery_write_loss_accepted").increment(1);
+        let accepted = own.filter(|_| asked.accept_write_loss && there.is_empty());
+        let let_go = accepted.is_some();
+        if let Some(own) = accepted {
+            let given_up = heard.given_up(own, others);
+            for node in lost {
+                change.accept(node, &given_up);
+                if heard.let_go.insert(node) {
+                    warn!(node, %given_up, "An operator lets go of this node");
+                    metrics::counter!("pgbattery_write_loss_accepted").increment(1);
+                }
             }
         }
         drop(heard);

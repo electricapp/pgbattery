@@ -60,7 +60,7 @@ use super::wal_positions::SharedWalPositions;
 use crate::config::constants::{LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, REPLICA_LOST_AFTER};
 use crate::observability::spec_trace::{self, SpecEvent};
 use crate::supervisor::{
-    CommitsWait, FollowTerms, Followed, LineageTerm, PostmasterState, Supervisor,
+    CommitsWait, Deposal, FollowTerms, Followed, LineageTerm, PostmasterState, Supervisor,
 };
 
 /// Pass cadence with nothing to wake it sooner.
@@ -450,6 +450,8 @@ pub(crate) struct NodeReconciler {
     voter_watch: VoterWatch,
     /// One [`Effect::Relieve`] at a time.
     relieving: Option<JoinHandle<()>>,
+    /// Who leads, while a pass is held up by a clone of the one it saw lead.
+    raft: Option<Arc<Raft>>,
 }
 
 impl std::fmt::Debug for NodeReconciler {
@@ -494,7 +496,29 @@ impl NodeReconciler {
             closed_for: ClosedFor::default(),
             voter_watch: VoterWatch::new(voter_change),
             relieving: None,
+            raft: None,
         }
+    }
+
+    /// Comes once this node sees another leader than the one that `view` names,
+    /// or another term. A leader that has gone silent may come back.
+    fn deposal(&self, view: &View) -> Deposal {
+        let (Some(raft), Role::Follower { leader, .. }) = (&self.raft, view.role) else {
+            return Deposal::never();
+        };
+        let (term, mut metrics) = (view.term, raft.metrics());
+        Deposal::new(async move {
+            loop {
+                let leads = {
+                    let now = metrics.borrow_watched();
+                    let still = now.current_leader.is_none_or(|other| other == leader);
+                    now.current_term == term && still
+                };
+                if !leads || metrics.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
     }
 
     async fn pass<P: PgControl>(&mut self, pg: &mut P, view: &View) -> Outcome {
@@ -621,7 +645,8 @@ impl NodeReconciler {
         let promised = !self.lease.read().promised_for().is_zero();
         let cleared = view.primary == PrimaryRecord::Open || self.clearance.may_attach(term);
         if cleared && !promised {
-            return follow::demote_to_leader(pg, leader, view.follow_terms).await;
+            let deposed = self.deposal(view);
+            return follow::demote_to_leader(pg, leader, view.follow_terms, deposed).await;
         }
         if !pg.has_postmaster()
             && let Err(e) = pg.start().await
@@ -711,6 +736,7 @@ impl NodeReconciler {
     ) -> bool {
         let (node, addr) = (self.node_id, self.self_pg_addr);
         let judgement = self.clearance.judge(pg, node, addr, view).await;
+        self.voter_watch.only_accept(&self.clearance.let_go());
         if judgement == Some(Judgement::Cleared) {
             return true;
         }
@@ -1160,6 +1186,7 @@ impl<P: PgControl, M: Management> Driver<P, M> {
     /// A pass is cut short wherever it is, as a crash would: what it waits for
     /// may never answer, and it holds the lock that a stop needs.
     pub(crate) async fn run(mut self) {
+        self.reconciler.raft = Some(Arc::clone(&self.raft));
         let mut shutdown_rx = self.shutdown_rx.clone();
         tokio::select! {
             biased;
@@ -2519,9 +2546,10 @@ mod tests {
             "Nothing was changed",
             "Its own WAL ends at 0/1000000 on timeline 1.",
             "Node 2 gave up its data and cannot say what it had confirmed.",
-            "Node 3 does not answer.",
-            "bring it back if its disk is intact",
+            "Node 3 does not answer, and nobody knows what it had confirmed.",
+            "bring back every one whose disk is intact",
             "--accept-write-loss",
+            "all that was confirmed past the end of this leader's WAL",
         ];
         let told = told.map(|told| refused.find(told));
         assert!(told.is_sorted() && told[0].is_some(), "{refused}");
@@ -2557,6 +2585,16 @@ mod tests {
             node.pass(&mut pg, &view).await;
         }
         assert!(change.is_allowed(), "{:?}", pg.calls());
+        // Whoever gave writes up reads from where on, and whose word they were.
+        let given_up = change.given_up_with(3).unwrap();
+        for told in [
+            "past 0/1000000 on timeline 1 is given up",
+            "Node 2 gave up its data and cannot say what it had confirmed.",
+            "Node 3 does not answer, and nobody knows what it had confirmed.",
+        ] {
+            assert!(given_up.contains(told), "{given_up}");
+        }
+        assert_eq!(change.given_up_with(3), None);
 
         // The next leader was told nothing.
         view.term = 4;
@@ -2580,7 +2618,7 @@ mod tests {
             ..MODEL_WAL_END
         }));
         for answers in [vec![more], vec![Answer::Silent, more]] {
-            let (mut node, _, mut pg, view) = closed(true);
+            let (mut node, change, mut pg, view) = closed(true);
             for answer in &answers {
                 node.clearance.hear(3, 3, *answer);
                 // The first lets go of it, and the second is cleared without.
@@ -2591,6 +2629,7 @@ mod tests {
             assert!(!clears(&out), "{answers:?}");
             let hands_over = out.effects.contains(&Effect::HandOver(3));
             assert!(hands_over, "{answers:?}: {:?}", out.effects);
+            assert_eq!(change.given_up_with(3), None, "{answers:?}");
         }
     }
 

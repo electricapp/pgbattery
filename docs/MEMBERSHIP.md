@@ -104,9 +104,9 @@ Do that while the cluster has a leader. Without one the node runs on as it is,
 stays outside, and logs that it has to be started again.
 
 Once the leader has taken it in, it follows like any member that comes back: from
-where its WAL ends, after a `pg_rewind`, or as a clone if the leader no longer
-has the WAL it needs (`docs/STATE_MACHINE.md` §3). A join that is refused leaves
-the directory as it was.
+where its WAL ends, or as a clone if that is past the leader's history or the
+leader no longer has the WAL it needs (`docs/STATE_MACHINE.md` §3). A join that
+is refused leaves the directory as it was.
 
 The leader's database has to be the same one. `join` compares the node's
 `PostgreSQL` system identifier against the leader's `/api/v1/cluster/identity`,

@@ -275,29 +275,36 @@ impl World {
             Fault::HintBits(node) => {
                 self.queried.insert(node);
             }
-            Fault::Lose(node) => self.host(node).crash(now),
+            Fault::Lose(node) => {
+                self.host(node).crash(now);
+                self.lost.insert(node);
+                self.history.has_left(node, &BTreeSet::new());
+            }
             Fault::Remove(lost) => {
                 let Some(leader) = self.hosts.iter().find(|host| host.leads()) else {
                     return false;
                 };
                 leader.remove(lost);
-                let kept = self.disks_but(lost).flatten().collect();
-                self.history.let_go_of_all_but(now, &kept);
+                let disks = self.disks_but(lost).flatten().collect();
+                self.history.let_go_of(now, lost, disks);
             }
             Fault::Restore(node) => {
                 let held = self.disks_but(node).map(BTreeSet::from_iter);
                 let all = held.reduce(|one, other| &one & &other).unwrap_or_default();
-                return self.host(node).data().restore_without_the_last(&all);
+                let restored = self.host(node).data().restore_without_the_last(&all);
+                let left = self.host(node).data().writes().into_iter().collect();
+                self.history.has_left(node, &left);
+                return restored;
             }
             Fault::Storage(node, what) => return self.harm(node, what),
         }
         true
     }
 
-    /// The writes in the WAL of each node but `without`.
+    /// The writes in the WAL of each node but `without` and those lost for good.
     fn disks_but(&self, without: NodeId) -> impl Iterator<Item = Vec<u64>> {
         let disks = self.members().zip(&self.hosts);
-        let others = disks.filter(move |(node, _)| *node != without);
+        let others = disks.filter(move |(node, _)| *node != without && !self.lost.contains(node));
         others.map(|(_, host)| host.data().writes())
     }
 

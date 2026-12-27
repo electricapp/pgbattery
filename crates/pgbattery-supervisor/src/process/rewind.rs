@@ -14,7 +14,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::sleep;
 
-use super::{FollowTerms, Supervisor, bounded_peer_conninfo};
+use super::{Deposal, FollowTerms, Supervisor, bounded_peer_conninfo};
 use crate::program::{self, Running};
 
 #[cfg(kani)]
@@ -439,6 +439,7 @@ impl Supervisor {
         new_leader_addr: SocketAddr,
         pre_stop_lsn: Option<u64>,
         terms: FollowTerms,
+        deposed: &mut Deposal,
     ) -> Result<RewindOutcome> {
         let outcome = match self
             .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.async_through)
@@ -470,7 +471,7 @@ impl Supervisor {
                                     "PostgreSQL will not open after a failed pg_rewind — rebuilding \
                                      from the leader"
                                 );
-                                self.reprovision_from(new_leader_addr, terms.lineage)
+                                self.reprovision_from(new_leader_addr, terms.lineage, deposed)
                                     .await?;
                                 return Ok(RewindOutcome::Reprovisioned);
                             }
@@ -486,7 +487,7 @@ impl Supervisor {
                         tracing::error!(
                             "pg_rewind left a data directory that cannot follow this leader; rebuilding from it"
                         );
-                        self.reprovision_from(new_leader_addr, terms.lineage)
+                        self.reprovision_from(new_leader_addr, terms.lineage, deposed)
                             .await?;
                         return Ok(RewindOutcome::Reprovisioned);
                     }
@@ -629,7 +630,7 @@ impl Supervisor {
                 self.ensure_standby_signal().await?;
                 return Ok(RewindOutcome::OnLeaderHistory);
             };
-            // Nothing past the fork was acknowledged: see `give_up_for`.
+            // Nothing past the fork was acknowledged: the leader was cleared.
             let rewind = if unrewindable {
                 let on_record = self.on_record().await?;
                 on_record.map_or(Rewind::None, |given_up| given_up.rewind)

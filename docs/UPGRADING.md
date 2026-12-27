@@ -312,6 +312,9 @@ gateway while the primary is upgraded.
   removes each. The apply then needs the transfer mode's headroom (below). The
   preflight refuses before writing anything when the larger of the two is not
   free, since the primary writes to the same filesystem.
+- Every standby has room for a second copy of the database. Its rejoin clones the
+  upgraded primary beside what it holds, and replaces that once the clone is
+  whole. Without the room the rejoin is refused, and the standby stays as it was.
 - Each node's config file is writable. When a node moves between majors,
   pgbattery rewrites `pg_bin_dir` and `pg_data_dir` in it. Configuration
   management that rewrites those files must follow, or the next restart boots

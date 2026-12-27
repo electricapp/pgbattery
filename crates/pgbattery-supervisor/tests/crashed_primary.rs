@@ -19,12 +19,14 @@ use std::time::{Duration, Instant};
 
 use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
 use pgbattery_supervisor::{
-    FollowTerms, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor, SupervisorConfig,
+    Deposal, FollowTerms, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor,
+    SupervisorConfig,
 };
 
 const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
     lineage: LineageTerm::Unenforced,
+    in_place: true,
 };
 
 fn config(dir: &Path, node_id: u64) -> SupervisorConfig {
@@ -300,15 +302,35 @@ struct Rejoined {
     ghosts: u32,
 }
 
+/// Whether node 1 is rewound where it stands, or a clone replaces it.
+async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
+    let [rewound, cloned] = [
+        rejoins_on(crash_as, in_place, TERMS).await,
+        rejoins_on(
+            crash_as,
+            in_place,
+            FollowTerms {
+                in_place: false,
+                ..TERMS
+            },
+        )
+        .await,
+    ];
+    assert_eq!(rewound, cloned);
+    cloned
+}
+
 /// Node 1 leads, node 2 takes over, node 1 goes as `crash` says and follows,
 /// once it has recovered `in_place`, or from where its WAL ends.
-async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
+async fn rejoins_on(crash_as: Crash, in_place: bool, terms: FollowTerms) -> Rejoined {
     let dir = tempfile::tempdir().unwrap();
     let [first, second] = [config(dir.path(), 1), config(dir.path(), 2)];
     let server = primary(&first).await;
     server.create_replication_slot(2).await.unwrap();
     let mut successor = supervisor(second.clone());
-    successor.demote(address(&first), TERMS).await.unwrap();
+    let stays = Deposal::never();
+    let follows = successor.demote(address(&first), TERMS, stays);
+    follows.await.unwrap();
     let streams = "SELECT count(*) FROM pg_stat_replication \
                    WHERE state = 'streaming' AND flush_lsn >= pg_current_wal_lsn()";
     for sql in ["CREATE EXTENSION pg_buffercache", "CREATE TABLE u (id int)"] {
@@ -353,7 +375,9 @@ async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
     let started = Instant::now();
     while count(&successor, streams).await != 1 {
         assert!(started.elapsed() < Duration::from_secs(60), "never follows");
-        server.demote(address(&second), TERMS).await.unwrap();
+        let stays = Deposal::never();
+        let follows = server.demote(address(&second), terms, stays);
+        follows.await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     until_one(
@@ -471,7 +495,9 @@ async fn keeps_its_promotion(last: LastWal, archives: bool) {
     let mut server = primary(&first).await;
     server.create_replication_slot(2).await.unwrap();
     let mut successor = supervisor(second.clone());
-    successor.demote(address(&first), TERMS).await.unwrap();
+    let stays = Deposal::never();
+    let follows = successor.demote(address(&first), TERMS, stays);
+    follows.await.unwrap();
     // Its commits are to wait for nobody, and a checkpointer that is held does
     // not say so: the next one reads that as it starts.
     successor.set_sync_standby_names("").await.unwrap();

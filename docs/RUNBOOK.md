@@ -17,10 +17,10 @@ at a time. Avoid restarting all nodes simultaneously.
 
 If two of three nodes run and one of them leads, but writes stay blocked and the
 leader logs `Not cleared to open`, the lost node may be the last to hold
-acknowledged writes. In the answers of that line, `Gone(..)` is a node that gave
-up its data directory to copy the lost leader's, or for a backup that ends before
-what it had confirmed: how far its WAL went, or `None` if it cannot say, as when
-its data volume was replaced by an empty one.
+acknowledged writes. In the answers of that line, `Gone(..)` is a node that no
+longer has what it had confirmed: how far its WAL went, if a backup that ends
+earlier was put in its directory's place, or `None` if it cannot say, as when its
+data volume was replaced by an empty one.
 
 1. Bring the lost node back, if its disk is intact. Once it answers, the cluster
    opens with every acknowledged write, and nothing below is needed.
@@ -28,22 +28,28 @@ its data volume was replaced by an empty one.
    `pgbattery cluster remove <lost-node> --leader <leader>`. After 10 s the leader
    refuses, and nothing has changed. It says where its own WAL ends, and what each
    other node had confirmed or that it cannot say.
-3. Repeat that with `--accept-write-loss`. The leader opens with the WAL it has,
-   and the node that gave up its data is cloned from it. Nothing is left to do on
-   either machine. If the answer is an error, ask again, and ask the new leader if
-   there is one.
+3. Repeat that with `--accept-write-loss`. The leader opens with the WAL it has.
+   Nothing is left to do on either machine. The answer says from which position on
+   acknowledged writes are given up, and what each node had confirmed, or that
+   nobody knows: keep it. If the answer is an error, ask again, and ask the new
+   leader if there is one.
 
-This gives up the acknowledged writes that only the lost node holds. Nobody can
-list them. A node that still answers the leader is not let go of, and what the
-other nodes have is kept: if one has more than the leader, it leads. With two of
-five nodes lost, name each of them, and then the first one again.
+This gives up every acknowledged write past that position, whoever had confirmed
+it: one that only the lost node holds, and one that another node confirmed and has
+no more. Nobody can list them. A node that still answers the leader is not let go
+of, and what the other nodes have is kept: if one has more than the leader, it
+leads. With two of five nodes lost, name each of them, and then the first one
+again.
 
 If the lost node turns up after all, do not start it: it would follow the leader
 and discard what that one lacks. Read what is missing from a PostgreSQL started
 on a copy of its data directory.
 
 A node that answers `NotYet(NoServer)` has a database that PostgreSQL does not
-open, which may hold such writes too. Its own log says why.
+open, which may hold such writes too. Its own log says why. It keeps that database
+until it has cloned a leader that opened, so this one waits for it. Repair it, or,
+if that is hopeless, stop the node, move its data directory away, and start it: it
+then answers `Gone(None)`.
 
 If a node logs `No leader takes node <id> in`, it lost its Raft log and waits for
 a leader. With three voters the two others elect one, and it needs nothing. Of two
@@ -126,6 +132,14 @@ If a follower is up but follows nobody, and `pgbattery_pg_rewind_refused_data_lo
 1. Read what the leader is missing from the follower's own PostgreSQL port. It is up, and read-only.
 2. Copy what you need to the leader.
 3. Stop the node, empty its data directory and start it again: it clones the leader.
+
+If a follower is up but follows nobody, and its log says `NO ROOM to replace`
+(`pgbattery_clone_refused_no_room`), it has to clone the leader and lacks the space
+for that beside its own directory. It keeps that, because it may be the last copy
+of an acknowledged write, and commits that need this standby wait. Make room, and
+it goes on by itself. Empty its data directory only while another standby is in
+sync with the leader (`pg_stat_replication` there): with this node's copy gone,
+that one is the only other.
 
 ## 6. Management API Hints
 
