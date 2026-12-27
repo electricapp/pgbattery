@@ -66,7 +66,7 @@ impl ServerProcess {
     }
 }
 
-/// Dropped, it ends the server for good ([`ServerProcess::end_for_good`]).
+/// Dropped, it kills the server if one runs, and lets nobody start another.
 #[derive(Debug, Default)]
 pub struct ServerGuard(pub(super) ServerProcess);
 
