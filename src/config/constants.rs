@@ -60,14 +60,9 @@ pub const MAX_REPLICATION_LAG_SECONDS: f64 = 5.0;
 /// Interval for checking replica health
 pub const REPLICA_CHECK_INTERVAL_MS: u64 = 1_000;
 
-/// Default timeout (ms) before a missing replica is dropped from
-/// `synchronous_standby_names`.
-///
-/// 30 s tolerates a GC pause or transient network blip without widening
-/// the RPO window. Operators with stricter RTO requirements can lower it
-/// via `replica_disconnect_timeout_ms` in the TOML config; operators with
-/// high-latency replicas can raise it.
-pub const REPLICA_DISCONNECT_TIMEOUT_MS: u64 = 30_000;
+/// How long a replica may be away before it is published as unhealthy, where
+/// `async_fallback_after_ms` says nothing else. It decides nothing.
+pub const REPLICA_LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Default Raft election timeout in milliseconds.
 ///

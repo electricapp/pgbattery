@@ -80,8 +80,9 @@ leader opens, and then takes the node out by the rules above. A leader that has
 opened ignores the flag.
 
 **Async fallback lets the change through, and can lose acknowledged writes.**
-Once no standby has streamed for `replica_disconnect_timeout_ms` the leader falls
-back to async, which promises no standby anything, and the removal goes ahead.
+Where `async_fallback_after_ms` is set, and no standby has streamed for that long,
+the leader falls back to async, which promises no standby anything, and the
+removal goes ahead.
 Writes that only the leader and the removed node hold are then on one voter: if
 the leader fails before another voter has them, they are gone. Remove a voter in
 that state only if none of the others can come back.

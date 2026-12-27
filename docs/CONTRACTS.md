@@ -17,7 +17,9 @@ An acknowledged write (connection received success response) must survive every
 supported fault (leader crash, network partition, rolling restart, one node's
 disk failing it) and appear exactly once in the final database state.
 
-The promise holds while sync is the committed mode. From the commit of
+The promise holds while sync is the committed mode, and nothing else is ever
+committed unless an operator set `async_fallback_after_ms`: without a standby,
+commits wait. Where it is set, from the commit of
 `SetSyncMode{active: false}` to the commit of the return, async is in force: the
 leader acknowledges what no standby has, and a failover may lose it. Up to
 16 MB of WAL is discarded (the async RPO); a former primary holding more

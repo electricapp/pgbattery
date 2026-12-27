@@ -182,12 +182,11 @@ pub struct Config {
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
 
-    /// Time a replica may be missing from `pg_stat_replication` before it is
-    /// demoted from `synchronous_standby_names` (async). Lower values
-    /// shrink the failover RPO window but make transient network blips
-    /// trigger sync-quorum churn.
-    #[serde(default = "default_replica_disconnect_timeout")]
-    pub replica_disconnect_timeout_ms: u64,
+    /// How long no standby may stream before the leader acknowledges writes that
+    /// it alone has. Those are lost with it. Left out, it never does: commits
+    /// wait for a standby.
+    #[serde(default)]
+    pub async_fallback_after_ms: Option<u64>,
 
     /// Enable JSON logging output
     #[serde(default)]
@@ -245,10 +244,6 @@ fn default_cluster_id() -> String {
 
 const fn default_max_connections() -> usize {
     crate::config::constants::DEFAULT_MAX_GATEWAY_CONNECTIONS
-}
-
-const fn default_replica_disconnect_timeout() -> u64 {
-    crate::config::constants::REPLICA_DISCONNECT_TIMEOUT_MS
 }
 
 /// Peer node configuration.
@@ -409,8 +404,8 @@ impl Config {
             ("idle_timeout_ms", self.idle_timeout_ms),
             ("upgrade_hold_timeout_ms", self.upgrade_hold_timeout_ms),
             (
-                "replica_disconnect_timeout_ms",
-                self.replica_disconnect_timeout_ms,
+                "async_fallback_after_ms",
+                self.async_fallback_after_ms.unwrap_or(ONE_HOUR_MS),
             ),
         ] {
             if value == 0 {
@@ -421,18 +416,15 @@ impl Config {
             }
         }
 
-        // `replica_disconnect_timeout_ms` is the window before a lagging or
-        // silent replica is dropped from `synchronous_standby_names`. Below one
-        // replica-check interval it would drop a replica before the leader ever
-        // probes it — almost certainly a units mistake, so reject it. (Large
-        // values are a deliberate RPO/availability trade-off and left to the
-        // operator.)
+        // Below one replica-check interval the leader would give its standbys up
+        // before it ever probes them: almost certainly a units mistake.
         let replica_check = crate::config::constants::REPLICA_CHECK_INTERVAL_MS;
-        if self.replica_disconnect_timeout_ms < replica_check {
+        if let Some(after) = self.async_fallback_after_ms
+            && after < replica_check
+        {
             anyhow::bail!(
-                "replica_disconnect_timeout_ms ({}) must be >= the replica check interval \
-                 ({replica_check} ms); a smaller value drops replicas before they are probed",
-                self.replica_disconnect_timeout_ms
+                "async_fallback_after_ms ({after}) must be >= the replica check interval \
+                 ({replica_check} ms); a smaller value gives standbys up before they are probed"
             );
         }
 
@@ -1040,10 +1032,10 @@ mod tests {
         assert!(msg.contains("reserved"), "unexpected error: {msg}");
     }
 
-    /// A `replica_disconnect_timeout_ms` below one replica-check interval would
-    /// drop a replica before the leader ever probes it — a units mistake.
+    /// An `async_fallback_after_ms` below one replica-check interval would give a
+    /// standby up before the leader ever probes it — a units mistake.
     #[test]
-    fn test_replica_disconnect_below_check_interval_rejected() {
+    fn an_async_fallback_before_the_first_probe_is_rejected() {
         let toml = r#"
             node_id = 1
             listen_addr = "0.0.0.0:5432"
@@ -1052,14 +1044,14 @@ mod tests {
             management_api_token = "test-token"
             pg_bin_dir = "/usr/lib/postgresql/16/bin"
             pg_data_dir = "/var/lib/postgresql/data"
-            replica_disconnect_timeout_ms = 500
+            async_fallback_after_ms = 500
         "#;
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(toml.as_bytes()).unwrap();
         let result = Config::load_from(file.path().to_str().unwrap());
         assert!(
             result.is_err(),
-            "sub-check-interval disconnect must be rejected"
+            "sub-check-interval fallback must be rejected"
         );
         let msg = result.err().map_or_default(|e| e.to_string());
         assert!(

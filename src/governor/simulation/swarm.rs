@@ -17,9 +17,7 @@ use serde_json::{Value, to_value};
 use super::boundary::{Aim, Boundary, Side};
 use super::faults::{Fault, KINDS};
 use super::switched_on;
-use crate::config::constants::{
-    DEFAULT_ELECTION_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, REPLICA_DISCONNECT_TIMEOUT_MS,
-};
+use crate::config::constants::{DEFAULT_ELECTION_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS};
 use crate::governor::state_machine::NodeId;
 
 /// Everything that decides a run, but for the delays its seed draws.
@@ -55,8 +53,9 @@ pub(super) struct Schedule {
 pub(super) struct Timings {
     pub election_ms: u64,
     pub heartbeat_ms: u64,
-    /// How long without a standby before the leader falls back to async.
-    pub disconnect_ms: u64,
+    /// How long without a standby before the leader falls back to async, where
+    /// that was asked for.
+    pub disconnect_ms: Option<u64>,
     /// The longest that a rewind or a clone takes to copy a directory: no
     /// config, but the size of the database.
     pub copy_ms: u64,
@@ -67,7 +66,7 @@ impl Default for Timings {
         Self {
             election_ms: DEFAULT_ELECTION_TIMEOUT_MS,
             heartbeat_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
-            disconnect_ms: REPLICA_DISCONNECT_TIMEOUT_MS,
+            disconnect_ms: None,
             copy_ms: 1_500,
         }
     }
@@ -146,8 +145,18 @@ pub(super) fn draw(rng: &mut SmallRng) -> (Schedule, Mix) {
         timings: Timings {
             election_ms,
             heartbeat_ms,
-            // The default, and those that reach the fallback inside a fault.
-            disconnect_ms: one_of(rng, &[ordinary.disconnect_ms, 10_000, 5_000, 2_000]),
+            // Not at all, and so that a fault lasts until it.
+            disconnect_ms: one_of(
+                rng,
+                &[
+                    None,
+                    None,
+                    Some(30_000),
+                    Some(10_000),
+                    Some(5_000),
+                    Some(2_000),
+                ],
+            ),
             // Some outlast what a leader waits for its standbys.
             copy_ms: one_of(rng, &[ordinary.copy_ms, ordinary.copy_ms, 30_000]),
         },
@@ -181,7 +190,7 @@ pub(super) fn draw(rng: &mut SmallRng) -> (Schedule, Mix) {
     // A run has to last until the timer it aims at runs out.
     match mix.aim.map(|aim| aim.boundary) {
         Some(Boundary::AsyncFallback | Boundary::ReturnToSync) => {
-            schedule.timings.disconnect_ms = 2_000;
+            schedule.timings.disconnect_ms = Some(2_000);
             schedule.over_ms = schedule.over_ms.max(8_000);
         }
         Some(Boundary::PeerTimeout) => schedule.over_ms = schedule.over_ms.max(14_000),

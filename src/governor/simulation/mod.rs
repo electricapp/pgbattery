@@ -386,7 +386,7 @@ fn the_most_wal_and_the_longest_log_need_not_be_on_one_node() {
     for successor in [2, 3] {
         let schedule = Schedule {
             timings: Timings {
-                disconnect_ms: 2_000,
+                disconnect_ms: Some(2_000),
                 ..Timings::default()
             },
             strikes: vec![

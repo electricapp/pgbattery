@@ -63,7 +63,7 @@ been removed would parse to the same thing and every sample would read as
 
 TRANSITION_TIMEOUT_S: Final[float] = 180.0
 """Ends a hang. The longest transition is the fallback, which begins only once
-`replica_disconnect_timeout_ms` is over."""
+`async_fallback_after_ms` is over."""
 
 
 class Phase(StrEnum):
@@ -286,6 +286,7 @@ def main(
 ) -> None:
     """See the replicated flag follow the live GUC back from an async fallback."""
     try:
+        fp.require_async_fallback()
         for chosen in selected_phases(phases):
             run_phase(chosen, token)
     except (SyncModeViolation, PreconditionError, fp.FaultError) as exc:

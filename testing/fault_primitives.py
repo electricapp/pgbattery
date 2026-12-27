@@ -671,7 +671,7 @@ class PinnedTimings(pydantic.BaseModel):
 
     election_timeout_ms: int | None = None
     heartbeat_interval_ms: int | None = None
-    replica_disconnect_timeout_ms: int | None = None
+    async_fallback_after_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -694,10 +694,11 @@ class SystemTimings:
     mode transition, so it bounds how long the replicated flag may trail the
     live GUC."""
 
-    replica_disconnect_timeout_ms: int
+    async_fallback_after_ms: int | None
     """How long the leader tolerates no healthy standby before falling back to
     asynchronous replication, which is what makes the replicated flag go
-    `false` in the first place."""
+    `false` in the first place. `None` where nobody asked for that: it never
+    does."""
 
     election_timeout_max_ms: int
     """Top of the range openraft draws an election timeout from, and the lease
@@ -852,7 +853,7 @@ def read_system_timings(repo_root: Path | None = None) -> SystemTimings:
 
     election_ms = parse_rust_u64_const(constants, "DEFAULT_ELECTION_TIMEOUT_MS")
     heartbeat_ms = parse_rust_u64_const(constants, "DEFAULT_HEARTBEAT_INTERVAL_MS")
-    disconnect_ms = parse_rust_u64_const(constants, "REPLICA_DISCONNECT_TIMEOUT_MS")
+    async_after_ms: int | None = None
     election_source = "src/config/constants.rs"
 
     node_config = root / "config" / "node1.toml"
@@ -868,8 +869,7 @@ def read_system_timings(repo_root: Path | None = None) -> SystemTimings:
             election_source = "config/node1.toml"
         if pinned.heartbeat_interval_ms is not None:
             heartbeat_ms = pinned.heartbeat_interval_ms
-        if pinned.replica_disconnect_timeout_ms is not None:
-            disconnect_ms = pinned.replica_disconnect_timeout_ms
+        async_after_ms = pinned.async_fallback_after_ms
 
     return SystemTimings(
         lease_duration_ms=parse_rust_duration_const_ms(lease, "DEFAULT_LEASE_DURATION"),
@@ -878,7 +878,7 @@ def read_system_timings(repo_root: Path | None = None) -> SystemTimings:
         heartbeat_interval_ms=heartbeat_ms,
         quorum_timeout_ms=parse_rust_u64_const(constants, "QUORUM_TIMEOUT_MS"),
         replica_check_interval_ms=parse_rust_u64_const(constants, "REPLICA_CHECK_INTERVAL_MS"),
-        replica_disconnect_timeout_ms=disconnect_ms,
+        async_fallback_after_ms=async_after_ms,
         election_timeout_max_ms=election_ms
         * parse_election_max_factor(rust("src", "governor", "raft.rs")),
         peer_liveness_ms=parse_rust_duration_const_ms(
@@ -890,6 +890,15 @@ def read_system_timings(repo_root: Path | None = None) -> SystemTimings:
         ),
         election_timeout_source=election_source,
     )
+
+
+def require_async_fallback() -> None:
+    """Refuse to look for a fallback in a cluster that was not asked for one."""
+    if read_system_timings().async_fallback_after_ms is None:
+        raise FaultPreconditionError(
+            "the leader never falls back to async here: set async_fallback_after_ms = 30000 "
+            "in config/node1.toml, node2.toml and node3.toml, and start the cluster anew"
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────

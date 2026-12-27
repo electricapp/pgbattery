@@ -115,12 +115,12 @@ pub(super) enum SyncPlan {
 /// Decide the sync list, and whether that choice is the degraded RPO>0 state.
 ///
 /// Falls back to async only with quorum intact, no replica streaming, and the
-/// grace spent: a stale list naming dead replicas blocks every write, including
-/// the operator's. A leader that has just got its lease, by election or after a
-/// lapse, sees an empty `pg_stat_replication` because followers are still
-/// re-pointing or reconnecting, so for `disconnect_timeout` it keeps the list.
-/// Without quorum the lease fences the node anyway, so it keeps the list rather
-/// than fail open.
+/// grace spent. That never ends unless an operator said when
+/// (`async_fallback_after_ms`): until a standby is back every commit waits. A
+/// leader that has just got its lease, by election or after a lapse, sees an
+/// empty `pg_stat_replication` because followers are still re-pointing or
+/// reconnecting, so it counts from there. Without quorum the lease fences the
+/// node anyway, so it keeps the list rather than fail open.
 pub(super) const fn plan_sync_replication(
     peer_count: usize,
     healthy_voter_count: usize,

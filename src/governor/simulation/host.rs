@@ -425,7 +425,7 @@ impl Host {
             Boundary::PeerTimeout => counted(boundary)? + PEER_TIMEOUT,
             Boundary::AsyncFallback => {
                 counted(boundary)?.max(self.led_since.get())
-                    + Duration::from_millis(self.seat.timings.disconnect_ms)
+                    + Duration::from_millis(self.seat.timings.disconnect_ms?)
             }
             Boundary::ReturnToSync => {
                 counted(boundary)? + Duration::from_millis(REPLICA_CHECK_INTERVAL_MS)
@@ -656,7 +656,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
                     cluster_id: Arc::from("blue"),
                     awaits_write_authority_from: None,
                 },
-                Duration::from_millis(seat.timings.disconnect_ms),
+                seat.timings.disconnect_ms.map(Duration::from_millis),
                 Arc::clone(&wal_positions),
                 Arc::clone(&voter_change),
                 Arc::clone(&following),

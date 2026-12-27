@@ -57,7 +57,7 @@ use super::state_machine::{
 use super::storage::RedbLogStorage;
 use super::voter_change::SharedVoterChange;
 use super::wal_positions::SharedWalPositions;
-use crate::config::constants::LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
+use crate::config::constants::{LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, REPLICA_LOST_AFTER};
 use crate::observability::spec_trace::{self, SpecEvent};
 use crate::supervisor::{
     CommitsWait, FollowTerms, Followed, LineageTerm, PostmasterState, Supervisor,
@@ -434,7 +434,9 @@ pub(crate) struct NodeReconciler {
     /// fallback grace and the lease cannot disagree.
     lease: SharedLeaseState,
     client_fence: ClientFenceConfig,
-    disconnect_timeout: Duration,
+    /// How long without a standby before commits no longer wait for one, where
+    /// an operator asked for that.
+    async_after: Option<Duration>,
     replicas: Replicas,
     watchdog: PromotionWatchdog,
     lsn: LsnCadence,
@@ -470,7 +472,7 @@ impl NodeReconciler {
         cluster_state: Arc<RwLock<ClusterState>>,
         lease: SharedLeaseState,
         client_fence: ClientFenceConfig,
-        disconnect_timeout: Duration,
+        async_after: Option<Duration>,
         wal_positions: SharedWalPositions,
         voter_change: SharedVoterChange,
         following: SharedFollowing,
@@ -481,7 +483,7 @@ impl NodeReconciler {
             cluster_state,
             lease,
             client_fence,
-            disconnect_timeout,
+            async_after,
             replicas: Replicas::default(),
             watchdog: PromotionWatchdog::default(),
             lsn: LsnCadence::default(),
@@ -845,9 +847,10 @@ impl NodeReconciler {
             &view.members,
             &counted,
             now,
-            self.disconnect_timeout,
+            self.async_after.unwrap_or(REPLICA_LOST_AFTER),
         );
-        let in_grace = self.lease.read().held_for() < self.disconnect_timeout;
+        let held_for = self.lease.read().held_for();
+        let in_grace = self.async_after.is_none_or(|after| held_for < after);
         let (plan, degraded) = if durability.stays_async {
             (SyncPlan::AsyncFallback, true)
         } else {
@@ -1502,7 +1505,9 @@ mod tests {
     use openraft::impls::leader_id_adv::LeaderId;
     use pgbattery_core::WalEnd;
 
-    fn reconciler(disconnect_timeout: Duration) -> NodeReconciler {
+    /// Where an operator asked for async once no standby has streamed for
+    /// `after`.
+    fn reconciler(after: Duration) -> NodeReconciler {
         let mut lease = LeaseState::new();
         lease.update_from_raft(true, Some(lease.now()));
         NodeReconciler::new(
@@ -1515,7 +1520,7 @@ mod tests {
                 cluster_id: Arc::from("blue"),
                 awaits_write_authority_from: None,
             },
-            disconnect_timeout,
+            Some(after),
             Arc::default(),
             Arc::default(),
             Arc::default(),
@@ -1590,6 +1595,21 @@ mod tests {
             !pg.is_readonly(),
             "the committed fallback did not open writes"
         );
+    }
+
+    /// No standby streams, and nothing says how long that may last before this
+    /// primary goes on alone.
+    #[tokio::test]
+    async fn commits_wait_for_a_standby_unless_an_operator_asked_otherwise() {
+        let mut node = reconciler(Duration::ZERO);
+        node.async_after = None;
+        let mut pg = ModelPg::default().starting_readonly();
+        for _ in 0..2 {
+            let out = node.pass(&mut pg, &leading()).await;
+            assert!(sync_commits(&out).is_empty(), "gave its standbys up");
+        }
+        assert!(pg.is_readonly(), "opened with nobody to confirm a commit");
+        assert!(!pg.calls().contains(&"set_sync_standby_names()".to_string()));
     }
 
     /// It was suspended, or cut off, for longer than a standby may be away. They

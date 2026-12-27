@@ -675,7 +675,9 @@ impl App {
                         .as_deref()
                         .map(Arc::from),
                 },
-                Duration::from_millis(self.config.replica_disconnect_timeout_ms),
+                self.config
+                    .async_fallback_after_ms
+                    .map(Duration::from_millis),
                 wal_positions,
                 voter_change,
                 following,

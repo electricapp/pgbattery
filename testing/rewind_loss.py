@@ -154,6 +154,7 @@ def run(
     ),
 ) -> None:
     """Force the async fallback, depose the leader, and count what rewind ate."""
+    fp.require_async_fallback()
     leader = settle.healthy_leader(RECOVERY_TIMEOUT_S)
     standbys = [n for n in fp.NODES if n != leader]
     console.print(f"[bold]rewind loss[/] — leader {leader}, standbys {', '.join(standbys)}")

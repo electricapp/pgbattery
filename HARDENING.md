@@ -179,7 +179,7 @@ itself stops existing.
 | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | RW-1  | Deposed leader retains a quorum excluding the election winner, so its last ack can be later than the winner's first sight of leaderlessness                     | L1       | `lease_fencing.tla` with explicit quorum sets, and its counterexample model; live in `five_node_suite.py` Phase 2d with the prober running, nightly in `ha-ci.yml` (`five-node-nightly`)                                                                                                               |
 | RW-2  | Post-promotion window: a freshly promoted primary acknowledging commits with zero standby acks                                                                  | W1, R2   | `post_promotion_sync_gap.py`, which enters the window on protocol state rather than a sleep; the commit is refused                                                                                                                                                                                     |
-| RW-3  | Async fallback then `pg_rewind` discarding genuinely acked WAL                                                                                                  | W1       | `rewind_loss.py` forces the fallback and counts the survivors. The loss is real: the fallback has to be asked for (task below)                                                                                                                                                                         |
+| RW-3  | Async fallback then `pg_rewind` discarding genuinely acked WAL                                                                                                  | W1       | `rewind_loss.py` forces the fallback and counts the survivors. The loss is real, and the fallback has to be asked for                                                                                                                                                                                  |
 | RW-4  | Fencing failure tail: wedged postmaster, exhausted connection slots, or a backend in uninterruptible I/O surviving `pg_terminate_backend`                       | L1, L2   | `fencing_tail.py` wedges PostgreSQL, costs the node quorum, and races the prober across the whole window                                                                                                                                                                                               |
 | RW-5  | Direct writers on the internal PostgreSQL port bypassing the gateway's lease check entirely                                                                     | L1       | `dual_writability_prober.py` writes every internal port at 50 ms resolution. The `trust` perimeter itself is open (task below)                                                                                                                                                                         |
 | RW-6  | Follower gateway routing writes to a deposed primary during the Raft detection interval, stopped only by the old leader's own lease                             | W1       | `follower_gateway_routing.py` (`follower-gateway-deposed-primary`) cuts the leader's Raft port both ways with its PostgreSQL reachable, writes through every follower gateway, and asserts from each row's accepting server and commit time that no deposed-side write follows the new primary's first |
@@ -291,9 +291,9 @@ decides nothing, and no case is closed by writing it down. Two things may stand
 here instead of a fix: a boundary of the fault model, with the argument that no
 protocol can do better, and a mode an operator has to ask for by name. What
 stood here as a risk and is neither is a task below: a restarted node whose disk
-lost what it confirmed, writers on the internal port, the async fallback, a
-function that leaves session state, and a fence that needs an answer from
-PostgreSQL.
+lost what it confirmed, writers on the internal port, a function that leaves
+session state, and a fence that needs an answer from PostgreSQL. The async
+fallback has to be asked for by name (`async_fallback_after_ms`).
 
 ## Exit criteria
 
@@ -393,12 +393,13 @@ before all others.
       refused by PostgreSQL itself, on every node and in every role, and
       `dual_writability_prober.py` shows that.
 
-- [ ] **Acknowledge nothing that one failure can lose, unless asked to** (W1).
-      With no standby streaming for `replica_disconnect_timeout_ms` the leader
-      turns to async by itself, and a client is told of commits that one more
-      failure loses.
-      **Done when** the fallback happens only where an operator configured it by
-      name, and commits wait otherwise.
+- [ ] **Have the leader of two voters wait for the other** (W1). It acknowledges
+      alone, since neither elects without it, and losing its disk loses what the
+      other had yet to receive. Waiting costs nothing: without the other there is
+      no quorum, and no write either.
+      **Done when** a commit of two voters waits for both, through every change
+      from one to three voters and back, and the simulation loses the disk of
+      either without losing a write.
 
 - [ ] **Move no session whose state the gateway cannot vouch for** (S1).
       `SELECT my_func()` counts as movable, though the function may have made a
