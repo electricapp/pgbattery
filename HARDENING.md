@@ -113,12 +113,11 @@ certifies a guarantee that does not exist.
 
 The precondition shape has a sharper form: the product can discard the fault
 itself, and a harness that does not know its starting state reads that as
-tolerance. Damage a node's Raft store while it is mid-join and the store is never
-opened, so nothing has cause to refuse it; `run_join_flow` wipes and rejoins, and
-the damage is simply gone. A green from the product correctly throwing the fault
-away is indistinguishable from a green from the product surviving it. Suites that
-damage a node therefore require it to be a committed voter, in every node's view,
-first.
+tolerance. Damage a node's Raft store before the leader has filled it and nothing
+that counts is damaged: the node joins all the same. A green from the product
+correctly throwing the fault away is indistinguishable from a green from the
+product surviving it. Suites that damage a node therefore require it to be a
+committed voter, in every node's view, first.
 
 **A2: the fault class does not exist.** Every fault in the default matrix is a
 _clean_ fault: SIGKILL, container stop, network disconnect, SIGSTOP.

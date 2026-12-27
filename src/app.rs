@@ -33,7 +33,7 @@ use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{ManagementApiState, start_management_api};
 use crate::startup::http::{HttpPeers, management_client};
 use crate::startup::{self, JoinOptions, Place, Remains, Start};
-use crate::supervisor::{BackupManager, FenceSession, GivenUpStore as _, Supervisor, data_dir};
+use crate::supervisor::{BackupManager, FenceSession, Supervisor, data_dir};
 
 use openraft::BasicNode;
 
@@ -1007,45 +1007,6 @@ impl Remains for App {
         Ok(path.exists() && RedbLogStorage::new(&path)?.has_membership()?)
     }
 
-    /// Wipe the Raft storage directory in preparation for a fresh join.
-    ///
-    /// Called when a node that was previously removed from the cluster is
-    /// rejoining with the same ID. Its stale term / vote / log state would
-    /// otherwise prevent it from accepting the current cluster's leader.
-    ///
-    /// The database stays, unless the store says that it may not be one: a
-    /// rewind was at it, or it lacks WAL of the leader it was rewound onto.
-    fn wipe_raft_state(&self) -> Result<()> {
-        let raft_dir = self.config.get_raft_data_dir();
-        if !raft_dir.exists() {
-            return Ok(());
-        }
-        let on_record = RedbLogStorage::new(raft_dir.join("raft.db"))?.load()?;
-        if on_record.is_some() {
-            data_dir::give_up(&self.config.pg_data_dir)?;
-        }
-        warn!(
-            path = %raft_dir.display(),
-            node_id = self.config.node_id,
-            "Wiping stale Raft state before fresh rejoin (node was removed from cluster)"
-        );
-        for entry in std::fs::read_dir(&raft_dir)
-            .map_err(|e| anyhow::anyhow!("Failed to read raft dir {}: {e}", raft_dir.display()))?
-        {
-            let path = entry
-                .map_err(|e| anyhow::anyhow!("Failed to read raft dir entry: {e}"))?
-                .path();
-            if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-                    .map_err(|e| anyhow::anyhow!("Failed to remove {}: {e}", path.display()))?;
-            } else {
-                std::fs::remove_file(&path)
-                    .map_err(|e| anyhow::anyhow!("Failed to remove {}: {e}", path.display()))?;
-            }
-        }
-        Ok(())
-    }
-
     fn data_dir(&self) -> &Path {
         &self.config.pg_data_dir
     }
@@ -1118,8 +1079,7 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
 )]
 mod tests {
     use super::{
-        App, Arc, HttpPeers, JoinOptions, Place, RedbLogStorage, Remains as _, Supervisor,
-        data_dir, startup,
+        App, Arc, HttpPeers, JoinOptions, Place, RedbLogStorage, Supervisor, data_dir, startup,
     };
     use crate::observability::management_api::{ClusterIdentityResponse, LeaderResponse};
     use crate::supervisor::GivenUpStore as _;
@@ -1282,30 +1242,6 @@ mod tests {
                 data_dir::holds_database(&data).unwrap(),
                 "answered {status}, lineage {lineage:?}"
             );
-        }
-    }
-
-    /// Only the store says that a rewind left it half done. Started without
-    /// that, it would pass for a primary's.
-    #[test]
-    fn a_removed_node_forgets_its_directory_with_the_word_on_it() {
-        let (timeline, lsn) = (1, 0x0300_0060);
-        let end = WalEnd { timeline, lsn };
-        let rewind = Rewind::Begun;
-        for (on_record, kept) in [(None, true), (Some(GivenUp { end, rewind }), false)] {
-            let dir = tempfile::tempdir().unwrap();
-            let app = app_in(dir.path());
-            let data = dir.path().join("data");
-            std::fs::create_dir(&data).unwrap();
-            std::fs::write(data.join("PG_VERSION"), "18").unwrap();
-            let raft = app.config.get_raft_data_dir();
-            std::fs::create_dir(&raft).unwrap();
-            let store = RedbLogStorage::new(raft.join("raft.db")).unwrap();
-            store.save(on_record).unwrap();
-            drop(store);
-            app.wipe_raft_state().unwrap();
-            assert!(std::fs::read_dir(&raft).unwrap().next().is_none());
-            assert_eq!(data_dir::holds_database(&data).unwrap(), kept);
         }
     }
 

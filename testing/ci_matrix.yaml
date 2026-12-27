@@ -2739,7 +2739,7 @@
         },
         {
           "type": "cmd",
-          "comment": "node3's command is 'pgbattery join --peer ... --voter'. It learns it is no longer a member, wipes its Raft state, and joins on the complete data directory it has, which the leader's identity shows to be this cluster's (STATE_MACHINE \u00a73a).",
+          "comment": "node3's command is 'pgbattery join --peer ... --voter'. It learns it is no longer a member, and has the leader take it in again with the Raft log and the complete data directory it has, which the leader's identity shows to be this cluster's (STATE_MACHINE \u00a73a).",
           "cmd": "docker compose start node3"
         },
         {

@@ -64,7 +64,7 @@ pub(crate) trait Peers: Sync {
     /// The `PostgreSQL` lineage `peer` holds, `None` when it does not say.
     fn lineage(&self, peer: &str) -> impl Future<Output = Option<u64>> + Send;
 
-    /// Ask the leader to take this node in with an empty Raft log.
+    /// Ask the leader to take this node in. It fills its Raft log.
     fn register(&self, leader: &str, voter: bool) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -73,10 +73,6 @@ pub(crate) trait Remains: Sync {
     /// Whether the Raft store says what cluster this node is in. A store
     /// without a membership is as good as none.
     fn has_raft_membership(&self) -> Result<bool>;
-
-    /// Forget the cluster this node was in, and a database that only the store
-    /// says is no longer one.
-    fn wipe_raft_state(&self) -> Result<()>;
 
     fn data_dir(&self) -> &Path;
 
@@ -89,9 +85,8 @@ pub(crate) trait Remains: Sync {
 /// `pgbattery join`: resume with the Raft log this node has, or have the
 /// leader take it in with none.
 ///
-/// Resuming is right only while the cluster still lists this node. Removed, its
-/// log is stale against the cluster's committed term and it would refuse every
-/// heartbeat, so the log goes first.
+/// A log is never dropped. The others may need this node's vote with it, and if
+/// they removed the node, Raft overwrites what they did not commit.
 ///
 /// The leader may be known to the peer it is `told` to join through, or to one
 /// of the `others` its configuration names.
@@ -112,38 +107,17 @@ pub(crate) async fn join(
 ) -> Result<Start> {
     let peer = told.peer.as_str();
     if remains.has_raft_membership()? {
-        let members = listing(peers, peer).await;
-        match members.map(|members| members.iter().any(|m| m.node_id == node_id)) {
-            Ok(true) => {
-                info!(
-                    node_id,
-                    "Existing Raft state matches committed membership - resuming"
-                );
-                return Ok(Start::Resume);
-            }
-            Ok(false) if !speaks_for_our_cluster(peers, remains, peer).await => {
-                // "You were removed" is not about us: the real cluster is
-                // still out there, and this node is still in it.
-                warn!(
-                    %peer,
-                    node_id,
-                    "Ignoring a membership answer from a different cluster and resuming \
-                     with local Raft state"
-                );
-                return Ok(Start::Resume);
-            }
-            Ok(false) => remains.wipe_raft_state()?,
-            Err(e) => {
-                // A removed node loses every pre-vote, so it cannot disrupt
-                // the cluster.
-                warn!(
-                    node_id,
-                    error = %e,
-                    "Could not verify membership; resuming with existing Raft state"
-                );
-                return Ok(Start::Resume);
-            }
+        // One that was removed loses every pre-vote, so it does no harm until
+        // then.
+        if let Err(e) = ask_back_in(peers, remains, node_id, told).await {
+            warn!(
+                node_id,
+                error = %e,
+                "Resuming, though no leader confirms that this node is a member. If it was \
+                 removed, start it again once there is a leader."
+            );
         }
+        return Ok(Start::Resume);
     }
 
     info!(node_id, %peer, "Starting pgbattery join process");
@@ -159,6 +133,28 @@ pub(crate) async fn join(
     refuse_foreign_database(remains, leader_lineage).await?;
     peers.register(&leader, told.voter).await?;
     Ok(Start::Joined)
+}
+
+/// Have the leader that the peer names take this node in again, if it does not
+/// list it: it was removed.
+async fn ask_back_in(
+    peers: &impl Peers,
+    remains: &impl Remains,
+    node_id: NodeId,
+    told: &JoinOptions,
+) -> Result<()> {
+    let leader = tokio::time::timeout(PATIENCE, peers.leader(&told.peer)).await??;
+    let members = listing(peers, &leader).await?;
+    if members.iter().any(|m| m.node_id == node_id) {
+        return Ok(());
+    }
+    // The real cluster is still out there, and this node is still in it.
+    anyhow::ensure!(
+        speaks_for_our_cluster(peers, remains, &leader).await,
+        "{leader} leads a different cluster"
+    );
+    refuse_foreign_database(remains, peers.lineage(&leader).await).await?;
+    peers.register(&leader, told.voter).await
 }
 
 /// The leader, by the peer an operator `named` or by one of the `others` that
@@ -468,10 +464,6 @@ mod tests {
             Ok(self.have_the_log)
         }
 
-        fn wipe_raft_state(&self) -> Result<()> {
-            anyhow::bail!("nobody said that this node was removed")
-        }
-
         fn data_dir(&self) -> &Path {
             Path::new("data")
         }
@@ -517,6 +509,8 @@ mod tests {
         leads_after: Mutex<Option<u32>>,
         /// Whether those it took in asked to vote.
         took_in: Mutex<Vec<bool>>,
+        /// It leads nobody any more, though it may not know that yet.
+        commits_nothing: bool,
     }
 
     #[allow(
@@ -561,8 +555,33 @@ mod tests {
         }
 
         async fn register(&self, _: &str, voter: bool) -> Result<()> {
+            anyhow::ensure!(!self.commits_nothing, "not committed");
             self.took_in.lock().unwrap().push(voter);
             Ok(())
+        }
+    }
+
+    /// It asks to be taken in again if the leader does not list it, and goes on
+    /// whatever comes of it. The list of a peer may be out of date, and so may a
+    /// leader that was replaced: the others may need this node's vote.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_with_its_log_goes_on() {
+        for (voters, leads_after, commits_nothing, asks) in [
+            (vec![1, 2, 3], Some(0), false, false),
+            (vec![1, 3], None, false, false),
+            (vec![1, 3], Some(0), true, false),
+            (vec![1, 3], Some(0), false, true),
+        ] {
+            let peer = Peer {
+                voters,
+                leads_after: Mutex::new(leads_after),
+                commits_nothing,
+                ..Peer::default()
+            };
+            let (whole, told) = (Disks { have_the_log: true }, through("peer"));
+            let start = join(&peer, &whole, 2, &told, &[]).await;
+            assert!(matches!(start, Ok(Start::Resume)), "{start:?}");
+            assert_eq!(peer.took_in.lock().unwrap().len(), usize::from(asks));
         }
     }
 
