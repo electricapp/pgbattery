@@ -237,7 +237,7 @@ node can acknowledge nothing.
 
 A leader can also be cut off from the standbys its commits wait for, and keep its
 lease by a voter that streams nothing. It hands over after 10 seconds, to a
-standby that has a majority without that voter (`reconciler/stranded.rs`).
+standby that has a majority without that voter (`reconciler/succession.rs`).
 
 **Violation**: cluster stuck with no leader for > 30 seconds after a supported
 fault.

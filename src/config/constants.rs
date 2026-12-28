@@ -83,23 +83,8 @@ pub const FENCE_WAIT_TIMEOUT_SECS: u64 = 30;
 /// Wait time for fence lifting when no leader is known (quorum loss — fail fast).
 pub const FENCE_WAIT_NO_LEADER_TIMEOUT_SECS: u64 = 5;
 
-/// Sync wait timeout in milliseconds
-pub const SYNC_WAIT_TIMEOUT_MS: u64 = 5_000;
-
-/// Sync check interval in milliseconds
-pub const SYNC_CHECK_INTERVAL_MS: u64 = 100;
-
-/// Bootstrap timeout in seconds
-pub const BOOTSTRAP_TIMEOUT_SECS: u64 = 300; // 5 minutes
-
-/// Bootstrap probe interval in milliseconds
-pub const BOOTSTRAP_PROBE_INTERVAL_MS: u64 = 500;
-
 /// Quorum detection threshold in milliseconds
 pub const QUORUM_TIMEOUT_MS: u64 = 1_000;
-
-/// Maximum Raft message size (64MB)
-pub const MAX_RAFT_MESSAGE_SIZE: u64 = 64 * 1024 * 1024;
 
 /// The published RPO of a committed async fallback, 16 MB.
 ///
@@ -133,13 +118,6 @@ pub const MEMBERSHIP_APPLY_TIMEOUT_SECS: u64 = 5;
 /// Slot checks are relatively expensive (psql shell-out), so keep this coarse.
 pub const REPLICATION_SLOT_ENSURE_INTERVAL_SECS: u64 = 30;
 
-/// Maximum `pg_rewind` retry attempts.
-/// Used when rewinding a divergent timeline - the source may not be immediately available.
-pub const PG_REWIND_MAX_RETRIES: u32 = 10;
-
-/// Delay between `pg_rewind` retry attempts in milliseconds.
-pub const PG_REWIND_RETRY_DELAY_MS: u64 = 1_000;
-
 /// How long a transfer waits for the target to come near this node's WAL, and
 /// then holds writes closed for it to flush the last of that.
 pub const LEADERSHIP_TRANSFER_DRAIN_MS: u64 = 2_000;
@@ -147,31 +125,10 @@ pub const LEADERSHIP_TRANSFER_DRAIN_MS: u64 = 2_000;
 /// How long a transfer waits to see a new leader.
 pub const LEADERSHIP_TRANSFER_WAIT_MS: u64 = 10_000;
 
-/// How long this node may be Raft leader without its `PostgreSQL` being primary
-/// before it hands leadership to a peer that can serve.
-///
-/// A leader whose standby never reaches a consistent recovery state cannot be
-/// promoted by any means — the probe fails, `pg_ctl promote` refuses, and
-/// nothing readable on the node distinguishes it from a healthy primary — so
-/// yielding is the only recovery that does not touch data. See
-/// [`crate::governor::promotion_watchdog`].
-///
-/// Well past any legitimate promotion, which is a `pg_controldata` read, an LSN
-/// probe and a `pg_ctl promote`, and past a cold start with `pg_rewind`'s
-/// [`PG_REWIND_MAX_RETRIES`] x [`PG_REWIND_RETRY_DELAY_MS`] of retries. Short
-/// enough that a wedge is a minute of lost writes rather than an outage nobody
-/// bounded.
-pub const LEADER_WITHOUT_PRIMARY_YIELD_MS: u64 = 60_000;
-
 /// Client timeout for the yield's call to this node's own transfer-leadership
 /// endpoint. Exceeds the management API's own request timeout, so the yield
 /// hears the endpoint's decision.
 pub const LEADERSHIP_YIELD_CLIENT_TIMEOUT_SECS: u64 = 35;
-
-/// Minimum spacing between yields driven by
-/// [`LEADER_WITHOUT_PRIMARY_YIELD_MS`]: a peer that could not take over a
-/// moment ago usually still cannot.
-pub const LEADER_YIELD_COOLDOWN_MS: u64 = 15_000;
 
 /// Max supervisor-lock wait in `/internal/elect-readiness`; `pg_rewind` and
 /// restart-to-follow hold the lock for seconds.
@@ -197,26 +154,18 @@ mod tests {
     fn test_buffer_sizes_are_sensible() {
         let gateway_buffer_size = black_box(GATEWAY_BUFFER_SIZE);
         let max_gateway_buffer_size = black_box(MAX_GATEWAY_BUFFER_SIZE);
-        let max_raft_message_size = black_box(MAX_RAFT_MESSAGE_SIZE);
 
         // Gateway buffer should be smaller than max
         assert!(gateway_buffer_size < max_gateway_buffer_size);
 
         // Max buffer should be at least 1MB (to handle large queries)
         assert!(max_gateway_buffer_size >= 1024 * 1024);
-
-        // Max Raft message should be large enough for snapshots
-        assert!(max_raft_message_size >= max_gateway_buffer_size as u64);
     }
 
     #[test]
     fn test_timeout_relationships() {
         let default_heartbeat_interval_ms = black_box(DEFAULT_HEARTBEAT_INTERVAL_MS);
         let default_election_timeout_ms = black_box(DEFAULT_ELECTION_TIMEOUT_MS);
-        let sync_check_interval_ms = black_box(SYNC_CHECK_INTERVAL_MS);
-        let sync_wait_timeout_ms = black_box(SYNC_WAIT_TIMEOUT_MS);
-        let bootstrap_probe_interval_ms = black_box(BOOTSTRAP_PROBE_INTERVAL_MS);
-        let bootstrap_timeout_secs = black_box(BOOTSTRAP_TIMEOUT_SECS);
 
         // Heartbeat must be smaller than election timeout to allow multiple heartbeats
         // before election timeout triggers. At least 2 heartbeats should fit.
@@ -224,12 +173,6 @@ mod tests {
             default_heartbeat_interval_ms * 2 < default_election_timeout_ms,
             "Should fit at least 2 heartbeats in election timeout"
         );
-
-        // Sync check should be smaller than sync wait timeout
-        assert!(sync_check_interval_ms * 10 < sync_wait_timeout_ms);
-
-        // Bootstrap probe should be much smaller than bootstrap timeout
-        assert!(bootstrap_probe_interval_ms * 100 < bootstrap_timeout_secs * 1000);
     }
 
     #[test]

@@ -1,0 +1,5 @@
+{
+  "broke": "V1: node 3 is dead, the disk of node 5 hangs, and node 1 copies from the leader. Node 5 acknowledges nothing to the leader and still answered another node's plain question, so that one looked better placed. Leadership went round, and each hand-over cut the copy short. A voter now says that it could confirm a commit only once its disks took a write, and leader and candidate ask the same.",
+  "seed": 700614,
+  "schedule": {"nodes":5,"quorum":[1,2,4],"strikes":[[0,{"Transfer":{"to":2}},0],[0,{"Crash":3},1],[0,{"Storage":[5,"Stall"]},1]],"timings":{"copy_ms":30000,"disconnect_ms":null,"election_ms":1000,"heartbeat_ms":250}}
+}

@@ -17,8 +17,9 @@ pub(crate) trait Management: Send + Sync + 'static {
         lsn_bytes: u64,
     ) -> impl Future<Output = bool> + Send;
 
-    /// Hand leadership to `target`, waiting for the handover.
-    fn yield_to(&self, target: NodeId) -> impl Future<Output = ()> + Send + 'static;
+    /// Hand leadership to `target`, waiting for the handover; whether this node
+    /// gave it away.
+    fn yield_to(&self, target: NodeId) -> impl Future<Output = bool> + Send + 'static;
 }
 
 /// Over HTTP, as every other client of the API.
@@ -52,7 +53,7 @@ impl Management for HttpManagement {
         }
     }
 
-    fn yield_to(&self, target: NodeId) -> impl Future<Output = ()> + Send + 'static {
+    fn yield_to(&self, target: NodeId) -> impl Future<Output = bool> + Send + 'static {
         let client = self.yield_client.clone();
         let url = format!(
             "http://127.0.0.1:{}/api/v1/cluster/transfer-leadership/{target}",
@@ -63,12 +64,15 @@ impl Management for HttpManagement {
                 Ok(r) if r.status().is_success() => {
                     info!(target, "Leadership yield accepted");
                     metrics::counter!("pgbattery_leadership_yields_accepted").increment(1);
+                    true
                 }
                 Ok(r) => {
-                    warn!(target, status = %r.status(), "Leadership yield refused — retrying after the cooldown");
+                    warn!(target, status = %r.status(), "Leadership yield refused");
+                    false
                 }
                 Err(e) => {
                     warn!(target, error = %e, "Leadership yield could not be requested");
+                    false
                 }
             }
         }

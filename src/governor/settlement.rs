@@ -64,6 +64,8 @@ pub struct Following {
     pub unsettled: Unsettled,
     /// The newest term whose leader said it is cleared.
     pub cleared: u64,
+    /// Its server runs, and holds all that this node gave its word for.
+    pub serves: bool,
 }
 
 pub type SharedFollowing = Arc<RwLock<Following>>;
@@ -358,7 +360,7 @@ mod tests {
         let mut following = Following {
             settled: Some((4, settled)),
             unsettled: Unsettled::Replaying,
-            cleared: 0,
+            ..Following::default()
         };
         let ask = |term, cleared| AskSettled { term, cleared };
         let not_yet = Answer::NotYet(Unsettled::Replaying);

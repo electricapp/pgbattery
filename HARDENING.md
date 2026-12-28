@@ -348,7 +348,7 @@ Rules that apply to every task, so they are not repeated per line:
   where the account of the work goes.
 
 Tasks carry no size estimate: every one of them is in scope now. The first
-eight are contracts that can be broken today or are not shown to hold, and go
+seven are contracts that can be broken today or are not shown to hold, and go
 before all others.
 
 - [ ] **Destroy no confirmed copy before another exists** (W1). A clone is made
@@ -370,13 +370,6 @@ before all others.
       **Done when** the fence has a thread and a runtime of its own, a planted
       call that blocks every other thread does not delay it, and no program this
       process started outlives it.
-
-- [ ] **Hand over only to one that ends up better** (V1). A voter whose disk hangs
-      is silent to its leader and answers another node's plain question, so that
-      one looks better placed: with one of five dead and one like that the
-      leadership goes round, and nobody takes a write.
-      **Done when** both sides of the comparison ask the same question, and the
-      schedule of seed 100031208 is in the corpus and holds.
 
 - [ ] **Take no restarted node at its word alone** (W1, L3). A disk can lose what
       its node had confirmed, and its Raft store with it. That node cannot know.

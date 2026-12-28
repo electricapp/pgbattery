@@ -11,6 +11,7 @@ use parking_lot::RwLock;
 use tokio::sync::watch;
 
 use super::SharedLeaseState;
+use super::disk_watch::{DataDisks, takes_a_write};
 use super::lease::LeaseState;
 use super::membership::{admit, promote, remove};
 use super::network::{RaftRpcClient, RaftRpcServer};
@@ -66,6 +67,7 @@ impl Node {
             Arc::clone(&raft),
             Arc::default(),
             Arc::clone(&lease),
+            takes_a_write(DataDisks(Vec::new())),
             None,
             shutdown_rx,
         )

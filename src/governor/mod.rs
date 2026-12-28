@@ -16,7 +16,6 @@ mod loaded_file;
 pub mod membership;
 pub mod network;
 pub mod pg_control;
-pub mod promotion_watchdog;
 pub mod propose;
 pub mod raft;
 pub mod reconciler;

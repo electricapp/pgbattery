@@ -80,7 +80,9 @@ impl DiskHealth {
     }
 }
 
-/// What the watch over a leader's disk writes to.
+/// What the watch over a leader's disk writes to, and a voter that is asked
+/// whether it could confirm a commit.
+#[derive(Clone)]
 pub(super) struct Watched {
     pub disk: DiskHealth,
     pub sabotage: Option<Sabotage>,

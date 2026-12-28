@@ -1,4 +1,5 @@
-//! Shuts down a leader whose disk takes no more writes.
+//! Shuts down a leader whose disk takes no more writes, and says of any node
+//! whether its disk does.
 //!
 //! A disk that hangs fails nothing. Heartbeats need none, so the leader keeps
 //! its quorum while every commit waits, though its followers' disks are sound
@@ -10,9 +11,12 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::watch;
+use futures_util::FutureExt as _;
+use futures_util::future::BoxFuture;
+use tokio::sync::{Mutex, watch};
 use tokio::time::{sleep, timeout};
 use tracing::{error, warn};
 
@@ -44,6 +48,26 @@ impl Disks for DataDisks {
         let touch_all = move || dirs.iter().try_for_each(|dir| touch(dir));
         tokio::task::spawn_blocking(touch_all).await?
     }
+}
+
+/// Says whether a node's disks take a write now.
+pub(crate) type TakesAWrite = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
+
+/// For whoever asks that of `disks`: a write that has not ended in a second is
+/// a no. They are written to one at a time, since one that hangs keeps its
+/// thread.
+pub(crate) fn takes_a_write<D: Disks + 'static>(disks: D) -> TakesAWrite {
+    let disks = Arc::new(Mutex::new(disks));
+    Arc::new(move || {
+        let alone = Arc::clone(&disks).lock_owned();
+        let written = async {
+            let disks = alone.await;
+            // By itself: it goes on when nobody waits for the answer.
+            tokio::spawn(async move { disks.write().await }).await
+        };
+        let answer = timeout(INTERVAL, written);
+        async { matches!(answer.await, Ok(Ok(Ok(())))) }.boxed()
+    })
 }
 
 /// Set the directory's time, which a sync has to put on the disk and which
@@ -145,6 +169,32 @@ mod tests {
         assert!(is_shut_down(5, true).await, "it worked at first");
         assert!(!is_shut_down(0, false).await, "a follower");
         assert!(!is_shut_down(u32::MAX, true).await, "a disk that works");
+    }
+
+    /// Counts the writes that begin, of which none ends.
+    struct Hangs(Arc<AtomicU32>);
+
+    impl Disks for Hangs {
+        async fn write(&self) -> io::Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::future::pending().await
+        }
+    }
+
+    /// Asked for as long as it hangs, it would have a thread kept each time.
+    #[tokio::test(start_paused = true)]
+    async fn a_disk_that_hangs_takes_no_write_and_is_not_sent_another() {
+        let begun = Arc::new(AtomicU32::new(0));
+        let hangs = takes_a_write(Hangs(Arc::clone(&begun)));
+        assert!(!hangs().await);
+        assert!(!hangs().await);
+        assert_eq!(begun.load(Ordering::Relaxed), 1);
+        let works = takes_a_write(HangsAfter(AtomicU32::new(2)));
+        assert!(works().await);
+        assert!(works().await);
+        assert!(!works().await);
+        let gone = DataDisks(vec![PathBuf::from("no/such/pg_wal")]);
+        assert!(!takes_a_write(gone)().await);
     }
 
     /// It is written to for as long as the node leads, and keeps nothing.

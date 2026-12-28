@@ -39,6 +39,7 @@ use super::transcript::Transcript;
 use crate::config::PeerConfig;
 use crate::config::constants::{QUORUM_TIMEOUT_MS, REPLICA_CHECK_INTERVAL_MS};
 use crate::governor::core::Core;
+use crate::governor::disk_watch::takes_a_write;
 use crate::governor::lease::LeaseState;
 use crate::governor::membership;
 use crate::governor::network::{RaftRpcClient, RpcService, serve_peer};
@@ -653,6 +654,10 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
     let following: SharedFollowing = Arc::default();
     let voter_change = SharedVoterChange::default();
     let postgres = Arc::new(tokio::sync::Mutex::new(pg.clone()));
+    let disks = Watched {
+        disk: seat.disk.clone(),
+        sabotage: seat.sabotage,
+    };
     let core = Core {
         governor,
         reconciler: Driver {
@@ -694,13 +699,11 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
                 following,
                 lease: Arc::clone(&lease),
                 peers: RaftRpcClient::over(seat.net.dialer(node, clock)),
+                disks: takes_a_write(disks.clone()),
             },
             shutdown_rx.clone(),
         ),
-        disks: Watched {
-            disk: seat.disk.clone(),
-            sabotage: seat.sabotage,
-        },
+        disks,
     };
     let components = core.spawn(&shutdown_tx, shutdown_rx.clone());
     let ended = Arc::new(AtomicBool::new(false));
@@ -819,21 +822,23 @@ async fn transfer(
     lease: SharedLeaseState,
     fence_tx: watch::Sender<FenceState>,
     drain: Pg,
-) {
+) -> bool {
     let (term, leader) = {
         let metrics = raft.metrics();
         let metrics = metrics.borrow_watched();
         (metrics.current_term, known_leader(&metrics))
     };
-    if let Some(leader) = leader {
-        history.begins(leader, Situation::HandOverCutShort);
-        let now_leads = hand_leadership_to(target, term, &raft, &lease, &fence_tx, &drain).await;
-        history.ends(leader, Situation::HandOverCutShort);
-        history.reached(match now_leads {
-            Ok(Some(leader)) if leader == target => Situation::HandOver,
-            _ => Situation::HandOverMissed,
-        });
-    }
+    let Some(leader) = leader else {
+        return false;
+    };
+    history.begins(leader, Situation::HandOverCutShort);
+    let now_leads = hand_leadership_to(target, term, &raft, &lease, &fence_tx, &drain).await;
+    history.ends(leader, Situation::HandOverCutShort);
+    history.reached(match now_leads {
+        Ok(Some(leader)) if leader == target => Situation::HandOver,
+        _ => Situation::HandOverMissed,
+    });
+    now_leads.is_ok()
 }
 
 /// The two management calls the reconciler makes, over the simulated network.
@@ -892,7 +897,7 @@ impl Management for SimManagement {
         matches!(timeout(Duration::from_secs(2), report).await, Ok(Ok(true)))
     }
 
-    fn yield_to(&self, target: NodeId) -> impl Future<Output = ()> + Send + 'static {
+    fn yield_to(&self, target: NodeId) -> impl Future<Output = bool> + Send + 'static {
         transfer(
             self.history.clone(),
             target,

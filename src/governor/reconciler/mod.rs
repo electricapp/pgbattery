@@ -16,7 +16,7 @@ pub(crate) mod follow;
 mod management;
 mod opening;
 pub(crate) mod replication;
-mod stranded;
+mod succession;
 mod voters;
 
 pub(crate) use management::{HttpManagement, Management};
@@ -39,16 +39,13 @@ use self::opening::{ClosedFor, Released, StaysClosed, within_budget};
 use self::replication::{
     Replicas, SyncPlan, peer_voter_names, plan_sync_replication, required_sync_standbys,
 };
-use self::stranded::Successor;
+use self::succession::{Succession, WITHOUT_PRIMARY, WITHOUT_STANDBYS};
 use self::voters::VoterWatch;
 use super::SharedLeaseState;
 use super::fence::{TICK_SQL_BUDGET, budget_ms};
 use super::lease::LONGEST_PROMISE;
 use super::network::RaftRpcClient;
 use super::pg_control::PgControl;
-use super::promotion_watchdog::{
-    LeadershipObservation, PromotionWatchdog, WedgeVerdict, YieldCandidate, choose_yield_target,
-};
 use super::raft::{FenceState, Governor, MetricsView, Raft, answering};
 use super::settlement::{Answer, AskSettled, Judgement, SharedFollowing};
 use super::state_machine::{
@@ -57,7 +54,7 @@ use super::state_machine::{
 use super::storage::RedbLogStorage;
 use super::voter_change::SharedVoterChange;
 use super::wal_positions::SharedWalPositions;
-use crate::config::constants::{LSN_CATCHUP_THRESHOLD_BYTES_ASYNC, REPLICA_LOST_AFTER};
+use crate::config::constants::REPLICA_LOST_AFTER;
 use crate::observability::spec_trace::{self, SpecEvent};
 use crate::supervisor::{
     CommitsWait, Deposal, FollowTerms, Followed, LineageTerm, PostmasterState, Supervisor,
@@ -352,11 +349,9 @@ enum Effect {
     ClaimTimeline { term: u64, timeline: u32 },
     /// Report this node's WAL position to its leader's book.
     ReportLsn { lsn: u64, to: SocketAddr },
-    /// Hand leadership to `target` through this node's own transfer endpoint.
-    Yield { target: NodeId },
-    /// Do the same with the first of these that has the standbys this leader's
-    /// commits wait for.
-    Relieve(Vec<Successor>),
+    /// Hand leadership to a voter that could acknowledge writes, if there is
+    /// one, through this node's own transfer endpoint.
+    LookForSuccessor(Succession),
     /// Ask the members where their WAL ends under this leader.
     AskSettled(AskSettled),
     /// Hand leadership to a voter with WAL this leader lacks, before anything
@@ -438,7 +433,6 @@ pub(crate) struct NodeReconciler {
     /// an operator asked for that.
     async_after: Option<Duration>,
     replicas: Replicas,
-    watchdog: PromotionWatchdog,
     lsn: LsnCadence,
     wal_positions: SharedWalPositions,
     clearance: Clearance,
@@ -448,8 +442,8 @@ pub(crate) struct NodeReconciler {
     released: Released,
     closed_for: ClosedFor,
     voter_watch: VoterWatch,
-    /// One [`Effect::Relieve`] at a time.
-    relieving: Option<JoinHandle<()>>,
+    /// One [`Effect::LookForSuccessor`] at a time.
+    succession: Option<JoinHandle<()>>,
     /// Who leads, while a pass is held up by a clone of the one it saw lead.
     raft: Option<Arc<Raft>>,
 }
@@ -487,7 +481,6 @@ impl NodeReconciler {
             client_fence,
             async_after,
             replicas: Replicas::default(),
-            watchdog: PromotionWatchdog::default(),
             lsn: LsnCadence::default(),
             wal_positions,
             clearance: Clearance::new(following),
@@ -495,7 +488,7 @@ impl NodeReconciler {
             released: Released::default(),
             closed_for: ClosedFor::default(),
             voter_watch: VoterWatch::new(voter_change),
-            relieving: None,
+            succession: None,
             raft: None,
         }
     }
@@ -525,6 +518,7 @@ impl NodeReconciler {
             Ok(PostmasterState::NotRunning) => {}
             Err(e) => error!(error = %e, "Failed to check PostgreSQL health"),
         }
+        self.clearance.following.write().serves = out.running;
 
         if view.naming == Naming::Misnamed {
             error!(
@@ -566,7 +560,12 @@ impl NodeReconciler {
                 None
             }
         };
-        self.watch_leadership(view, primary, now, &mut out);
+        if view.is_leader()
+            && primary != Some(true)
+            && (out.start_failed || self.lease.read().held_for() >= WITHOUT_PRIMARY)
+        {
+            out.propose(view, self.look_for_successor(view, None));
+        }
 
         let required = required_sync_standbys(peer_voter_names(&view.voters, self.node_id).len());
         if view.is_leader() && primary == Some(true) {
@@ -752,57 +751,18 @@ impl NodeReconciler {
         false
     }
 
-    /// Fold the pass into the promotion watchdog and ask for a yield when a
-    /// leader has gone too long without a primary, or cannot start one.
-    fn watch_leadership(
-        &mut self,
-        view: &View,
-        pg_primary: Option<bool>,
-        now: Instant,
-        out: &mut Outcome,
-    ) {
-        let observed = LeadershipObservation {
-            is_raft_leader: view.is_leader(),
-            pg_primary,
-            start_failed: out.start_failed,
-        };
-        if self.watchdog.observe(observed, now) != WedgeVerdict::Yield {
-            return;
-        }
-        let leader_for_ms = self
-            .watchdog
-            .leader_for(now)
-            .unwrap_or_default()
-            .as_millis();
-        let threshold = LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
-        let candidates: Vec<YieldCandidate> = view
-            .raft_voters
-            .iter()
-            .filter(|&&id| id != self.node_id)
-            .map(|&id| YieldCandidate {
-                node_id: id,
-                lsn: self.wal_positions.fresh(id, now).unwrap_or(0),
-                acceptable: self.wal_positions.caught_up(id, threshold, now).0,
-            })
-            .collect();
-        let Some(target) = choose_yield_target(&candidates) else {
-            warn!(
-                leader_for_ms,
-                "Leading without a primary, and no peer is caught up enough to take over — \
-                 holding leadership because yielding would only move the outage"
-            );
-            metrics::counter!("pgbattery_leadership_yield_no_target").increment(1);
-            return;
-        };
-        error!(
-            target,
-            leader_for_ms,
-            start_failed = out.start_failed,
-            "Raft leader whose PostgreSQL does not start, or is still not primary after any \
-             promotion should be — yielding leadership"
-        );
-        metrics::counter!("pgbattery_leadership_yields_attempted").increment(1);
-        out.effects.push(Effect::Yield { target });
+    /// Look for a voter that does better than this leader, from which
+    /// `streaming` stream: `None` if it has no primary.
+    fn look_for_successor(&self, view: &View, streaming: Option<BTreeSet<NodeId>>) -> Effect {
+        let state = self.cluster_state.read();
+        let others = view.raft_voters.iter().filter(|id| **id != self.node_id);
+        let others = others.filter_map(|id| Some((*id, state.nodes.get(id)?.raft_addr)));
+        Effect::LookForSuccessor(Succession {
+            leader: self.node_id,
+            voter_sets: view.voter_sets.clone(),
+            others: others.collect(),
+            streaming,
+        })
     }
 
     /// The leader's duties over its primary: slots, the sync list, and
@@ -893,10 +853,11 @@ impl NodeReconciler {
         metrics::gauge!("pgbattery_replication_sync").set(if listed { 1.0 } else { 0.0 });
         #[allow(clippy::cast_precision_loss, reason = "small voter count")]
         metrics::gauge!("pgbattery_sync_standbys").set(if listed { streaming as f64 } else { 0.0 });
-        if plan == SyncPlan::FullList && !committed_async && view.has_quorum {
-            let successors = self.successors(view, &counted, required, now);
-            if !successors.is_empty() {
-                out.effects.push(Effect::Relieve(successors));
+        // A new leader's followers have yet to re-point.
+        if plan == SyncPlan::FullList && !committed_async && held_for >= WITHOUT_STANDBYS {
+            let streaming = self.replicas.streamed_within(WITHOUT_STANDBYS, now);
+            if streaming.iter().filter(|id| counted.contains(id)).count() < required {
+                out.propose(view, self.look_for_successor(view, Some(streaming)));
             }
         }
         let fell_back = committed_async && plan == SyncPlan::AsyncFallback;
@@ -909,34 +870,6 @@ impl NodeReconciler {
             fell_back,
         );
         self.open_writes(pg, view, required).await
-    }
-
-    /// Once fewer than `required` of `standbys` have streamed for
-    /// [`stranded::PATIENCE`]: those that did and may do better as the leader,
-    /// the one with the most WAL first.
-    fn successors(
-        &self,
-        view: &View,
-        standbys: &HashSet<NodeId>,
-        required: usize,
-        now: Instant,
-    ) -> Vec<Successor> {
-        let streamed = self.replicas.streamed_within(stranded::PATIENCE, now);
-        let mut has: Vec<NodeId> = streamed.iter().copied().collect();
-        has.retain(|id| standbys.contains(id));
-        // A new leader's followers have yet to re-point.
-        if has.len() >= required || self.lease.read().held_for() < stranded::PATIENCE {
-            return Vec::new();
-        }
-        let threshold = LSN_CATCHUP_THRESHOLD_BYTES_ASYNC;
-        has.retain(|id| self.wal_positions.caught_up(*id, threshold, now).0);
-        has.sort_by_key(|id| std::cmp::Reverse(self.wal_positions.fresh(*id, now)));
-        let idle = &view.answering - &streamed;
-        let successor = |id: NodeId| {
-            let addr = self.cluster_state.read().nodes.get(&id)?.raft_addr;
-            Successor::new((id, addr), self.node_id, &view.voter_sets, &idle)
-        };
-        has.into_iter().filter_map(successor).collect()
     }
 
     /// Have commits wait for `list`, and say whether every one acknowledged so
@@ -1326,8 +1259,7 @@ impl<P: PgControl, M: Management> Driver<P, M> {
                 })
             }
             Effect::ReportLsn { .. }
-            | Effect::Yield { .. }
-            | Effect::Relieve(_)
+            | Effect::LookForSuccessor(_)
             | Effect::AskSettled(_)
             | Effect::HandOver(_) => None,
         }
@@ -1394,17 +1326,14 @@ impl<P: PgControl, M: Management> Driver<P, M> {
                 }
             }
             // Detached: the endpoint waits for the handover, and passes go on.
-            Effect::Yield { target } => drop(tokio::spawn(self.management.yield_to(target))),
-            Effect::Relieve(successors) => {
-                let relieving = &mut self.reconciler.relieving;
-                if relieving.as_ref().is_none_or(JoinHandle::is_finished) {
-                    let hand_over = |it: Successor| {
-                        let hand_over = self.management.yield_to(it.id);
-                        (it, hand_over)
-                    };
-                    let successors = successors.into_iter().map(hand_over).collect();
-                    let relief = stranded::relieve(self.peers.clone(), successors);
-                    *relieving = Some(tokio::spawn(relief));
+            Effect::LookForSuccessor(succession) => {
+                let looking = &mut self.reconciler.succession;
+                if looking.as_ref().is_none_or(JoinHandle::is_finished) {
+                    let candidates = succession.candidates().into_iter();
+                    let attempts = candidates.map(|id| (id, self.management.yield_to(id)));
+                    let attempts = attempts.collect();
+                    let look = succession::look_for_one(self.peers.clone(), succession, attempts);
+                    *looking = Some(tokio::spawn(look));
                 }
             }
             Effect::AskSettled(ask) => self.ask_settled(ask),
@@ -2829,9 +2758,6 @@ mod tests {
         node.lsn = cadence;
     }
 
-    /// M2: a leader whose PostgreSQL was left stopped had no way back but the
-    /// watchdog's yield a minute later, and none at all with no caught-up
-    /// peer.
     #[tokio::test]
     async fn a_leader_starts_its_stopped_postgres_unless_an_upgrade_owns_it() {
         let stopped = || ModelPg {
@@ -2867,10 +2793,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_leader_whose_server_does_not_start_yields_at_once() {
+    async fn a_leader_whose_server_does_not_start_looks_for_another_at_once() {
         let mut node = reconciler(Duration::from_secs(5));
-        let now = node.lease.read().now();
-        node.wal_positions.record(2, MODEL_WAL_END.lsn, now);
         let mut pg = ModelPg {
             has_postmaster: false,
             in_recovery: true,
@@ -2878,11 +2802,9 @@ mod tests {
             ..ModelPg::default()
         };
         let out = node.pass(&mut pg, &leading()).await;
-        assert!(
-            out.effects.contains(&Effect::Yield { target: 2 }),
-            "{:?}",
-            out.effects
-        );
+        let looks = node.look_for_successor(&leading(), None);
+        assert!(out.effects.contains(&looks), "{:?}", out.effects);
+        assert!(!node.clearance.following.read().serves);
     }
 
     #[tokio::test]

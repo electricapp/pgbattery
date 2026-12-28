@@ -71,7 +71,7 @@ pub(super) const fn on_claimed_timeline(terms: TimelineTerms, timeline: u32) -> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Promotion {
     /// Whether `PostgreSQL` is primary after the pass (`None` when
-    /// unprobeable). The promotion watchdog reads it.
+    /// unprobeable).
     pub primary: Option<bool>,
     /// The timeline this pass promoted from, if it did.
     pub from: Option<u64>,
