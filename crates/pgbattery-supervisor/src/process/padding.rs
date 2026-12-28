@@ -202,7 +202,6 @@ mod tests {
     const TERMS: FollowTerms = FollowTerms {
         async_through: 1,
         lineage: LineageTerm::Unenforced,
-        in_place: true,
     };
 
     fn real_node(dir: &Path, node_id: u64) -> Supervisor {

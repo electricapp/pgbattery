@@ -3461,7 +3461,7 @@
       "contracts": [
         "V2"
       ],
-      "description": "A deposed primary that no longer holds its own WAL back to the last checkpoint before the fork. pg_rewind can never succeed there, so the node has to be cloned from the leader; retrying a rewind would loop for ever, and every loop write another segment. Happens to any node that writes more than wal_keep_size past that checkpoint. No diverged node is rewound at present: its directory stays until a whole clone is beside it.",
+      "description": "A deposed primary that no longer holds its own WAL back to the last checkpoint before the fork. pg_rewind can never succeed there, so the node has to be cloned from the leader; retrying a rewind would loop for ever, and every loop write another segment. Happens to any node that writes more than wal_keep_size past that checkpoint.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -3510,9 +3510,9 @@
       "assertions": [
         {
           "type": "metric_equals",
-          "comment": "It came back by that road and no other.",
+          "comment": "It came back by that road and no other: a copy that could not be rewound, and then a clone.",
           "node_id": 1,
-          "metric": "pgbattery_data_dir_replaced",
+          "metric": "pgbattery_rewind_failed",
           "value": 1
         },
         {

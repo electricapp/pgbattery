@@ -109,7 +109,7 @@ pub enum Error {
     /// Refused to run `pg_rewind` because the local WAL past the fork exceeds
     /// the discard budget while sync replication was not in force.
     ///
-    /// Returned by `Supervisor::run_pg_rewind` before any data is touched. The
+    /// Returned by `Supervisor::judge_discard` before any data is touched. The
     /// fork does not move as the source writes on, so the node stays out
     /// until an operator inspects it.
     #[error(
@@ -120,34 +120,6 @@ pub enum Error {
         fork_lsn_bytes: u64,
         divergence_bytes: u64,
         threshold_bytes: u64,
-    },
-
-    /// A `pg_rewind` that did not complete, carrying what the failure means
-    /// for the target data directory.
-    ///
-    /// `target_intact` is decided where the failure happens: at the boundary
-    /// holding `pg_rewind`'s own stderr, or at a call site that knows the
-    /// rewind never started. Recovery reads the flag
-    /// (`Supervisor::rewind_recovery`), never the message — a directory is
-    /// discarded on that answer, and no rewording of a string may be able to
-    /// change it.
-    #[error("pg_rewind failed: {detail}")]
-    RewindFailed { target_intact: bool, detail: String },
-
-    /// The local data directory was never part of the cluster it is being
-    /// asked to follow: `pg_rewind` compares control files on connect and
-    /// reports the two clusters are from different systems.
-    ///
-    /// Distinct from every other rewind failure because no retry can resolve
-    /// it — there is no common ancestor to rewind to. It is also the one
-    /// failure that says the directory holds no write this cluster ever
-    /// acknowledged, which is what makes discarding it safe.
-    #[error(
-        "PostgreSQL data directory is from a different cluster than {rewind_source}; pg_rewind can never relate the two lineages: {detail}"
-    )]
-    ForeignDataDirectory {
-        rewind_source: String,
-        detail: String,
     },
 
     #[error(transparent)]

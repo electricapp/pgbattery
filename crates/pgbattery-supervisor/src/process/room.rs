@@ -44,7 +44,7 @@ fn parse_sizes(reply: &str) -> Option<(u64, Vec<(Space, u64)>)> {
     (data > 0).then_some((data, spaces))
 }
 
-fn from_hex(hex: &str) -> Option<Vec<u8>> {
+pub(super) fn from_hex(hex: &str) -> Option<Vec<u8>> {
     let byte = |at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok();
     (0..hex.len()).step_by(2).map(byte).collect()
 }

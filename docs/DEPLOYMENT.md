@@ -14,11 +14,15 @@
   query with `IGNORE NULLS` is one. `REPACK` is not: it leaves nothing behind.
   The startup log and `pgbattery doctor` report a server newer than the parser.
 - Room on every node's data disk for the database twice, and on the disk of each
-  tablespace for that one twice. A node whose WAL runs
-  past the new leader's history after a failover, or that lacks WAL the leader no
-  longer has, is cloned. What it holds may be the last copy of an acknowledged
-  write, so the clone is written beside it and takes its place once it is whole.
-  Without the room the node stays out, and says so ([RUNBOOK.md](RUNBOOK.md) §5).
+  tablespace for that one twice. A node whose WAL runs past the new leader's
+  history after a failover rewinds a copy of its data, and one that lacks WAL the
+  leader no longer has is cloned. What it holds may be the last copy of an
+  acknowledged write, so the new one is written beside it and takes its place
+  once it is whole. Without the room the node stays out, and says so
+  ([RUNBOOK.md](RUNBOOK.md) §5).
+- Best on a file system that shares blocks between copies of a file (XFS with
+  `reflink=1`, Btrfs): elsewhere a rewind first copies the whole database on the
+  node's own disk. A database with a tablespace is always cloned.
 - Ports open between nodes: `5432` (clients), `5433` (Raft), `5434`
   (internal PG), `9090` (metrics), `9091` (management).
 - Set a shared management API token on every node:

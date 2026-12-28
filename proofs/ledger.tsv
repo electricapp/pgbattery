@@ -40,10 +40,7 @@ rewind	WalHistory::parse	crates/pgbattery-supervisor/src/process/standing.rs	tes
 rewind	standing_against	crates/pgbattery-supervisor/src/process/standing.rs	tested	Asks this server and the leader's, then the functions above; its unit tests and the simulation cover it	-	-
 rewind	padding_between	crates/pgbattery-supervisor/src/process/padding.rs	tested	Reads WAL files. Unit tests, and a real PostgreSQL's in one of them	-	-
 rewind	judge_discard	crates/pgbattery-supervisor/src/process/rewind.rs	tested	padding_between, then rewind_divergence_decision on what is left	-	-
-rewind	parse_rewind_plan	crates/pgbattery-supervisor/src/process/rewind.rs	blocked	Finding the words in symbolic text: one line of pg_rewind's with nine symbolic digits ran past 165 s. Unit tests hold its real output, and exact_lsn reads the position	-	-
-rewind	rewind_recovery	crates/pgbattery-supervisor/src/process/rewind.rs	proved	The two errors that decide it; a foreign lineage is unit tested	a_failed_rewind_discards_only_a_directory_it_broke	-
-rewind	classify_pg_rewind_failure	crates/pgbattery-supervisor/src/process/rewind.rs	tested	Searches text of any length for pg_rewind's messages; unit tests hold each one	-	-
-rewind	check_rewind_discard	crates/pgbattery-supervisor/src/process/rewind.rs	tested	Probes the server when it has no position. rewind_loss.py covers it	-	-
+rewind	rewound_copy	crates/pgbattery-supervisor/src/process/rewind.rs	tested	Runs pg_rewind and a server on a copy. Unit tests hold what makes it whole, and tests/crashed_primary.rs runs it against a real PostgreSQL	-	-
 rewind	action_to_follow	crates/pgbattery-supervisor/src/process/follow.rs	proved	Every standing	a_standby_follows_by_name_only_on_the_leaders_history	-
 rewind	streaming_gap_action	crates/pgbattery-supervisor/src/process/follow.rs	proved	Every input	a_gap_costs_the_directory_only_on_an_answer	-
 rewind	former_primary_action	crates/pgbattery-supervisor/src/process/follow.rs	proved	Every check that does not place the leader; the two that do are unit tested	a_former_primary_stops_for_no_leader_it_cannot_place	-

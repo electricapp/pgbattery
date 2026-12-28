@@ -27,7 +27,6 @@ pgbattery-supervisor	process::rewind::proofs::a_rewind_reports_exactly_what_it_d
 pgbattery-supervisor	process::rewind::proofs::a_rewind_never_discards_more_than_the_rpo_of_an_async_timeline	holds	push
 pgbattery-supervisor	process::rewind::proofs::a_rewind_is_refused_only_for_what_may_be_acknowledged	holds	push
 pgbattery-supervisor	process::rewind::proofs::must_fail_a_forgotten_async_timeline_is_discarded	fails: acknowledged commits discarded	push
-pgbattery-supervisor	process::rewind::proofs::a_failed_rewind_discards_only_a_directory_it_broke	holds	push
 pgbattery	governor::state_machine::proofs::a_timeline_that_may_end_alone_is_counted	holds	push
 pgbattery	governor::state_machine::proofs::must_fail_sync_may_return_before_the_standbys_have_it	fails: commits only the leader has are not counted	push
 pgbattery-supervisor	process::standing::proofs::a_history_leaves_a_timeline_where_the_loop_says	holds	push

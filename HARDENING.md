@@ -351,17 +351,16 @@ Tasks carry no size estimate: every one of them is in scope now. The first
 seven are contracts that can be broken today or are not shown to hold, and go
 before all others.
 
-- [ ] **Destroy no confirmed copy before another exists** (W1). A clone is made
-      beside what a node holds, so a diverged node is safe and slow: it copies the
-      whole database, and needs room for two. Two paths still ask nobody. A backup
-      restored over a node's directory is older than what the node confirmed. And
-      the removal of a voter takes its copy away by what `pg_stat_replication`
-      says of the others, where a dead connection stays listed for a while.
+- [ ] **Destroy no confirmed copy before another exists** (W1). A clone and a
+      rewound copy are made beside what a node holds. Two paths still ask nobody.
+      A backup restored over a node's directory is older than what the node
+      confirmed. And the removal of a voter takes its copy away by what
+      `pg_stat_replication` says of the others, where a dead connection stays
+      listed for a while.
       **Done when** no path gives up a directory with writes this node gave its
       word for, unless a voter besides the leader has them or a complete new copy
-      stands beside the old one; a node rewinds in place where the log says that
-      one does; `tla/` has that protocol; the simulation checks the rule after
-      every step, and a planted bug on each path is caught.
+      stands beside the old one; the simulation checks the rule after every step,
+      and a planted bug on each path is caught.
 
 - [ ] **Let nothing hold the fence up** (L1, L2). It ends last and kills a server
       it cannot close, but it shares its threads with everything else: on a host

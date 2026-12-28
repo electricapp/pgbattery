@@ -1,7 +1,6 @@
 //! What a rewind may discard.
 
 use super::*;
-use std::mem::ManuallyDrop;
 
 const RPO: u64 = PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
 
@@ -70,27 +69,4 @@ fn must_fail_a_forgotten_async_timeline_is_discarded() {
         gone.is_none_or(|bytes| bytes <= RPO),
         "acknowledged commits discarded"
     );
-}
-
-/// A failure that left the directory whole never costs the directory, and one
-/// that did not is never started from.
-#[kani::proof]
-#[kani::unwind(3)]
-fn a_failed_rewind_discards_only_a_directory_it_broke() {
-    // Never dropped: the destructor of an error that can own anything is all
-    // the solver would do.
-    let recovery = |error| rewind_recovery(&ManuallyDrop::new(error));
-    let intact: bool = kani::any();
-    let failed = recovery(Error::RewindFailed {
-        target_intact: intact,
-        detail: String::new(),
-    });
-    assert!((failed == RewindRecovery::RestartInPlace) == intact);
-    let refused = recovery(Error::RewindDataLossRisk {
-        local_lsn_bytes: kani::any(),
-        fork_lsn_bytes: kani::any(),
-        divergence_bytes: kani::any(),
-        threshold_bytes: kani::any(),
-    });
-    assert!(refused == RewindRecovery::RestartInPlace);
 }

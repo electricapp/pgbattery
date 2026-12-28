@@ -11,7 +11,7 @@
 )]
 
 use std::net::{SocketAddr, TcpListener};
-use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -26,7 +26,6 @@ use pgbattery_supervisor::{
 const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
     lineage: LineageTerm::Unenforced,
-    in_place: true,
 };
 
 fn config(dir: &Path, node_id: u64) -> SupervisorConfig {
@@ -322,35 +321,54 @@ async fn falls_silent(server: &Supervisor, config: &SupervisorConfig) {
 struct Rejoined {
     /// Its directory was neither rewound nor cloned.
     kept: bool,
+    cloned: bool,
     /// Of the rows both nodes took, and the successor alone.
     rows: u32,
     /// Of those only it ever had.
     ghosts: u32,
 }
 
-/// Whether node 1 is rewound where it stands, or a clone replaces it.
-async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
-    let [rewound, cloned] = [
-        rejoins_on(crash_as, in_place, TERMS).await,
-        rejoins_on(
-            crash_as,
-            in_place,
-            FollowTerms {
-                in_place: false,
-                ..TERMS
-            },
-        )
-        .await,
-    ];
-    assert_eq!(rewound, cloned);
-    cloned
+impl Rejoined {
+    /// With all there is, and nothing of its own.
+    const fn on(kept: bool, cloned: bool) -> Self {
+        Self {
+            kept,
+            cloned,
+            rows: 6,
+            ghosts: 0,
+        }
+    }
+}
+
+/// The programs in `bin`, linked into `dir`, but for a `pg_basebackup` that
+/// leaves a file `cloned` there.
+fn programs_that_tell_of_a_clone(bin: &Path, dir: &Path) {
+    std::fs::create_dir(dir).unwrap();
+    for program in std::fs::read_dir(bin).unwrap() {
+        let program = program.unwrap();
+        if program.file_name() != "pg_basebackup" {
+            let link = dir.join(program.file_name());
+            std::os::unix::fs::symlink(program.path(), link).unwrap();
+        }
+    }
+    let script = format!(
+        "#!/bin/sh\ntouch {}/cloned\nexec {}/pg_basebackup \"$@\"\n",
+        dir.display(),
+        bin.display()
+    );
+    let clones = dir.join("pg_basebackup");
+    std::fs::write(&clones, script).unwrap();
+    std::fs::set_permissions(&clones, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Node 1 leads, node 2 takes over, node 1 goes as `crash` says and follows,
 /// once it has recovered `in_place`, or from where its WAL ends.
-async fn rejoins_on(crash_as: Crash, in_place: bool, terms: FollowTerms) -> Rejoined {
+async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
     let dir = tempfile::tempdir().unwrap();
-    let [first, second] = [config(dir.path(), 1), config(dir.path(), 2)];
+    let [mut first, second] = [config(dir.path(), 1), config(dir.path(), 2)];
+    let programs = dir.path().join("programs");
+    programs_that_tell_of_a_clone(&first.pg_bin_dir, &programs);
+    first.pg_bin_dir.clone_from(&programs);
     let server = primary(&first).await;
     server.create_replication_slot(2).await.unwrap();
     let mut successor = supervisor(second.clone());
@@ -415,7 +433,7 @@ async fn rejoins_on(crash_as: Crash, in_place: bool, terms: FollowTerms) -> Rejo
     while count(&successor, streams).await != 1 {
         assert!(started.elapsed() < Duration::from_secs(60), "never follows");
         let stays = Deposal::never();
-        let follows = server.demote(address(&second), terms, stays);
+        let follows = server.demote(address(&second), TERMS, stays);
         follows.await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -426,6 +444,7 @@ async fn rejoins_on(crash_as: Crash, in_place: bool, terms: FollowTerms) -> Rejo
     .await;
     let rejoined = Rejoined {
         kept: kept.exists(),
+        cloned: programs.join("cloned").exists(),
         rows: count(&server, "SELECT count(*) FROM t").await,
         ghosts: count(&server, "SELECT count(*) FROM u").await,
     };
@@ -439,39 +458,35 @@ async fn rejoins_on(crash_as: Crash, in_place: bool, terms: FollowTerms) -> Rejo
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server; see the top of this file"]
 async fn a_primary_that_handed_over_follows_where_it_stands() {
-    let (kept, rows, ghosts) = (true, 6, 0);
     let handed_over = rejoins(Crash::Not, false).await;
-    assert_eq!(handed_over, Rejoined { kept, rows, ghosts });
+    assert_eq!(handed_over, Rejoined::on(true, false));
 }
 
 /// It holds exactly what it sent, so it has nothing to undo.
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server; see the top of this file"]
 async fn a_crashed_primary_that_is_level_follows_where_it_stands() {
-    let (kept, rows, ghosts) = (true, 6, 0);
     let level = rejoins(Crash::Level, false).await;
-    assert_eq!(level, Rejoined { kept, rows, ghosts });
+    assert_eq!(level, Rejoined::on(true, false));
 }
 
 /// So is one that was level, and recovered in place: that wrote past the fork.
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server; see the top of this file"]
 async fn a_crashed_primary_that_is_ahead_is_rewound() {
-    let (kept, rows, ghosts) = (false, 6, 0);
     for (crash_as, in_place) in [(Crash::Ahead, false), (Crash::Level, true)] {
         let ahead = rejoins(crash_as, in_place).await;
-        assert_eq!(ahead, Rejoined { kept, rows, ghosts });
+        assert_eq!(ahead, Rejoined::on(false, false));
     }
 }
 
-/// Rewound, it takes no session before it has the leader's WAL from the fork
-/// on, which nobody has any more.
+/// A rewound copy is not whole without the leader's WAL from the fork on, which
+/// nobody has any more.
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server; see the top of this file"]
-async fn a_rewound_primary_that_needs_recycled_wal_is_rebuilt() {
-    let (kept, rows, ghosts) = (false, 6, 0);
+async fn a_primary_whose_rewind_needs_recycled_wal_is_cloned() {
     let recycled = rejoins(Crash::AheadOfRecycledWal, false).await;
-    assert_eq!(recycled, Rejoined { kept, rows, ghosts });
+    assert_eq!(recycled, Rejoined::on(false, true));
 }
 
 /// Its WAL ends before the fork, with the rest of it still in its files. Were it
@@ -480,10 +495,9 @@ async fn a_rewound_primary_that_needs_recycled_wal_is_rebuilt() {
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server; see the top of this file"]
 async fn a_crashed_primary_that_lost_wal_is_rebuilt() {
-    let (kept, rows, ghosts) = (false, 6, 0);
     for in_place in [false, true] {
         let short = rejoins(Crash::AheadAndDamaged, in_place).await;
-        assert_eq!(short, Rejoined { kept, rows, ghosts });
+        assert_eq!(short, Rejoined::on(false, true));
     }
 }
 

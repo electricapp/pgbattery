@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use pgbattery_core::{Error, GivenUp, Result, Rewind, WalEnd, parse_lsn};
+use pgbattery_core::{Error, GaveWayTo, GivenUp, Result, WalEnd, parse_lsn};
 use tokio::fs;
 use tokio::process::Command;
 
@@ -75,8 +75,8 @@ impl Supervisor {
             if let Some(end) = ended
                 && self.on_record().await?.is_none()
             {
-                let rewind = Rewind::InPlace;
-                self.set_record(Some(GivenUp { end, rewind })).await?;
+                let to = GaveWayTo::Recovery;
+                self.set_record(Some(GivenUp { end, to })).await?;
             }
             self.recover_in_place().await?;
         }

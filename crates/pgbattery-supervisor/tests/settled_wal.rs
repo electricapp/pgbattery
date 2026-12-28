@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
 use pgbattery_supervisor::{
-    Deposal, FollowTerms, Followed, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor,
+    Deposal, FollowTerms, InMemory, LineageTerm, NO_STANDBY, SettledWal, Supervisor,
     SupervisorConfig,
 };
 use tokio::task::JoinHandle;
@@ -38,7 +38,6 @@ const NEW_LEADER: ([u8; 4], u16) = ([127, 0, 0, 1], 1);
 const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
     lineage: LineageTerm::Unenforced,
-    in_place: true,
 };
 
 fn supervisor(config: SupervisorConfig) -> Supervisor {
@@ -440,7 +439,7 @@ async fn a_standby_put_back_to_a_backup_answers_with_what_it_confirmed() {
 /// The programs in `bin`, but for a `pg_rewind` whose source dies as it ends,
 /// and with it all WAL of timeline 2: what a source writes while it is copied is
 /// not in the copy either.
-fn programs_that_lose_the_source(bin: &Path, source: &Path, target: &Path) -> tempfile::TempDir {
+fn programs_that_lose_the_source(bin: &Path, source: &Path) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     for program in std::fs::read_dir(bin).unwrap() {
         let program = program.unwrap();
@@ -449,13 +448,13 @@ fn programs_that_lose_the_source(bin: &Path, source: &Path, target: &Path) -> te
                 .unwrap();
         }
     }
-    let (bin, source, target) = (bin.display(), source.display(), target.display());
+    let (bin, source) = (bin.display(), source.display());
     let script = format!(
         "#!/bin/sh\n\
          {bin}/pg_rewind \"$@\" || exit\n\
-         case \"$*\" in *--dry-run*) exit 0 ;; esac\n\
+         while [ \"$1\" != -D ]; do shift; done\n\
          {bin}/pg_ctl stop -m immediate -D {source}\n\
-         rm {target}/pg_wal/00000002????????????????\n"
+         rm \"$2\"/pg_wal/00000002????????????????\n"
     );
     let pg_rewind = dir.path().join("pg_rewind");
     std::fs::write(&pg_rewind, script).unwrap();
@@ -463,11 +462,11 @@ fn programs_that_lose_the_source(bin: &Path, source: &Path, target: &Path) -> te
     dir
 }
 
-/// Node 1 is rewound onto node 2, which dies with WAL that node 1 would need.
-/// Node 3 has none of it and leads next.
+/// A copy of node 1 is rewound onto node 2, which dies with WAL that the copy
+/// would need. Node 1 is as it was. Node 3 leads next.
 #[tokio::test]
 #[ignore = "needs a PostgreSQL"]
-async fn a_node_rewound_onto_a_lost_leader_answers_the_next_and_is_cloned_from_it() {
+async fn a_node_whose_rewind_loses_its_source_holds_what_it_held() {
     let mut pair = Pair::start().await;
     let [first, second] = pair.configs.clone();
     let third = config(first.pg_data_dir.parent().unwrap(), 3);
@@ -488,29 +487,23 @@ async fn a_node_rewound_onto_a_lost_leader_answers_the_next_and_is_cloned_from_i
     pair.standby.create_replication_slot(1).await.unwrap();
     // It is past the fork then.
     pair.primary.execute_sql("CHECKPOINT").await.unwrap();
-    let data = first.pg_data_dir;
-    let programs = programs_that_lose_the_source(&first.pg_bin_dir, &second.pg_data_dir, &data);
-    let bin = programs.path().to_path_buf();
-    pair.primary.retarget_paths(bin, data);
+    let (bin, data) = (first.pg_bin_dir, first.pg_data_dir);
+    let programs = programs_that_lose_the_source(&bin, &second.pg_data_dir);
+    pair.primary
+        .retarget_paths(programs.path().to_path_buf(), data.clone());
     let rewound =
         tokio::time::timeout(PATIENCE, pair.primary.demote(lost, TERMS, Deposal::never()));
     let rewound = rewound.await.expect("holds the supervisor");
-    assert_eq!(rewound.unwrap(), Followed::Deferred);
-    let session = pair.primary.is_in_recovery().await;
-    session.expect_err("it had all the WAL it needs");
+    rewound.expect_err("the copy had all the WAL it needs");
+    pair.primary.retarget_paths(bin, data);
 
-    let settled = pair.primary.settled_wal(next).await.unwrap();
-    let SettledWal::Gone(Some(end)) = settled else {
-        panic!("{settled:?}");
-    };
+    // As the next pass does, for whoever leads by then.
+    pair.primary.start().await.unwrap();
+    let held = "SELECT count(*) = 1 FROM acked";
+    eventually(&pair.primary, held).await;
+    let end = pair.primary.wal_end().await.unwrap().unwrap();
     assert!(end.lsn >= acked, "{end:?} lacks {acked}");
-    // The lost one may come back.
-    let waits = pair
-        .primary
-        .demote(lost, TERMS, Deposal::never())
-        .await
-        .unwrap();
-    assert_eq!(waits, Followed::Deferred);
+    assert_eq!(pair.primary.given_up().await.unwrap(), None);
 
     third.prepare_promotion_onto(3).await.unwrap();
     third.promote("").await.unwrap();

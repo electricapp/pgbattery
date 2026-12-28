@@ -417,9 +417,6 @@ impl App {
         // it. Roll that back before probing the directory, so the role
         // detection below reads real data rather than a partial extract.
         crate::supervisor::recover_interrupted_restore(&self.config.pg_data_dir)?;
-        // Nor may a rewind that died with the process pass for a primary's: it
-        // removes `standby.signal` before it copies.
-        supervisor.give_up_half_rewound().await?;
 
         if data_dir::holds_database(&self.config.pg_data_dir)? {
             // standby.signal takes precedence: a node demoted to standby stays
@@ -1102,10 +1099,8 @@ pub(crate) mod tests {
         watch,
     };
     use crate::observability::management_api::{ClusterIdentityResponse, LeaderResponse};
-    use crate::supervisor::GivenUpStore as _;
     use axum::http::StatusCode;
     use axum::routing::{get, post};
-    use pgbattery_core::{GivenUp, Rewind, WalEnd};
     use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1213,33 +1208,6 @@ pub(crate) mod tests {
         std::fs::write(data.join("standby.signal"), "").unwrap();
         let found = app.start_supervisor(&mut supervisor, Place::Member);
         assert!(!found.await.unwrap(), "a standby promised nobody anything");
-    }
-
-    /// `pg_rewind` removes `standby.signal` before it copies, and overwrites the
-    /// control file last. Started as a primary's, what a kill left of it ended
-    /// the process at every boot.
-    #[tokio::test]
-    async fn a_rewind_that_died_with_the_process_leaves_no_primary() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = app_in(dir.path());
-        let data = dir.path().join("data");
-        std::fs::create_dir(&data).unwrap();
-        std::fs::write(data.join("PG_VERSION"), "18").unwrap();
-        let store = Arc::new(RedbLogStorage::new(dir.path().join("raft.db")).unwrap());
-        let (timeline, lsn) = (1, 0x0300_0060);
-        let mut given_up = GivenUp {
-            end: WalEnd { timeline, lsn },
-            rewind: Rewind::Begun,
-        };
-        store.save(Some(given_up)).unwrap();
-
-        let mut supervisor = Supervisor::new(app.config.supervisor_config(), store.clone());
-        app.start_supervisor(&mut supervisor, Place::Member)
-            .await
-            .unwrap();
-        assert!(!data_dir::holds_database(&data).unwrap());
-        given_up.rewind = Rewind::None;
-        assert_eq!(store.load().unwrap(), Some(given_up));
     }
 
     /// A leader on the cluster of lineage 7 that answers every join with

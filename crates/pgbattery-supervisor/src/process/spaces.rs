@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::data_dir::{VERSION, VERSION_ASIDE};
+use super::data_dir::VERSION;
 use super::disk::{entries, existing, make_dir, remove, rename, symlink, sync};
 
 const LINKS: &str = "pg_tblspc";
@@ -159,8 +159,7 @@ pub(super) fn remove_old(dir: &Path) -> io::Result<()> {
 /// `None` if the database does not say, which is no reason to keep it: it is
 /// being replaced, maybe for just that.
 fn version_directory(dir: &Path) -> Option<String> {
-    let major = |name| fs::read_to_string(dir.join(name)).ok();
-    let major = major(VERSION).or_else(|| major(VERSION_ASIDE))?;
+    let major = fs::read_to_string(dir.join(VERSION)).ok()?;
     let control = fs::read(dir.join("global/pg_control")).ok()?;
     // `catalog_version_no`, which only the lineage and one number come before.
     let catalog = control.get(12..16)?.try_into().ok()?;

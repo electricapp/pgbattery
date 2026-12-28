@@ -27,6 +27,7 @@ pub use error::{Error, Result};
 pub use lsn::{parse_hex32, parse_lsn};
 pub use sql::{quote_identifier, quote_literal};
 pub use types::{
-    BackupConfig, BackupType, ForeignSlot, GivenUp, NodeId, PgAuthMode, PgVersionSupport,
-    RedactedSecret, ReplicationSlot, Rewind, WalEnd, WalLevel, classify_pg_version, parse_node_id,
+    BackupConfig, BackupType, ForeignSlot, GaveWayTo, GivenUp, NodeId, PgAuthMode,
+    PgVersionSupport, RedactedSecret, ReplicationSlot, WalEnd, WalLevel, classify_pg_version,
+    parse_node_id,
 };

@@ -4,13 +4,6 @@
 //! of constants lives in the main `pgbattery` crate; only the subset
 //! used across crate boundaries is duplicated here.
 
-/// Maximum `pg_rewind` retry attempts. Used when rewinding a divergent
-/// timeline — the source may not be immediately available.
-pub const PG_REWIND_MAX_RETRIES: u32 = 10;
-
-/// Delay between `pg_rewind` retry attempts in milliseconds.
-pub const PG_REWIND_RETRY_DELAY_MS: u64 = 1_000;
-
 /// Sync wait timeout in milliseconds.
 pub const SYNC_WAIT_TIMEOUT_MS: u64 = 5_000;
 

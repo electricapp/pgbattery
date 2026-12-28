@@ -28,9 +28,8 @@ pub enum SettledWal {
     /// show whether it holds that again.
     GaveUp(WalEnd),
     /// What it held is gone, this much if it can say: its directory is empty or
-    /// between two databases, or lacks WAL of a leader that leads no longer, or
-    /// its server shows that it ends short of that. A voter has held WAL, or it
-    /// had not been made one.
+    /// between two databases, or its server shows that it ends short of that. A
+    /// voter has held WAL, or it had not been made one.
     Gone(Option<WalEnd>),
     /// An older leader may still add to it.
     Attached,
@@ -69,9 +68,7 @@ impl Supervisor {
     pub async fn settled_wal(&self, leader: SocketAddr) -> Result<SettledWal> {
         let given_up = self.given_up().await?;
         // It may have held the last copy of an acknowledged write.
-        if !data_dir::holds_database(&self.config.pg_data_dir)?
-            || self.lost_its_source(leader).await?
-        {
+        if !data_dir::holds_database(&self.config.pg_data_dir)? {
             return Ok(SettledWal::Gone(given_up));
         }
         if let Some(end) = given_up {
@@ -182,8 +179,6 @@ impl Supervisor {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
-    use pgbattery_core::Rewind;
-
     use super::super::fakes::supervisor_running;
     use super::*;
 
@@ -198,10 +193,6 @@ mod tests {
         assert_eq!(empty, SettledWal::Gone(None));
 
         let data = &supervisor.config.pg_data_dir;
-        std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
-        data_dir::give_up(data).unwrap();
-        let settled = supervisor.settled_wal(leader).await.unwrap();
-        assert_eq!(settled, SettledWal::Gone(None));
         data_dir::begin(data, Vec::new()).await.unwrap();
         let settled = supervisor.settled_wal(leader).await.unwrap();
         assert_eq!(settled, SettledWal::Gone(None));
@@ -209,29 +200,23 @@ mod tests {
         // Nor does it keep the others waiting if it knows what it held.
         let (timeline, lsn) = (3, 700);
         let end = WalEnd { timeline, lsn };
-        supervisor.give_up(end, Rewind::None).await.unwrap();
+        supervisor.give_up(end).await.unwrap();
         let settled = supervisor.settled_wal(leader).await.unwrap();
         assert_eq!(settled, SettledWal::Gone(Some(end)));
     }
 
-    /// Its clone may never have begun, or is whole, and then all of it is there
-    /// once the server runs. Rewound, it waits for WAL that only one leader has.
+    /// The backup may never have been put here, or have all of it, and that
+    /// shows once the server runs.
     #[tokio::test]
     async fn a_directory_that_may_hold_it_after_all_is_not_gone() {
         let dir = tempfile::tempdir().unwrap();
         let supervisor = supervisor_running(dir.path(), &[]);
         let leader = SocketAddr::from(([172, 28, 0, 12], 5_434));
-        let another = SocketAddr::from(([172, 28, 0, 13], 5_434));
         std::fs::write(supervisor.config.pg_data_dir.join("PG_VERSION"), "18\n").unwrap();
         let (timeline, lsn) = (3, 700);
         let end = WalEnd { timeline, lsn };
-        for (rewind, settled) in [
-            (Rewind::None, SettledWal::GaveUp(end)),
-            (Rewind::Onto(leader), SettledWal::GaveUp(end)),
-            (Rewind::Onto(another), SettledWal::Gone(Some(end))),
-        ] {
-            supervisor.give_up(end, rewind).await.unwrap();
-            assert_eq!(supervisor.settled_wal(leader).await.unwrap(), settled);
-        }
+        supervisor.give_up(end).await.unwrap();
+        let settled = supervisor.settled_wal(leader).await.unwrap();
+        assert_eq!(settled, SettledWal::GaveUp(end));
     }
 }

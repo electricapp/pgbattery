@@ -59,7 +59,7 @@
   "get_wal_receiver_timeline",
   "received_tli",
 ]
-"crates/pgbattery-supervisor/src/process/rewind.rs" = ["run_pg_rewind"]
+"crates/pgbattery-supervisor/src/process/rewind.rs" = ["rewound_copy"]
 "governor/reconciler/follow.rs" = [
   "demote_to_leader",
   "hold_to_claimed_timeline",

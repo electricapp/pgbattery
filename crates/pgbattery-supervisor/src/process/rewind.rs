@@ -1,97 +1,48 @@
-//! `pg_rewind`: the gate on what it may discard, its runs and retries, and how
-//! a node recovers the data directory a failure left behind.
+//! A node past its leader's history: what it may discard, and `pg_rewind` on a
+//! copy of its data directory.
+//!
+//! `pg_rewind` overwrites what it works on, and until it is through that is no
+//! database. So it works on a copy beside this node's own, which stays as it is
+//! until the copy is whole, as it does for a clone. A file system that can lets
+//! the two share their blocks, and then the copy costs next to nothing.
+//!
+//! The copy is whole once `PostgreSQL` has replayed it to a consistent state
+//! with the WAL that is in it. Whatever goes wrong before costs the copy alone,
+//! and the node clones the leader's directory instead.
 
+use std::fs;
+use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use pgbattery_core::constants::{
-    PG_REWIND_DIVERGENCE_THRESHOLD_BYTES, PG_REWIND_MAX_RETRIES, PG_REWIND_RETRY_DELAY_MS,
-};
-use pgbattery_core::{Error, Result, Rewind, WalEnd, parse_lsn};
-use tokio::io::AsyncReadExt;
+use pgbattery_core::constants::PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
+use pgbattery_core::{Error, Result, WalEnd};
 use tokio::process::Command;
-use tokio::time::sleep;
 
-use super::{Deposal, FollowTerms, Supervisor, bounded_peer_conninfo};
-use crate::program::{self, Running};
+use super::clone::run_for_a_copy;
+use super::controldata::read_stopped_wal_end;
+use super::disk::entries;
+use super::follow::LineageTerm;
+use super::room::from_hex;
+use super::{Deposal, Supervisor, bounded_peer_conninfo, data_dir};
 
 #[cfg(kani)]
 mod proofs;
-
-/// Hard wall-clock budget for the *entire* rewind sequence (pre-flight wait +
-/// retry loop + each command). Without this an unreachable source can stretch
-/// demote latency unpredictably, pinning the supervisor mutex and stalling
-/// lease enforcement. Sized to comfortably contain the inner retry budget
-/// without ever becoming the dominant bound under healthy conditions.
-const PG_REWIND_BUDGET: Duration = Duration::from_mins(5);
 
 /// How long the leader may take over a checkpoint asked of it. Asking also
 /// hurries one already running, which has at most `shared_buffers` to write.
 const SOURCE_CHECKPOINT_BUDGET: Duration = Duration::from_mins(1);
 
-/// How long to wait for a SIGKILL'd `pg_rewind` to be reaped after the budget
-/// elapses. SIGKILL is prompt; the bounded wait only guards against a child
-/// stuck in uninterruptible I/O so we never block the supervisor mutex past the
-/// budget. A wait-timeout is best-effort — the OS reaper collects the zombie
-/// once we exit.
-const PG_REWIND_REAP_BUDGET: Duration = Duration::from_secs(5);
+/// How long the leader may take to send one segment of its WAL.
+const SEGMENT_BUDGET: Duration = Duration::from_mins(1);
 
-/// What `pg_rewind --dry-run` says the real run would do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RewindPlan {
-    /// Local WAL past `fork`, where the histories split, is what a rewind
-    /// discards.
-    Diverged { fork: WalEnd },
-    /// The target is already on the source's history.
-    NothingToDiscard,
-}
-
-/// Read a [`RewindPlan`] from `pg_rewind --dry-run` output under `LC_ALL=C`.
-/// `None` when the output names neither, which the gate refuses on.
-///
-/// "no rewind required" wins: an ancestor of the source prints the fork too.
-fn parse_rewind_plan(output: &str) -> Option<RewindPlan> {
-    if output.contains("no rewind required") {
-        return Some(RewindPlan::NothingToDiscard);
-    }
-    let rest = output.split("servers diverged at WAL location ").nth(1)?;
-    let (lsn, rest) = rest.split_once(" on timeline ")?;
-    let fork = WalEnd {
-        timeline: rest.split_whitespace().next()?.parse().ok()?,
-        lsn: parse_lsn(lsn)?,
-    };
-    Some(RewindPlan::Diverged { fork })
-}
-
-/// The error a failed `pg_rewind` run stands for, decided where its stderr is
-/// held. A foreign lineage is its own error: the one failure a caller can
-/// resolve, by re-provisioning a directory that holds no write this cluster
-/// acknowledged. A dry run never touches the target, so its failures leave it
-/// intact whatever the stderr says.
-fn rewind_failure_error(stderr: &str, source_addr: SocketAddr, dry_run: bool) -> Error {
-    if stderr
-        .to_ascii_lowercase()
-        .contains(REWIND_FOREIGN_LINEAGE_MARKER)
-    {
-        metrics::counter!("pgbattery_pg_rewind_foreign_lineage").increment(1);
-        tracing::error!(
-            source = %source_addr,
-            stderr = %stderr,
-            "This data directory belongs to a different PostgreSQL cluster than the leader"
-        );
-        return Error::ForeignDataDirectory {
-            rewind_source: source_addr.to_string(),
-            detail: stderr.trim().to_string(),
-        };
-    }
-    tracing::warn!(stderr = %stderr, dry_run, "pg_rewind failed");
-    Error::RewindFailed {
-        target_intact: dry_run || pg_rewind_failure_is_pre_copy(stderr),
-        detail: stderr.trim().to_string(),
-    }
-}
+/// Writes one more record and flushes all WAL so far, waiting for no standby. A
+/// recovery that is to end where it is consistent ends as it reads the next one.
+const FLUSH_WAL_SQL: &str = "SET synchronous_commit = local; \
+     SELECT pg_logical_emit_message(true, 'pgbattery', 'rewound');";
 
 /// Outcome of the rewind data-loss gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,251 +80,8 @@ const fn rewind_divergence_decision(
     }
 }
 
-/// Stderr marker for a `pg_rewind` failure that is pre-copy (target intact)
-/// but cannot be resolved by retrying: the source and target already share a
-/// timeline, so no amount of waiting will make them diverge.
-const REWIND_SAME_TIMELINE_MARKER: &str = "source and target cluster are on the same timeline";
-
-/// `pg_rewind`'s verdict when the target data directory was never part of the
-/// source's cluster. It compares control files immediately after connecting,
-/// so the target is untouched, and it is terminal in a stronger sense than the
-/// same-timeline case: no amount of waiting gives two lineages a common
-/// ancestor.
-const REWIND_FOREIGN_LINEAGE_MARKER: &str = "are from different systems";
-
-/// How a failed `pg_rewind` run relates to the target data directory and the
-/// retry loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreCopyOutcome {
-    /// Target intact, failure is transient (source not up yet, connection
-    /// refused) — worth retrying.
-    Retryable,
-    /// Target intact, but the condition is terminal (same timeline) — never
-    /// retry; surface immediately while keeping the dir known-startable.
-    Terminal,
-    /// The copy phase may have started; the target is a mix of old and new
-    /// blocks (fail closed).
-    Touched,
-}
-
-/// Classify a failed `pg_rewind` run against the target data directory.
-///
-/// `pg_rewind` only starts writing to the target after it has connected to
-/// the source and located the divergence point; failures from the
-/// connection/validation phase leave the target intact and are recognisable
-/// from stderr. Anything unrecognised is treated as having touched the
-/// target ([`PreCopyOutcome::Touched`]): a copy that died mid-flight leaves an
-/// unrecoverable mix of old and new blocks.
-///
-/// The same-timeline condition is pre-copy (target untouched) but terminal:
-/// retrying can never make the timelines differ, so it is classified
-/// [`PreCopyOutcome::Terminal`] to break the retry loop immediately.
-fn classify_pg_rewind_failure(stderr: &str) -> PreCopyOutcome {
-    const RETRYABLE_MARKERS: &[&str] = &[
-        "could not connect",
-        "connection to server",
-        "fe_sendauth",
-        "password authentication failed",
-        "no pg_hba.conf entry",
-        "target server must be shut down cleanly",
-        // `pg_rewind` reads the source's whole file list before it writes
-        // the first byte to the target, so a source that goes away during
-        // that fetch leaves the directory intact.
-        "could not fetch file list",
-    ];
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains(REWIND_SAME_TIMELINE_MARKER) || lower.contains(REWIND_FOREIGN_LINEAGE_MARKER)
-    {
-        return PreCopyOutcome::Terminal;
-    }
-    if RETRYABLE_MARKERS.iter().any(|m| lower.contains(m)) {
-        PreCopyOutcome::Retryable
-    } else {
-        PreCopyOutcome::Touched
-    }
-}
-
-/// Whether a failed `pg_rewind` run clearly happened before it modified the
-/// target data directory (both retryable and terminal pre-copy outcomes).
-///
-/// Used by the data-safety classification, which cares only that the on-disk
-/// state is intact and startable — not whether the failure is worth retrying.
-fn pg_rewind_failure_is_pre_copy(stderr: &str) -> bool {
-    !matches!(classify_pg_rewind_failure(stderr), PreCopyOutcome::Touched)
-}
-
-/// A `pg_rewind` failure that never reached the target data directory.
-///
-/// The pre-flight failures — source readiness probe, divergence gate, spawn —
-/// happen before `pg_rewind` writes anything, so the caller knows the on-disk
-/// state is the standby state it was, without inspecting any message.
-fn rewind_untouched(detail: impl Into<String>) -> Error {
-    Error::RewindFailed {
-        target_intact: true,
-        detail: detail.into(),
-    }
-}
-
-/// Flushes all WAL the server has inserted so far, waiting for no standby.
-///
-/// A rewound node is consistent only past the source's *insert* position, and
-/// a standby is sent only what is flushed. A checkpoint, which a promotion
-/// starts, leaves its first record unflushed until it ends. Until then this
-/// node cannot vote, and losing one more takes the cluster down.
-const FLUSH_WAL_SQL: &str = "SET synchronous_commit = local; \
-     SELECT pg_logical_emit_message(true, 'pgbattery', 'rewound');";
-
-/// Whether `pg_rewind` could not read this node's own WAL back to the last
-/// checkpoint before the fork: a checkpoint recycled it, or it is damaged. No
-/// retry reads it.
-fn local_wal_is_gone(stderr: &str) -> bool {
-    stderr.contains("could not find previous WAL record")
-        || stderr.contains("could not read WAL record")
-}
-
-/// A `pg_rewind` failure only a fresh clone recovers from: the copy phase may
-/// have left a mix of old and new blocks, or no rewind can ever succeed.
-fn rewind_compromised(detail: impl Into<String>) -> Error {
-    Error::RewindFailed {
-        target_intact: false,
-        detail: detail.into(),
-    }
-}
-
-/// What a rewind attempt left behind for the caller to finish.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RewindOutcome {
-    /// The directory is rewound; the caller configures and starts it.
-    Rewound,
-    /// `pg_rewind` found the directory already on the leader's history and
-    /// left it as it was: whatever stopped it following, it was not
-    /// divergence. The caller configures and starts it.
-    OnLeaderHistory,
-    /// The directory was replaced from the leader and is already configured,
-    /// started, and following.
-    Reprovisioned,
-}
-
-/// How a node recovers the data directory a `pg_rewind` failure left behind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RewindRecovery {
-    /// The directory is intact and still the standby state it was before —
-    /// start it and let the reconcile loop retry.
-    RestartInPlace,
-    /// The directory can no longer follow this leader in place: either it is
-    /// from another lineage, or a copy died partway and left a mix of old and
-    /// new blocks. Only a fresh clone recovers it.
-    Reprovision,
-}
-
-/// Decide [`RewindRecovery`] for a failed `run_pg_rewind`.
-///
-/// Reads the failure's type, never its message. A directory is discarded on
-/// this answer, so the on-disk verdict is carried as data from the site that
-/// knows it — `Error::RewindFailed::target_intact`, set at the boundary that
-/// holds `pg_rewind`'s stderr or at the pre-flight that never ran it.
-///
-/// A compromised directory has to be rebuilt here rather than left stopped
-/// for an operator: `PostgreSQL` dies on the half-rewound state at every
-/// start, so "stopped pending a rebuild" is a permanent restart loop for a
-/// node the cluster is otherwise ready to take back.
-///
-/// Anything else is a failure this function was not written for, and the
-/// unrecognised case is a rebuild — the same fail-closed default the on-disk
-/// verdict itself takes.
-pub(super) const fn rewind_recovery(error: &Error) -> RewindRecovery {
-    match error {
-        // The gate refused before `pg_rewind` ran; the standby state is intact.
-        Error::RewindDataLossRisk { .. } => RewindRecovery::RestartInPlace,
-        Error::RewindFailed { target_intact, .. } if *target_intact => {
-            RewindRecovery::RestartInPlace
-        }
-        // A foreign lineage leaves the directory untouched but unusable — no
-        // retry can give two lineages a common ancestor.
-        _ => RewindRecovery::Reprovision,
-    }
-}
-
 impl Supervisor {
-    /// Capture the local LSN for the rewind divergence gate, via SQL,
-    /// while PG can still answer.
-    ///
-    /// The rewind paths stop PG before the gate runs, so its input must be
-    /// captured beforehand. `None` (probe or parse failure) makes the gate
-    /// fail CLOSED: it retries its own live probe once and then refuses the
-    /// rewind rather than run it blind. Deliberately not `pg_controldata` —
-    /// after a crash it understates the end-of-WAL position, which would make
-    /// the gate pass exactly when it must not.
-    ///
-    /// Uses the received/durable position ([`Self::get_reportable_lsn`]), not
-    /// the replayed position. A synchronous standby acknowledges a commit on
-    /// WAL receive/flush, before replay, so its acked-but-unreplayed commits
-    /// live in the gap between the replay and receive positions. The gate must
-    /// refuse to discard that WAL, which means it has to see the received
-    /// position — the replayed position understates what the node holds on disk
-    /// and would let the gate under-refuse and silently drop acked commits.
-    pub(super) async fn capture_lsn_for_rewind_gate(&self) -> Option<u64> {
-        let lsn_str = match self.get_reportable_lsn().await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "Could not read local LSN for the pg_rewind divergence gate — the gate will re-probe and otherwise refuse the rewind"
-                );
-                return None;
-            }
-        };
-        let parsed = parse_lsn(&lsn_str);
-        if parsed.is_none() {
-            tracing::warn!(
-                local_lsn = %lsn_str,
-                "Could not parse local LSN for the pg_rewind divergence gate — the gate will re-probe and otherwise refuse the rewind"
-            );
-        }
-        parsed
-    }
-
-    /// Refuse a rewind that could discard acknowledged commits past the async
-    /// RPO ([`rewind_divergence_decision`]).
-    ///
-    /// `pre_stop_local_lsn` is the local end captured while PG was still up
-    /// (the rewind paths stop it before this runs); `None` re-probes once.
-    /// Fails closed on a missing local end or an unreadable plan: nothing has
-    /// been touched, so the reconcile loop re-runs the whole demote. Every
-    /// discard that proceeds is logged with its size.
-    async fn check_rewind_discard(
-        &self,
-        pre_stop_local_lsn: Option<u64>,
-        plan: Option<RewindPlan>,
-        async_through: u32,
-    ) -> Result<()> {
-        let local_lsn = match pre_stop_local_lsn {
-            Some(lsn) => lsn,
-            None => self.capture_lsn_for_rewind_gate().await.ok_or_else(|| {
-                metrics::counter!("pgbattery_pg_rewind_gate_probe_failed").increment(1);
-                rewind_untouched(
-                    "local WAL position unavailable, refusing pg_rewind (cannot verify it will \
-                     not discard acked WAL)",
-                )
-            })?,
-        };
-
-        let fork = match plan {
-            Some(RewindPlan::Diverged { fork }) => fork,
-            Some(RewindPlan::NothingToDiscard) => return Ok(()),
-            None => {
-                metrics::counter!("pgbattery_pg_rewind_gate_probe_failed").increment(1);
-                return Err(rewind_untouched(
-                    "pg_rewind's dry run named no fork, refusing pg_rewind (cannot measure \
-                     what it would discard)",
-                ));
-            }
-        };
-
-        self.judge_discard(local_lsn, fork, async_through).await
-    }
-
-    /// Let a rewind discard the local WAL from `fork` to `local_lsn`, or refuse
+    /// Let this node discard its WAL from `fork` to `local_lsn`, or refuse
     /// ([`rewind_divergence_decision`]). Padding between the two is no WAL.
     pub(super) async fn judge_discard(
         &self,
@@ -391,7 +99,7 @@ impl Supervisor {
                     divergence_bytes,
                     padding,
                     async_through,
-                    "Discarding local WAL past the fork with pg_rewind"
+                    "Discarding local WAL past the fork"
                 );
                 Ok(())
             }
@@ -417,569 +125,223 @@ impl Supervisor {
         }
     }
 
-    /// `pg_rewind` this stopped standby onto `new_leader_addr`, resolving a
-    /// failure per [`rewind_recovery`].
-    pub(super) async fn rewind_onto_leader(
-        &mut self,
-        new_leader_addr: SocketAddr,
-        pre_stop_lsn: Option<u64>,
-        terms: FollowTerms,
-        deposed: &mut Deposal,
-    ) -> Result<RewindOutcome> {
-        let outcome = match self
-            .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.async_through)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                tracing::error!(error = %e, "pg_rewind failed while following new leader");
-                match rewind_recovery(&e) {
-                    RewindRecovery::RestartInPlace => {
-                        // The failure preceded any modification, so the standby
-                        // state on disk is intact — bring PG back up and let the
-                        // reconcile loop retry.
-                        self.keep_standby_signal().await?;
-                        self.configure_standby(new_leader_addr).await?;
-                        match self.start().await {
-                            Ok(()) => {}
-                            // A directory `PostgreSQL` refuses is not something a
-                            // later tick fixes, and the repair for it is the rewind
-                            // that just failed — so leaving it here leaves the node
-                            // with no postmaster at all, still a voter and possibly
-                            // still the leader. Take the rebuild instead.
-                            Err(Error::PostgresRefusedToOpen(refusal)) => {
-                                metrics::counter!("pgbattery_unopenable_standby_rebuilt")
-                                    .increment(1);
-                                tracing::error!(
-                                    error = %refusal,
-                                    new_leader = %new_leader_addr,
-                                    "PostgreSQL will not open after a failed pg_rewind — rebuilding \
-                                     from the leader"
-                                );
-                                self.reprovision_from(new_leader_addr, terms.lineage, deposed)
-                                    .await?;
-                                return Ok(RewindOutcome::Reprovisioned);
-                            }
-                            Err(restart) => tracing::warn!(
-                                error = %restart,
-                                "PostgreSQL did not come back after a failed pg_rewind"
-                            ),
-                        }
-                        return Err(e);
-                    }
-                    RewindRecovery::Reprovision => {
-                        metrics::counter!("pgbattery_pg_rewind_target_compromised").increment(1);
-                        tracing::error!(
-                            "pg_rewind left a data directory that cannot follow this leader; rebuilding from it"
-                        );
-                        self.reprovision_from(new_leader_addr, terms.lineage, deposed)
-                            .await?;
-                        return Ok(RewindOutcome::Reprovisioned);
-                    }
-                }
-            }
-        };
-        // pg_rewind syncs from a source primary which has no standby.signal.
-        self.ensure_standby_signal().await?;
-        Ok(outcome)
-    }
-
-    /// One `pg_rewind` invocation: spawn it, drain its stderr while waiting,
-    /// and reap it if the budget runs out mid-copy. Returns the exit status
-    /// alongside the stderr the caller classifies the failure from.
+    /// Rewind a copy of this node's directory onto the history of `source`, the
+    /// primary of a cleared leader, and name it as [`Self::clone_beside`] does a
+    /// clone. The server here stops before it is copied, and stays down.
     ///
-    /// Started explicitly rather than through `program::output` so the timeout
-    /// path can wait for it once killed. A drop does not, and what is left for
-    /// that moment could race a later `start()` on the same data directory.
-    async fn run_pg_rewind_attempt(
-        &self,
-        pg_rewind: &Path,
-        source_connstr: &str,
-        budget_deadline: Instant,
-        dry_run: bool,
-    ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
-        let mut command = Command::new(pg_rewind);
-        command
-            .arg("-D")
-            .arg(&self.config.pg_data_dir)
-            .arg("--source-server")
-            .arg(source_connstr)
-            .arg("--progress")
-            // Its stderr is classified and parsed as English.
-            .env("LC_ALL", "C")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        if dry_run {
-            command.arg("--dry-run");
-        }
-        let mut running = Running::start(&mut command)
-            .map_err(|e| rewind_untouched(format!("could not spawn pg_rewind: {e}")))?;
-
-        // Drain stderr concurrently with the wait, but keep the handle (only
-        // borrowed by `wait`) so the timeout path can kill it. Draining the
-        // pipe also prevents a full pipe buffer from deadlocking pg_rewind
-        // against our wait.
-        let mut stderr_pipe = running.child.stderr.take();
-        let mut stderr_buf = Vec::new();
-        let collect = async {
-            let drain_err = async {
-                if let Some(p) = stderr_pipe.as_mut() {
-                    p.read_to_end(&mut stderr_buf).await
-                } else {
-                    Ok(0)
-                }
-            };
-            let (status, _) = tokio::join!(running.wait(), drain_err);
-            status
+    /// # Errors
+    /// Nothing is left of the copy.
+    pub(super) async fn rewind_beside(
+        &mut self,
+        source: SocketAddr,
+        lineage: LineageTerm,
+        deposed: &mut Deposal,
+    ) -> Result<PathBuf> {
+        self.refuse_another_lineage(source, lineage).await?;
+        let spaces = tokio::select! {
+            biased;
+            spaces = self.spaces_with_room(source) => spaces?,
+            () = deposed.comes() => return Err(Error::Deposed(source)),
         };
-
-        // Bound this attempt by the remaining budget so the wait can reap the
-        // child rather than dropping it (and only SIGKILLing).
-        let remaining = budget_deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(remaining, collect).await {
-            Ok(Ok(status)) => Ok((status, stderr_buf)),
-            // The child was spawned and then could not be waited on, so it may
-            // be copying still.
-            Ok(Err(e)) => Err(rewind_compromised(format!(
-                "could not wait on pg_rewind: {e}"
-            ))),
-            Err(_) => {
-                // Budget exceeded mid-run. Reap the child before returning so
-                // no orphaned pg_rewind keeps writing into the data dir and
-                // races a later start().
-                running.kill();
-                tokio::time::timeout(PG_REWIND_REAP_BUDGET, running.wait())
-                    .await
-                    .ok();
-                // Compromised: the budget can expire with a copy in flight.
-                Err(rewind_compromised(format!(
-                    "pg_rewind exceeded {}s budget",
-                    PG_REWIND_BUDGET.as_secs()
-                )))
-            }
+        if !spaces.is_empty() || has_tablespaces(&self.config.pg_data_dir)? {
+            return Err(Error::Postgres(
+                "a database with tablespaces is cloned: a copy's links would lead to the old ones"
+                    .to_string(),
+            ));
         }
-    }
-
-    /// `Rewound` or `OnLeaderHistory`, which skips the real run: it would
-    /// change nothing.
-    pub(super) async fn run_pg_rewind(
-        &self,
-        source_addr: SocketAddr,
-        pre_stop_local_lsn: Option<u64>,
-        async_through: u32,
-    ) -> Result<RewindOutcome> {
-        let budget_deadline = Instant::now() + PG_REWIND_BUDGET;
-        let before = self.record().await?;
-
-        let inner = async {
-            let pg_rewind = self.config.pg_bin_dir.join("pg_rewind");
-            let source_connstr = bounded_peer_conninfo(source_addr, &self.config.pg_user);
-
-            // Pre-flight: wait for the target to be a usable rewind source — PG
-            // accepting connections AND not in recovery (i.e. promoted).  Without
-            // this we waste retries against a target that itself is still
-            // catching up and would never succeed.  A failed demote here
-            // cascades: pg_rewind aborts → demote errors → replica PG stays
-            // stopped → stale primary keeps answering → split-brain window.
-            self.wait_for_rewind_source(source_addr).await?;
-
-            // Ask pg_rewind what the real run would discard before letting it:
-            // the dry run touches nothing and names the fork.
-            let ask =
-                || self.run_pg_rewind_attempt(&pg_rewind, &source_connstr, budget_deadline, true);
-            let (mut status, mut output) = ask().await?;
-            if String::from_utf8_lossy(&output).contains(REWIND_SAME_TIMELINE_MARKER) {
-                // Before 16, pg_rewind reads the leader's timeline from its last
-                // checkpoint, which until the first since its promotion ends is
-                // the old one. It then finds nothing to rewind in a node that
-                // did diverge.
-                self.query_peer_within(source_addr, "CHECKPOINT;", SOURCE_CHECKPOINT_BUDGET)
-                    .await
-                    .ok_or_else(|| {
-                        rewind_untouched(
-                            "the leader has not finished its first checkpoint since its \
-                             promotion, so pg_rewind cannot tell the timelines apart",
-                        )
-                    })?;
-                (status, output) = ask().await?;
-            }
-            let output = String::from_utf8_lossy(&output);
-            let unrewindable = !status.success() && local_wal_is_gone(&output);
-            if !status.success() && !unrewindable {
-                return Err(rewind_failure_error(&output, source_addr, true));
-            }
-            let plan = parse_rewind_plan(&output);
-            self.check_rewind_discard(pre_stop_local_lsn, plan, async_through)
-                .await?;
-            let Some(RewindPlan::Diverged { fork }) = plan else {
-                self.ensure_standby_signal().await?;
-                return Ok(RewindOutcome::OnLeaderHistory);
-            };
-            // Nothing past the fork was acknowledged: the leader was cleared.
-            let rewind = if unrewindable {
-                let on_record = self.on_record().await?;
-                on_record.map_or(Rewind::None, |given_up| given_up.rewind)
-            } else {
-                Rewind::Begun
-            };
-            self.give_up(fork, rewind)
-                .await
-                .map_err(|e| rewind_untouched(format!("could not record what is given up: {e}")))?;
-            if unrewindable {
-                metrics::counter!("pgbattery_pg_rewind_local_wal_gone").increment(1);
-                return Err(rewind_compromised(output.trim()));
-            }
-
-            // Retry up to PG_REWIND_MAX_RETRIES times with delay (new leader needs time to start)
-            for attempt in 1..=PG_REWIND_MAX_RETRIES {
-                let (status, stderr_buf) = self
-                    .run_pg_rewind_attempt(&pg_rewind, &source_connstr, budget_deadline, false)
-                    .await?;
-
-                if status.success() {
-                    tracing::info!("pg_rewind completed successfully");
-                    // Couple standby.signal write to rewind success. pg_rewind
-                    // sources from a primary that has no standby.signal, so the
-                    // target data dir doesn't carry one after rewind. If we
-                    // returned here and the caller's separate `ensure_standby_signal`
-                    // call were to fail (or the process crashed between them),
-                    // a subsequent `start()` would boot the rewound primary
-                    // state with no signal file → split-brain. Writing it here
-                    // — *inside the success branch* of the rewind subprocess
-                    // — ensures the only success path also marks the dir as
-                    // a standby.
-                    self.ensure_standby_signal().await?;
-                    if self.query_peer(source_addr, FLUSH_WAL_SQL).await.is_none() {
-                        tracing::warn!(source = %source_addr, "Could not flush the rewind source's WAL");
-                    }
-                    return Ok(RewindOutcome::Rewound);
-                }
-
-                let stderr = String::from_utf8_lossy(&stderr_buf);
-
-                // Retry only transient failures from before the copy phase
-                // (source not up yet, connection refused — the "new leader
-                // needs time to start" cases). A same-timeline failure is
-                // also pre-copy (target intact) but terminal: waiting will
-                // never make the timelines differ, so break immediately
-                // instead of burning the full retry budget. Once the copy
-                // has started, a failure leaves the target as a mix of old
-                // and new blocks; re-running pg_rewind on that is not
-                // recoverable, so surface immediately for the caller's
-                // touched-target handling.
-                if attempt < PG_REWIND_MAX_RETRIES
-                    && classify_pg_rewind_failure(&stderr) == PreCopyOutcome::Retryable
-                {
-                    tracing::warn!(
-                        attempt,
-                        max_retries = PG_REWIND_MAX_RETRIES,
-                        stderr = %stderr,
-                        "pg_rewind failed before copy phase, retrying"
-                    );
-                    sleep(Duration::from_millis(PG_REWIND_RETRY_DELAY_MS)).await;
-                    continue;
-                }
-
-                return Err(rewind_failure_error(&stderr, source_addr, false));
-            }
-
-            // Unreachable: the loop's last iteration cannot take the retry
-            // branch. Fail closed anyway.
-            Err(rewind_compromised("pg_rewind failed after all retries"))
-        };
-
-        let outcome = tokio::time::timeout(PG_REWIND_BUDGET, inner)
+        self.confirm_no_more().await?;
+        let had = self
+            .history_of(source)
             .await
-            .unwrap_or_else(|_| {
-                Err(rewind_compromised(format!(
-                    "pg_rewind exceeded {}s budget",
-                    PG_REWIND_BUDGET.as_secs()
-                )))
-            });
-        match &outcome {
-            Ok(_) => self.set_rewind(Rewind::Onto(source_addr)).await?,
-            Err(e) if rewind_recovery(e) == RewindRecovery::Reprovision => {
-                self.give_up_half_rewound().await?;
-            }
-            // The directory is as it was.
-            Err(_) if before.is_some() => self.set_record(before).await?,
-            Err(_) => self.set_rewind(Rewind::None).await?,
+            .ok_or_else(|| Error::Postgres(format!("{source} does not say where its WAL ends")))?;
+        self.stop().await?;
+        let rewound = self.rewound_copy(source, had.end, deposed).await;
+        if rewound.is_err() {
+            data_dir::abandon(&self.config.pg_data_dir).await?;
         }
-        outcome
+        rewound
     }
 
-    /// Poll the intended rewind source until it is accepting connections and
-    /// reports `pg_is_in_recovery() = false`.  Bounded by the same budget as
-    /// `pg_rewind`'s retry loop so we fail closed rather than hang a demote.
-    async fn wait_for_rewind_source(&self, source_addr: SocketAddr) -> Result<()> {
-        let psql = self.config.pg_bin_dir.join("psql");
-        let deadline = Instant::now()
-            + Duration::from_millis(PG_REWIND_RETRY_DELAY_MS * u64::from(PG_REWIND_MAX_RETRIES));
-        // Per-probe timeout: psql has no native connect deadline, so a PG
-        // that's alive on TCP but unresponsive at the protocol level would
-        // otherwise hang this entire pre-flight indefinitely.  Cap each
-        // probe to one retry-delay window so the outer deadline stays
-        // meaningful.
-        let probe_timeout = Duration::from_millis(PG_REWIND_RETRY_DELAY_MS);
-        loop {
-            let mut cmd = Command::new(&psql);
-            cmd.arg("-h")
-                .arg(source_addr.ip().to_string())
-                .arg("-p")
-                .arg(source_addr.port().to_string())
-                .arg("-U")
-                .arg(&self.config.pg_user)
-                .arg("-d")
-                .arg("postgres")
-                .arg("-tAXq")
-                .arg("-c")
-                .arg("SELECT pg_is_in_recovery();");
+    /// The copy, whole and synced, with all of `source`'s WAL up to `had`.
+    async fn rewound_copy(
+        &self,
+        source: SocketAddr,
+        had: WalEnd,
+        deposed: &mut Deposal,
+    ) -> Result<PathBuf> {
+        let (bin, data) = (&self.config.pg_bin_dir, &self.config.pg_data_dir);
+        let copy = data_dir::begin(data, Vec::new()).await?.dir;
+        copy_database(data, &copy, source, deposed).await?;
 
-            match tokio::time::timeout(probe_timeout, program::output(&mut cmd)).await {
-                Ok(Ok(output)) => {
-                    if output.status.success() {
-                        let answer = String::from_utf8_lossy(&output.stdout);
-                        let trimmed = answer.trim();
-                        if trimmed == "f" || trimmed == "false" {
-                            return Ok(());
-                        }
-                        tracing::debug!(
-                            source = %source_addr,
-                            answer = %trimmed,
-                            "Rewind source still in recovery, waiting"
-                        );
-                    } else {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        tracing::debug!(
-                            source = %source_addr,
-                            stderr = %stderr,
-                            "Rewind source not yet accepting connections"
-                        );
-                    }
-                }
-                Ok(Err(e)) => {
-                    return Err(rewind_untouched(format!(
-                        "could not probe rewind source: {e}"
-                    )));
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        source = %source_addr,
-                        timeout_ms = PG_REWIND_RETRY_DELAY_MS,
-                        "Probe timed out; retrying"
-                    );
-                }
-            }
+        // Before 16, pg_rewind reads the leader's timeline from its last
+        // checkpoint, which until the first since its promotion ends is the old
+        // one. It then finds nothing to rewind in a node that did diverge.
+        let checkpoint = self.query_peer_within(source, "CHECKPOINT;", SOURCE_CHECKPOINT_BUDGET);
+        checkpoint
+            .await
+            .ok_or_else(|| Error::Postgres(format!("{source} has not finished a checkpoint")))?;
+        let mut rewind = Command::new(bin.join("pg_rewind"));
+        rewind.arg("--no-sync").arg("-D").arg(&copy);
+        rewind.arg("--source-server");
+        rewind.arg(bounded_peer_conninfo(source, &self.config.pg_user));
+        run_for_a_copy(source, &mut rewind, deposed).await?;
+        tokio::select! {
+            biased;
+            fetched = self.fetch_wal_since(had, source, &copy) => fetched?,
+            () = deposed.comes() => return Err(Error::Deposed(source)),
+        }
 
-            if Instant::now() >= deadline {
-                return Err(rewind_untouched(format!(
-                    "rewind source {source_addr} did not become ready in time (not accepting connections or still in recovery)"
-                )));
+        self.replay_to_consistency(&copy, source, deposed).await?;
+        // Its control file says "shut down" only if that came to its end.
+        let end = read_stopped_wal_end(bin, &copy).await?;
+        if end.is_none_or(|end| end < had) {
+            return Err(Error::Postgres(format!(
+                "the copy rewound onto {source} is consistent at {end:?}, before {had:?}, where \
+                 that one's WAL ended when it was asked"
+            )));
+        }
+        let auto_conf = copy.join("postgresql.auto.conf");
+        let theirs = fs::read_to_string(&auto_conf)?;
+        let ours = Self::compute_standby_auto_conf(&theirs, source, &self.config);
+        fs::write(&auto_conf, ours)?;
+        fs::write(copy.join("standby.signal"), "")?;
+        let mut sync = Command::new(bin.join("initdb"));
+        sync.arg("--sync-only").arg("-D").arg(&copy);
+        run_for_a_copy(source, &mut sync, deposed).await?;
+        Ok(copy)
+    }
+
+    /// Put the WAL in `copy` that `source` has written since it was at `had`.
+    /// `pg_rewind` copies the files of the WAL once, and the copy is consistent
+    /// only past what the source had inserted by the end.
+    async fn fetch_wal_since(&self, had: WalEnd, source: SocketAddr, copy: &Path) -> Result<()> {
+        let unread = |what: &str| Error::Postgres(format!("{source} did not {what}"));
+        let ended = self.query_peer(source, FLUSH_WAL_SQL).await;
+        ended.ok_or_else(|| unread("write a last record"))?;
+        let since = format!("'{:X}/{:X}'", had.lsn >> 32, had.lsn & 0xFFFF_FFFF);
+        let named = format!(
+            "SELECT name FROM pg_ls_waldir() WHERE length(name) = 24 AND name BETWEEN \
+             pg_walfile_name({since}) AND pg_walfile_name(pg_current_wal_flush_lsn());"
+        );
+        let files = self.query_peer(source, &named).await;
+        let files = files.ok_or_else(|| unread("name its WAL"))?;
+        for file in files.lines() {
+            let read = format!("SELECT encode(pg_read_binary_file('pg_wal/{file}'), 'hex');");
+            let hex = self.query_peer_within(source, &read, SEGMENT_BUDGET).await;
+            let segment = hex.as_deref().and_then(from_hex);
+            let segment = segment.ok_or_else(|| unread(&format!("send {file}")))?;
+            fs::write(copy.join("pg_wal").join(file), segment)?;
+        }
+        Ok(())
+    }
+
+    /// Have a server that nobody can reach replay `copy` until it is consistent,
+    /// with no WAL but what is in it, and shut down there.
+    async fn replay_to_consistency(
+        &self,
+        copy: &Path,
+        source: SocketAddr,
+        deposed: &mut Deposal,
+    ) -> Result<()> {
+        let signal = copy.join("recovery.signal");
+        fs::write(&signal, "")?;
+        let mut server = Command::new(self.config.pg_bin_dir.join("postgres"));
+        server.arg("-D").arg(copy);
+        for setting in [
+            "recovery_target=immediate",
+            "recovery_target_action=shutdown",
+            "restore_command=false",
+            "archive_cleanup_command=",
+            "recovery_end_command=",
+            "archive_mode=off",
+            "hot_standby=off",
+            "listen_addresses=",
+            // It does not start without a socket. This is the copy itself, and
+            // short enough for the name of one.
+            "unix_socket_directories=.",
+            "logging_collector=off",
+        ] {
+            server.arg("-c").arg(setting);
+        }
+        run_for_a_copy(source, &mut server, deposed).await?;
+        fs::remove_file(signal)?;
+        Ok(())
+    }
+}
+
+fn has_tablespaces(data: &Path) -> io::Result<bool> {
+    let links = data.join("pg_tblspc");
+    Ok(links.try_exists()? && !entries(&links)?.is_empty())
+}
+
+/// Copy the database in `from`, on which no server runs, to the empty `to`.
+async fn copy_database(
+    from: &Path,
+    to: &Path,
+    source: SocketAddr,
+    deposed: &mut Deposal,
+) -> Result<()> {
+    let given_up = Arc::new(AtomicBool::new(false));
+    let copying = {
+        let (from, to, given_up) = (from.to_path_buf(), to.to_path_buf(), Arc::clone(&given_up));
+        move || copy_tree(&from, &to, &given_up)
+    };
+    let mut copying = tokio::task::spawn_blocking(copying);
+    let copied = tokio::select! {
+        biased;
+        copied = &mut copying => copied,
+        () = deposed.comes() => {
+            given_up.store(true, Ordering::Relaxed);
+            // What it wrote is removed next, so not before it has stopped.
+            drop(copying.await);
+            return Err(Error::Deposed(source));
+        }
+    };
+    let copied = copied.map_err(|e| Error::Postgres(format!("copy task failed: {e}")))?;
+    copied.map_err(|e| Error::Postgres(format!("could not copy {}: {e}", from.display())))
+}
+
+/// Copy what is in `from`, and what its links lead to, but for what belongs to
+/// this node or its last server alone. `fs::copy` shares the blocks where the
+/// file system can.
+fn copy_tree(from: &Path, to: &Path, given_up: &AtomicBool) -> io::Result<()> {
+    for entry in entries(from)? {
+        if given_up.load(Ordering::Relaxed) {
+            return Err(io::Error::other("given up"));
+        }
+        let name = entry.file_name().unwrap_or_default();
+        let ours = name.to_string_lossy();
+        if ours.starts_with(".pgbattery-") || ours == "postmaster.pid" {
+            continue;
+        }
+        let there = to.join(name);
+        if fs::metadata(&entry)?.is_dir() {
+            fs::create_dir(&there)?;
+            // Slots of its time as a leader would hold WAL for nobody.
+            if ours != "pg_replslot" {
+                copy_tree(&entry, &there, given_up)?;
             }
-            sleep(Duration::from_millis(PG_REWIND_RETRY_DELAY_MS)).await;
+        } else {
+            fs::copy(&entry, &there)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
-    clippy::indexing_slicing,
     clippy::panic,
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
-    use pgbattery_core::GivenUp;
-
+    use super::super::fakes::supervisor_running;
     use super::*;
 
-    // ── rewind discard gate ───────────────────────────────────────────
-
-    /// What `pg_rewind --dry-run` prints under `LC_ALL=C` for a diverged
-    /// former primary: the fork, not the source's current position, bounds
-    /// what the real run discards.
-    #[test]
-    fn the_dry_run_names_the_fork_point() {
-        let output = "pg_rewind: connected to server\n\
-                      pg_rewind: servers diverged at WAL location 0/3000060 on timeline 1\n\
-                      pg_rewind: rewinding from last common checkpoint at 0/2000060 on timeline 1\n\
-                      pg_rewind: Done!\n";
-        assert_eq!(
-            parse_rewind_plan(output),
-            Some(RewindPlan::Diverged {
-                fork: WalEnd {
-                    timeline: 1,
-                    lsn: 0x0300_0060
-                }
-            })
-        );
-    }
-
-    /// An ancestor of the source prints where the timelines split and then
-    /// that it will not rewind. The verdict is the second line: measuring a
-    /// standby's WAL against the first counts what it replayed on the newer
-    /// timeline as divergence.
-    #[test]
-    fn a_target_already_on_the_source_history_discards_nothing() {
-        let output = "pg_rewind: servers diverged at WAL location 0/3000060 on timeline 1\n\
-                      pg_rewind: no rewind required\n";
-        assert_eq!(
-            parse_rewind_plan(output),
-            Some(RewindPlan::NothingToDiscard)
-        );
-        assert_eq!(
-            parse_rewind_plan("pg_rewind: no rewind required\n"),
-            Some(RewindPlan::NothingToDiscard)
-        );
-    }
-
-    /// Word for word from a node that then retried the same rewind every two
-    /// seconds: its shutdown checkpoint had recycled the segment before the
-    /// fork. The fork is still named, so the discard gate can still judge.
-    #[test]
-    fn a_rewind_that_needs_recycled_wal_is_a_rebuild() {
-        let output = "pg_rewind: connected to server\n\
-             pg_rewind: servers diverged at WAL location 0/3E000000 on timeline 13\n\
-             pg_rewind: error: could not open file \"/var/lib/postgresql/data/pg_wal/\
-             0000000D000000000000003D\": No such file or directory\n\
-             pg_rewind: error: could not find previous WAL record at 0/3D005D98\n";
-        assert!(local_wal_is_gone(output));
-        assert_eq!(
-            parse_rewind_plan(output),
-            Some(RewindPlan::Diverged {
-                fork: WalEnd {
-                    timeline: 13,
-                    lsn: 0x3E00_0000
-                }
-            })
-        );
-        assert_eq!(
-            rewind_recovery(&rewind_compromised(output)),
-            RewindRecovery::Reprovision
-        );
-        assert!(!local_wal_is_gone(
-            "pg_rewind: error: connection to server at \"10.0.0.1\" failed"
-        ));
-    }
-
-    /// Word for word from a former primary whose crash recovery had ended at a
-    /// damaged record. Started on it, `PostgreSQL` waited for WAL for ever.
-    #[test]
-    fn a_rewind_that_needs_damaged_wal_is_a_rebuild() {
-        assert!(local_wal_is_gone(
-            "pg_rewind: connected to server\n\
-             pg_rewind: servers diverged at WAL location 0/71992F8 on timeline 2\n\
-             pg_rewind: error: could not read WAL record at 0/70D7120: \
-             invalid resource manager ID 44 at 0/70D7120\n"
-        ));
-    }
-
-    /// What `pg_rewind` 13 to 15 says of a diverged former primary, word for
-    /// word, before and after the new one's first checkpoint. Believing the
-    /// first starts a standby on WAL the leader does not have, and the leader
-    /// takes its position there for a flush of its own commits.
-    #[tokio::test]
-    async fn a_leader_yet_to_checkpoint_is_asked_to_before_it_is_believed() {
-        let dir = tempfile::tempdir().unwrap();
-        let supervisor = super::super::fakes::supervisor_running(
-            dir.path(),
-            &[
-                (
-                    "psql",
-                    "case \"$*\" in\n\
-                     *CHECKPOINT*) touch \"$(dirname \"$0\")/checkpointed\" ;;\n\
-                     *pg_is_in_recovery*) echo f ;;\n\
-                     esac",
-                ),
-                (
-                    "pg_rewind",
-                    "if [ -e \"$(dirname \"$0\")/checkpointed\" ]; then\n\
-                     echo 'pg_rewind: servers diverged at WAL location 0/7BCA030 on timeline 1' >&2\n\
-                     echo 'pg_rewind: Done!' >&2\n\
-                     else\n\
-                     echo 'pg_rewind: source and target cluster are on the same timeline' >&2\n\
-                     echo 'pg_rewind: no rewind required' >&2\n\
-                     fi",
-                ),
-            ],
-        );
-        let leader = "127.0.0.1:5434".parse().unwrap();
-        let past_the_fork = Some(0x07BD_DA28);
-        assert_eq!(
-            supervisor
-                .run_pg_rewind(leader, past_the_fork, 0)
-                .await
-                .unwrap(),
-            RewindOutcome::Rewound
-        );
-    }
-
-    /// What this node held is on record from before the first byte changes. A
-    /// directory that `pg_rewind` left half written holds no database, and one
-    /// it never came to change stays the node's own.
-    #[tokio::test]
-    async fn a_rewind_is_on_record_before_it_changes_anything() {
-        let (timeline, lsn) = (1, 0x0300_0060);
-        let fork = WalEnd { timeline, lsn };
-        for (fails, whole) in [
-            ("could not write file \"base/1/2658\"", false),
-            ("source and target cluster are on the same timeline", true),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let rewinds = format!(
-                "case \"$*\" in\n\
-                 *--dry-run*) echo 'servers diverged at WAL location 0/3000060 on timeline 1' >&2 ;;\n\
-                 *) touch \"$(dirname \"$0\")/began\"; sleep 1; echo '{fails}' >&2; exit 1 ;;\n\
-                 esac"
-            );
-            let supervisor = super::super::fakes::supervisor_running(
-                dir.path(),
-                &[("psql", "echo f"), ("pg_rewind", &rewinds)],
-            );
-            let data = &supervisor.config.pg_data_dir;
-            std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
-            let began = async {
-                while !dir.path().join("began").exists() {
-                    sleep(Duration::from_millis(5)).await;
-                }
-                supervisor.given_up.load().unwrap()
-            };
-            let leader = "127.0.0.1:5434".parse().unwrap();
-            let run = supervisor.run_pg_rewind(leader, Some(fork.lsn + 100), 0);
-            let (ran, during) = tokio::join!(run, began);
-            ran.unwrap_err();
-            let entry = |rewind| {
-                let end = fork;
-                Some(GivenUp { end, rewind })
-            };
-            assert_eq!(during, entry(Rewind::Begun), "{fails}");
-            let after = supervisor.given_up.load().unwrap();
-            assert_eq!(after, entry(Rewind::None), "{fails}");
-            assert_eq!(super::super::data_dir::holds_database(data).unwrap(), whole);
-        }
-    }
-
-    #[test]
-    fn unreadable_dry_run_output_is_not_a_plan() {
-        assert_eq!(parse_rewind_plan("pg_rewind: Done!\n"), None);
-        assert_eq!(
-            parse_rewind_plan("servers diverged at WAL location garbage on timeline 1"),
-            None
-        );
-        assert_eq!(
-            parse_rewind_plan("servers diverged at WAL location 0/3000060 on timeline x"),
-            None
-        );
-    }
-
-    /// A fork off timeline 2.
     const fn fork_at(lsn: u64) -> WalEnd {
         WalEnd { timeline: 2, lsn }
     }
 
-    /// The new leader writing more than the old primary diverged must not
-    /// hide the divergence: measured from the fork, 100 MiB past it is 100
-    /// MiB discarded, whatever the source has written since.
     #[test]
     fn divergence_is_measured_from_the_fork() {
         let fork = 100_000_000;
@@ -1006,7 +368,6 @@ mod tests {
     /// not a drive-by; the boundary itself is proved (`rewind/proofs.rs`).
     #[test]
     fn test_rewind_divergence_threshold_value() {
-        use pgbattery_core::constants::PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
         assert_eq!(
             PG_REWIND_DIVERGENCE_THRESHOLD_BYTES,
             16 * 1024 * 1024,
@@ -1014,292 +375,128 @@ mod tests {
         );
     }
 
-    // ── pg_rewind failure classification ──────────────────────────────────
+    /// The leader is on timeline 2, at 0/5000000.
+    const LEADER: &str = "case \"$*\" in\n\
+        *history*) printf '00000002|0/5000000\\n1\\t0/4001EF0\\treason\\n' ;;\n\
+        *pg_tablespace_size*) echo '1663|1000|' ;;\n\
+        *BETWEEN*0/5000000*) printf '%s\\n' 000000020000000000000005 000000020000000000000006 ;;\n\
+        *pg_read_binary_file*0005*) echo 6f6e65 ;;\n\
+        *pg_read_binary_file*) echo 74776f ;;\n\
+        *) echo 7000 ;;\n\
+        esac";
 
-    #[test]
-    fn test_pre_copy_connection_failures() {
-        assert!(pg_rewind_failure_is_pre_copy(
-            "pg_rewind: error: could not connect to server: Connection refused"
-        ));
-        assert!(pg_rewind_failure_is_pre_copy(
-            "pg_rewind: error: connection to server at \"172.28.0.11\", port 5434 failed"
-        ));
-        assert!(pg_rewind_failure_is_pre_copy(
-            "fe_sendauth: no password supplied"
-        ));
-        assert!(pg_rewind_failure_is_pre_copy(
-            "FATAL:  password authentication failed for user \"postgres\""
-        ));
-        assert!(pg_rewind_failure_is_pre_copy(
-            "pg_rewind: fatal: target server must be shut down cleanly"
-        ));
-        // Case-insensitive.
-        assert!(pg_rewind_failure_is_pre_copy(
-            "PG_REWIND: ERROR: COULD NOT CONNECT TO SERVER"
-        ));
+    /// A program that fails if a file with its name says so, and else does `then`.
+    fn may_fail(name: &str, then: &str) -> String {
+        format!("bin=$(dirname \"$0\")\n[ ! -e \"$bin/{name}-fails\" ] || exit 1\n{then}")
     }
 
-    #[test]
-    fn test_mid_copy_failures_not_pre_copy() {
-        // Anything unrecognised counts as touched (fail closed).
-        assert!(!pg_rewind_failure_is_pre_copy(
-            "pg_rewind: error: could not read file \"base/1/2658\": Input/output error"
-        ));
-        assert!(!pg_rewind_failure_is_pre_copy(""));
-        assert!(!pg_rewind_failure_is_pre_copy(
-            "pg_rewind: fatal: could not find common ancestor of the source and target cluster's timelines"
-        ));
+    /// What is in a copy that is named by an argument after `-D`.
+    const IN_THE_COPY: &str = "while [ \"$1\" != -D ]; do shift; done; cd \"$2\"";
+
+    fn node(dir: &Path) -> Supervisor {
+        let rewinds = may_fail(
+            "pg_rewind",
+            &format!("{IN_THE_COPY}; echo new > base/1; echo theirs > postgresql.auto.conf"),
+        );
+        let replays = may_fail(
+            "postgres",
+            &format!("{IN_THE_COPY}; [ -e recovery.signal ] && echo replayed > replayed"),
+        );
+        let control = "bin=$(dirname \"$0\"); cat \"$bin/control\"";
+        let supervisor = supervisor_running(
+            dir,
+            &[
+                ("psql", LEADER),
+                ("pg_rewind", &rewinds),
+                ("postgres", &replays),
+                ("initdb", &may_fail("initdb", ":")),
+                ("pg_controldata", control),
+            ],
+        );
+        says(dir, "shut down in recovery", "0/5000100");
+        let data = &supervisor.config.pg_data_dir;
+        fs::write(data.join("PG_VERSION"), "18\n").unwrap();
+        for within in ["base", "pg_wal", "pg_replslot/pgbattery_1"] {
+            fs::create_dir_all(data.join(within)).unwrap();
+        }
+        fs::write(data.join("base/1"), "old\n").unwrap();
+        supervisor
     }
 
-    #[test]
-    fn recovery_does_not_depend_on_how_a_failure_is_worded() {
-        // The directory is discarded on this answer. Every one of these is the
-        // same failure — the rewind never started — written differently, and
-        // all of them have to recover in place.
-        for detail in [
-            "Rewind source 172.28.0.11:5434 did not become ready in time",
-            "rewind source 172.28.0.11:5434 was not ready in time",
-            "the source never came up",
-            "",
+    /// Have the control file of the copy say this.
+    fn says(dir: &Path, state: &str, end: &str) {
+        let control = format!(
+            "Database cluster state:               {state}\n\
+             Latest checkpoint location:           0/4000028\n\
+             Latest checkpoint's TimeLineID:       1\n\
+             Minimum recovery ending location:     {end}\n\
+             Min recovery ending loc's timeline:   2\n"
+        );
+        fs::write(dir.join("control"), control).unwrap();
+    }
+
+    const HAD: WalEnd = WalEnd {
+        timeline: 2,
+        lsn: 0x0500_0000,
+    };
+
+    fn leader() -> SocketAddr {
+        "127.0.0.1:5434".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_copy_is_rewound_and_the_original_is_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = node(dir.path());
+        let mut never = Deposal::never();
+        let copy = node.rewound_copy(leader(), HAD, &mut never).await.unwrap();
+        let read = |at: &Path| fs::read_to_string(at).unwrap();
+        assert_eq!(read(&copy.join("base/1")), "new\n");
+        assert!(copy.join("replayed").exists());
+        assert!(copy.join("standby.signal").exists());
+        assert!(!copy.join("recovery.signal").exists());
+        assert!(read(&copy.join("postgresql.auto.conf")).contains("port=5434"));
+        for (file, wal) in [("5", "one"), ("6", "two")] {
+            let file = format!("pg_wal/00000002000000000000000{file}");
+            assert_eq!(read(&copy.join(file)), wal);
+        }
+        assert_eq!(entries(&copy.join("pg_replslot")).unwrap().len(), 0);
+        let data = &node.config.pg_data_dir;
+        assert_eq!(read(&data.join("base/1")), "old\n");
+        assert_eq!(entries(&data.join("pg_replslot")).unwrap().len(), 1);
+    }
+
+    /// Nothing of the kind is told from what a program says: the copy is used
+    /// only if each one ends well and the control file shows what it holds.
+    #[tokio::test]
+    async fn a_copy_that_is_not_shown_to_be_whole_is_not_used() {
+        for fails in ["pg_rewind", "postgres", "initdb"] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = node(dir.path());
+            fs::write(dir.path().join(format!("{fails}-fails")), "").unwrap();
+            let mut never = Deposal::never();
+            let copy = node.rewound_copy(leader(), HAD, &mut never).await;
+            assert!(copy.is_err(), "{fails}");
+        }
+        for (state, end) in [
+            ("in archive recovery", "0/5000100"),
+            ("shut down in recovery", "0/4FFFFFF"),
         ] {
-            assert_eq!(
-                rewind_recovery(&Error::RewindFailed {
-                    target_intact: true,
-                    detail: detail.to_string(),
-                }),
-                RewindRecovery::RestartInPlace,
-                "an untouched directory was rebuilt over the wording {detail:?}"
-            );
-        }
-        // And the inverse: a directory the copy reached is rebuilt whatever it
-        // says, including when it says nothing.
-        for detail in ["pg_rewind exceeded 300s budget", "could not write file", ""] {
-            assert_eq!(
-                rewind_recovery(&Error::RewindFailed {
-                    target_intact: false,
-                    detail: detail.to_string(),
-                }),
-                RewindRecovery::Reprovision,
-                "a compromised directory was restarted over the wording {detail:?}"
-            );
+            let dir = tempfile::tempdir().unwrap();
+            let node = node(dir.path());
+            says(dir.path(), state, end);
+            let mut never = Deposal::never();
+            let copy = node.rewound_copy(leader(), HAD, &mut never).await;
+            assert!(copy.is_err(), "{state}, {end}");
         }
     }
 
-    #[test]
-    fn test_rewind_untouched_pre_flight_errors() {
-        // Every failure from before the pg_rewind subprocess ran is built by
-        // the constructor that says so, so the directory survives it.
-        assert_eq!(
-            rewind_recovery(&rewind_untouched("did not become ready in time")),
-            RewindRecovery::RestartInPlace
-        );
-        assert_eq!(
-            rewind_recovery(&rewind_untouched("could not spawn pg_rewind: not found")),
-            RewindRecovery::RestartInPlace
-        );
-        // The divergence gate refusing is the same: it runs before pg_rewind
-        // modifies anything, so the node comes back up as a standby and the
-        // reconcile loop retries rather than being left stopped.
-        assert_eq!(
-            rewind_recovery(&Error::RewindDataLossRisk {
-                local_lsn_bytes: 100,
-                fork_lsn_bytes: 50,
-                divergence_bytes: 50,
-                threshold_bytes: 8,
-            }),
-            RewindRecovery::RestartInPlace
-        );
-    }
-
-    #[test]
-    fn test_rewind_touched_budget_timeout_and_unknown() {
-        // A budget timeout can kill a copy mid-flight.
-        assert_eq!(
-            rewind_recovery(&rewind_compromised("pg_rewind exceeded 300s budget")),
-            RewindRecovery::Reprovision
-        );
-        // A foreign lineage leaves the directory intact but unusable.
-        assert_eq!(
-            rewind_recovery(&Error::ForeignDataDirectory {
-                rewind_source: "172.28.0.11:5434".to_string(),
-                detail: "are from different systems".to_string(),
-            }),
-            RewindRecovery::Reprovision
-        );
-        // And an error this function was not written for fails closed.
-        assert_eq!(
-            rewind_recovery(&Error::Postgres("something else entirely".to_string())),
-            RewindRecovery::Reprovision
-        );
-    }
-
-    #[test]
-    fn a_rewind_stderr_decides_the_on_disk_verdict_once() {
-        // The one place that holds pg_rewind's own stderr is the one place
-        // that classifies it. Connection-phase and same-timeline failures
-        // leave the directory startable; a write that failed partway does not.
-        for stderr in [
-            "pg_rewind: error: could not connect to server",
-            "pg_rewind: error: source and target cluster are on the same timeline",
-        ] {
-            assert_eq!(
-                rewind_recovery(&Error::RewindFailed {
-                    target_intact: pg_rewind_failure_is_pre_copy(stderr),
-                    detail: stderr.to_string(),
-                }),
-                RewindRecovery::RestartInPlace
-            );
-        }
-        let mid_copy = "pg_rewind: error: could not write file \"global/pg_control\"";
-        assert_eq!(
-            rewind_recovery(&Error::RewindFailed {
-                target_intact: pg_rewind_failure_is_pre_copy(mid_copy),
-                detail: mid_copy.to_string(),
-            }),
-            RewindRecovery::Reprovision
-        );
-    }
-
-    #[test]
-    fn test_classify_pg_rewind_failure() {
-        // Transient connection-phase failures are retryable.
-        assert_eq!(
-            classify_pg_rewind_failure(
-                "pg_rewind: error: could not connect to server: Connection refused"
-            ),
-            PreCopyOutcome::Retryable
-        );
-        assert_eq!(
-            classify_pg_rewind_failure("pg_rewind: fatal: target server must be shut down cleanly"),
-            PreCopyOutcome::Retryable
-        );
-        // Same timeline is pre-copy (target intact) but terminal: retrying can
-        // never make the timelines differ.
-        assert_eq!(
-            classify_pg_rewind_failure(
-                "pg_rewind: error: source and target cluster are on the same timeline"
-            ),
-            PreCopyOutcome::Terminal
-        );
-        // Unrecognised / mid-copy failures count as touched (fail closed).
-        assert_eq!(
-            classify_pg_rewind_failure(
-                "pg_rewind: error: could not read file \"base/1/2658\": Input/output error"
-            ),
-            PreCopyOutcome::Touched
-        );
-        assert_eq!(classify_pg_rewind_failure(""), PreCopyOutcome::Touched);
-    }
-
-    #[test]
-    fn test_same_timeline_is_pre_copy_but_untouched() {
-        // Terminal pre-copy still leaves the target intact, so the data dir
-        // is known-startable and the node can come back up.
-        assert!(pg_rewind_failure_is_pre_copy(
-            "pg_rewind: error: source and target cluster are on the same timeline"
-        ));
-    }
-
-    /// `pg_rewind`'s exact wording when the target was never part of the
-    /// source's cluster. Verbatim from a node whose data directory had been
-    /// re-initdb'd while the cluster still listed it as a member.
-    const FOREIGN_LINEAGE_STDERR: &str = "pg_rewind: connected to server\npg_rewind: error: source and target clusters are from \
-         different systems";
-
-    #[test]
-    fn test_a_foreign_lineage_is_terminal_and_untouched() {
-        // Terminal, because no wait gives two lineages a common ancestor —
-        // retrying is a restart loop, not recovery. Untouched, because
-        // pg_rewind compares control files before it writes anything.
-        assert_eq!(
-            classify_pg_rewind_failure(FOREIGN_LINEAGE_STDERR),
-            PreCopyOutcome::Terminal
-        );
-        assert!(pg_rewind_failure_is_pre_copy(FOREIGN_LINEAGE_STDERR));
-        // Untouched and still rebuilt: it is the one failure that proves the
-        // directory holds no write this cluster acknowledged.
-        assert_eq!(
-            rewind_recovery(&Error::ForeignDataDirectory {
-                rewind_source: "172.28.0.13:5434".to_string(),
-                detail: FOREIGN_LINEAGE_STDERR.to_string(),
-            }),
-            RewindRecovery::Reprovision
-        );
-    }
-
-    #[test]
-    fn test_a_foreign_lineage_is_not_a_plain_rewind_failure() {
-        // The demote path re-provisions on this error and only on this error,
-        // so it must not collapse into `Postgres` with every other stderr.
-        let foreign = Error::ForeignDataDirectory {
-            rewind_source: "172.28.0.13:5434".to_string(),
-            detail: FOREIGN_LINEAGE_STDERR.to_string(),
-        };
-        assert!(matches!(foreign, Error::ForeignDataDirectory { .. }));
-        assert!(!matches!(
-            Error::Postgres("pg_rewind failed: something else".to_string()),
-            Error::ForeignDataDirectory { .. }
-        ));
-        // A diverged-but-related history must never take the re-provision
-        // path: that directory can hold acked writes, and the divergence gate
-        // is what decides its fate.
-        assert!(!matches!(
-            Error::RewindDataLossRisk {
-                local_lsn_bytes: 200,
-                fork_lsn_bytes: 100,
-                divergence_bytes: 100,
-                threshold_bytes: 8_192,
-            },
-            Error::ForeignDataDirectory { .. }
-        ));
-    }
-
-    #[test]
-    fn losing_the_source_while_reading_its_file_list_leaves_the_target_intact() {
-        // pg_rewind's own phase order: it fetches the whole source file list
-        // before writing the first byte to the target.
-        let stderr = "pg_rewind: connected to server\n\
-             pg_rewind: servers diverged at WAL location 0/418F420 on timeline 3\n\
-             pg_rewind: rewinding from last common checkpoint at 0/4171C28 on timeline 3\n\
-             pg_rewind: reading source file list\n\
-             pg_rewind: error: could not fetch file list: could not receive data from server: \
-             Connection timed out\n";
-        assert_eq!(
-            classify_pg_rewind_failure(stderr),
-            PreCopyOutcome::Retryable
-        );
-        assert!(pg_rewind_failure_is_pre_copy(stderr));
-    }
-
-    #[test]
-    fn a_directory_this_leader_cannot_be_followed_from_is_rebuilt_not_abandoned() {
-        // Each error is built the way `run_pg_rewind` builds it: the verdict
-        // is taken from pg_rewind's stderr at the boundary and carried as data.
-        let from_stderr = |stderr: &str| Error::RewindFailed {
-            target_intact: pg_rewind_failure_is_pre_copy(stderr),
-            detail: stderr.to_string(),
-        };
-
-        // PostgreSQL dies on a half-rewound directory at every start, so
-        // leaving it stopped is a permanent restart loop, not a hold.
-        assert_eq!(
-            rewind_recovery(&from_stderr(
-                "pg_rewind: error: could not read file \"base/1/2601\""
-            )),
-            RewindRecovery::Reprovision
-        );
-
-        let foreign = Error::ForeignDataDirectory {
-            rewind_source: "172.28.0.11:5434".to_string(),
-            detail: "are from different systems".to_string(),
-        };
-        assert_eq!(rewind_recovery(&foreign), RewindRecovery::Reprovision);
-
-        assert_eq!(
-            rewind_recovery(&from_stderr(
-                "pg_rewind: error: could not fetch file list: could not receive data from server"
-            )),
-            RewindRecovery::RestartInPlace
-        );
+    #[tokio::test]
+    async fn a_copy_ends_with_its_sources_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = node(dir.path());
+        let mut deposed = Deposal::new(std::future::ready(()));
+        let copy = node.rewound_copy(leader(), HAD, &mut deposed).await;
+        assert!(matches!(copy, Err(Error::Deposed(of)) if of == leader()));
     }
 }

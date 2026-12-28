@@ -23,7 +23,6 @@ use pgbattery_supervisor::{
 const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
     lineage: LineageTerm::Unenforced,
-    in_place: false,
 };
 
 fn config(dir: &Path, node_id: u64) -> SupervisorConfig {

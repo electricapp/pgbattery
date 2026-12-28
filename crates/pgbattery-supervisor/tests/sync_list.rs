@@ -23,7 +23,6 @@ use pgbattery_supervisor::{
 const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
     lineage: LineageTerm::Unenforced,
-    in_place: false,
 };
 
 /// No standby exists, so a commit that heeds either never returns.

@@ -19,8 +19,6 @@ use super::disk::{entries, make_dir, remove, rename, sync};
 use super::spaces::{self, Space};
 
 pub(super) const VERSION: &str = "PG_VERSION";
-/// `PG_VERSION` of a database that a rewind left half done.
-pub(super) const VERSION_ASIDE: &str = ".pgbattery-version-aside";
 /// How the directory a new database is written in begins: inside PGDATA, which
 /// is often a mount of its own, so that moving it into place is a rename. No
 /// two are called the same, since a program that outlived its process may
@@ -63,19 +61,6 @@ pub(crate) fn is_empty(dir: &Path) -> bool {
         Ok(mut entries) => entries.next().is_none(),
         Err(e) => e.kind() == io::ErrorKind::NotFound,
     }
-}
-
-/// Say that what is in `dir` is no database any more. Its files stay until
-/// another is in place.
-///
-/// # Errors
-/// It could not be said, and the directory may still pass for one.
-pub fn give_up(dir: &Path) -> io::Result<()> {
-    if dir.join(VERSION).try_exists()? {
-        fs::rename(dir.join(VERSION), dir.join(VERSION_ASIDE))?;
-        sync(dir)?;
-    }
-    Ok(())
 }
 
 /// The empty directories that a new database is written in.
@@ -454,22 +439,17 @@ mod tests {
         }
     }
 
-    /// One that a rewind left half done is there still, and holds no database.
-    /// Nor does it read as empty: a voter would grant every candidate, for
-    /// writes that it has just lost.
+    /// One with a new database on its way holds none yet, and is not empty.
     #[tokio::test]
-    async fn what_is_given_up_is_no_database_and_no_empty_directory() {
+    async fn a_new_database_is_there_once_it_is_whole() {
         let dir = tempfile::tempdir().unwrap();
         assert!(is_empty(dir.path()));
-        write_database(dir.path(), "half old, half new");
-        give_up(dir.path()).unwrap();
-        assert!(!holds_database(dir.path()).unwrap());
-        assert!(!is_empty(dir.path()));
-
         let incoming = begin(dir.path(), Vec::new()).await.unwrap().dir;
         write_database(&incoming, "new");
         assert!(!holds_database(dir.path()).unwrap());
+        assert!(!is_empty(dir.path()));
         commit(dir.path(), &incoming).await.unwrap();
+        assert!(holds_database(dir.path()).unwrap());
         complete(dir.path()).await.unwrap();
         assert_eq!(rows(dir.path()), "new");
     }

@@ -1,8 +1,9 @@
-//! The one door by which this node's data directory is replaced.
+//! The door by which this node's data directory is replaced.
 //!
 //! What is there may be the last copy of an acknowledged write but the
 //! leader's. So it stays, whatever is wrong with it, until a whole clone of the
-//! leader's is beside it. Only the primary of a cleared leader is cloned, and
+//! leader's is beside it, or a copy of its own that was rewound onto that one's
+//! history (`rewind`). Only the primary of a cleared leader is cloned, and
 //! that one has every acknowledged write: a clone that begins no earlier than
 //! where its WAL ended when it was asked has all that this node gave its word
 //! for, whatever becomes of the leader meanwhile.
@@ -63,8 +64,8 @@ impl Supervisor {
     /// primary of a cleared leader, and follow that.
     ///
     /// For a directory it cannot be followed from: one with no database or
-    /// another cluster's, one past its history, a copy a rewind left half
-    /// written, or a standby whose WAL the leader no longer holds.
+    /// another cluster's, one past its history that could not be rewound, or a
+    /// standby whose WAL the leader no longer holds.
     ///
     /// The clone is given up when the leader is `deposed` before it is whole:
     /// nothing is lost with it, and the next one waits for this node's answer.
@@ -79,13 +80,50 @@ impl Supervisor {
         deposed: &mut Deposal,
     ) -> Result<()> {
         let programs = &self.config.pg_bin_dir;
-        let incoming = self.clone_beside(programs, source, lineage, deposed);
-        let incoming = incoming.await?;
+        let clone = self.clone_beside(programs, source, lineage, deposed);
+        let clone = clone.await?;
+        self.go_on_with(&clone, source, lineage).await
+    }
+
+    /// Replace the directory of a node past the history of `source`, the primary
+    /// of a cleared leader, and follow that: with a copy of its own that is
+    /// rewound, or if that fails with a clone.
+    ///
+    /// # Errors
+    /// As of [`Self::reprovision_from`].
+    pub(super) async fn undo_divergence(
+        &mut self,
+        source: SocketAddr,
+        lineage: LineageTerm,
+        deposed: &mut Deposal,
+    ) -> Result<()> {
+        match self.rewind_beside(source, lineage, deposed).await {
+            Ok(rewound) => {
+                metrics::counter!("pgbattery_data_dir_rewound").increment(1);
+                self.go_on_with(&rewound, source, lineage).await
+            }
+            Err(Error::Deposed(source)) => Err(Error::Deposed(source)),
+            Err(e) => {
+                metrics::counter!("pgbattery_rewind_failed").increment(1);
+                tracing::warn!(error = %e, "Could not rewind a copy; cloning the leader's instead");
+                self.reprovision_from(source, lineage, deposed).await
+            }
+        }
+    }
+
+    /// Have the whole database in `incoming` be this node's, and start it as a
+    /// standby of `source`.
+    async fn go_on_with(
+        &mut self,
+        incoming: &Path,
+        source: SocketAddr,
+        lineage: LineageTerm,
+    ) -> Result<()> {
         self.stop().await?;
-        self.replace_with(&incoming).await?;
+        self.replace_with(incoming).await?;
         metrics::counter!("pgbattery_data_dir_replaced").increment(1);
         self.start_on(source, lineage).await?;
-        tracing::info!(%source, "Re-provisioned from the leader and restarted as a standby");
+        tracing::info!(%source, "Replaced the data directory and restarted as a standby");
         Ok(())
     }
 
@@ -106,17 +144,7 @@ impl Supervisor {
         deposed: &mut Deposal,
     ) -> Result<PathBuf> {
         let data = &self.config.pg_data_dir;
-        // A stale leader view can name an address now serving a fresh initdb,
-        // and "a different cluster" then describes the source, not this node.
-        let source_lineage = self.peer_lineage(source).await;
-        if !serves_cluster_lineage(lineage, source_lineage) {
-            metrics::counter!("pgbattery_reprovision_refused_foreign_source").increment(1);
-            return Err(Error::Postgres(format!(
-                "refusing to replace {} with a copy of {source}: it serves lineage \
-                 {source_lineage:?}, the cluster's committed lineage is {lineage:?}",
-                data.display()
-            )));
-        }
+        self.refuse_another_lineage(source, lineage).await?;
         metrics::counter!("pgbattery_reprovision_foreign_data_dir").increment(1);
         tracing::warn!(
             %source,
@@ -128,17 +156,44 @@ impl Supervisor {
             spaces = self.spaces_with_room(source) => spaces?,
             () = deposed.comes() => return Err(Error::Deposed(source)),
         };
-        // A write confirmed from here on might not be in the clone. A node with
-        // something on record confirms none, and its server may not answer.
-        if self.on_record().await?.is_none() {
-            self.take_wal_only_from(None).await?;
-        }
+        self.confirm_no_more().await?;
         let whole = self.copy(programs, source, spaces, deposed).await;
         if whole.is_err() {
             // It has the room that the database here may need.
             data_dir::abandon(data).await?;
         }
         whole
+    }
+
+    /// Refuse to replace what is here with anything of `source`'s, unless that
+    /// serves the cluster's data. A stale leader view can name an address now
+    /// serving a fresh initdb, and "a different cluster" then describes the
+    /// source, not this node.
+    pub(super) async fn refuse_another_lineage(
+        &self,
+        source: SocketAddr,
+        lineage: LineageTerm,
+    ) -> Result<()> {
+        let source_lineage = self.peer_lineage(source).await;
+        if serves_cluster_lineage(lineage, source_lineage) {
+            return Ok(());
+        }
+        metrics::counter!("pgbattery_reprovision_refused_foreign_source").increment(1);
+        Err(Error::Postgres(format!(
+            "refusing to replace {} with a copy of {source}: it serves lineage \
+             {source_lineage:?}, the cluster's committed lineage is {lineage:?}",
+            self.config.pg_data_dir.display()
+        )))
+    }
+
+    /// Confirm no write from here on: what replaces this directory might not
+    /// have it. A node with something on record confirms none, and its server
+    /// may not answer.
+    pub(super) async fn confirm_no_more(&self) -> Result<()> {
+        if self.on_record().await?.is_none() {
+            self.take_wal_only_from(None).await?;
+        }
+        Ok(())
     }
 
     async fn copy(
@@ -230,28 +285,40 @@ impl Supervisor {
             .arg("-R")
             .arg("-S")
             .arg(&slot);
-        let failed = |e| Error::Postgres(format!("Failed to run pg_basebackup: {e}"));
-        let mut copying = Running::start(&mut clone).map_err(failed)?;
-        let ended = tokio::select! {
-            biased;
-            ended = copying.wait() => Some(ended),
-            () = deposed.comes() => None,
-        };
-        let Some(status) = ended else {
-            // Gone, not only told to go: what it wrote is removed next.
-            copying.kill();
-            drop(tokio::time::timeout(REAP_BUDGET, copying.wait()).await);
-            return Err(Error::Deposed(source));
-        };
-        let status = status.map_err(failed)?;
-        if !status.success() {
-            return Err(Error::Postgres(format!(
-                "pg_basebackup from {source} failed with exit code {:?}",
-                status.code()
-            )));
-        }
-        Ok(())
+        run_for_a_copy(source, &mut clone, deposed).await
     }
+}
+
+/// Run `program`, which makes a copy that follows `source`, to its end. Once that
+/// one is `deposed` the program is gone when this returns.
+pub(super) async fn run_for_a_copy(
+    source: SocketAddr,
+    program: &mut Command,
+    deposed: &mut Deposal,
+) -> Result<()> {
+    let name = Path::new(program.as_std().get_program()).to_path_buf();
+    let name = name.file_name().unwrap_or_default().display();
+    let failed = |e| Error::Postgres(format!("Failed to run {name}: {e}"));
+    let mut running = Running::start(program).map_err(failed)?;
+    let ended = tokio::select! {
+        biased;
+        ended = running.wait() => Some(ended),
+        () = deposed.comes() => None,
+    };
+    let Some(status) = ended else {
+        // Gone, not only told to go: what it wrote is removed next.
+        running.kill();
+        drop(tokio::time::timeout(REAP_BUDGET, running.wait()).await);
+        return Err(Error::Deposed(source));
+    };
+    let status = status.map_err(failed)?;
+    if !status.success() {
+        return Err(Error::Postgres(format!(
+            "{name} for a copy of {source} failed with exit code {:?}",
+            status.code()
+        )));
+    }
+    Ok(())
 }
 
 /// `path` as one side of a `pg_basebackup -T old=new`.
@@ -271,8 +338,6 @@ fn escaped(path: &Path) -> OsString {
 )]
 mod tests {
     use std::fs;
-
-    use pgbattery_core::{GivenUp, Rewind};
 
     use super::super::fakes::supervisor_running;
     use super::*;
@@ -364,9 +429,7 @@ mod tests {
             timeline: 1,
             lsn: 7,
         };
-        let rewind = Rewind::Begun;
-        let held = Some(GivenUp { end, rewind });
-        supervisor.set_record(held).await.unwrap();
+        supervisor.give_up(end).await.unwrap();
         let leader = "127.0.0.1:5434".parse().unwrap();
         let mut stays = Deposal::never();
         let clone = supervisor.reprovision_from(leader, LineageTerm::Unenforced, &mut stays);
@@ -375,11 +438,10 @@ mod tests {
         assert_eq!(supervisor.record().await.unwrap(), None);
     }
 
-    /// The process died once the clone was whole. The record says that a rewind
-    /// left the old directory half done, which would have the start give the
-    /// new one up too.
+    /// The process died once the clone was whole. What the old directory held is
+    /// not to be asked of the new one.
     #[tokio::test]
-    async fn a_start_completes_a_replacement_before_it_reads_the_record() {
+    async fn a_start_completes_a_replacement_and_ends_the_record() {
         let dir = tempfile::tempdir().unwrap();
         let supervisor = node(dir.path());
         let data = &supervisor.config.pg_data_dir;
@@ -390,13 +452,10 @@ mod tests {
             timeline: 1,
             lsn: 7,
         };
-        let rewind = Rewind::Begun;
-        let held = Some(GivenUp { end, rewind });
-        supervisor.set_record(held).await.unwrap();
+        supervisor.give_up(end).await.unwrap();
 
         supervisor.complete_replacement().await.unwrap();
-        supervisor.give_up_half_rewound().await.unwrap();
-        assert!(data_dir::holds_database(data).unwrap());
+        assert_eq!(supervisor.record().await.unwrap(), None);
         assert_eq!(version(&supervisor), "new\n");
     }
 }
