@@ -179,7 +179,6 @@ fn async_ends_with_the_entry_that_returns_to_sync() {
     let entries = ManuallyDrop::new(modes.map(|mode| LogEntry {
         index: kani::any(),
         term: kani::any(),
-        leader_node_id: kani::any(),
         payload: mode.map_or(LogEntryPayload::Blank, |active| {
             LogEntryPayload::Normal(ClusterCommand::SetSyncMode { active })
         }),

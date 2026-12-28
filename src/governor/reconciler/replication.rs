@@ -532,7 +532,6 @@ mod tests {
             log.append_entries(&[LogEntry {
                 index,
                 term: 1,
-                leader_node_id: 1,
                 payload: command.map_or(LogEntryPayload::Blank, LogEntryPayload::Normal),
             }])
             .unwrap();

@@ -723,7 +723,7 @@ impl RpcService {
         if rpc == RpcType::PreVote {
             return self.raft.pre_vote(request).await.map_err(raft_err);
         }
-        let candidate = request.vote.leader_id().node_id;
+        let candidate = request.vote.leader_id().voted_for;
         let term = request.vote.leader_id().term;
         let resp = self.raft.vote(request).await.map_err(raft_err)?;
         spec_trace::record(SpecEvent::Vote {

@@ -17,7 +17,7 @@ use openraft::async_runtime::WatchReceiver as _;
 use openraft::errors::{
     InitializeError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
 };
-use openraft::impls::leader_id_adv::LeaderId;
+use openraft::impls::leader_id_std::LeaderId;
 use openraft::network::{Backoff, RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult,
@@ -50,14 +50,18 @@ use crate::observability::spec_trace::{self, CutoverStep, SpecEvent};
 #[cfg(kani)]
 mod proofs;
 
-// Use openraft's declare_raft_types! macro for proper type configuration
 openraft::declare_raft_types!(
     /// Type configuration for our Raft implementation.
+    ///
+    /// One leader a term. openraft's default lets a second one win the same
+    /// term, and all that a node keeps of a leader, what it answered it, its
+    /// lease, that it is cleared or open, it keeps by the number of the term.
     pub TypeConfig:
         D = ClusterRequest,
         R = ClusterResponse,
         NodeId = NodeId,
         Node = BasicNode,
+        LeaderId = LeaderId<u64, NodeId>,
         AsyncRuntime = super::RaftRuntime,
 );
 
@@ -872,13 +876,11 @@ impl LogStorageAdapter {
             .storage
             .load_last_purged()
             .map_err(io::Error::other)?
-            .map(|p| make_log_id(p.term, p.leader_node_id, p.index));
+            .map(|p| make_log_id(p.term, p.index));
 
         // Contract: `last_log_id` is the last present entry, or
         // `last_purged_log_id` when the log is empty.
-        let last_log_id = last
-            .map(|e| make_log_id(e.term, e.leader_node_id, e.index))
-            .or(last_purged);
+        let last_log_id = last.map(|e| make_log_id(e.term, e.index)).or(last_purged);
 
         Ok(LogState {
             last_purged_log_id: last_purged,
@@ -956,13 +958,13 @@ impl RaftLogStorage<TypeConfig> for LogStorageAdapter {
     async fn save_vote(&mut self, vote: &VoteOf<TypeConfig>) -> io::Result<()> {
         tracing::trace!(
             term = vote.leader_id().term,
-            node_id = vote.leader_id().node_id,
+            node_id = vote.leader_id().voted_for,
             committed = vote.is_committed(),
             "save_vote called"
         );
         let v = Vote {
             term: vote.leader_id().term,
-            voted_for: Some(vote.leader_id().node_id),
+            voted_for: Some(vote.leader_id().voted_for),
             committed: vote.is_committed(),
         };
         storage_io(&self.storage, move |s| s.save_vote(&v))
@@ -1048,7 +1050,6 @@ impl RaftLogStorage<TypeConfig> for LogStorageAdapter {
         );
         let purge = PurgedLogId {
             term: log_id.leader_id.term,
-            leader_node_id: log_id.leader_id.node_id,
             index: log_id.index,
         };
         storage_io(&self.storage, move |s| s.delete_up_to(&purge))
@@ -1194,7 +1195,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         let data = snapshot.into_inner();
 
         // Decoded before anything changes, so a malformed snapshot is refused whole.
-        let state = ClusterState::decode_snapshot(&data).map_err(io::Error::other)?;
+        let state: ClusterState = postcard::from_bytes(&data).map_err(io::Error::other)?;
         let state = state_at_snapshot_position(state, meta.last_log_id.map(|l| l.index))
             .map_err(io::Error::other)?;
 
@@ -1445,7 +1446,6 @@ impl StateMachineStore {
         let membership = persisted_membership.unwrap_or_else(|| LocalStoredMembership {
             log_id_index: None,
             log_id_term: None,
-            log_id_leader_node_id: 0,
             configs: vec![state_snapshot.voter_ids.iter().copied().collect()],
             nodes: state_snapshot
                 .nodes
@@ -1651,9 +1651,8 @@ impl RaftNetworkV2<TypeConfig> for NetworkConnection {
 // Helper Functions
 // ============================================================================
 
-/// Create a `LogId` from term, `node_id`, and index.
-fn make_log_id(term: u64, node_id: NodeId, index: u64) -> LogIdOf<TypeConfig> {
-    LogIdOf::<TypeConfig>::new(LeaderId { term, node_id }, index)
+fn make_log_id(term: u64, index: u64) -> LogIdOf<TypeConfig> {
+    LogIdOf::<TypeConfig>::new(term.into(), index)
 }
 
 /// The leader: this node, or the one it heard from within a lease.
@@ -1776,7 +1775,7 @@ where
 /// `LogId` recorded by a `LastAppliedState`, when anything has been applied.
 fn last_applied_log_id(s: &LastAppliedState) -> Option<LogIdOf<TypeConfig>> {
     match (s.last_applied_term, s.last_applied_index) {
-        (Some(term), Some(index)) => Some(make_log_id(term, s.last_applied_leader_node_id, index)),
+        (Some(term), Some(index)) => Some(make_log_id(term, index)),
         _ => None,
     }
 }
@@ -1785,7 +1784,6 @@ fn log_id_to_last_applied(log_id: Option<LogIdOf<TypeConfig>>) -> LastAppliedSta
     LastAppliedState {
         last_applied_term: log_id.map(|l| l.leader_id.term),
         last_applied_index: log_id.map(|l| l.index),
-        last_applied_leader_node_id: log_id.map_or(0, |l| l.leader_id.node_id),
     }
 }
 
@@ -1805,7 +1803,6 @@ fn membership_to_local(
     LocalStoredMembership {
         log_id_index: log_id.map(|l| l.index),
         log_id_term: log_id.map(|l| l.leader_id.term),
-        log_id_leader_node_id: log_id.map_or(0, |l| l.leader_id.node_id),
         configs: membership
             .get_joint_config()
             .iter()
@@ -1839,7 +1836,7 @@ fn local_to_stored_membership(
     local: &LocalStoredMembership,
 ) -> Result<StoredMembershipOf<TypeConfig>> {
     let log_id = match (local.log_id_term, local.log_id_index) {
-        (Some(term), Some(index)) => Some(make_log_id(term, local.log_id_leader_node_id, index)),
+        (Some(term), Some(index)) => Some(make_log_id(term, index)),
         _ => None,
     };
     Ok(StoredMembershipOf::<TypeConfig>::new(
@@ -1912,7 +1909,7 @@ fn load_snapshot_state(storage: &RedbLogStorage) -> Result<(ClusterState, u64)> 
     let data = storage.load_snapshot_verified()?.ok_or_else(|| {
         Error::Storage("snapshot metadata present without snapshot data".to_string())
     })?;
-    let state = ClusterState::decode_snapshot(&data)?;
+    let state: ClusterState = postcard::from_bytes(&data)?;
     let position = meta.last_applied.last_applied_index;
     let state = state_at_snapshot_position(state, position)?;
     Ok((state, position.map_or(0, |i| i.saturating_add(1))))
@@ -1966,7 +1963,7 @@ fn log_entry_to_openraft(entry: LogEntry) -> Result<EntryOf<TypeConfig>> {
     };
 
     Ok(EntryOf::<TypeConfig> {
-        log_id: make_log_id(entry.term, entry.leader_node_id, entry.index),
+        log_id: make_log_id(entry.term, entry.index),
         payload,
     })
 }
@@ -1984,7 +1981,6 @@ fn openraft_to_log_entry(entry: EntryOf<TypeConfig>) -> LogEntry {
     LogEntry {
         index: entry.log_id.index,
         term: entry.log_id.leader_id.term,
-        leader_node_id: entry.log_id.leader_id.node_id,
         payload,
     }
 }
@@ -2447,7 +2443,6 @@ mod tests {
         let local = LocalStoredMembership {
             log_id_index: Some(7),
             log_id_term: Some(2),
-            log_id_leader_node_id: 1,
             configs: vec![vec![1, 2], vec![1, 2, 3]],
             nodes: vec![
                 (1, "10.0.0.1:7001".to_string()),
@@ -2468,7 +2463,6 @@ mod tests {
         let back = membership_to_local(*stored.log_id(), stored.membership());
         assert_eq!(back.configs, local.configs);
         assert_eq!(back.nodes, local.nodes);
-        assert_eq!(back.log_id_leader_node_id, 1);
     }
 
     // ---- Startup state restore: snapshot base + log replay ----
@@ -2490,7 +2484,6 @@ mod tests {
         LogEntry {
             index,
             term: 1,
-            leader_node_id: 1,
             payload: LogEntryPayload::Normal(ClusterCommand::AddNode(test_node_info(node_id))),
         }
     }
@@ -2552,12 +2545,10 @@ mod tests {
             last_applied: LastAppliedState {
                 last_applied_term: Some(1),
                 last_applied_index: Some(5),
-                last_applied_leader_node_id: 1,
             },
             membership: LocalStoredMembership {
                 log_id_index: Some(0),
                 log_id_term: Some(0),
-                log_id_leader_node_id: 0,
                 configs: vec![vec![1, 2]],
                 nodes: vec![(1, "10.0.0.1:5433".into()), (2, "10.0.0.2:5433".into())],
             },
@@ -2578,7 +2569,6 @@ mod tests {
             .save_last_applied(&LastAppliedState {
                 last_applied_term: Some(1),
                 last_applied_index: Some(7),
-                last_applied_leader_node_id: 1,
             })
             .unwrap();
 
@@ -2615,7 +2605,6 @@ mod tests {
         let membership = LocalStoredMembership {
             log_id_index: Some(3),
             log_id_term: Some(1),
-            log_id_leader_node_id: 1,
             configs: vec![vec![1, 2, 3]],
             nodes: vec![
                 (1, "10.0.0.1:5433".into()),
@@ -2629,7 +2618,6 @@ mod tests {
                 &LastAppliedState {
                     last_applied_term: Some(1),
                     last_applied_index: Some(3),
-                    last_applied_leader_node_id: 1,
                 },
             )
             .unwrap();
@@ -2637,7 +2625,6 @@ mod tests {
             .save_last_applied(&LastAppliedState {
                 last_applied_term: Some(1),
                 last_applied_index: Some(7),
-                last_applied_leader_node_id: 1,
             })
             .unwrap();
 
@@ -2683,7 +2670,6 @@ mod tests {
             .save_last_applied(&LastAppliedState {
                 last_applied_term: Some(1),
                 last_applied_index: Some(7),
-                last_applied_leader_node_id: 1,
             })
             .unwrap();
         let mut state = ClusterState::new();
@@ -2697,7 +2683,7 @@ mod tests {
             applied_end: Arc::new(AtomicU64::new(8)),
         };
         let meta = SnapshotMetaOf::<TypeConfig> {
-            last_log_id: Some(make_log_id(1, 1, 99)),
+            last_log_id: Some(make_log_id(1, 99)),
             last_membership: StoredMembershipOf::<TypeConfig>::new(
                 None,
                 Membership::new_with_defaults(vec![(1..=5).collect()], []),
@@ -2721,7 +2707,7 @@ mod tests {
     #[tokio::test]
     async fn the_durable_position_never_runs_ahead_of_the_state() {
         let (_dir, sm, _meta) = store_at_seven_and_meta_at_99();
-        let refused = sm.persist_last_applied(make_log_id(1, 1, 9)).await;
+        let refused = sm.persist_last_applied(make_log_id(1, 9)).await;
         assert!(refused.is_err(), "persisted index 9 over a state at 7");
         assert_eq!(
             sm.storage.load_last_applied().unwrap().last_applied_index,
@@ -2750,39 +2736,6 @@ mod tests {
             sm.storage.load_last_applied().unwrap().last_applied_index,
             Some(99)
         );
-    }
-
-    /// Mid-roll, a leader still on the schema-0 binary sends its snapshot to
-    /// an upgraded follower; refusing it would crash-loop the follower until
-    /// the leader is upgraded too.
-    #[tokio::test]
-    async fn an_install_accepts_a_schema_zero_snapshot_from_an_older_leader() {
-        use crate::governor::state_machine::ClusterStateV0;
-
-        let (_dir, mut sm, meta) = store_at_seven_and_meta_at_99();
-        let mut nodes = std::collections::HashMap::new();
-        for id in 1..=5 {
-            nodes.insert(id, test_node_info(id));
-        }
-        let old_leader = ClusterStateV0 {
-            nodes,
-            voter_ids: (1..=5).collect(),
-            learner_ids: std::collections::HashSet::new(),
-            node_lsns: std::collections::HashMap::new(),
-            max_cluster_lsn: 0,
-            sync_replication_active: Some(true),
-        };
-        sm.install_snapshot(
-            &meta,
-            Cursor::new(postcard::to_allocvec(&old_leader).unwrap()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(sm.state.read().nodes.len(), 5);
-        assert!(sm.state.read().reflects(99));
-        // The next boot reads the same bytes back.
-        let (restored, _) = load_snapshot_state(&sm.storage).unwrap();
-        assert_eq!(restored.nodes.len(), 5);
     }
 
     /// Snapshot data behind its metadata would silently drop the entries in
@@ -2851,14 +2804,12 @@ mod tests {
         let membership = LocalStoredMembership {
             log_id_index: Some(5),
             log_id_term: Some(1),
-            log_id_leader_node_id: 1,
             configs: vec![vec![1, 2]],
             nodes: vec![(1, "10.0.0.1:5433".into()), (2, "10.0.0.2:5433".into())],
         };
         let applied = LastAppliedState {
             last_applied_term: Some(1),
             last_applied_index: Some(5),
-            last_applied_leader_node_id: 1,
         };
         storage
             .save_applied_membership_and_last_applied(&membership, &applied)
@@ -2929,7 +2880,6 @@ mod tests {
             .save_last_applied(&LastAppliedState {
                 last_applied_term: Some(1),
                 last_applied_index: Some(2),
-                last_applied_leader_node_id: 1,
             })
             .unwrap();
 
@@ -2978,7 +2928,7 @@ mod tests {
     ) -> impl Stream<Item = io::Result<EntryResponder<TypeConfig>>> + Unpin {
         futures_util::stream::iter((1..).zip(commands).map(|(index, command)| {
             let entry = EntryOf::<TypeConfig> {
-                log_id: make_log_id(1, 1, index),
+                log_id: make_log_id(1, index),
                 payload: EntryPayload::Normal(ClusterRequest { command }),
             };
             Ok((entry, None))
@@ -3055,7 +3005,6 @@ mod tests {
             .map(|(index, command)| LogEntry {
                 index,
                 term: 1,
-                leader_node_id: 1,
                 payload: LogEntryPayload::Normal(command),
             })
             .collect();
@@ -3064,7 +3013,6 @@ mod tests {
             .save_last_applied(&LastAppliedState {
                 last_applied_term: Some(1),
                 last_applied_index: Some(2),
-                last_applied_leader_node_id: 1,
             })
             .unwrap();
 

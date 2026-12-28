@@ -9,12 +9,9 @@ relies on: a node on release N must talk to and open the state of release N-1.
 | -------------------------------------- | --------------------------------------------------------------------------------- |
 | `manifest`                             | Pins `frame_version` and `store_schema_version` to the binary constants           |
 | `supported/frames_v1.bin`              | One frame of every request type; HEAD must emit these bytes                       |
-| `supported/store_schema{0,1,2}.*`      | Populated older stores, frozen; HEAD must open them and decode every record       |
-| `supported/store_schema3.raft.db`      | Populated current-schema store; HEAD must open it and decode every record         |
-| `supported/snapshot_state_schema1.bin` | Schema-1 `ClusterState` bytes, frozen; HEAD must decode them                      |
-| `supported/log_entries_schema1.bin`    | Every schema-1 `ClusterCommand` variant, frozen; HEAD must decode them            |
-| `supported/snapshot_state_schema3.bin` | Postcard bytes of a populated `ClusterState`; HEAD must re-encode identically     |
-| `supported/log_entries_schema3.bin`    | Postcard bytes of every `ClusterCommand` variant; HEAD must re-encode identically |
+| `supported/store_schema4.raft.db`      | Populated current-schema store; HEAD must open it and decode every record         |
+| `supported/snapshot_state_schema4.bin` | Postcard bytes of a populated `ClusterState`; HEAD must re-encode identically     |
+| `supported/log_entries_schema4.bin`    | Postcard bytes of every `ClusterCommand` variant; HEAD must re-encode identically |
 | `unsupported_newer/`                   | Inversion artifacts HEAD **must** refuse                                          |
 
 ## Policy
@@ -26,10 +23,10 @@ relies on: a node on release N must talk to and open the state of release N-1.
   pins. If `RAFT_RPC_FRAME_VERSION` or `STORE_SCHEMA_VERSION` drifts from
   `manifest`, or an encoding drifts from its pin, without regenerating
   fixtures, `governor::compat_fixtures` fails in CI. An intentional encoding
-  change is a schema bump and keeps every older layout readable
-  (`ClusterState::decode_snapshot`).
+  change is a schema bump.
 - A major may bump either version by one and must still decode the release
-  before it. Frame version 0 predates the first release and is refused.
+  before it. Frame version 0 and every schema below 4 predate the first
+  release and are refused.
 - When a real prior release exists, add its frame/store under `supported/`
   and keep HEAD able to open them (N−1). Do not delete older supported
   fixtures until they fall outside the window.

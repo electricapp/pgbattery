@@ -1533,7 +1533,6 @@ mod tests {
     use crate::governor::state_machine::FEATURE_LEVEL;
     use crate::governor::voter_change::Asked;
     use crate::supervisor::{ReplicationStat, ReplicationState, SyncState};
-    use openraft::impls::leader_id_adv::LeaderId;
     use pgbattery_core::WalEnd;
 
     /// Where an operator asked for async once no standby has streamed for
@@ -1768,10 +1767,7 @@ mod tests {
         view.voter_sets = vec![(1..=4).collect()];
         let change = SharedVoterChange::default();
         change.ask(Asked {
-            by: LeaderId {
-                term: view.term,
-                node_id: 1,
-            },
+            term: view.term,
             voters: (1..=3).collect(),
             accept_write_loss: false,
         });
@@ -1804,10 +1800,7 @@ mod tests {
     async fn a_third_voter_waits_until_the_second_has_what_a_lone_one_acknowledged() {
         let change = SharedVoterChange::default();
         let asked = Asked {
-            by: LeaderId {
-                term: 3,
-                node_id: 1,
-            },
+            term: 3,
             voters: [1, 2, 3].into(),
             accept_write_loss: false,
         };
@@ -2512,10 +2505,7 @@ mod tests {
         node.lease.write().set_failover_anchor(spent);
         node.clearance.hear(3, 2, Answer::Gone(None));
         change.ask(Asked {
-            by: LeaderId {
-                term: 3,
-                node_id: 1,
-            },
+            term: 3,
             voters: [1, 2].into(),
             accept_write_loss,
         });
@@ -2542,8 +2532,8 @@ mod tests {
     async fn a_closed_leader_says_what_it_knows_and_changes_nothing() {
         let (mut node, change, mut pg, view) = closed(false);
         node.clearance.hear(3, 3, Answer::Silent);
-        let by = change.asked().unwrap().by;
-        let asks = change.hold(by, [1, 2].into(), false);
+        let term = change.asked().unwrap().term;
+        let asks = change.hold(term, [1, 2].into(), false);
         let (refused, out) = tokio::join!(asks, node.pass(&mut pg, &view));
         assert!(!clears(&out), "{:?}", out.effects);
         let refused = refused.unwrap_err().to_string();

@@ -22,7 +22,7 @@ turns it into a refusal.
 0.1.0-alpha.1 is the first release.
 
 - Rolling the binary with `pgbattery upgrade --cluster` is the supported
-  upgrade path. The Raft frame version (1), the Raft store schema (3), and the
+  upgrade path. The Raft frame version (1), the Raft store schema (4), and the
   byte encoding of every stored record are pinned by committed fixtures in
   `tests/fixtures/raft_compat/`, which CI checks on every change. A patch or
   minor release does not change them. A major release may raise each by one,

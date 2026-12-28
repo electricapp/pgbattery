@@ -48,7 +48,7 @@ use crate::governor::raft::{FenceState, Raft, known_leader};
 use crate::governor::reconciler::{ClientFenceConfig, Driver, Management, NodeReconciler};
 use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::{ClusterState, FEATURE_LEVEL, NodeId};
-use crate::governor::storage::RedbLogStorage;
+use crate::governor::storage::{RedbLogStorage, Vote};
 use crate::governor::transfer::hand_leadership_to;
 use crate::governor::voter_change::SharedVoterChange;
 use crate::governor::wal_positions::{SharedWalPositions, WalPositions};
@@ -168,6 +168,13 @@ impl Host {
                 self.start = Start::Up;
                 if let Some(lie) = self.raft_disk.lie() {
                     history.violate(now, "R3", format_args!("node{node} restarts and {lie}"));
+                }
+                if self.seat.sabotage == Some(Sabotage::VotesAgain) {
+                    let vote = store.load_vote().unwrap();
+                    if !vote.committed && vote.term > 0 {
+                        let term = vote.term - 1;
+                        store.save_vote(&Vote { term, ..vote }).unwrap();
+                    }
                 }
                 Some(store)
             }
@@ -364,7 +371,7 @@ impl Host {
             );
         }
         if let Some(term) = led_term
-            && history.newly_elected(term, self.seat.node)
+            && history.newly_elected(until, term, self.seat.node)
         {
             self.led_since.set(until);
         }
@@ -487,9 +494,8 @@ impl Host {
     }
 
     /// What an election weighs: where this node's Raft log ends, as `(term,
-    /// leader, index)`, and where its WAL does, as `(timeline, lsn)`. Openraft
-    /// lets two nodes lead one term, the higher id after the lower.
-    pub(super) fn holds(&self) -> ((u64, NodeId, u64), (u32, u64)) {
+    /// index)`, and where its WAL does, as `(timeline, lsn)`.
+    pub(super) fn holds(&self) -> ((u64, u64), (u32, u64)) {
         (self.raft_disk.log_end(), self.data.wal_end())
     }
 
@@ -529,14 +535,14 @@ impl Host {
 
 /// The endpoint's part of `cluster remove --accept-write-loss`.
 async fn remove(lost: NodeId, raft: Arc<Raft>, change: SharedVoterChange) {
-    let (by, seen) = {
+    let (term, seen) = {
         let metrics = raft.metrics();
         let metrics = metrics.borrow_watched();
         let seen = Arc::clone(&metrics.membership_config);
-        (*metrics.vote.leader_id(), seen)
+        (metrics.current_term, seen)
     };
     let stay = seen.voter_ids().filter(|id| *id != lost).collect();
-    if let Ok(held) = change.hold(by, stay, true).await {
+    if let Ok(held) = change.hold(term, stay, true).await {
         drop(membership::remove(&raft, lost, &seen, Some(&held)).await);
     }
 }

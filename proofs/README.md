@@ -75,8 +75,10 @@ Each row of the ledger names the ones it needs.
   the quorum timeout and one governor tick, and what is left for a slow vote.
 - **A3, the governor runs.** A leader's governor looks at its quorum every
   250 ms. Without this the lease alone still ends one lease after the ack.
-- **A4, one leader a term.** openraft's to keep; `OneLeaderPerTerm` in
-  `tla/lease_fencing.tla` derives it.
+- **A4, one leader a term.** openraft's to keep, for the kind of leader id that
+  `TypeConfig` names: its default lets two nodes lead one term. The simulation
+  holds every election to it, and `OneLeaderPerTerm` in `tla/lease_fencing.tla`
+  derives it.
 - **A5, a voter names no less than it confirmed**, be it where its WAL ends or what
   it gave up, or says that it cannot tell. That it confirms nothing afterwards is
   for `process/settle.rs` to ensure, and `tests/settled_wal.rs` holds it to a real

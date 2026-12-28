@@ -35,7 +35,6 @@ fn write(store: &RedbLogStorage, rng: &mut SmallRng, term: u64) -> Result<()> {
     let applied = LastAppliedState {
         last_applied_term: Some(term),
         last_applied_index: Some(last),
-        last_applied_leader_node_id: 1,
     };
     match rng.random_range(0..10) {
         0..3 => store.save_vote(&Vote {
@@ -47,7 +46,6 @@ fn write(store: &RedbLogStorage, rng: &mut SmallRng, term: u64) -> Result<()> {
             let entries = (1..=rng.random_range(1..6)).map(|step| LogEntry {
                 index: last + step,
                 term,
-                leader_node_id: 1,
                 payload: LogEntryPayload::Blank,
             });
             store.append_entries(&entries.collect::<Vec<_>>())
@@ -55,7 +53,6 @@ fn write(store: &RedbLogStorage, rng: &mut SmallRng, term: u64) -> Result<()> {
         6 => store.delete_from(rng.random_range(first..=last)),
         7 => store.delete_up_to(&PurgedLogId {
             term,
-            leader_node_id: 1,
             index: rng.random_range(first..=last),
         }),
         8 => store.save_last_applied(&applied),
@@ -63,7 +60,6 @@ fn write(store: &RedbLogStorage, rng: &mut SmallRng, term: u64) -> Result<()> {
             let membership = LocalStoredMembership {
                 log_id_index: Some(1),
                 log_id_term: Some(1),
-                log_id_leader_node_id: 1,
                 configs: vec![vec![1, 2, 3]],
                 nodes: vec![(1, "10.0.0.1:5433".to_string())],
             };
@@ -313,7 +309,6 @@ fn a_vote_and_an_append_cost_two_syncs_each() {
     let entry = LogEntry {
         index: 1,
         term: 1,
-        leader_node_id: 1,
         payload: LogEntryPayload::Blank,
     };
     store.append_entries(&[entry]).unwrap();

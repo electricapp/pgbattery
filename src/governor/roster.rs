@@ -179,8 +179,11 @@ impl Roster {
         voters: BTreeSet<NodeId>,
         accept_write_loss: bool,
     ) -> Result<Held<'_>, Refusal> {
-        let by = *self.raft.metrics().borrow_watched().vote.leader_id();
-        let held = self.voter_change.hold(by, voters, accept_write_loss).await;
+        let term = self.raft.metrics().borrow_watched().current_term;
+        let held = self
+            .voter_change
+            .hold(term, voters, accept_write_loss)
+            .await;
         held.map_err(|why| Refusal::Conflict(why.to_string()))
     }
 

@@ -16,7 +16,6 @@ use super::host::Seat;
 use super::pg_disk::DiskHealth;
 use super::raft_store::{Contents, Owed};
 use crate::error::Result;
-use crate::governor::state_machine::NodeId;
 use crate::governor::storage::{Disk, RedbLogStorage, Transaction};
 
 /// Runs redb transactions on the host's own thread, after as long as the seed
@@ -150,14 +149,12 @@ impl RaftDisk {
         self.disk.drive.errors() != self.errors
     }
 
-    /// Where the log ends, as `(term, leader, index)`; at the start of it, for
-    /// a store that is not open.
-    pub(super) fn log_end(&self) -> (u64, NodeId, u64) {
+    /// Where the log ends, as `(term, index)`; at the start of it, for a store
+    /// that is not open.
+    pub(super) fn log_end(&self) -> (u64, u64) {
         let store = self.disk.store.lock();
         let last = store.as_ref().and_then(|s| s.last_entry().unwrap());
-        last.map_or((0, 0, 0), |entry| {
-            (entry.term, entry.leader_node_id, entry.index)
-        })
+        last.map_or((0, 0), |entry| (entry.term, entry.index))
     }
 
     /// End the process that has the store open.

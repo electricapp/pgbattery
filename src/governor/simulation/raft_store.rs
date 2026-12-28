@@ -58,7 +58,14 @@ impl Contents {
             (&self.log, &self.purged) != (&held.log, &held.purged),
             (&self.applied, &self.snapshot) != (&held.applied, &held.snapshot),
         ];
-        self.voted() >= held.voted() && writes.iter().filter(|changed| **changed).count() <= 1
+        self.keeps_the_vote_of(held) && writes.iter().filter(|changed| **changed).count() <= 1
+    }
+
+    /// In one term a voter goes from its own choice to whoever won, and nowhere
+    /// from there.
+    fn keeps_the_vote_of(&self, held: &Self) -> bool {
+        let ((term, _, won), (held_term, _, had_won)) = (self.voted(), held.voted());
+        term > held_term || self.vote == held.vote || (term == held_term && won && !had_won)
     }
 
     /// How `read` is not what this is.

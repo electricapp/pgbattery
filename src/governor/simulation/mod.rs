@@ -151,6 +151,9 @@ enum Sabotage {
     ReplayTearsTransactions,
     /// The Raft store answers for a write it has not synced.
     AnswersBeforeSync,
+    /// A voter that restarts before it hears of whom it elected votes in that
+    /// term again.
+    VotesAgain,
     /// `PostgreSQL` recovers from a lost backend in place, and its node leads
     /// on without the WAL that recovery did not reach.
     RecoversInPlace,
@@ -163,8 +166,9 @@ enum Sabotage {
 }
 
 /// Those that drawn schedules catch. A kept failure names each of the others.
-const SABOTAGES: [(Sabotage, &str); 21] = [
+const SABOTAGES: [(Sabotage, &str); 22] = [
     (Sabotage::LeaseIgnoresQuorum, "L1"),
+    (Sabotage::VotesAgain, "L1"),
     (Sabotage::FenceClosesNothing, "L2"),
     (Sabotage::FenceEndsFirst, "L2"),
     (Sabotage::OpensWithoutAsking, "L3"),

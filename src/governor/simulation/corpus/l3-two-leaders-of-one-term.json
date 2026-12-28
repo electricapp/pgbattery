@@ -1,0 +1,6 @@
+{
+  "broke": "L3: nodes 2 and 4 both win term 4. The other three take what one of them says of itself, that it is cleared, for the word of the other, give up what they hold and clone node 4, which has less. openraft's own leader id allows two; ours is leader_id_std.",
+  "commit": "afebac7f77eef3ca0e872cd658217680133ba747",
+  "seed": 240520576103,
+  "schedule": {"nodes":5,"over_ms":9200,"quorum":[1,3,4],"strikes":[[0,{"Suspend":1},1000],[3895,{"Transfer":{"to":1}},0],[3895,{"CutPair":[2,4]},6000],[7300,{"SlowDisk":2},3000],[9200,{"Transfer":{"to":2}},0]],"timings":{"copy_ms":1500,"disconnect_ms":null,"election_ms":396,"heartbeat_ms":132}}
+}

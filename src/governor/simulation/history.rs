@@ -83,8 +83,8 @@ struct Record {
     /// How many writes an operator accepted to lose with a node.
     let_go: usize,
     let_go_at: Duration,
-    /// Every `(term, leader)` seen.
-    elected: BTreeSet<(u64, NodeId)>,
+    /// Who was seen to lead each term.
+    elected: BTreeMap<u64, NodeId>,
     /// The newest leader, until it opens writes.
     unopened: Option<NodeId>,
     /// What each node is in the middle of, by what its death would make of it.
@@ -291,11 +291,21 @@ impl History {
 
     /// Whether this is the first sight of `node` leading `term`, and nobody has
     /// led a later one. A node suspended as it won wakes to a term long over.
-    pub(super) fn newly_elected(&self, term: u64, node: NodeId) -> bool {
+    ///
+    /// L1: nobody else has led it. A lease, a clearance and an open primary are
+    /// all known by the number of their leader's term.
+    pub(super) fn newly_elected(&self, at: Duration, term: u64, node: NodeId) -> bool {
         let mut record = self.0.lock();
-        let won = (term, node);
-        let newest = record.elected.last().is_none_or(|last| *last < won);
-        if !(record.elected.insert(won) && newest) {
+        let last = record.elected.last_key_value();
+        let newest = last.is_none_or(|(last, _)| *last < term);
+        let first = *record.elected.entry(term).or_insert(node);
+        if first != node {
+            drop(record);
+            let what = format_args!("node{first} and node{node} both lead term {term}");
+            self.violate(at, "L1", what);
+            return false;
+        }
+        if !newest {
             return false;
         }
         if record.elected.len() > 1 {

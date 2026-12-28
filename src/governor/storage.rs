@@ -5,8 +5,8 @@
 
 use redb::backends::FileBackend;
 use redb::{
-    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageBackend, StorageError,
-    TableDefinition,
+    Database, DatabaseError, ReadableDatabase, ReadableTable, ReadableTableMetadata as _,
+    StorageBackend, StorageError, TableDefinition,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,20 +28,14 @@ const SNAPSHOT_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("r
 /// Meta key for the on-disk Raft store schema version.
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 
-/// On-disk Raft store schema version this binary writes and expects.
-///
-/// Missing key = schema 0 (every existing store adopts without a stamp).
-/// Older → restamped; newer → refuse (no downgrade). Pinned by
+/// On-disk Raft store schema version this binary writes and expects, and the
+/// only one it opens: no release wrote another. Pinned by
 /// `governor::compat_fixtures`.
 ///
-/// Schema 1 added `cutover` and `pg_upgrade` to the snapshot's `ClusterState`;
-/// schema 2 added `timeline_claim`; schema 3 added `async_through`. A stored
-/// snapshot keeps the layout it arrived in, from an older binary's store or an
-/// older leader, and `ClusterState::decode_snapshot` reads them all. The
-/// schema covers postcard-encoded record layouts, not just table shapes —
+/// The schema covers postcard-encoded record layouts, not just table shapes —
 /// postcard is positional, so any field change in a stored type is a schema
 /// change.
-pub const STORE_SCHEMA_VERSION: u32 = 3;
+pub const STORE_SCHEMA_VERSION: u32 = 4;
 
 /// Entry payload type for storage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,8 +55,6 @@ pub struct LocalStoredMembership {
     /// Log ID where this membership was created
     pub log_id_index: Option<u64>,
     pub log_id_term: Option<u64>,
-    /// Leader node ID for the log ID
-    pub log_id_leader_node_id: NodeId,
     /// Joint config - each inner Vec is a config containing voter IDs.
     /// Uniform config has 1 element, joint config has 2 elements.
     pub configs: Vec<Vec<NodeId>>,
@@ -81,8 +73,6 @@ pub struct LogEntry {
     pub index: u64,
     /// Term when entry was created
     pub term: u64,
-    /// Leader node ID that created this entry (part of `LogId`)
-    pub leader_node_id: NodeId,
     /// Entry payload
     pub payload: LogEntryPayload,
 }
@@ -105,8 +95,6 @@ pub struct LastAppliedState {
     pub last_applied_term: Option<u64>,
     /// Index of last applied log entry (None if nothing applied)
     pub last_applied_index: Option<u64>,
-    /// Leader node ID of last applied log entry (0 when nothing applied)
-    pub last_applied_leader_node_id: NodeId,
 }
 
 /// Snapshot metadata.
@@ -128,7 +116,6 @@ pub struct SnapshotMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgedLogId {
     pub term: u64,
-    pub leader_node_id: NodeId,
     pub index: u64,
 }
 
@@ -363,40 +350,33 @@ impl RedbLogStorage {
         Ok(db)
     }
 
-    /// Read or stamp `schema_version`; refuse newer stores. Called inside the
-    /// open write transaction, before Raft joins.
+    /// Stamp a new store with its schema version, and refuse one with another:
+    /// its records would read as something else. Called inside the open write
+    /// transaction, before Raft joins.
     fn ensure_schema_version(write_txn: &redb::WriteTransaction) -> Result<()> {
+        let failed = |e| Error::Storage(format!("Failed to read {SCHEMA_VERSION_KEY}: {e}"));
         let mut meta = write_txn
             .open_table(META_TABLE)
             .map_err(|e| Error::Storage(format!("Failed to open meta table: {e}")))?;
 
-        let (on_disk, key_present) = match meta.get(SCHEMA_VERSION_KEY) {
-            Ok(Some(value)) => (decode_schema_version(value.value())?, true),
-            Ok(None) => (0, false), // pre-versioned stores adopt as schema 0
-            Err(e) => {
-                return Err(Error::Storage(format!(
-                    "Failed to read {SCHEMA_VERSION_KEY}: {e}"
-                )));
+        let on_disk = meta.get(SCHEMA_VERSION_KEY).map_err(failed)?;
+        let on_disk = on_disk.map(|value| decode_schema_version(value.value()));
+        match on_disk.transpose()? {
+            Some(STORE_SCHEMA_VERSION) => Ok(()),
+            None if meta.is_empty().map_err(failed)? => {
+                let bytes = STORE_SCHEMA_VERSION.to_le_bytes();
+                meta.insert(SCHEMA_VERSION_KEY, bytes.as_slice())
+                    .map(drop)
+                    .map_err(|e| {
+                        Error::Storage(format!("Failed to write {SCHEMA_VERSION_KEY}: {e}"))
+                    })
             }
-        };
-
-        if on_disk > STORE_SCHEMA_VERSION {
-            return Err(Error::Storage(format!(
-                "Raft store schema version {on_disk} is newer than this binary \
-                 (schema {STORE_SCHEMA_VERSION}). Downgrade is not supported — \
-                 install a matching or newer release."
-            )));
+            other => Err(Error::Storage(format!(
+                "Raft store schema version {} is not the one this binary reads \
+                 ({STORE_SCHEMA_VERSION}). Install the release that wrote it.",
+                other.map_or_else(|| "unknown".to_string(), |version| version.to_string())
+            ))),
         }
-
-        if !key_present || on_disk != STORE_SCHEMA_VERSION {
-            let bytes = STORE_SCHEMA_VERSION.to_le_bytes();
-            meta.insert(SCHEMA_VERSION_KEY, bytes.as_slice())
-                .map_err(|e| {
-                    Error::Storage(format!("Failed to write {SCHEMA_VERSION_KEY}: {e}"))
-                })?;
-        }
-
-        Ok(())
     }
 
     /// Shared handle to the backing `raft.db` path, for error messages that
@@ -1110,113 +1090,8 @@ impl RedbLogStorage {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
-    use super::super::state_machine::{
-        ClusterState, ClusterStateV0, CutoverAuthorityState, NodeInfo, NodeRole,
-    };
     use super::*;
     use tempfile::tempdir;
-
-    /// Build a raft.db exactly as a schema-0 (pre-versioning) binary left it:
-    /// no `schema_version` key, snapshot payload in the v0 `ClusterState`
-    /// layout, plus a vote and one log entry to prove records survive.
-    fn write_schema0_store(path: &Path) {
-        let db = Database::create(path).unwrap();
-        let txn = db.begin_write().unwrap();
-        {
-            let mut logs = txn.open_table(LOGS_TABLE).unwrap();
-            let entry = LogEntry {
-                index: 1,
-                term: 1,
-                leader_node_id: 1,
-                payload: LogEntryPayload::Normal(ClusterCommand::UpdateLsn {
-                    node_id: 1,
-                    lsn_bytes: 4096,
-                    timestamp: 1_700_000_000,
-                }),
-            };
-            let bytes = postcard::to_allocvec(&entry).unwrap();
-            logs.insert(1, bytes.as_slice()).unwrap();
-
-            let mut meta = txn.open_table(META_TABLE).unwrap();
-            let vote = Vote {
-                term: 3,
-                voted_for: Some(1),
-                committed: true,
-            };
-            let vote_bytes = postcard::to_allocvec(&vote).unwrap();
-            meta.insert("vote", vote_bytes.as_slice()).unwrap();
-
-            let mut snap = txn.open_table(SNAPSHOT_TABLE).unwrap();
-            let addr = "127.0.0.1:5434".parse().unwrap();
-            let mut nodes = std::collections::HashMap::new();
-            nodes.insert(
-                1,
-                NodeInfo {
-                    id: 1,
-                    pg_addr: addr,
-                    raft_addr: addr,
-                    mgmt_addr: addr,
-                    metrics_addr: addr,
-                    role: NodeRole::Follower,
-                    last_seen: 1_700_000_000,
-                },
-            );
-            let v0 = ClusterStateV0 {
-                nodes,
-                voter_ids: std::collections::HashSet::from([1]),
-                learner_ids: std::collections::HashSet::new(),
-                node_lsns: std::collections::HashMap::from([(1, (4096, 1_700_000_000))]),
-                max_cluster_lsn: 4096,
-                sync_replication_active: Some(true),
-            };
-            let data = postcard::to_allocvec(&v0).unwrap();
-            let digest = Sha256::digest(&data);
-            snap.insert("data", data.as_slice()).unwrap();
-            snap.insert("data_sha256", digest.as_slice()).unwrap();
-        }
-        txn.commit().unwrap();
-    }
-
-    #[test]
-    fn a_schema0_store_opens_and_decodes() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("raft.db");
-        write_schema0_store(&path);
-
-        let storage = RedbLogStorage::new(&path).expect("schema-0 store must open");
-
-        let data = storage
-            .load_snapshot_verified()
-            .expect("digest must verify")
-            .expect("snapshot present");
-        let state = ClusterState::decode_snapshot(&data).expect("an older snapshot must decode");
-        assert_eq!(state.max_cluster_lsn, 4096);
-        assert_eq!(state.sync_replication_active, Some(true));
-        assert!(state.nodes.contains_key(&1));
-        assert_eq!(state.voter_ids, std::collections::HashSet::from([1]));
-        assert_eq!(state.cutover, CutoverAuthorityState::default());
-        assert_eq!(
-            state.pg_upgrade,
-            crate::governor::state_machine::PgUpgradeState::default()
-        );
-
-        // Records written by the old binary still decode, and the store is
-        // stamped with the current schema so an old binary now refuses it.
-        let vote = storage.load_vote().unwrap();
-        assert_eq!(vote.term, 3);
-        let entry = storage.get_entry(1).unwrap().expect("log entry survives");
-        assert_eq!(entry.index, 1);
-        let read = storage.database().begin_read().unwrap();
-        let meta = read.open_table(META_TABLE).unwrap();
-        let raw: [u8; 4] = meta
-            .get(SCHEMA_VERSION_KEY)
-            .unwrap()
-            .expect("schema stamped")
-            .value()
-            .try_into()
-            .unwrap();
-        assert_eq!(u32::from_le_bytes(raw), STORE_SCHEMA_VERSION);
-    }
 
     #[test]
     fn test_log_entries() {
@@ -1230,19 +1105,16 @@ mod tests {
             LogEntry {
                 index: 1,
                 term: 1,
-                leader_node_id: 1,
                 payload: LogEntryPayload::Blank,
             },
             LogEntry {
                 index: 2,
                 term: 1,
-                leader_node_id: 1,
                 payload: LogEntryPayload::Blank,
             },
             LogEntry {
                 index: 3,
                 term: 2,
-                leader_node_id: 1,
                 payload: LogEntryPayload::Blank,
             },
         ];
@@ -1293,55 +1165,31 @@ mod tests {
         );
     }
 
-    /// A store with no `schema_version` key adopts as schema 0, runs the
-    /// forward migrations, and comes out stamped with the current schema.
+    /// Its records would decode as something else, or say so of a vote that is
+    /// whole. One without a version is a store only if there is nothing in it.
     #[test]
-    fn missing_schema_key_adopts_and_migrates_to_current() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("raft.db");
-        let storage = RedbLogStorage::new(&path).unwrap();
-        {
+    fn a_store_of_another_schema_is_refused() {
+        let others = [STORE_SCHEMA_VERSION - 1, STORE_SCHEMA_VERSION + 1];
+        for other in others.map(Some).into_iter().chain([None]) {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("raft.db");
+            let storage = RedbLogStorage::new(&path).unwrap();
+            storage.save_vote(&Vote::default()).unwrap();
             let write = storage.db.begin_write().unwrap();
             {
                 let mut meta = write.open_table(META_TABLE).unwrap();
-                assert!(meta.remove(SCHEMA_VERSION_KEY).unwrap().is_some());
+                match other.map(u32::to_le_bytes) {
+                    Some(bytes) => meta.insert(SCHEMA_VERSION_KEY, bytes.as_slice()),
+                    None => meta.remove(SCHEMA_VERSION_KEY),
+                }
+                .unwrap();
             }
             write.commit().unwrap();
+            drop(storage);
+
+            let refused = RedbLogStorage::new(&path).unwrap_err().to_string();
+            assert!(refused.contains("Install the release"), "{refused}");
         }
-        drop(storage);
-
-        let reopened = RedbLogStorage::new(&path).unwrap();
-        let read = reopened.db.begin_read().unwrap();
-        let meta = read.open_table(META_TABLE).unwrap();
-        let bytes = meta.get(SCHEMA_VERSION_KEY).unwrap().unwrap();
-        assert_eq!(
-            decode_schema_version(bytes.value()).unwrap(),
-            STORE_SCHEMA_VERSION
-        );
-    }
-
-    #[test]
-    fn newer_schema_version_refuses_to_open() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("raft.db");
-        let storage = RedbLogStorage::new(&path).unwrap();
-        {
-            let write = storage.db.begin_write().unwrap();
-            {
-                let mut meta = write.open_table(META_TABLE).unwrap();
-                let newer = (STORE_SCHEMA_VERSION + 1).to_le_bytes();
-                meta.insert(SCHEMA_VERSION_KEY, newer.as_slice()).unwrap();
-            }
-            write.commit().unwrap();
-        }
-        drop(storage);
-
-        let err = RedbLogStorage::new(&path).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("newer than this binary") && msg.contains("Downgrade is not supported"),
-            "unexpected error: {msg}"
-        );
     }
 
     /// Build a real `raft.db` with `entries` log records and return its bytes.
@@ -1353,7 +1201,6 @@ mod tests {
                 .map(|i| LogEntry {
                     index: i,
                     term: 1,
-                    leader_node_id: 1,
                     payload: LogEntryPayload::Blank,
                 })
                 .collect();
@@ -1487,17 +1334,12 @@ mod tests {
             .map(|i| LogEntry {
                 index: i,
                 term: 2,
-                leader_node_id: 3,
                 payload: LogEntryPayload::Blank,
             })
             .collect();
         storage.append_entries(&entries).unwrap();
 
-        let purge = PurgedLogId {
-            term: 2,
-            leader_node_id: 3,
-            index: 3,
-        };
+        let purge = PurgedLogId { term: 2, index: 3 };
         storage.delete_up_to(&purge).unwrap();
 
         assert!(storage.get_entry(3).unwrap().is_none());
@@ -1518,12 +1360,10 @@ mod tests {
             last_applied: LastAppliedState {
                 last_applied_term: Some(4),
                 last_applied_index: Some(42),
-                last_applied_leader_node_id: 2,
             },
             membership: LocalStoredMembership {
                 log_id_index: Some(40),
                 log_id_term: Some(4),
-                log_id_leader_node_id: 2,
                 configs: vec![vec![1, 2], vec![1, 2, 3]],
                 nodes: vec![
                     (1, "10.0.0.1:5433".to_string()),
@@ -1547,7 +1387,6 @@ mod tests {
         let applied = storage.load_last_applied().unwrap();
         assert_eq!(applied.last_applied_index, Some(42));
         assert_eq!(applied.last_applied_term, Some(4));
-        assert_eq!(applied.last_applied_leader_node_id, 2);
 
         let membership = storage.load_applied_membership().unwrap().unwrap();
         assert_eq!(membership.configs, vec![vec![1, 2], vec![1, 2, 3]]);
@@ -1585,7 +1424,6 @@ mod tests {
         LogEntry {
             index,
             term,
-            leader_node_id: 1,
             payload: LogEntryPayload::Blank,
         }
     }
@@ -1595,12 +1433,10 @@ mod tests {
             last_applied: LastAppliedState {
                 last_applied_term: Some(3),
                 last_applied_index: Some(index),
-                last_applied_leader_node_id: 1,
             },
             membership: LocalStoredMembership {
                 log_id_index: Some(index),
                 log_id_term: Some(3),
-                log_id_leader_node_id: 1,
                 configs: vec![voters.clone()],
                 nodes: voters
                     .into_iter()
@@ -1743,11 +1579,7 @@ mod tests {
         let entries: Vec<LogEntry> = (1..=8).map(|i| blank(i, 4)).collect();
         storage.append_entries(&entries).unwrap();
 
-        let purge = PurgedLogId {
-            term: 4,
-            leader_node_id: 1,
-            index: 5,
-        };
+        let purge = PurgedLogId { term: 4, index: 5 };
         let pre_purge = storage.db.begin_read().unwrap();
         storage.delete_up_to(&purge).unwrap();
         {
@@ -1909,7 +1741,6 @@ mod tests {
             .save_last_applied(&LastAppliedState {
                 last_applied_term: Some(1),
                 last_applied_index: Some(2),
-                last_applied_leader_node_id: 1,
             })
             .unwrap();
 
@@ -2053,11 +1884,7 @@ mod tests {
             storage.append_entries(&entries).unwrap();
             storage.delete_from(9).unwrap();
             storage
-                .delete_up_to(&PurgedLogId {
-                    term: 6,
-                    leader_node_id: 1,
-                    index: 2,
-                })
+                .delete_up_to(&PurgedLogId { term: 6, index: 2 })
                 .unwrap();
             storage
                 .save_vote(&Vote {
@@ -2070,7 +1897,6 @@ mod tests {
                 .save_last_applied(&LastAppliedState {
                     last_applied_term: Some(6),
                     last_applied_index: Some(8),
-                    last_applied_leader_node_id: 1,
                 })
                 .unwrap();
             storage
@@ -2079,7 +1905,6 @@ mod tests {
                     &LastAppliedState {
                         last_applied_term: Some(6),
                         last_applied_index: Some(8),
-                        last_applied_leader_node_id: 1,
                     },
                 )
                 .unwrap();

@@ -14,7 +14,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::impls::leader_id_adv::LeaderId;
 use openraft::raft::Precondition;
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -29,8 +28,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// A change of voters somebody wants to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Asked {
-    /// The leadership it is to be made under, and no later one.
-    pub by: LeaderId<u64, NodeId>,
+    /// The term whose leader is to make it, and no later one.
+    pub term: u64,
     /// The voters there are to be.
     pub voters: BTreeSet<NodeId>,
     /// An operator lets go of what only a voter to go holds, which is lost for
@@ -160,7 +159,7 @@ pub type SharedVoterChange = Arc<VoterChange>;
 #[must_use]
 pub struct Held<'a> {
     change: &'a VoterChange,
-    by: LeaderId<u64, NodeId>,
+    term: u64,
 }
 
 impl VoterChange {
@@ -171,14 +170,14 @@ impl VoterChange {
     /// Too few of them held the leader's WAL in time.
     pub async fn hold(
         &self,
-        by: LeaderId<u64, NodeId>,
+        term: u64,
         voters: BTreeSet<NodeId>,
         accept_write_loss: bool,
     ) -> Result<Held<'_>, Refused> {
         let mut answers = self.answer.subscribe();
-        let held = Held { change: self, by };
+        let held = Held { change: self, term };
         self.ask(Asked {
-            by,
+            term,
             voters: voters.clone(),
             accept_write_loss,
         });
@@ -261,9 +260,9 @@ impl VoterChange {
 impl Held<'_> {
     /// Raft makes the change only under the leadership that was asked: another,
     /// even of this node, has acknowledged writes nobody weighed.
-    pub(super) const fn precondition(&self) -> Precondition<TypeConfig> {
+    pub(super) fn precondition(&self) -> Precondition<TypeConfig> {
         Precondition::CommittedLeaderId {
-            committed_leader_id: self.by,
+            committed_leader_id: self.term.into(),
         }
     }
 }
@@ -283,10 +282,7 @@ impl Drop for Held<'_> {
 mod tests {
     use super::*;
 
-    const LEADER: LeaderId<u64, NodeId> = LeaderId {
-        term: 3,
-        node_id: 1,
-    };
+    const TERM: u64 = 3;
 
     /// The operator learns which nodes to look at, and how far off they are.
     #[tokio::test(start_paused = true)]
@@ -297,7 +293,7 @@ mod tests {
             let asked = change.asked().unwrap();
             change.wait_for(&asked, vec![behind(4, Some(1_234)), behind(5, None)]);
         };
-        let (held, ()) = tokio::join!(change.hold(LEADER, [1, 4, 5].into(), false), answer);
+        let (held, ()) = tokio::join!(change.hold(TERM, [1, 4, 5].into(), false), answer);
         let refused = held.unwrap_err().to_string();
         assert!(refused.contains("node 4 is 1234 bytes behind"), "{refused}");
         assert!(refused.contains("node 5 does not stream"), "{refused}");
@@ -313,7 +309,7 @@ mod tests {
             let asked = change.asked().unwrap();
             change.stay_with_a_quorum(&asked, [3].into());
         };
-        let (held, ()) = tokio::join!(change.hold(LEADER, [1, 3].into(), false), answer);
+        let (held, ()) = tokio::join!(change.hold(TERM, [1, 3].into(), false), answer);
         let refused = held.unwrap_err().to_string();
         assert!(refused.contains("{3} do not answer"), "{refused}");
     }
@@ -335,7 +331,7 @@ mod tests {
             // Nor does an allowed change wait again.
             change.wait_for(&asked, Vec::new());
         };
-        let (held, ()) = tokio::join!(change.hold(LEADER, [1, 4, 5].into(), false), answer);
+        let (held, ()) = tokio::join!(change.hold(TERM, [1, 4, 5].into(), false), answer);
         let held = held.unwrap();
         assert!(change.asked().is_some());
         drop(held);

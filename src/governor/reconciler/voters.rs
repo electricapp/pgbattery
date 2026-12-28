@@ -131,7 +131,7 @@ impl VoterWatch {
 
     /// What is asked of the leader of `term`, and where its answer goes.
     pub(super) fn asked_in(&self, term: u64) -> Option<(&VoterChange, Asked)> {
-        let asked = self.change.asked().filter(|asked| asked.by.term == term)?;
+        let asked = self.change.asked().filter(|asked| asked.term == term)?;
         Some((self.change.as_ref(), asked))
     }
 
@@ -265,7 +265,6 @@ fn behind(voters: &SyncQuorum, stats: &[ReplicationStat], through: Option<u64>) 
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
-    use openraft::impls::leader_id_adv::LeaderId;
     use proptest::prelude::*;
 
     use super::*;
@@ -368,10 +367,7 @@ mod tests {
         fn asked(from: &[NodeId], to: &[NodeId]) -> Self {
             let watch = VoterWatch::default();
             watch.change.ask(Asked {
-                by: LeaderId {
-                    term: TERM,
-                    node_id: 1,
-                },
+                term: TERM,
                 voters: to.iter().copied().collect(),
                 // Means nothing to a leader that is cleared, as this one is.
                 accept_write_loss: true,

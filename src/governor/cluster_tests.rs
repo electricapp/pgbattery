@@ -19,8 +19,6 @@ use super::state_machine::NodeId;
 use super::storage::RedbLogStorage;
 use super::voter_change::{Held, VoterChange};
 
-type Leadership = openraft::impls::leader_id_adv::LeaderId<u64, NodeId>;
-
 const ELECTION_TIMEOUT_MS: u64 = 300;
 const HEARTBEAT_MS: u64 = 50;
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -102,11 +100,6 @@ impl Node {
         membership.voter_ids().collect()
     }
 
-    /// Whom this node voted to lead: itself, on the leader.
-    fn leadership(&self) -> Leadership {
-        *self.raft.metrics().borrow_watched().vote.leader_id()
-    }
-
     fn term(&self) -> u64 {
         self.raft.metrics().borrow_watched().current_term
     }
@@ -133,9 +126,9 @@ impl Node {
 }
 
 /// Allow a change as the reconciler does: there is no `PostgreSQL` to ask here.
-async fn weighed(change: &VoterChange, by: Leadership) -> Held<'_> {
+async fn weighed(change: &VoterChange, term: u64) -> Held<'_> {
     let allow = async { change.allow(&change.asked().unwrap()) };
-    let (held, ()) = tokio::join!(change.hold(by, BTreeSet::new(), false), allow);
+    let (held, ()) = tokio::join!(change.hold(term, BTreeSet::new(), false), allow);
     held.unwrap()
 }
 
@@ -237,7 +230,7 @@ async fn a_voter_that_lost_its_log_holds_it_again_before_it_votes() {
 
     let change = VoterChange::default();
     let addr = wiped.addr.to_string();
-    let held = weighed(&change, leader.leadership()).await;
+    let held = weighed(&change, leader.term()).await;
     admit(&leader.raft, wiped.id, &addr, Some(&held))
         .await
         .unwrap();
@@ -265,18 +258,14 @@ async fn a_change_weighed_under_an_earlier_leadership_is_not_made() {
     let gone = followers.first().unwrap().id;
     let seen = Arc::clone(&leader.raft.metrics().borrow_watched().membership_config);
     let change = VoterChange::default();
-    let earlier = Leadership {
-        term: leader.term().saturating_sub(1),
-        ..leader.leadership()
-    };
 
-    let held = weighed(&change, earlier).await;
+    let held = weighed(&change, leader.term().saturating_sub(1)).await;
     let refused = remove(&leader.raft, gone, &seen, Some(&held)).await;
     assert!(refused.is_err(), "removed on an earlier leader's word");
     assert_eq!(leader.voters().len(), 3);
     drop(held);
 
-    let held = weighed(&change, leader.leadership()).await;
+    let held = weighed(&change, leader.term()).await;
     remove(&leader.raft, gone, &seen, Some(&held))
         .await
         .unwrap();
@@ -297,7 +286,7 @@ async fn a_change_to_voters_that_do_not_answer_takes_the_quorum_along() {
 
     let seen = Arc::clone(&leader.raft.metrics().borrow_watched().membership_config);
     let change = VoterChange::default();
-    let held = weighed(&change, leader.leadership()).await;
+    let held = weighed(&change, leader.term()).await;
     tokio::select! {
         removed = remove(&leader.raft, live.id, &seen, Some(&held)) => panic!("{removed:?}"),
         () = eventually(|| !leader.lease.read().is_valid()) => {}
@@ -319,7 +308,7 @@ async fn one_of_two_voters_returns_as_the_voter_it_was() {
     let wiped = Node::start(2, addr).await;
     wiped.catches_up_with(&leader).await;
     let change = VoterChange::default();
-    let held = weighed(&change, leader.leadership()).await;
+    let held = weighed(&change, leader.term()).await;
     promote(&leader.raft, [2].into(), &held).await.unwrap();
     wiped.kill().await;
 
@@ -345,7 +334,7 @@ async fn learners_promoted_together_need_only_one_of_them() {
     }
     third.catches_up_with(&leader).await;
     let change = VoterChange::default();
-    let held = weighed(&change, leader.leadership()).await;
+    let held = weighed(&change, leader.term()).await;
     let promoted = promote(&leader.raft, [2, 3].into(), &held);
     tokio::time::timeout(PATIENCE, promoted)
         .await
