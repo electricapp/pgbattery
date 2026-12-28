@@ -547,6 +547,17 @@ impl Supervisor {
     /// Returns an error if signalling the process or waiting for it to exit
     /// fails.
     pub async fn stop(&mut self) -> Result<()> {
+        self.stop_by("fast").await
+    }
+
+    /// Stop `PostgreSQL` where it stands, as a crash does. A shutdown would
+    /// have a primary log a checkpoint, which no other node has.
+    pub(super) async fn stop_where_it_stands(&mut self) -> Result<()> {
+        self.stop_by("immediate").await
+    }
+
+    /// Stop `PostgreSQL` by one of the modes of `pg_ctl stop`.
+    async fn stop_by(&mut self, mode: &str) -> Result<()> {
         self.invalidate_sql_client().await;
         self.exited = None;
 
@@ -556,7 +567,7 @@ impl Supervisor {
 
         let pg_ctl = self.config.pg_bin_dir.join("pg_ctl");
 
-        tracing::info!("Stopping PostgreSQL");
+        tracing::info!(mode, "Stopping PostgreSQL");
 
         // `pg_ctl stop -w` waits for the postmaster to finish shutting down.
         // A SIGSTOP'd / disk-frozen postmaster makes that wait unbounded and
@@ -571,7 +582,7 @@ impl Supervisor {
             .arg("-D")
             .arg(&self.config.pg_data_dir)
             .arg("-m")
-            .arg("fast")
+            .arg(mode)
             .arg("-w"); // Wait for shutdown
         let status = match tokio::time::timeout(
             Duration::from_millis(PG_CTL_STOP_TIMEOUT_MS),
@@ -586,7 +597,7 @@ impl Supervisor {
             Err(_) => {
                 metrics::counter!("pgbattery_pg_ctl_stop_timeouts").increment(1);
                 return Err(Error::Postgres(format!(
-                    "pg_ctl stop -m fast -w exceeded {PG_CTL_STOP_TIMEOUT_MS} ms (postmaster may be wedged)"
+                    "pg_ctl stop -m {mode} -w exceeded {PG_CTL_STOP_TIMEOUT_MS} ms (postmaster may be wedged)"
                 )));
             }
         };

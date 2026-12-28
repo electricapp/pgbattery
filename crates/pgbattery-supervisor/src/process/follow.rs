@@ -13,7 +13,7 @@ use tokio::process::Command;
 use super::clone::Deposal;
 use super::config_files::{SYNC_NAME, conninfo_address, with_auto_conf_setting};
 use super::data_dir;
-use super::rewind::{RewindOutcome, RewindRecovery, former_primary_rewound, rewind_recovery};
+use super::rewind::RewindOutcome;
 use super::settle::NO_STANDBY;
 use super::standing::{Divergence, WalStanding};
 use super::{PostmasterState, Supervisor, SupervisorConfig};
@@ -130,20 +130,20 @@ fn segment_timeline(walfile: &str) -> Option<u32> {
 /// What a former primary should do about a demote request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FormerPrimaryAction {
-    /// Stop and rewind onto the new leader.
-    Rewind,
+    /// Stop, and come back as a standby.
+    Stop,
     /// Stay up and retry on the next reconcile tick.
     Defer,
 }
 
-/// Whether a former primary may stop its `PostgreSQL` to rewind onto the leader.
+/// Whether a former primary may stop its `PostgreSQL` to follow the leader.
 ///
 /// Defers on an unreachable leader, as the standby path already does: stopping
 /// a node that holds WAL the leader is waiting for leaves both stuck.
 /// The caller has already fenced this node, so what stays up cannot write.
 const fn former_primary_action(timeline: TimelineCheck) -> FormerPrimaryAction {
     match timeline {
-        TimelineCheck::Match(_) | TimelineCheck::Mismatch(_) => FormerPrimaryAction::Rewind,
+        TimelineCheck::Match(_) | TimelineCheck::Mismatch(_) => FormerPrimaryAction::Stop,
         TimelineCheck::Unknown | TimelineCheck::Foreign => FormerPrimaryAction::Defer,
     }
 }
@@ -830,9 +830,9 @@ impl Supervisor {
         Ok(Followed::Deferred)
     }
 
-    /// Rewind a stopped node whose clean stop left it past the leader's
-    /// history. Refused, it starts as a standby of nobody, for an operator.
-    async fn rewind_stopped_node(
+    /// Clone the leader for a node past its history, or rewind one that is
+    /// stopped. Refused, it starts as a standby of nobody, for an operator.
+    async fn undo_divergence(
         &mut self,
         new_leader_addr: SocketAddr,
         Divergence { held, fork }: Divergence,
@@ -885,11 +885,11 @@ impl Supervisor {
                 .await;
         }
         let check = self.check_timeline_state(new_leader_addr, lineage).await;
-        if former_primary_action(check) == FormerPrimaryAction::Rewind
+        if former_primary_action(check) == FormerPrimaryAction::Stop
             && let WalStanding::Past(divergence) = self.standing_against(new_leader_addr).await
         {
             return self
-                .rewind_stopped_node(new_leader_addr, divergence, terms, deposed)
+                .undo_divergence(new_leader_addr, divergence, terms, deposed)
                 .await;
         }
         // A clean stop says where a standby's replay ended and not what it had
@@ -929,7 +929,8 @@ impl Supervisor {
     ///   no-op (no file write, no PG restart).
     /// - Already a standby but config is stale or timeline diverged →
     ///   reload with the new conninfo, or replace the directory.
-    /// - Currently a primary → replace the directory.
+    /// - Currently a primary → stop where it stands and start as a standby,
+    ///   which is the case above if it does not follow at once.
     ///
     /// `terms` bound how much divergent WAL may be discarded, name the lineage
     /// a leader must serve before this node stops to follow it, and say whether
@@ -998,7 +999,7 @@ impl Supervisor {
     ) -> Result<Followed> {
         tracing::info!(
             new_leader = %new_leader_addr,
-            "Demoting to replica (may require pg_rewind for timeline sync)"
+            "Demoting to replica"
         );
 
         // Reach the leader before stopping for it — see `former_primary_action`.
@@ -1010,70 +1011,38 @@ impl Supervisor {
             tracing::warn!(
                 new_leader = %new_leader_addr,
                 "New leader's timeline could not be probed - deferring demote rather than \
-                 stopping PostgreSQL to rewind onto a node that may not be able to serve"
+                 stopping PostgreSQL for a node that may not be able to serve"
             );
             return Ok(Followed::Deferred);
         }
         match self.standing_against(new_leader_addr).await {
-            WalStanding::On | WalStanding::Short => {}
-            WalStanding::Past(Divergence { held, fork }) => {
-                if let Err(refused) = self
-                    .judge_discard(held.lsn, fork, terms.async_through)
-                    .await
-                {
-                    self.follow_nobody().await?;
-                    return Err(refused);
-                }
-            }
+            // Without the leader's history the start below would not know either.
             WalStanding::Unplaced | WalStanding::Unknown => return Ok(Followed::Deferred),
-        }
-        if !terms.in_place {
-            // Fenced, it stays up until the clone is whole.
-            self.reprovision_from(new_leader_addr, terms.lineage, deposed)
-                .await?;
-            return Ok(check.followed());
-        }
-
-        // For demoting a former primary:
-        // 1. Capture the divergence gate's local-LSN input while PG is
-        //    still up, then stop PostgreSQL
-        let pre_stop_lsn = self.capture_lsn_for_rewind_gate().await;
-        self.stop().await?;
-
-        // 2. Run pg_rewind to sync with new primary's timeline
-        //    This is necessary because the former primary may have WAL on a different timeline
-        tracing::info!("Running pg_rewind to sync timelines");
-        if let Err(e) = self
-            .run_pg_rewind(new_leader_addr, pre_stop_lsn, terms.async_through)
-            .await
-            .and_then(former_primary_rewound)
-        {
-            // Same recovery as the in-recovery path: a directory this leader
-            // cannot be followed from in place is rebuilt from it, never left
-            // stopped for someone to notice. See `rewind_recovery`.
-            match rewind_recovery(&e) {
-                RewindRecovery::RestartInPlace => return Err(e),
-                RewindRecovery::Reprovision => {
-                    metrics::counter!("pgbattery_pg_rewind_target_compromised").increment(1);
-                    tracing::error!(error = %e, "This directory cannot be rewound; rebuilding it from the leader");
-                    self.reprovision_from(new_leader_addr, terms.lineage, deposed)
-                        .await?;
-                    return Ok(check.followed());
+            WalStanding::Past(divergence) => {
+                // Fenced, it stays up until a clone is whole.
+                if terms.in_place {
+                    self.stop().await?;
                 }
+                self.undo_divergence(new_leader_addr, divergence, terms, deposed)
+                    .await?;
+                if self.given_up().await?.is_some() {
+                    // It takes no session yet: `await_consistency` is next.
+                    return Ok(Followed::Deferred);
+                }
+                return Ok(check.followed());
             }
+            WalStanding::On | WalStanding::Short => {}
         }
 
-        // 3. Create standby.signal (pg_rewind does not manage this — see ensure_standby_signal)
-        self.ensure_standby_signal().await?;
+        // It comes back as a primary that crashed does, a standby of nobody,
+        // and follows from where it stands if its WAL is on the leader's
+        // history. The checkpoint of a shutdown would be past that, and cost it
+        // a clone.
+        self.stop_where_it_stands().await?;
+        self.restart_or_repair_standby(new_leader_addr, terms, deposed)
+            .await?;
 
-        // 4. Configure primary_conninfo and start as standby
-        self.start_on(new_leader_addr, terms.lineage).await?;
-        if self.given_up().await?.is_some() {
-            // It takes no session yet: `await_consistency` is next.
-            return Ok(Followed::Deferred);
-        }
-
-        // 5. Verify we're actually in recovery mode now
+        // Verify we're actually in recovery mode now
         // start() already waits for pg_isready; query recovery state directly.
         let in_recovery_now = self.is_in_recovery().await.map_err(|e| {
             Error::Postgres(format!(
@@ -1610,7 +1579,7 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
 
     /// And what the rewind comes to names the timelines the check compared.
     #[test]
-    fn a_reachable_leader_still_gets_the_rewind() {
+    fn a_former_primary_stops_for_a_reachable_leader() {
         let on = |local, leader| Timelines { local, leader };
         for (check, compared) in [
             (TimelineCheck::Match(on(2, 2)), on(2, 2)),
@@ -1618,7 +1587,7 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
         ] {
             assert_eq!(
                 former_primary_action(check),
-                FormerPrimaryAction::Rewind,
+                FormerPrimaryAction::Stop,
                 "{check:?}"
             );
             assert_eq!(check.followed(), Followed::Moved(compared));

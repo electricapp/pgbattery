@@ -262,6 +262,8 @@ async fn a_primary_that_recovers_in_place_claims_what_it_held() {
 /// How a primary goes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Crash {
+    /// It runs on, and its successor has all it wrote.
+    Not,
     /// Its successor has all it wrote.
     Level,
     /// It wrote on after its successor took over, and the pages are on disk.
@@ -288,6 +290,30 @@ async fn recycle(server: &Supervisor) {
         for sql in ["SELECT pg_switch_wal()", "CHECKPOINT"] {
             server.execute_sql(sql).await.unwrap();
         }
+    }
+}
+
+/// Waits until `server` has listed the running transactions after its last
+/// commit, as it does within 15 s. With nobody writing it logs nothing more.
+async fn falls_silent(server: &Supervisor, config: &SupervisorConfig) {
+    let path = config
+        .pg_data_dir
+        .join("pg_wal")
+        .join(segment(server).await);
+    let started = Instant::now();
+    loop {
+        let dump = Command::new(config.pg_bin_dir.join("pg_waldump"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        let records = String::from_utf8(dump.stdout).unwrap();
+        let last = records.lines().last();
+        if last.is_some_and(|last| last.contains("RUNNING_XACTS")) {
+            return;
+        }
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_secs(60), "never silent: {last:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -340,9 +366,12 @@ async fn rejoins_on(crash_as: Crash, in_place: bool, terms: FollowTerms) -> Rejo
         opens_many_subtransactions(&server, &first).await;
     }
     insert(&server, 0..3).await;
+    if crash_as == Crash::Not {
+        falls_silent(&server, &first).await;
+    }
     until_one(&server, streams).await;
     successor.promote("").await.unwrap();
-    if crash_as != Crash::Level {
+    if !matches!(crash_as, Crash::Not | Crash::Level) {
         for _ in 0..3 {
             server
                 .execute_sql("INSERT INTO u VALUES (0)")
@@ -354,7 +383,12 @@ async fn rejoins_on(crash_as: Crash, in_place: bool, terms: FollowTerms) -> Rejo
         assert!(count(&server, evict).await > 0);
     }
     let segment = segment(&server).await;
-    crash(server, &first);
+    let runs_on = if crash_as == Crash::Not {
+        Some(server)
+    } else {
+        crash(server, &first);
+        None
+    };
     if crash_as == Crash::AheadAndDamaged {
         // The last insert its successor has: three more came after.
         damage_commit(&first, &segment, 3);
@@ -369,8 +403,13 @@ async fn rejoins_on(crash_as: Crash, in_place: bool, terms: FollowTerms) -> Rejo
     // A clone starts from an empty directory, and a rewind removes it.
     let kept = first.pg_data_dir.join("kept");
     std::fs::write(&kept, "").unwrap();
-    let mut server = supervisor(first);
-    server.start().await.unwrap();
+    let mut server = if let Some(server) = runs_on {
+        server
+    } else {
+        let mut server = supervisor(first);
+        server.start().await.unwrap();
+        server
+    };
     // Pass after pass, as the reconciler does.
     let started = Instant::now();
     while count(&successor, streams).await != 1 {
@@ -393,6 +432,16 @@ async fn rejoins_on(crash_as: Crash, in_place: bool, terms: FollowTerms) -> Rejo
     server.stop().await.unwrap();
     successor.stop().await.unwrap();
     rejoined
+}
+
+/// It hands over, and keeps the only other copy of what its successor has. A
+/// shutdown would log a checkpoint, and cost it that copy.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_primary_that_handed_over_follows_where_it_stands() {
+    let (kept, rows, ghosts) = (true, 6, 0);
+    let handed_over = rejoins(Crash::Not, false).await;
+    assert_eq!(handed_over, Rejoined { kept, rows, ghosts });
 }
 
 /// It holds exactly what it sent, so it has nothing to undo.

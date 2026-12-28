@@ -461,10 +461,14 @@ impl Host {
 
     /// Whether this node believes it leads.
     pub(super) fn leads(&self) -> bool {
-        self.is_running()
-            && self
-                .parts()
-                .is_some_and(|parts| parts.lease.read().is_leader())
+        self.leads_in().is_some()
+    }
+
+    /// The term this node believes it leads.
+    pub(super) fn leads_in(&self) -> Option<u64> {
+        let parts = self.parts().filter(|_| self.is_running())?;
+        let leads = parts.lease.read().is_leader();
+        leads.then(|| parts.raft.metrics().borrow_watched().current_term)
     }
 
     /// Whether the process ended by itself: it did not start, or a component

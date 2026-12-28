@@ -313,17 +313,18 @@ impl World {
         }
     }
 
-    /// Whether the leader of `quorum` has too few standbys in it without those
-    /// that are cloning that very leader. One that clones anybody else is only
-    /// held up.
+    /// Whether the leader, of the quorum or not, has too few standbys in it
+    /// without those that are cloning that very leader. One that clones anybody
+    /// else, a deposed leader too, is only held up.
     fn waits_for_a_clone(&self, quorum: &[NodeId]) -> bool {
         let needed = required_sync_standbys(self.hosts.len() - 1);
-        let mut members = self.members().zip(&self.hosts);
-        members.any(|(leader, host)| {
+        let members = self.members().zip(&self.hosts);
+        let led = members.filter_map(|(id, host)| Some((host.leads_in()?, id)));
+        led.max().is_some_and(|(_, leader)| {
             let clones = self.history.cloning(leader);
             let others = quorum.iter().filter(|id| **id != leader);
             let free = others.filter(|id| !clones.contains(id)).count();
-            quorum.contains(&leader) && host.leads() && !clones.is_empty() && free < needed
+            !clones.is_empty() && free < needed
         })
     }
 

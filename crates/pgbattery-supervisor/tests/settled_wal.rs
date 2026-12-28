@@ -486,6 +486,8 @@ async fn a_node_rewound_onto_a_lost_leader_answers_the_next_and_is_cloned_from_i
     pair.standby.promote("").await.unwrap();
     pair.standby.set_readonly(false).await.unwrap();
     pair.standby.create_replication_slot(1).await.unwrap();
+    // It is past the fork then.
+    pair.primary.execute_sql("CHECKPOINT").await.unwrap();
     let data = first.pg_data_dir;
     let programs = programs_that_lose_the_source(&first.pg_bin_dir, &second.pg_data_dir, &data);
     let bin = programs.path().to_path_buf();

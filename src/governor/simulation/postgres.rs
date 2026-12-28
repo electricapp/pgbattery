@@ -880,7 +880,19 @@ impl Pg {
             pg.shut_down |= server.is_some();
             server
         };
+        self.end(server).await;
+    }
+
+    /// Immediate shutdown: nothing is logged, and the next start recovers.
+    async fn stop_where_it_stands(&self) {
+        self.takes(30..150).await;
+        let server = self.data.0.lock().server.take();
+        self.end(server).await;
+    }
+
+    async fn end(&self, server: Option<Server>) {
         if let Some(server) = server {
+            server.housekeeper.abort();
             for task in server.receiver.into_iter().chain([server.postmaster]) {
                 // Awaited, or its port would outlive it into the next start.
                 task.abort();
@@ -912,17 +924,6 @@ impl Pg {
     /// on its leader's history.
     fn shows_history(&self) -> bool {
         self.sabotage != Some(Sabotage::FollowsUnshown)
-    }
-
-    /// Follow nobody: where a node ends that may not be rewound.
-    async fn follow_nobody(&self) -> Result<()> {
-        self.shut_down().await;
-        {
-            let mut pg = self.data.0.lock();
-            pg.standby = true;
-            pg.upstream = None;
-        }
-        self.start_up(false).await
     }
 
     /// Copy what differs. It ends with the server it is copied from.
@@ -1241,7 +1242,14 @@ impl PgControl for Pg {
                 same_timeline || behind
             }
         };
-        if standby && on_their_history {
+        if on_their_history {
+            if !standby {
+                // It comes back as a primary that crashed does, a standby of
+                // nobody, and the next pass has it follow.
+                self.stop_where_it_stands().await;
+                self.start_up(!self.shows_history()).await?;
+                return Ok(Followed::Settled);
+            }
             if following {
                 return Ok(Followed::Deferred);
             }
@@ -1267,7 +1275,7 @@ impl PgControl for Pg {
             if standby {
                 self.query(|pg| self.follow(pg, None)).await?;
             } else {
-                self.follow_nobody().await?;
+                self.restart_in_recovery().await?;
             }
             return Err(Error::Postgres("model: rewind past the RPO".to_string()));
         }

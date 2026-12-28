@@ -231,21 +231,6 @@ fn local_wal_is_gone(stderr: &str) -> bool {
         || stderr.contains("could not read WAL record")
 }
 
-/// Whether a rewind left a former primary able to follow.
-///
-/// Its last record is the checkpoint it just stopped with, which the leader,
-/// forked by then, does not have. One whose WAL still ends before the fork had
-/// lost WAL it once sent, and wrote its own in that place. `pg_rewind` compares
-/// positions only, and sees nothing to discard.
-pub(super) fn former_primary_rewound(outcome: RewindOutcome) -> Result<RewindOutcome> {
-    match outcome {
-        RewindOutcome::OnLeaderHistory => Err(rewind_compromised(
-            "this former primary's WAL ends before the fork, so it lost some it had sent",
-        )),
-        RewindOutcome::Rewound | RewindOutcome::Reprovisioned => Ok(outcome),
-    }
-}
-
 /// A `pg_rewind` failure only a fresh clone recovers from: the copy phase may
 /// have left a mix of old and new blocks, or no rewind can ever succeed.
 fn rewind_compromised(detail: impl Into<String>) -> Error {
@@ -887,18 +872,6 @@ mod tests {
              pg_rewind: error: could not read WAL record at 0/70D7120: \
              invalid resource manager ID 44 at 0/70D7120\n"
         ));
-    }
-
-    /// The same node one step earlier, when `pg_rewind` said "no rewind
-    /// required" of WAL that ended before the fork and was not the leader's.
-    #[test]
-    fn a_former_primary_that_ends_before_the_fork_is_a_rebuild() {
-        let refused = former_primary_rewound(RewindOutcome::OnLeaderHistory).unwrap_err();
-        assert_eq!(rewind_recovery(&refused), RewindRecovery::Reprovision);
-        assert_eq!(
-            former_primary_rewound(RewindOutcome::Rewound).unwrap(),
-            RewindOutcome::Rewound
-        );
     }
 
     /// What `pg_rewind` 13 to 15 says of a diverged former primary, word for

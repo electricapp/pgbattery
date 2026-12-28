@@ -419,9 +419,9 @@ fn the_most_wal_and_the_longest_log_need_not_be_on_one_node() {
     }
 }
 
-/// Two of five are dead and node 1 is copying from node 2, so commits wait. Node
-/// 3 has no more standbys than node 2, and to hand over to it would only cut the
-/// copy short.
+/// Two of five are dead and node 1, which wrote on after it handed over, is
+/// copying from node 2, so commits wait. Node 3 has no more standbys than node
+/// 2, and to hand over to it would only cut the copy short.
 #[test]
 fn a_leader_that_nobody_can_better_stays_until_its_clone_is_done() {
     let schedule = Schedule {
@@ -431,6 +431,7 @@ fn a_leader_that_nobody_can_better_stays_until_its_clone_is_done() {
             ..Timings::default()
         },
         strikes: vec![
+            (500, Fault::HintBits(1), 7_000),
             (500, Fault::Transfer { to: 2 }, 0),
             (8_000, Fault::Crash(4), 100_000),
             (8_000, Fault::Crash(5), 100_000),
