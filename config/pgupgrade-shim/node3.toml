@@ -9,7 +9,7 @@ pg_bin_dir = "/usr/lib/postgresql/old/bin"
 pg_bin_dirs = { "17" = "/usr/lib/postgresql/17/bin", "18" = "/usr/lib/postgresql/18/bin", "19" = "/tmp/pg_upgrade_shim/bin" }
 pg_data_dir = "/var/lib/postgresql/data"
 pg_internal_port = 5434
-pg_auth_mode = "trust"
+pg_auth_mode = "scram"
 
 # Advertise addresses (what other nodes use to reach this node)
 advertise_raft_addr = "172.31.0.13:5433"

@@ -44,10 +44,13 @@ from pydantic import BaseModel
 from rich.console import Console
 
 os.environ.setdefault("COMPOSE_FILE", "docker-compose.pgupgrade.yml")
+# SUPERUSER_PASSWORD in that file, for every login from this side of it.
+PASSWORD = os.environ["PGPASSWORD"] = "upgrade-proof"
 
 import api_models
 import settle
 import topology
+import with_passwords
 from fault_primitives import parse_prometheus_metric
 from topology import Node, load
 from waiting import WaitTimeout, await_until
@@ -831,6 +834,7 @@ def main(
     )
 
     _assert_majors(majors.new)
+    with_passwords.lets_nobody_in(topo.nodes, PASSWORD)
     _assert_acked_survived(cli, writer.acked)
     _assert_retarget_durable(majors.new)
 

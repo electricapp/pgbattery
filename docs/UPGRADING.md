@@ -409,8 +409,10 @@ refusing them. An idle session waits up to `upgrade_hold_timeout_ms` (default
 60 seconds), then gets SQLSTATE 08006 and must reconnect. A session with a
 transaction open gets 08006 at its next message, because a data directory swap
 cannot preserve it. A session holding backend-local state is severed with 08006,
-as in a failover. The hold covers `pg_upgrade` and the statistics rebuild, so
-raise the timeout first if they will take longer:
+as in a failover. With passwords every held
+session is, once the upgraded leader opens, and its client logs in again. The
+hold covers `pg_upgrade` and the statistics rebuild, so raise the timeout first if
+they will take longer:
 
 ```toml
 upgrade_hold_timeout_ms = 300_000

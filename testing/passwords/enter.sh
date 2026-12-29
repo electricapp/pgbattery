@@ -1,7 +1,7 @@
 #!/bin/sh
-# Start a node of the test cluster with passwords: its config with `scram` in
-# place of `trust`, read from where pgbattery is started, and the superuser's
-# password where libpq looks for it.
+# Start a node of a test cluster with passwords: the superuser's where libpq
+# looks for it, and the node's config, if it says `trust`, with `scram` in its
+# place, where pgbattery is started.
 set -eu
 
 umask 077
