@@ -112,6 +112,8 @@ impl Seen {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Facts {
     id: Option<u64>,
+    /// Its Raft runs. Its metrics are served before that.
+    started: bool,
     leads: bool,
     learner: bool,
     pg_answers: Option<bool>,
@@ -142,7 +144,10 @@ impl Facts {
             let node = || parse_node_label(metric.metric_part);
             match metric.name {
                 "pgbattery_node_id" => facts.id = Some(metric_to_u64(value)),
-                "pgbattery_raft_is_leader" => facts.leads = yes,
+                "pgbattery_raft_is_leader" => {
+                    facts.started = true;
+                    facts.leads = yes;
+                }
                 "pgbattery_raft_is_learner" => facts.learner = yes,
                 PG_ANSWERS_GAUGE => facts.pg_answers = Some(yes),
                 DISK_TAKES_WRITES_GAUGE => facts.takes_writes = Some(yes),
@@ -242,7 +247,9 @@ fn reached_by<'a>(node: &Seen, seen: &'a [Seen]) -> impl Iterator<Item = &'a See
 
 /// Pairs of live members of which one does not reach the other.
 fn cut_links(seen: &[Seen]) -> Vec<Fault> {
-    let lives = |node: &Seen| node.facts().is_some() || reached_by(node, seen).next().is_some();
+    let lives = |node: &Seen| {
+        node.facts().is_some_and(|facts| facts.started) || reached_by(node, seen).next().is_some()
+    };
     let misses = |from: &Seen, to: &Seen| {
         let peers = from.facts().map(|facts| &facts.peers);
         to.id()
@@ -273,6 +280,10 @@ fn own_faults(node: &Seen, facts: &Facts) -> Vec<Fault> {
         message,
     };
     let mut faults = Vec::new();
+    if !facts.started {
+        let message = format!("pgbattery on {name} is starting and not yet in the cluster");
+        faults.push(fault(Part::Pgbattery, message));
+    }
     if facts.pg_answers == Some(false) {
         let message = format!("PostgreSQL on {name} is down or does not answer");
         faults.push(fault(Part::Postgres, message));
@@ -353,7 +364,7 @@ fn standbys_at_fault(seen: &[Seen], faults: &[Fault], links: &[Fault]) -> Vec<Fa
     };
     let explained = |name: &Name| {
         let mut of_node = faults.iter().filter(|fault| fault.nodes.contains(name));
-        of_node.any(|fault| fault.part == Part::Postgres)
+        of_node.any(|fault| matches!(fault.part, Part::Postgres | Part::Pgbattery))
             || links
                 .iter()
                 .any(|link| link.nodes.contains(name) && link.nodes.contains(&leader.name()))
@@ -622,6 +633,32 @@ pub(super) mod tests {
         let seen = cluster(1);
         assert_eq!(diagnose(&seen), Vec::new());
         assert!(!survives_another_loss(&seen, &[]));
+    }
+
+    /// Its metrics are served before its Raft runs, which a long recovery or a
+    /// disk that hangs puts off. No member gets an answer from it meanwhile, and
+    /// the network is not to blame.
+    #[test]
+    fn a_node_that_is_still_starting_is_no_cut_link() {
+        let unanswered = |body: &str| with(body, "pgbattery_peer_answers{node=\"3\"}", "0");
+        let mut seen = cluster(3);
+        seen[0] = told(1, &unanswered(&leader_without_3()));
+        seen[1] = told(2, &unanswered(&healthy_body(2, 3)));
+        seen[2] = told(3, "pgbattery_node_id 3");
+        let faults = diagnose(&seen);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        let fault = faults.first().unwrap();
+        assert_eq!((fault.part, &fault.nodes), (Part::Pgbattery, &at(3)));
+        assert!(fault.message.contains("starting"), "{}", fault.message);
+        assert!(!survives_another_loss(&seen, &faults));
+
+        // It says what it waits for.
+        let waits = "pgbattery_node_id 3\npgbattery_disk_takes_writes 0";
+        seen[2] = told(3, waits);
+        assert_eq!(
+            parts(&seen),
+            vec![(Part::Pgbattery, at(3)), (Part::Disk, at(3))]
+        );
     }
 
     /// A node that says nothing of itself is not called sound or broken.

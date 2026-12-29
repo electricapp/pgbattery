@@ -82,6 +82,7 @@ part, whichever node you run the command on. `doctor` fails on the same faults.
 | The disk on node N is full or almost full     | Free room on it. PostgreSQL starts again by itself. On a leader, look for a slot that keeps WAL (`pgbattery_replication_slot_stuck`). |
 | pgbattery on node N does not answer           | The process is frozen: restart it.                                                                                                    |
 | pgbattery on node N is not running            | Its machine, its service, or every link to it is down.                                                                                |
+| pgbattery on node N is starting               | Its log says what it waits for: a recovery, a clone, or a disk. It passes by itself.                                                  |
 | Nodes N and M do not reach each other         | The network between those two, and the Raft port (`nc -z <peer> 5433`).                                                               |
 | The standby on node N does not stream or lags | See [Replica Lag](#6-replica-lag).                                                                                                    |
 
