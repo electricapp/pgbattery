@@ -100,7 +100,7 @@ impl RaftDisk {
             disk: SimDisk {
                 rng: Arc::clone(&seat.rng),
                 slowest: Arc::new(Mutex::new(Self::ORDINARY_FSYNC)),
-                health: seat.disk.clone(),
+                health: seat.raft_disk.clone(),
                 drive,
                 waiting: Arc::default(),
                 answers_first: seat.sabotage == Some(Sabotage::AnswersBeforeSync),

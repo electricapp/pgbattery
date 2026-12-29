@@ -19,7 +19,7 @@ use crate::config::constants;
 use crate::gateway::Gateway;
 use crate::governor::Governor;
 use crate::governor::core::{Core, spawn_component};
-use crate::governor::disk_watch::{DataDisks, takes_a_write};
+use crate::governor::disk_watch::{self, DataDisks, takes_a_write};
 use crate::governor::network::{RaftRpcClient, RaftRpcServer};
 use crate::governor::raft::{FenceState, Raft};
 use crate::governor::reconciler;
@@ -195,6 +195,7 @@ impl App {
 
         let server = supervisor.server_guard();
         let found_primary = self.start_supervisor(&mut supervisor, place).await?;
+        disk_watch::until_written(&self.disks()).await;
 
         let raft_tls_config = self.setup_raft_tls()?;
         let lease_state = Self::create_lease_state();

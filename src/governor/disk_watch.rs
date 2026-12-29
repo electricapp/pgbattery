@@ -1,5 +1,5 @@
-//! Shuts down a leader whose disk takes no more writes, and says of any node
-//! whether its disk does.
+//! Shuts down a leader whose disk takes no more writes, keeps it out of the
+//! cluster until it does, and says of any node whether its disk does.
 //!
 //! A disk that hangs fails nothing. Heartbeats need none, so the leader keeps
 //! its quorum while every commit waits, though its followers' disks are sound
@@ -22,6 +22,7 @@ use tracing::{error, warn};
 
 use super::SharedLeaseState;
 use crate::error::{Error, Result};
+use crate::observability::metrics::DISK_TAKES_WRITES_GAUGE;
 
 /// How often a leader's disks are written to, and a write that has yet to end is
 /// looked at again.
@@ -76,6 +77,25 @@ fn touch(dir: &Path) -> io::Result<()> {
     let dir = File::open(dir)?;
     dir.set_modified(SystemTime::now())?;
     dir.sync_all()
+}
+
+/// Until each disk of this node has taken a write, however long that is. A node
+/// starts no Raft before: one that shut down over a disk that hangs would stand
+/// again a second later, and win.
+pub(crate) async fn until_written<D: Disks>(disks: &D) {
+    let mut write = pin!(disks.write());
+    let written = if let Ok(written) = timeout(INTERVAL, &mut write).await {
+        written
+    } else {
+        warn!("This node's disk takes no writes; it stays out of the cluster until it does");
+        // What `status` names it by, before the task that keeps it runs.
+        metrics::gauge!(DISK_TAKES_WRITES_GAUGE).set(0.0);
+        write.await
+    };
+    // A node that has yet to clone has no WAL to write to.
+    if let Err(e) = written {
+        warn!(error = %e, "Could not write to this node's disk");
+    }
 }
 
 /// Watch the disks of this node while it leads, until shutdown.
@@ -195,6 +215,18 @@ mod tests {
         assert!(!works().await);
         let gone = DataDisks(vec![PathBuf::from("no/such/pg_wal")]);
         assert!(!takes_a_write(gone)().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_stays_out_until_its_disk_has_taken_a_write() {
+        let within_an_hour = |writes| async move {
+            let disks = HangsAfter(AtomicU32::new(writes));
+            timeout(Duration::from_hours(1), until_written(&disks)).await
+        };
+        assert!(within_an_hour(0).await.is_err(), "a disk that hangs");
+        assert!(within_an_hour(1).await.is_ok(), "a disk that works");
+        let to_be_cloned = DataDisks(vec![PathBuf::from("no/such/pg_wal")]);
+        until_written(&to_be_cloned).await;
     }
 
     /// It is written to for as long as the node leads, and keeps nothing.

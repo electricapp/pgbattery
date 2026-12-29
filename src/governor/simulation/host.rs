@@ -39,7 +39,7 @@ use super::transcript::Transcript;
 use crate::config::PeerConfig;
 use crate::config::constants::{QUORUM_TIMEOUT_MS, REPLICA_CHECK_INTERVAL_MS};
 use crate::governor::core::Core;
-use crate::governor::disk_watch::takes_a_write;
+use crate::governor::disk_watch::{self, takes_a_write};
 use crate::governor::lease::LeaseState;
 use crate::governor::membership;
 use crate::governor::network::{RaftRpcClient, RpcService, serve_peer};
@@ -74,7 +74,9 @@ pub(super) struct Seat {
     /// Whether `PostgreSQL` archives its WAL (`wal_archive_dir`).
     pub archiving: bool,
     pub shares_blocks: bool,
+    /// Of the data directory's disk, and of the Raft store's. They may be one.
     pub disk: DiskHealth,
+    pub raft_disk: DiskHealth,
     pub sabotage: Option<Sabotage>,
 }
 
@@ -159,6 +161,10 @@ impl Host {
 
     pub(super) const fn disk(&self) -> &DiskHealth {
         &self.seat.disk
+    }
+
+    pub(super) const fn raft_health(&self) -> &DiskHealth {
+        &self.seat.raft_disk
     }
 
     /// Open the Raft store as a starting node does, and hold it to what it
@@ -574,7 +580,7 @@ fn peer(node: NodeId) -> PeerConfig {
 )]
 async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<Parts> {
     // redb writes and syncs its header as it opens.
-    seat.disk.writes().await;
+    seat.raft_disk.writes().await;
     let clock = pg.clock;
     let node = seat.node;
     let forgets = seat.sabotage == Some(Sabotage::PromisesForgotten);
@@ -583,6 +589,11 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
         // Its reconciler starts it, or follows the leader without.
         pg.log(format_args!("PostgreSQL did not start: {e}"));
     }
+    let disks = Watched {
+        disk: seat.disk.clone(),
+        sabotage: seat.sabotage,
+    };
+    disk_watch::until_written(&disks).await;
     let lease = Arc::new(RwLock::new(LeaseState::with_clock_and_duration(
         Arc::new(clock),
         DEFAULT_LEASE_DURATION,
@@ -657,10 +668,6 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
     let following: SharedFollowing = Arc::default();
     let voter_change = SharedVoterChange::default();
     let postgres = Arc::new(tokio::sync::Mutex::new(pg.clone()));
-    let disks = Watched {
-        disk: seat.disk.clone(),
-        sabotage: seat.sabotage,
-    };
     let core = Core {
         governor,
         reconciler: Driver {

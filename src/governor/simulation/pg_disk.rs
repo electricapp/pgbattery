@@ -21,7 +21,7 @@ use crate::governor::disk_watch::Disks;
 /// How long the disk is asked again whether it writes yet.
 const STALL_POLL: Duration = Duration::from_millis(5);
 
-/// Whether the disk one node's Raft store and data directory share takes
+/// Whether the disk of one node's data directory, or of its Raft store, takes
 /// writes.
 #[derive(Clone)]
 pub(super) struct DiskHealth {

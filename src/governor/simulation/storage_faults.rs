@@ -35,6 +35,8 @@ pub(super) enum StorageFault {
     SpoiltPage { back: usize },
     /// No write completes until it ends.
     Stall,
+    /// The same, on a node whose Raft store has a disk of its own, which works.
+    StallData,
     /// No write succeeds until it ends.
     Full,
 }
@@ -52,6 +54,7 @@ impl StorageFault {
             Self::LostBackend { .. } => (LOST_BACKEND.name, Reach::Moment),
             Self::SpoiltPage { .. } => (SPOILT_PAGE.name, Reach::Moment),
             Self::Stall => (STALLED_DISK.name, Reach::Node(node)),
+            Self::StallData => (STALLED_DATA.name, Reach::Node(node)),
             Self::Full => (FULL_DISK.name, Reach::Node(node)),
         }
     }
@@ -143,6 +146,13 @@ pub(super) const STALLED_DISK: Kind = Kind {
     weight: 1,
     lasts: None,
     draw: |_, node| Fault::Storage(node, StorageFault::Stall),
+};
+
+pub(super) const STALLED_DATA: Kind = Kind {
+    name: "stalled-data",
+    weight: 1,
+    lasts: None,
+    draw: |_, node| Fault::Storage(node, StorageFault::StallData),
 };
 
 pub(super) const FULL_DISK: Kind = Kind {
@@ -319,7 +329,8 @@ impl World {
                     self.host(node).data().spoil_page(*row);
                 }
             }
-            StorageFault::Stall => self.host(node).disk().set_stalled(true),
+            StorageFault::Stall => self.set_stalled(node, true),
+            StorageFault::StallData => self.host(node).disk().set_stalled(true),
             StorageFault::Full => self.set_full(node, true),
         }
         true
@@ -332,10 +343,16 @@ impl World {
             | StorageFault::Glitch { .. }
             | StorageFault::SpoiltWal { .. } => return self.end(Fault::Crash(node)),
             StorageFault::LostBackend { .. } | StorageFault::SpoiltPage { .. } => return false,
-            StorageFault::Stall => self.host(node).disk().set_stalled(false),
+            StorageFault::Stall => self.set_stalled(node, false),
+            StorageFault::StallData => self.host(node).disk().set_stalled(false),
             StorageFault::Full => self.set_full(node, false),
         }
         true
+    }
+
+    fn set_stalled(&mut self, node: NodeId, stalled: bool) {
+        self.host(node).disk().set_stalled(stalled);
+        self.host(node).raft_health().set_stalled(stalled);
     }
 
     fn set_full(&mut self, node: NodeId, full: bool) {

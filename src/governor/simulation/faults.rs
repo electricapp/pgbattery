@@ -208,6 +208,7 @@ pub(super) const KINDS: &[Kind] = &[
     storage_faults::LOST_BACKEND,
     storage_faults::SPOILT_PAGE,
     storage_faults::STALLED_DISK,
+    storage_faults::STALLED_DATA,
     storage_faults::FULL_DISK,
 ];
 

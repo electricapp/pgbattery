@@ -1,0 +1,5 @@
+{
+  "broke": "V1: the disk of the leader's data hangs, and its Raft store has another. The leader shut down, was back a second later and won again, every time, though it could never open. The two others could serve. A node starts no Raft before each of its disks has taken a write (disk_watch::until_written).",
+  "planted": ["HungDiskIsKept", "V1"],
+  "schedule": {"quorum":[2,3],"strikes":[[0,{"Storage":[1,"StallData"]},1]]}
+}

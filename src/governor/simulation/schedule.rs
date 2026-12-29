@@ -134,6 +134,7 @@ impl World {
                     archiving: schedule.archiving,
                     shares_blocks: schedule.shares_blocks,
                     disk: DiskHealth::sound(history.clone()),
+                    raft_disk: DiskHealth::sound(history.clone()),
                     sabotage,
                 })
             })
