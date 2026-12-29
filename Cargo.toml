@@ -214,6 +214,13 @@ inherits = "release"
 lto = false
 codegen-units = 16
 
+# What the simulation runs with: thousands of failovers need the optimiser, and
+# its verdict the assertions and overflow checks of a debug build.
+[profile.simulation]
+inherits = "ci"
+debug-assertions = true
+overflow-checks = true
+
 # Flamegraph / profiling: release optimisations + debuginfo for symbol resolution.
 # Usage: cargo flamegraph --profile profiling --bin pgbattery
 [profile.profiling]

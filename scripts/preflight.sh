@@ -15,7 +15,7 @@
 #
 # Usage:
 #   scripts/preflight.sh            every gate
-#   scripts/preflight.sh --quick    skip the two slow compile-and-run gates
+#   scripts/preflight.sh --quick    skip the slow compile-and-run gates
 #   SKIP_PREFLIGHT=1 git push       bypass, for a push that cannot wait
 
 set -uo pipefail
@@ -114,7 +114,9 @@ gate "harness self-tests" harness_self_tests
 
 if [ "$QUICK" -eq 0 ]; then
   # mirrors: ci.yml:test
-  gate "cargo test" cargo test --workspace --verbose --locked
+  gate "cargo test" cargo test --workspace --verbose --locked -- --skip governor::simulation
+  # mirrors: ci.yml:simulation
+  gate "simulation" cargo test --profile simulation --locked --lib governor::simulation -- --nocapture
   # mirrors: ci.yml:doc
   gate "cargo doc" env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 fi

@@ -54,17 +54,17 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/
-          key: ${{ runner.os }}-simulation-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-simulation-cargo-${{ hashFiles('Cargo.toml', '**/Cargo.lock') }}
 
       - name: Build
-        run: cargo test --profile ci --locked --lib --no-run
+        run: cargo test --profile simulation --locked --lib --no-run
 
       - name: Run seeds nobody has run
         env:
           PGBATTERY_SIM_MINUTES: ${{ inputs.minutes || '50' }}
         run: |
           set -o pipefail
-          cargo test --profile ci --locked --lib simulation::no_seed -- --nocapture 2>&1 |
+          cargo test --profile simulation --locked --lib simulation::no_seed -- --nocapture 2>&1 |
             tee search.log
 
       - name: Record how many
@@ -99,7 +99,7 @@ jobs:
           PGBATTERY_SIM_RUNS: "5000"
         run: |
           set -o pipefail
-          cargo test --profile ci --locked --lib simulation::no_seed -- --nocapture 2>&1 |
+          cargo test --profile simulation --locked --lib simulation::no_seed -- --nocapture 2>&1 |
             tee sweep.log
           grep -oE "digest [0-9a-f]+" sweep.log > "digest-$RUNNER_OS"
 

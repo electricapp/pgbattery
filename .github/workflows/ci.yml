@@ -136,7 +136,7 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run tests
-        run: cargo test --workspace --verbose --locked
+        run: cargo test --workspace --verbose --locked -- --skip governor::simulation
 
   msrv:
     name: MSRV Check
@@ -464,13 +464,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/
-          key: ${{ runner.os }}-simulation-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-simulation-cargo-${{ hashFiles('Cargo.toml', '**/Cargo.lock') }}
 
       - name: Run the corpus and new seeds
         env:
           PGBATTERY_SIM_SEED: ${{ github.run_number }}000000
           PGBATTERY_SIM_RUNS: "5000"
-        run: cargo test --profile ci --locked --lib governor::simulation -- --nocapture
+        run: cargo test --profile simulation --locked --lib governor::simulation -- --nocapture
 
   docker:
     name: Docker Build
