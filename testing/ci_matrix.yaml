@@ -67,6 +67,7 @@
         "status-names-the-fault",
         "stopped-pgbattery-frees-its-clients",
         "passwords-from-trust-to-failover",
+        "one-command-founds-one-cluster",
         "trace-validation",
         "rewind-refused-on-data-loss-risk",
         "rewind-past-recycled-wal"
@@ -4720,6 +4721,18 @@
         {
           "type": "cmd",
           "cmd": "testing/with_passwords.py",
+          "timeout_sec": 1500
+        }
+      ]
+    },
+    {
+      "id": "one-command-founds-one-cluster",
+      "contracts": ["L1", "V1"],
+      "description": "All three nodes are started from nothing with `pgbattery run`, and no node is told that it is the first. With one of them missing the other two have to wait, however often they ask: the missing one may have the data. Once it is there they have to become one cluster of three voters. Then the founder loses its disks while the others are down: started by itself it has to wait again rather than found a second cluster, and once they are back it has to return to theirs, with its rows and its lineage.",
+      "actions": [
+        {
+          "type": "cmd",
+          "cmd": "testing/one_command.py",
           "timeout_sec": 1500
         }
       ]

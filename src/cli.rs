@@ -115,7 +115,7 @@ pub struct Cli {
 const AFTER_HELP: &str = "\
 EXAMPLES:
   $ pgbattery init --output node1.toml
-  $ pgbattery --config node1.toml run --bootstrap
+  $ pgbattery --config node1.toml run
   $ pgbattery join --peer 10.0.0.1:9091 --write-config node2.toml
   $ pgbattery status --watch 2
   $ pgbattery status --json
@@ -171,11 +171,15 @@ pub enum Commands {
     },
 
     /// Run the pgbattery node
+    ///
+    /// The same command for every node and every start. A node with nothing on
+    /// its disks asks the peers in its configuration: once all of them say that
+    /// they are new too, the one with the lowest id founds the cluster and the
+    /// others join it. If they are in a cluster, it joins that one.
     Run {
-        /// Bootstrap a new cluster (first node only, first start only)
+        /// Found a cluster of this node alone, without asking the peers whether
+        /// they are new (first start only)
         ///
-        /// Creates an empty cluster with this node as the initial leader.
-        /// Other nodes should use 'pgbattery join' to join the cluster.
         /// Never for a service's configuration: a node that lost its disks and
         /// reaches no other member would found a second cluster.
         #[arg(long, default_value = "false")]

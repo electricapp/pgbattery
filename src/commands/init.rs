@@ -107,7 +107,7 @@ pg_data_dir = "{pg_data_dir}"
 # "trust": whoever reaches PostgreSQL is a superuser. Development only.
 pg_auth_mode = "scram"
 
-# Cluster peers (add after bootstrapping first node)
+# The other nodes. Each node names all the others, before its first start.
 # [[peers]]
 # id = 2
 # raft_addr = "10.0.0.2:5433"
@@ -134,13 +134,11 @@ pg_auth_mode = "scram"
     cprintln!("  2. Ensure pg_data_dir exists: mkdir -p {pg_data_dir}");
     cprintln!("  3. Give the superuser a password: a line in ~/.pgpass, mode 600:");
     cprintln!("     {DIM}*:*:*:postgres:<password>{RESET}");
-    cprintln!("  4. Bootstrap the first node:");
-    cprintln!("     {DIM}pgbattery --config {output} run --bootstrap{RESET}");
+    cprintln!("  4. Name the other nodes under [[peers]], and do the same on each of them");
+    cprintln!("  5. Start every node, in any order, now and from then on, with:");
+    cprintln!("     {DIM}pgbattery --config {output} run{RESET}");
     cprintln!();
-    cprintln!("  To add more nodes to the cluster:");
-    cprintln!(
-        "     {DIM}pgbattery join --peer <leader-mgmt-addr> --write-config node2.toml{RESET}"
-    );
+    cprintln!("  A cluster of this node alone begins with `run --bootstrap`, once.");
     cprintln!();
 
     Ok(())

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use crate::cluster::MemberRole;
@@ -26,7 +27,7 @@ const SAYS_SO_EVERY: u32 = 15;
 /// How this process came to run the node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Start {
-    /// May found a cluster if there is none to return to.
+    /// Founds a cluster by itself if no peer lists this node.
     Bootstrap,
     Resume,
     /// The leader has just taken this node in with an empty log, or an operator
@@ -49,6 +50,14 @@ pub struct JoinOptions {
     pub accept_write_loss: bool,
 }
 
+/// What a node says that is in no cluster yet, and has no database for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Blank {
+    pub(crate) node_id: NodeId,
+    /// Who is to found the cluster, by its configuration: the lowest id.
+    pub(crate) founder: NodeId,
+}
+
 /// What a starting node asks of the members already running. A peer is named by
 /// its management address.
 pub(crate) trait Peers: Sync {
@@ -66,6 +75,12 @@ pub(crate) trait Peers: Sync {
 
     /// Ask the leader to take this node in. It fills its Raft log.
     fn register(&self, leader: &str, voter: bool) -> impl Future<Output = Result<()>> + Send;
+
+    /// What `peer` says if it is in no cluster either.
+    fn blank(&self, peer: &str) -> impl Future<Output = Option<Blank>> + Send;
+
+    /// Say `blank` to whoever asks, until dropped. It ends only if it cannot.
+    fn say_blank(&self, blank: Blank) -> impl Future<Output = anyhow::Error> + Send;
 }
 
 /// What this node's disks hold from before it started.
@@ -309,12 +324,17 @@ pub(crate) enum Place {
 /// mint a lineage that no member follows. It waits for as long as there is no
 /// leader to do that, whatever the lists say of who votes.
 ///
+/// `founder` founds the cluster that this node and its peers are to be, by this
+/// node's configuration.
+///
 /// # Errors
-/// No cluster lists this node, and it may not found one.
+/// No cluster lists this node, and it knows nobody to found one with; or its
+/// database is not that of the cluster it would join.
 pub(crate) async fn place(
     peers: &impl Peers,
+    remains: &impl Remains,
     addrs: &[String],
-    node_id: NodeId,
+    (node_id, founder): (NodeId, NodeId),
     is_member: bool,
     start: Start,
 ) -> Result<Place> {
@@ -335,11 +355,126 @@ pub(crate) async fn place(
     if start == Start::Bootstrap {
         return Ok(Place::Founder);
     }
-    anyhow::bail!(
-        "No Raft state, and no reachable peer lists this node. Use one of:\n\
+    anyhow::ensure!(
+        !addrs.is_empty(),
+        "No Raft state, and no peers in the configuration. Name the other nodes there, or use \
+         one of:\n\
          - `pgbattery join --peer <addr>` to join an existing cluster\n\
-         - `pgbattery run --bootstrap` to found a new one"
-    )
+         - `pgbattery run --bootstrap` to found one of this node alone"
+    );
+    let blank = Blank { node_id, founder };
+    // It may be the last to have what was acknowledged, and nobody may found a
+    // cluster without knowing. Only the founder brings a database along.
+    let says_so = node_id == founder || !remains.holds_database()?;
+    tokio::select! {
+        place = settle_with(peers, remains, addrs, blank) => place,
+        ended = peers.say_blank(blank), if says_so => {
+            Err(ended.context("The other nodes cannot ask this one whether it is new"))
+        }
+    }
+}
+
+/// What one of the others says to a node that nobody lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Word {
+    Blank(Blank),
+    /// It is in a cluster, with this leader.
+    Follows(String),
+    /// Nothing that shows where it belongs.
+    None,
+}
+
+/// What `blank` does by the word of all the others: `None` as long as they do not
+/// settle it.
+///
+/// One that says nothing may be what is left of a cluster that counts on this
+/// node, and has to be heard before there is another. That holds for a leader
+/// too: it may have lost its disks and founded a cluster of its own.
+fn settled(blank: Blank, others: &[Word]) -> Option<Next> {
+    let mut leaders = BTreeSet::new();
+    for word in others {
+        match word {
+            Word::Follows(leader) => {
+                leaders.insert(leader);
+            }
+            // Two of the same id would each be the founder.
+            Word::Blank(other)
+                if other.node_id != blank.node_id && other.founder == blank.founder => {}
+            Word::Blank(_) | Word::None => return None,
+        }
+    }
+    let mut leaders = leaders.into_iter();
+    match (leaders.next(), leaders.next()) {
+        (Some(leader), None) => Some(Next::Join(leader.clone())),
+        (None, _) if blank.node_id == blank.founder => Some(Next::Found),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Next {
+    Found,
+    Join(String),
+}
+
+/// Find the place of a node that no peer lists, among peers that may be as new.
+async fn settle_with(
+    peers: &impl Peers,
+    remains: &impl Remains,
+    addrs: &[String],
+    blank: Blank,
+) -> Result<Place> {
+    let mut rounds = 0u32;
+    loop {
+        let mut words = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            words.push(word_of(peers, addr).await);
+        }
+        match settled(blank, &words) {
+            Some(Next::Found) => {
+                info!(
+                    node_id = blank.node_id,
+                    "Every peer is new; founding the cluster"
+                );
+                return Ok(Place::Founder);
+            }
+            Some(Next::Join(leader)) => {
+                refuse_foreign_database(remains, peers.lineage(&leader).await).await?;
+                match peers.register(&leader, true).await {
+                    Ok(()) => return Ok(Place::Member),
+                    Err(e) => warn!(%leader, error = %e, "Not taken in; asking again"),
+                }
+            }
+            None => {}
+        }
+        rounds = rounds.wrapping_add(1);
+        if rounds == 1 {
+            info!(?blank, "In no cluster yet; asking the peers");
+        }
+        if rounds.is_multiple_of(SAYS_SO_EVERY) {
+            let said: Vec<_> = addrs.iter().zip(&words).collect();
+            warn!(
+                ?blank,
+                ?said,
+                "This node has nothing that says which cluster it is in, and no peer lists it. A \
+                 new cluster begins once every peer in the configuration says that it is new too, \
+                 with the same node to found it. One that is in a cluster has to name its leader, \
+                 and all of them the same. It goes on asking. To join a cluster of which not every \
+                 peer is up, use `pgbattery join --peer <addr>`."
+            );
+        }
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+async fn word_of(peers: &impl Peers, addr: &str) -> Word {
+    if let Ok(Some(blank)) = tokio::time::timeout(PATIENCE, peers.blank(addr)).await {
+        return Word::Blank(blank);
+    }
+    match tokio::time::timeout(PATIENCE, peers.leader(addr)).await {
+        Ok(Ok(leader)) => Word::Follows(leader),
+        _ => Word::None,
+    }
 }
 
 /// The members `peer` lists, if it answers soon.
@@ -447,6 +582,14 @@ mod tests {
         }
 
         async fn register(&self, _: &str, _: bool) -> Result<()> {
+            std::future::pending().await
+        }
+
+        async fn blank(&self, _: &str) -> Option<Blank> {
+            std::future::pending().await
+        }
+
+        async fn say_blank(&self, _: Blank) -> anyhow::Error {
             std::future::pending().await
         }
     }
@@ -561,6 +704,14 @@ mod tests {
             self.took_in.lock().unwrap().push(voter);
             Ok(())
         }
+
+        async fn blank(&self, _: &str) -> Option<Blank> {
+            None
+        }
+
+        async fn say_blank(&self, _: Blank) -> anyhow::Error {
+            std::future::pending().await
+        }
     }
 
     /// It asks to be taken in again if the leader does not list it, and goes on
@@ -623,7 +774,8 @@ mod tests {
         assert!(joined.is_err(), "{joined:?}");
         for start in [Start::Bootstrap, Start::Resume] {
             let addrs = ["peer".to_string()];
-            let place = tokio::time::timeout(day, place(&peer, &addrs, 2, false, start)).await;
+            let place = place(&peer, &EMPTIED, &addrs, (2, 1), false, start);
+            let place = tokio::time::timeout(day, place).await;
             assert!(place.is_err(), "{place:?}");
         }
     }
@@ -712,13 +864,14 @@ mod tests {
                 leads_after: Mutex::new(Some(20)),
                 ..Peer::default()
             };
-            let place = place(&peer, &addrs, 1, false, Start::Bootstrap).await;
+            let place = place(&peer, &EMPTIED, &addrs, (1, 1), false, Start::Bootstrap).await;
             assert_eq!(matches!(place, Ok(Place::Founder)), founds, "{place:?}");
             assert_eq!(peer.took_in.lock().unwrap().is_empty(), founds);
         }
     }
 
-    /// Started to resume with nothing to resume, it founds nothing either.
+    /// Started to resume with nothing to resume and nobody to ask, it founds
+    /// nothing either: its disks may not have been mounted.
     #[tokio::test(start_paused = true)]
     async fn only_a_founder_founds() {
         let peer = Peer::default();
@@ -727,10 +880,59 @@ mod tests {
             (false, Start::Joined, true),
             (false, Start::Resume, false),
         ] {
-            let place = place(&peer, &["peer".to_string()], 1, is_member, start).await;
+            let place = place(&peer, &EMPTIED, &[], (1, 1), is_member, start).await;
             assert_eq!(matches!(place, Ok(Place::Member)), starts, "{start:?}");
             assert!(!matches!(place, Ok(Place::Founder)), "{start:?}");
         }
+    }
+
+    const fn blank(node_id: NodeId) -> Word {
+        Word::Blank(Blank {
+            node_id,
+            founder: 1,
+        })
+    }
+
+    fn follows(leader: &str) -> Word {
+        Word::Follows(leader.to_string())
+    }
+
+    /// The nodes of a new cluster are started alike, and one of them founds it.
+    #[test]
+    fn one_node_founds_a_cluster_once_all_are_new() {
+        let other = |node_id, founder| Word::Blank(Blank { node_id, founder });
+        let founds = |node_id, others: &[Word]| {
+            let me = Blank {
+                node_id,
+                founder: 1,
+            };
+            settled(me, others) == Some(Next::Found)
+        };
+        assert!(founds(1, &[blank(2), blank(3)]));
+        assert!(!founds(2, &[blank(1), blank(3)]), "node 1 is to found it");
+        assert!(
+            !founds(1, &[blank(2), Word::None]),
+            "node 3 may have the data"
+        );
+        assert!(!founds(1, &[blank(2), other(3, 2)]), "node 3 awaits node 2");
+        assert!(!founds(1, &[blank(2), blank(1)]), "another is node 1 too");
+        assert!(!founds(1, &[blank(2), follows("node 3")]), "there is one");
+    }
+
+    /// A node that lost its disks may have founded a cluster of its own, which
+    /// does not have what the others acknowledged.
+    #[test]
+    fn a_new_node_joins_the_only_cluster_there_is() {
+        let me = Blank {
+            node_id: 1,
+            founder: 1,
+        };
+        let joins = |others: &[Word]| settled(me, others);
+        let node_3 = Some(Next::Join("node 3".to_string()));
+        assert_eq!(joins(&[blank(2), follows("node 3")]), node_3);
+        assert_eq!(joins(&[follows("node 3"), follows("node 3")]), node_3);
+        assert_eq!(joins(&[Word::None, follows("node 3")]), None);
+        assert_eq!(joins(&[follows("node 2"), follows("node 3")]), None);
     }
 
     mod superseding_lineage {

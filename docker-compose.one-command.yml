@@ -1,0 +1,15 @@
+# Layered on docker-compose.yml by the case `one-command-founds-one-cluster` only
+# (COMPOSE_FILE=docker-compose.yml:docker-compose.one-command.yml): every node is
+# started alike, with nothing that says which of them is the first.
+x-run: &run
+  command:
+    [
+      "sh",
+      "-c",
+      "mkdir -p /var/lib/postgresql/data /var/lib/postgresql/raft /var/lib/postgresql/wal_archive /var/lib/postgresql/backups && echo '+0s' > /tmp/faketime && exec pgbattery run",
+    ]
+
+services:
+  node1: *run
+  node2: *run
+  node3: *run

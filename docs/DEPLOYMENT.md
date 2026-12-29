@@ -45,7 +45,7 @@ echo '*:*:*:postgres:<long-random-secret>' > ~/.pgpass
 - The password is the same on every node. Keep the `*` for the host:
   `pg_upgrade` connects through a socket.
 - A node does not start without a password, or with a file that others may read.
-- `run --bootstrap` creates the database with that password.
+- A new cluster's database is created with that password.
 - Applications log in as with any PostgreSQL. Create a role for each
   (`CREATE ROLE app LOGIN PASSWORD '…'`): the gateway passes logins through.
 - **A failover ends idle connections**, with SQLSTATE 08006, and the application
@@ -72,34 +72,44 @@ change has the old password in it ([RUNBOOK.md](RUNBOOK.md) §5).
 3. Set `pg_auth_mode = "scram"` on every node, and restart them one at a time,
    the leader last.
 
-## Bootstrap the First Node
+## Start the Cluster
+
+On every node:
 
 ```bash
-pgbattery init --output node1.toml --node-id 1
-pgbattery --config node1.toml run --bootstrap
+pgbattery init --output pgbattery.toml --node-id <1, 2 or 3>
+# Edit pgbattery.toml: the addresses others reach this node at, and all the
+# other nodes under [[peers]].
+pgbattery --config pgbattery.toml run
 ```
 
-`pgbattery init` writes a starter config with sane defaults; edit advertised
-addresses if needed.
+It is the same command on each of them, in any order, for the first start and
+for every one after it. A node with nothing on its disks asks its peers. Once
+every one of them has said that it is new too, the node with the lowest id
+creates the cluster, and the others join it as voters. If the peers are in a
+cluster already, the node joins that one.
 
-Pass `--bootstrap` for this first start only, and leave it out of the service's
-configuration: from then on the node starts with `run`. A node that lost its
-disks cannot tell a cluster that does not exist yet from one it cannot reach.
-With the flag still set it founds a second one, and takes writes that the real
-cluster never sees.
+A new cluster begins only when all of its nodes are up: one that is silent may be
+what is left of a cluster whose other nodes lost their disks. A node that waits
+logs who it has not heard from.
+
+`pgbattery run --bootstrap` founds a cluster of one node without asking anybody.
+Use it once, for a cluster that is to have no other node yet, and never in a
+service's configuration.
 
 ## Add More Nodes
 
 ```bash
 # Generate config without touching the cluster
-pgbattery join --peer <leader-mgmt> --write-config node2.toml --node-id 2
-# Review node2.toml, set listen/raft/metrics addresses for the new host
-pgbattery --config node2.toml run
+pgbattery join --peer <leader-mgmt> --write-config node4.toml --node-id 4
+# Review node4.toml, set listen/raft/metrics addresses for the new host
+pgbattery --config node4.toml run
 ```
 
-Repeat for node3, node4, etc. The `join` workflow runs `pg_basebackup` and
-puts the node in learner mode; with `--voter` the leader promotes it once LSN
-lag drops below the threshold.
+With `run` the node joins as a voter once all the peers in its configuration
+answer. `pgbattery join --peer <leader-mgmt>` needs only that one, and leaves the
+node a learner; with `--voter` the leader promotes it once LSN lag drops below the
+threshold. Either way it copies the leader's database first.
 
 ## Operational Commands
 

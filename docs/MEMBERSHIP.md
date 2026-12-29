@@ -1,6 +1,6 @@
 # Membership Cheatsheet
 
-Three relevant operations: **bootstrap**, **join/promote**, and **remove**.
+Three relevant operations: **start**, **join/promote**, and **remove**.
 
 ## Terms
 
@@ -8,15 +8,17 @@ Three relevant operations: **bootstrap**, **join/promote**, and **remove**.
 - **Learner** – data node receiving WAL but not yet a voter (safe staging area).
 - **Witness** – vote-only node (no PostgreSQL). Optional; most clusters run data nodes only.
 
-## Bootstrap
+## Start
 
 ```bash
-pgbattery init --output node1.toml --node-id 1
-pgbattery --config node1.toml run --bootstrap
+pgbattery --config pgbattery.toml run
 ```
 
-This initializes PostgreSQL (if needed), creates a single-member Raft cluster,
-and starts the management API.
+The same on every node. Nodes with nothing on their disks found a cluster
+together once all the peers in their configuration have said that they are new
+too: the one with the lowest id initializes PostgreSQL and a Raft cluster of
+itself, and takes the others in. A node that finds its peers in a cluster joins
+that. `run --bootstrap` founds one of a single node, and asks nobody.
 
 ## Join and Promote
 

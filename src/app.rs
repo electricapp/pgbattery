@@ -40,6 +40,7 @@ use crate::supervisor::{
 };
 
 use openraft::BasicNode;
+use openraft::async_runtime::WatchReceiver as _;
 
 /// The main application struct representing a pgbattery node.
 #[derive(Debug)]
@@ -134,9 +135,9 @@ impl App {
 
     /// Run the application.
     ///
-    /// If `bootstrap` is true, this node initializes a new single-node cluster
-    /// (runs initdb if needed, creates Raft membership with only self).
-    /// Other nodes should use `pgbattery join --peer <addr>` to join.
+    /// It returns to the cluster it is in. In none, it founds one with its peers
+    /// or joins theirs (`startup::place`); with `bootstrap` it founds one by
+    /// itself.
     ///
     /// # Errors
     /// Returns an error if observability setup or the data-node run loop fails.
@@ -156,10 +157,8 @@ impl App {
 
     /// Run as a data node - full `PostgreSQL` HA.
     ///
-    /// Simplified startup without bespoke bootstrap protocol:
-    /// - `--bootstrap`: Initialize new single-node cluster (run initdb if needed)
-    /// - Normal: Start with existing data (error if no data exists)
-    /// - Join flow handled separately by `run_join_flow`
+    /// How it starts is [`startup::place`]'s to say; `run_join_flow` has joined
+    /// before.
     async fn run_data_node(self, start: Start) -> Result<()> {
         let bootstrap = start == Start::Bootstrap;
         self.log_data_node_startup(bootstrap);
@@ -192,7 +191,8 @@ impl App {
 
         let place = {
             let (peers, addrs) = (HttpPeers::new(&self.config)?, self.peer_addrs());
-            startup::place(&peers, &addrs, self.config.node_id, is_member, start).await?
+            let ids = (self.config.node_id, self.founder());
+            startup::place(&peers, &self, &addrs, ids, is_member, start).await?
         };
 
         let server = supervisor.server_guard();
@@ -247,7 +247,7 @@ impl App {
             listen_addr = %self.config.listen_addr,
             "pgbattery DATA node is running (lease fencing enabled)"
         );
-        if bootstrap {
+        if self.is_alone_in(&raft) {
             tokio::spawn(Self::commit_genesis_feature_level(
                 raft.clone(),
                 cluster_state.clone(),
@@ -271,12 +271,20 @@ impl App {
         }
     }
 
-    /// A cluster this node bootstraps starts at this binary's feature level.
+    /// Whether this node is all of the cluster, as when it has just founded it.
+    fn is_alone_in(&self, raft: &Raft) -> bool {
+        let membership = Arc::clone(&raft.metrics().borrow_watched().membership_config);
+        let mut nodes = membership.membership().nodes().map(|(id, _)| *id);
+        nodes.next() == Some(self.config.node_id) && nodes.next().is_none()
+    }
+
+    /// A cluster this node founds starts at this binary's feature level.
     ///
     /// Provable locally only while this node is the sole member; every later
     /// joiner is admitted at or above the committed level, and a cluster that
     /// already has other members raises its level through finalize. Runs on
-    /// every bootstrap start, so a crash before the first commit is retried.
+    /// every start as the only member, so a crash before the first commit is
+    /// retried.
     async fn commit_genesis_feature_level(
         raft: Arc<Raft>,
         cluster_state: Arc<parking_lot::RwLock<crate::governor::state_machine::ClusterState>>,
@@ -476,6 +484,13 @@ impl App {
         let peers = self.config.peers.iter().map(|peer| peer.pg_addr);
         let servers = std::iter::once(own).chain(peers);
         Ok(passfile::check(&self.config.pg_user, servers).await?)
+    }
+
+    /// Which of the configured nodes founds their cluster: all agree on the
+    /// lowest id.
+    fn founder(&self) -> NodeId {
+        let peers = self.config.peers.iter().map(|peer| peer.id);
+        peers.fold(self.config.node_id, NodeId::min)
     }
 
     fn peer_addrs(&self) -> Vec<String> {
