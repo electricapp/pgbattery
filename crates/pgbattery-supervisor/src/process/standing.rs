@@ -115,6 +115,11 @@ pub enum WalStanding {
     On,
     /// It runs past the point where the two part.
     Past(Divergence),
+    /// It has received WAL past that point and replayed none of it. That may be
+    /// the beginning of a record whose primary died, which counts as received,
+    /// holds nothing, and is forgotten with a restart. Whole records are replayed
+    /// then, and it is [`Self::Past`].
+    Unreplayed,
     /// It crashed as a primary, and ends before the point where the leader left
     /// its timeline. A standby is sent only what its primary has flushed, so
     /// this node lost WAL, and what its files hold past there is not the
@@ -204,12 +209,24 @@ impl Supervisor {
         let standing = WalStanding::of_node(&ours, crashed_as_primary, recovered_from, &leaders);
         if let WalStanding::Past(Divergence { held, fork }) = standing {
             tracing::warn!(%leader, ?held, ?fork, "This node's WAL runs past the leader's history");
+            if self.has_replayed_nothing_past(fork.lsn).await {
+                return WalStanding::Unreplayed;
+            }
         }
         if standing == WalStanding::Short {
             let end = ours.end;
             tracing::error!(%leader, ?end, "This crashed primary lost WAL that it had sent");
         }
         standing
+    }
+
+    /// Whether this is a running standby whose replay is no further than `lsn`.
+    async fn has_replayed_nothing_past(&self, lsn: u64) -> bool {
+        // A primary goes on naming where its replay as a standby ended.
+        let sql = "SELECT pg_last_wal_replay_lsn() WHERE pg_is_in_recovery();";
+        let replayed = self.execute_sql(sql).await.ok();
+        let replayed = replayed.and_then(|at| parse_lsn(at.trim()));
+        replayed.is_some_and(|replayed| replayed <= lsn)
     }
 
     /// The timelines newer than this node's own that it has a history of, and

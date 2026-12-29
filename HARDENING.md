@@ -233,7 +233,8 @@ What it models instead of running, so cannot find a bug in:
 - **How the supervisor learns and acts.** What a demotion does and what a rewind
   may discard are the supervisor's own functions. The probes they are asked with
   and the programs that carry them out are the model's: no probe is misread
-  there, no standby is headed for a dead timeline, and no WAL is recycled.
+  there, no standby is headed for a dead timeline or holds the beginning of a
+  record alone, and no WAL is recycled.
 - **The gateway.** Its clients ask its own `route`, `backend_stale` and lease
   where to go and when to stop, and some write past it, which finds a second
   primary. Nothing parks, migrates or replays a session, or parses the wire.

@@ -25,7 +25,7 @@ fn any_standing() -> WalStanding {
         timeline: kani::any(),
         lsn: kani::any(),
     };
-    match kani::any_where(|kind: &u8| *kind < 5) {
+    match kani::any_where(|kind: &u8| *kind < 6) {
         0 => WalStanding::On,
         1 => WalStanding::Past(Divergence {
             held: any_wal_end(),
@@ -33,6 +33,7 @@ fn any_standing() -> WalStanding {
         }),
         2 => WalStanding::Short,
         3 => WalStanding::Unplaced,
+        4 => WalStanding::Unreplayed,
         _ => WalStanding::Unknown,
     }
 }
@@ -48,18 +49,20 @@ fn a_standby_follows_by_name_only_on_the_leaders_history() {
         StandbyAction::Rewind(divergence) => assert!(standing == WalStanding::Past(divergence)),
         StandbyAction::Reprovision => assert!(standing == WalStanding::Short),
         StandbyAction::Attach => assert!(standing == WalStanding::Unplaced),
+        StandbyAction::TurnBack => assert!(standing == WalStanding::Unreplayed),
         action => assert!(action == StandbyAction::Defer && standing == WalStanding::Unknown),
     }
 }
 
 /// One that is configured for its leader and does not stream loses its directory
-/// for the same two reasons, and otherwise is left to `PostgreSQL`.
+/// for the same two reasons, and is restarted at most for any other.
 #[kani::proof]
 fn a_standby_that_follows_is_replaced_only_past_or_short_of_the_history() {
     let standing = any_standing();
     match action_to_go_on(standing) {
         StandbyAction::Rewind(divergence) => assert!(standing == WalStanding::Past(divergence)),
         StandbyAction::Reprovision => assert!(standing == WalStanding::Short),
+        StandbyAction::TurnBack => assert!(standing == WalStanding::Unreplayed),
         action => {
             assert!(action == StandbyAction::Defer);
             assert!(standing != WalStanding::Short && !matches!(standing, WalStanding::Past(_)));
@@ -78,7 +81,10 @@ fn a_former_primary_steps_down_only_where_it_stands_is_known() {
             assert!(standing == WalStanding::Past(divergence));
         }
         FormerPrimaryAction::Stop => {
-            assert!(matches!(standing, WalStanding::On | WalStanding::Short));
+            assert!(matches!(
+                standing,
+                WalStanding::On | WalStanding::Short | WalStanding::Unreplayed
+            ));
         }
         FormerPrimaryAction::Defer => {
             assert!(matches!(

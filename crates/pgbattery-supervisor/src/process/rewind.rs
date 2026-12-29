@@ -314,7 +314,10 @@ fn copy_tree(from: &Path, to: &Path, given_up: &AtomicBool) -> io::Result<()> {
         }
         let name = entry.file_name().unwrap_or_default();
         let ours = name.to_string_lossy();
-        if ours.starts_with(".pgbattery-") || ours == "postmaster.pid" {
+        // As a standby the copy would wait for more WAL for ever, where
+        // `pg_rewind` finds nothing to rewind and leaves the signal there.
+        let ends_with_it = ["postmaster.pid", "standby.signal"].contains(&&*ours);
+        if ours.starts_with(".pgbattery-") || ends_with_it {
             continue;
         }
         let there = to.join(name);
@@ -403,7 +406,10 @@ mod tests {
         );
         let replays = may_fail(
             "postgres",
-            &format!("{IN_THE_COPY}; [ -e recovery.signal ] && echo replayed > replayed"),
+            &format!(
+                "{IN_THE_COPY}; [ -e recovery.signal ] && [ ! -e standby.signal ] && \
+                 echo replayed > replayed"
+            ),
         );
         let control = "bin=$(dirname \"$0\"); cat \"$bin/control\"";
         let supervisor = supervisor_running(
@@ -423,6 +429,7 @@ mod tests {
             fs::create_dir_all(data.join(within)).unwrap();
         }
         fs::write(data.join("base/1"), "old\n").unwrap();
+        fs::write(data.join("standby.signal"), "").unwrap();
         supervisor
     }
 

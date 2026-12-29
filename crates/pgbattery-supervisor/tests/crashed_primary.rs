@@ -360,6 +360,26 @@ fn programs_that_tell_of_a_clone(bin: &Path, dir: &Path) {
     std::fs::set_permissions(&clones, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Asked of a primary with one standby: that has all it wrote.
+const STREAMS: &str = "SELECT count(*) FROM pg_stat_replication \
+                       WHERE state = 'streaming' AND flush_lsn >= pg_current_wal_lsn()";
+
+/// Tells `node` to follow `leader`, pass after pass as the reconciler does,
+/// until it streams and shows the last row, 5.
+async fn comes_to_follow(node: &mut Supervisor, leader: &Supervisor, at: SocketAddr) {
+    let follows = async {
+        while count(leader, STREAMS).await != 1 {
+            let stays = Deposal::never();
+            node.demote(at, TERMS, stays).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let followed = tokio::time::timeout(Duration::from_secs(60), follows).await;
+    followed.expect("never follows");
+    let last = "SELECT count(*) FROM (SELECT max(id) AS last FROM t) AS t WHERE last = 5";
+    until_one(node, last).await;
+}
+
 /// Node 1 leads, node 2 takes over, node 1 goes as `crash` says and follows,
 /// once it has recovered `in_place`, or from where its WAL ends.
 async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
@@ -374,8 +394,6 @@ async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
     let stays = Deposal::never();
     let follows = successor.demote(address(&first), TERMS, stays);
     follows.await.unwrap();
-    let streams = "SELECT count(*) FROM pg_stat_replication \
-                   WHERE state = 'streaming' AND flush_lsn >= pg_current_wal_lsn()";
     for sql in ["CREATE EXTENSION pg_buffercache", "CREATE TABLE u (id int)"] {
         server.execute_sql(sql).await.unwrap();
     }
@@ -386,7 +404,7 @@ async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
     if crash_as == Crash::Not {
         falls_silent(&server, &first).await;
     }
-    until_one(&server, streams).await;
+    until_one(&server, STREAMS).await;
     successor.promote("").await.unwrap();
     if !matches!(crash_as, Crash::Not | Crash::Level) {
         for _ in 0..3 {
@@ -427,20 +445,7 @@ async fn rejoins(crash_as: Crash, in_place: bool) -> Rejoined {
         server.start().await.unwrap();
         server
     };
-    // Pass after pass, as the reconciler does.
-    let started = Instant::now();
-    while count(&successor, streams).await != 1 {
-        assert!(started.elapsed() < Duration::from_secs(60), "never follows");
-        let stays = Deposal::never();
-        let follows = server.demote(address(&second), TERMS, stays);
-        follows.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    until_one(
-        &server,
-        "SELECT count(*) FROM (SELECT max(id) AS last FROM t) AS t WHERE last = 5",
-    )
-    .await;
+    comes_to_follow(&mut server, &successor, address(&second)).await;
     let rejoined = Rejoined {
         kept: kept.exists(),
         cloned: programs.join("cloned").exists(),
@@ -498,6 +503,84 @@ async fn a_crashed_primary_that_lost_wal_is_rebuilt() {
         let short = rejoins(Crash::AheadAndDamaged, in_place).await;
         assert_eq!(short, Rejoined::on(false, true));
     }
+}
+
+/// Has `server` begin a record of which `standby` gets the first segments, and
+/// stops it there, for good.
+async fn stops_in_a_record(server: &Supervisor, config: &SupervisorConfig, standby: &Supervisor) {
+    let begun = "SELECT count(*) WHERE pg_last_wal_receive_lsn() - pg_last_wal_replay_lsn() \
+                 >= 16 * 1024 * 1024";
+    let writing = "SELECT coalesce(max(pid), 0) FROM pg_stat_activity \
+                   WHERE state = 'active' AND query LIKE 'SELECT pg_logical_emit_message%'";
+    let unfinished =
+        "SELECT count(*) WHERE pg_current_wal_flush_lsn() < pg_current_wal_insert_lsn()";
+    loop {
+        let writer = supervisor(config.clone());
+        let long = "SELECT pg_logical_emit_message(false, '', repeat('x', 300_000_000))";
+        let written = tokio::spawn(async move { drop(writer.execute_sql(long).await) });
+        until_one(standby, begun).await;
+        let pid = count(server, writing).await;
+        let signal = |signal: &str| {
+            let sent = Command::new("sh")
+                .args(["-c", &format!("kill -{signal} {pid}")])
+                .status();
+            assert!(sent.unwrap().success());
+        };
+        // One that was too fast is written again.
+        if pid != 0 {
+            signal("STOP");
+            if count(server, unfinished).await == 1 {
+                return;
+            }
+            signal("CONT");
+        }
+        written.await.unwrap();
+    }
+}
+
+/// The leader dies in the middle of a record, of which node 3 has the beginning.
+/// Node 2 leads on from the last whole one. So node 3 is past the fork and has
+/// nothing to undo: `pg_rewind` finds no record there.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_standby_with_half_a_record_follows_where_it_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, second, mut third] = [1, 2, 3].map(|id| config(dir.path(), id));
+    let programs = dir.path().join("programs");
+    programs_that_tell_of_a_clone(&third.pg_bin_dir, &programs);
+    third.pg_bin_dir.clone_from(&programs);
+    let server = primary(&first).await;
+    let mut successor = supervisor(second.clone());
+    let mut standby = supervisor(third.clone());
+    for (id, node) in [(2, &mut successor), (3, &mut standby)] {
+        server.create_replication_slot(id).await.unwrap();
+        let stays = Deposal::never();
+        let follows = node.demote(address(&first), TERMS, stays);
+        follows.await.unwrap();
+    }
+    std::fs::remove_file(programs.join("cloned")).unwrap();
+    insert(&server, 0..3).await;
+    // A recovery that is to end where it is consistent does so after a commit,
+    // or as it reads the next record. So no commit is to be the last.
+    let no_commit = "SELECT pg_logical_emit_message(false, '', 'x')";
+    server.execute_sql(no_commit).await.unwrap();
+    stops_in_a_record(&server, &first, &standby).await;
+    crash(server, &first);
+
+    successor.promote("").await.unwrap();
+    successor.set_readonly(false).await.unwrap();
+    successor.create_replication_slot(3).await.unwrap();
+    insert(&successor, 3..6).await;
+    let half = "SELECT count(*) WHERE pg_last_wal_receive_lsn() > pg_last_wal_replay_lsn()";
+    assert_eq!(count(&standby, half).await, 1, "the record was whole");
+    let kept = third.pg_data_dir.join("kept");
+    std::fs::write(&kept, "").unwrap();
+    comes_to_follow(&mut standby, &successor, address(&second)).await;
+    assert!(kept.exists(), "its directory was replaced");
+    assert!(!programs.join("cloned").exists(), "it was cloned");
+    assert_eq!(count(&standby, "SELECT count(*) FROM t").await, 6);
+    standby.stop().await.unwrap();
+    successor.stop().await.unwrap();
 }
 
 /// How the old timeline ends on a standby that is promoted.

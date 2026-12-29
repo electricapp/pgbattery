@@ -152,7 +152,7 @@ const fn former_primary_action(timeline: TimelineCheck) -> FormerPrimaryAction {
 #[must_use]
 pub const fn action_to_step_down(standing: WalStanding) -> FormerPrimaryAction {
     match standing {
-        WalStanding::On | WalStanding::Short => FormerPrimaryAction::Stop,
+        WalStanding::On | WalStanding::Short | WalStanding::Unreplayed => FormerPrimaryAction::Stop,
         WalStanding::Past(divergence) => FormerPrimaryAction::Rewind(divergence),
         WalStanding::Unplaced | WalStanding::Unknown => FormerPrimaryAction::Defer,
     }
@@ -160,7 +160,7 @@ pub const fn action_to_step_down(standing: WalStanding) -> FormerPrimaryAction {
 
 /// What the demote path should do once we have probed local + leader state.
 ///
-/// Computed by [`Supervisor::decide_standby_action`] — extracting the
+/// Computed by `Supervisor::decide_standby_action` — extracting the
 /// outcomes from the decision tree keeps `demote()` short and makes the
 /// truth table grep-able. The simulation goes by it too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,12 +181,14 @@ pub enum StandbyAction {
     /// This standby holds WAL the leader's history does not have — `pg_rewind`
     /// a copy of it, or follow nobody if that may cost more than the RPO allows.
     Rewind(Divergence),
-    /// This standby is headed for a promotion that came to nothing — restart
-    /// it without that one's history. See [`Supervisor::dead_branches`].
+    /// This standby is headed where the leader did not go — restart it, which
+    /// drops the beginning of a record ([`WalStanding::Unreplayed`]), without the
+    /// history of any promotion that came to nothing
+    /// (`Supervisor::dead_branches`).
     TurnBack,
     /// The leader no longer holds WAL this standby still needs, or this node
     /// lost WAL as a primary — discard the directory and clone the leader's.
-    /// See [`streaming_gap_action`] and [`WalStanding::Short`].
+    /// See `streaming_gap_action` and [`WalStanding::Short`].
     Reprovision,
 }
 
@@ -197,6 +199,7 @@ pub const fn action_to_follow(standing: WalStanding) -> StandbyAction {
     match standing {
         WalStanding::On => StandbyAction::Repoint,
         WalStanding::Past(divergence) => StandbyAction::Rewind(divergence),
+        WalStanding::Unreplayed => StandbyAction::TurnBack,
         WalStanding::Short => StandbyAction::Reprovision,
         WalStanding::Unplaced => StandbyAction::Attach,
         WalStanding::Unknown => StandbyAction::Defer,
@@ -1396,6 +1399,10 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
         assert_eq!(
             action_to_follow(WalStanding::Past(divergence)),
             StandbyAction::Rewind(divergence)
+        );
+        assert_eq!(
+            action_to_follow(WalStanding::Unreplayed),
+            StandbyAction::TurnBack
         );
         assert_eq!(
             action_to_follow(WalStanding::Short),
