@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::process::Output;
 use std::time::Duration;
 
 use pgbattery_core::constants::PG_CONTROLDATA_TIMEOUT_MS;
@@ -114,51 +115,37 @@ pub(super) struct Checkpoint {
     pub timeline: String,
 }
 
-/// The last checkpoint in the control file.
+/// The last checkpoint in the control file; `None` for a file that names none.
+/// Where `PostgreSQL` cannot read it either, its start says so.
 ///
 /// # Errors
-/// `pg_controldata` failed, timed out, or left a field out.
+/// `pg_controldata` did not answer.
 pub(super) async fn read_last_checkpoint(
     pg_bin_dir: &Path,
     pg_data_dir: &Path,
-) -> Result<Checkpoint> {
-    let stdout = run_pg_controldata(pg_bin_dir, pg_data_dir).await?;
+) -> Result<Option<Checkpoint>> {
+    let output = ask_pg_controldata(pg_bin_dir, pg_data_dir).await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let fields = parse_controldata_fields(&stdout);
-    let field = |name: &str| {
-        let value = fields.get(name).map(|value| (*value).to_owned());
-        value.ok_or_else(|| Error::Postgres(format!("pg_controldata names no {name}")))
+    let field = |name: &str| fields.get(name).map(|value| (*value).to_owned());
+    let last = || {
+        Some(Checkpoint {
+            shut_down: field("Database cluster state")? == "shut down",
+            redo: field("Latest checkpoint's REDO location")?,
+            timeline: field("Latest checkpoint's TimeLineID")?,
+        })
     };
-    Ok(Checkpoint {
-        shut_down: field("Database cluster state")? == "shut down",
-        redo: field("Latest checkpoint's REDO location")?,
-        timeline: field("Latest checkpoint's TimeLineID")?,
-    })
+    let last = output.status.success().then(last).flatten();
+    if last.is_none() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!(status = %output.status, %said, "The control file names no checkpoint");
+    }
+    Ok(last)
 }
 
-/// `pg_controldata`'s report on `pg_data_dir`, bounded: a pure read of the
-/// control file, so a timeout means the volume is frozen.
+/// `pg_controldata`'s report on `pg_data_dir`.
 async fn run_pg_controldata(pg_bin_dir: &Path, pg_data_dir: &Path) -> Result<String> {
-    let mut command = Command::new(pg_bin_dir.join("pg_controldata"));
-    command.env("LC_ALL", "C").arg("-D").arg(pg_data_dir);
-    let output = match tokio::time::timeout(
-        Duration::from_millis(PG_CONTROLDATA_TIMEOUT_MS),
-        program::output(&mut command),
-    )
-    .await
-    {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            return Err(Error::Postgres(format!(
-                "Failed to run pg_controldata: {e}"
-            )));
-        }
-        Err(_) => {
-            metrics::counter!("pgbattery_pg_controldata_timeouts").increment(1);
-            return Err(Error::Postgres(format!(
-                "pg_controldata exceeded {PG_CONTROLDATA_TIMEOUT_MS} ms (data directory may be on a frozen volume)"
-            )));
-        }
-    };
+    let output = ask_pg_controldata(pg_bin_dir, pg_data_dir).await?;
     if !output.status.success() {
         return Err(Error::Postgres(format!(
             "pg_controldata failed: {}",
@@ -166,6 +153,30 @@ async fn run_pg_controldata(pg_bin_dir: &Path, pg_data_dir: &Path) -> Result<Str
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whatever `pg_controldata` says of `pg_data_dir`, bounded: a pure read of the
+/// control file, so a timeout means the volume is frozen.
+async fn ask_pg_controldata(pg_bin_dir: &Path, pg_data_dir: &Path) -> Result<Output> {
+    let mut command = Command::new(pg_bin_dir.join("pg_controldata"));
+    command.env("LC_ALL", "C").arg("-D").arg(pg_data_dir);
+    match tokio::time::timeout(
+        Duration::from_millis(PG_CONTROLDATA_TIMEOUT_MS),
+        program::output(&mut command),
+    )
+    .await
+    {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(Error::Postgres(format!(
+            "Failed to run pg_controldata: {e}"
+        ))),
+        Err(_) => {
+            metrics::counter!("pgbattery_pg_controldata_timeouts").increment(1);
+            Err(Error::Postgres(format!(
+                "pg_controldata exceeded {PG_CONTROLDATA_TIMEOUT_MS} ms (data directory may be on a frozen volume)"
+            )))
+        }
+    }
 }
 
 pub(super) fn parse_controldata_fields(output: &str) -> HashMap<&str, &str> {

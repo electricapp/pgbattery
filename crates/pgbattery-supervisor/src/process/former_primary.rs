@@ -33,34 +33,31 @@ impl Supervisor {
     ///
     /// One that shut down wrote its last record itself and recovers nothing, so
     /// it stays what it was: a restarted leader, a new cluster, a server that
-    /// `pg_upgrade` just made.
+    /// `pg_upgrade` just made. Its control file says so. One that names no
+    /// checkpoint does not, and a standby is safe whatever stopped it.
     ///
     /// One that could not serve as a standby recovers in place first. The
     /// checkpoint it ends with tells the standby that nothing was running, and
     /// hides where the WAL ended, so that is on record before.
     ///
     /// # Errors
-    /// The directory could not be made a standby's.
+    /// Nobody said how the last server stopped, or the directory could not be
+    /// made a standby's.
     pub(super) async fn hold_crashed_primary_in_recovery(&self) -> Result<()> {
         let (bin, data) = (&self.config.pg_bin_dir, &self.config.pg_data_dir);
         let signal = data.join("standby.signal");
         if signal.exists() {
             return Ok(());
         }
-        let last = match read_last_checkpoint(bin, data).await {
-            Ok(last) => last,
-            // The start is what reports a control file that cannot be read.
-            Err(e) => {
-                tracing::warn!(error = %e, "Could not read how the last server stopped");
-                return Ok(());
-            }
-        };
+        let last = read_last_checkpoint(bin, data).await?;
         // On record already, it died on its way through here.
         let ended = self.recovered_from().await?;
-        if last.shut_down && ended.is_none() {
+        if last.as_ref().is_some_and(|last| last.shut_down) && ended.is_none() {
             return Ok(());
         }
-        if !last.shut_down && (ended.is_some() || !standby_would_serve(bin, data, &last).await) {
+        if let Some(last) = last.filter(|last| !last.shut_down)
+            && (ended.is_some() || !standby_would_serve(bin, data, &last).await)
+        {
             let ended = match ended {
                 Some(ended) => Some(ended),
                 None => self.end_of_wal(&last).await,
@@ -254,7 +251,7 @@ fn lists_all_running(record: &str) -> Option<bool> {
 )]
 mod tests {
     use super::*;
-    use crate::process::fakes::supervisor_running;
+    use crate::process::fakes::{stand_in, supervisor_running};
 
     const COMPLETE: &str = "rmgr: Standby     len (rec/tot):     50/    50, tx:          0, \
         lsn: 0/017B4690, prev 0/017B4618, desc: RUNNING_XACTS nextXid 794 \
@@ -324,6 +321,23 @@ mod tests {
         }
     }
 
+    /// Opened as a primary it writes past the WAL it held. What cannot tell how
+    /// its last server stopped is no word that it shut down.
+    #[tokio::test]
+    async fn a_primary_is_not_opened_for_want_of_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = left_in(dir.path(), "in production", &[COMPLETE]);
+        let program = dir.path().join("pg_controldata");
+
+        std::fs::remove_file(&program).unwrap();
+        let held = supervisor.hold_crashed_primary_in_recovery().await;
+        assert!(held.is_err(), "nobody answered, and it is started");
+
+        stand_in(&program, "echo 'could not read the file' >&2; exit 1");
+        supervisor.hold_crashed_primary_in_recovery().await.unwrap();
+        assert!(supervisor.crashed_as_primary().await);
+    }
+
     /// Such a standby takes no session until a primary streams to it. After a
     /// power loss of the whole cluster there is none.
     #[tokio::test]
@@ -391,7 +405,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let supervisor = left_in(dir.path(), "in production", &[OVERFLOWED]);
         let last = read_last_checkpoint(dir.path(), &supervisor.config.pg_data_dir);
-        let last = last.await.unwrap();
+        let last = last.await.unwrap().unwrap();
         assert_eq!(supervisor.end_of_wal(&last).await, Some(END));
         std::fs::write(dir.path().join("data/pg_wal/00000002.history"), "").unwrap();
         assert_eq!(supervisor.end_of_wal(&last).await, None);

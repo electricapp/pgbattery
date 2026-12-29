@@ -160,16 +160,12 @@ impl Supervisor {
     /// it to. Without that history it opens on what it holds, and can say so.
     ///
     /// # Errors
-    /// `pg_wal` could not be read, or a history not removed.
+    /// Nobody said where recovery begins, `pg_wal` could not be read, or a
+    /// history not removed.
     async fn forget_timelines_outrun(&self) -> Result<()> {
         let (bin, data) = (&self.config.pg_bin_dir, &self.config.pg_data_dir);
-        let last = match read_last_checkpoint(bin, data).await {
-            Ok(last) => last,
-            // The start is what reports a control file that cannot be read.
-            Err(e) => {
-                tracing::warn!(error = %e, "Could not read where recovery begins");
-                return Ok(());
-            }
+        let Some(last) = read_last_checkpoint(bin, data).await? else {
+            return Ok(());
         };
         let own: u32 = last.timeline.parse().unwrap_or(u32::MAX);
         for timeline in (own.saturating_add(1)..=self.newest_timeline_history().await?).rev() {
@@ -204,7 +200,7 @@ impl Supervisor {
     /// no start opens on the rest. `None` if that cannot be told.
     pub(super) async fn lacks_wal(&self, pages: &WalHistory) -> Option<bool> {
         let last = read_last_checkpoint(&self.config.pg_bin_dir, &self.config.pg_data_dir);
-        let last = last.await.ok()?;
+        let last = last.await.ok()??;
         let points = [pages.left.as_slice(), &[pages.end]].concat();
         let parts = self.parts_from(&last, &points, pages).await?;
         Some(parts == Ordering::Less)

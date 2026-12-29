@@ -1162,6 +1162,7 @@ pub(crate) mod tests {
         stand_in(&dir.path().join("postgres"), postgres);
         let is_ready = "test -s \"$(dirname \"$0\")/postgres.pid\"";
         stand_in(&dir.path().join("pg_isready"), is_ready);
+        stand_in(&dir.path().join("pg_controldata"), "exit 1");
         let store = Arc::new(RedbLogStorage::new(dir.path().join("raft.db")).unwrap());
         let config = app_in(dir.path()).config.supervisor_config();
         let mut supervisor = Supervisor::new(config, store);

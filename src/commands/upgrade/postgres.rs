@@ -3475,6 +3475,7 @@ backup_dir = \"/var/backups/pgbattery\"
                     "case \"$*\" in *' -C '*) ;; *) exec sleep 600 ;; esac",
                 ),
                 ("pg_isready", ""),
+                ("pg_controldata", "exit 1"),
             ] {
                 stand_in(&dir.path().join(program), script);
             }

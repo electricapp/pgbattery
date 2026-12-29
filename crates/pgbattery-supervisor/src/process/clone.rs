@@ -213,8 +213,12 @@ impl Supervisor {
         copying.await?;
         spaces::all_beside(&incoming.dir)?;
         let last = read_last_checkpoint(programs, &incoming.dir).await?;
-        let begins = last.timeline.parse().ok().zip(parse_lsn(&last.redo));
-        let begins = begins.map(|(timeline, lsn)| WalEnd { timeline, lsn });
+        let begins = last.and_then(|last| {
+            Some(WalEnd {
+                timeline: last.timeline.parse().ok()?,
+                lsn: parse_lsn(&last.redo)?,
+            })
+        });
         if begins.is_none_or(|begins| begins < had.end) {
             return Err(Error::Postgres(format!(
                 "the clone of {source} begins at {begins:?}, before {:?}, where that one's WAL \

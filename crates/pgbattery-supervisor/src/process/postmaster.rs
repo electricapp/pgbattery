@@ -757,7 +757,11 @@ mod tests {
         // It keeps the configuration it is started with, and exits.
         let postgres = "case \"$*\" in *' -C '*) exit 0 ;; esac\n\
                         cp \"$2/postgresql.auto.conf\" \"$(dirname \"$0\")/began\"; exit 1";
-        let programs = [("postgres", postgres), ("pg_isready", "exit 2")];
+        let programs = [
+            ("postgres", postgres),
+            ("pg_isready", "exit 2"),
+            ("pg_controldata", "exit 1"),
+        ];
         let mut supervisor = super::super::fakes::supervisor_running(dir.path(), &programs);
         let data = dir.path().join("data");
         std::fs::create_dir(data.join("global")).unwrap();

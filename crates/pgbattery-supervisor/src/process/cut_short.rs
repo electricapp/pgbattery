@@ -194,7 +194,8 @@ mod tests {
     #[tokio::test]
     async fn a_file_that_cannot_be_read_is_no_refusal() {
         let dir = tempfile::tempdir().unwrap();
-        let mut supervisor = super::super::fakes::supervisor_running(dir.path(), &[]);
+        let programs = [("pg_controldata", "exit 1")];
+        let mut supervisor = super::super::fakes::supervisor_running(dir.path(), &programs);
         let data = dir.path().join("data");
         let file = forked(&data, FORK, None);
         std::fs::remove_file(&file).unwrap();
