@@ -170,6 +170,7 @@ impl PgPaths {
         crate::supervisor::ServerAt {
             programs: &self.bin_dir,
             data_dir: &self.data_dir,
+            host: crate::supervisor::ServerAt::THIS_HOST,
             port: self.port,
             user: &self.user,
         }

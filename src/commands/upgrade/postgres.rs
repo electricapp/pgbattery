@@ -12,7 +12,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -1769,16 +1768,6 @@ async fn prove_backup_restore_in(
     Ok(())
 }
 
-/// A free localhost TCP port for a throwaway scratch postmaster.
-///
-/// Probed, not fixed: a hardcoded port collides with whatever else runs on
-/// the host (a second preflight included) and fails the proof spuriously.
-fn free_local_port() -> Result<u16> {
-    let listener =
-        std::net::TcpListener::bind(("127.0.0.1", 0)).context("probing for a free local port")?;
-    Ok(listener.local_addr()?.port())
-}
-
 /// Restore the dump at `dump_path` as an operator would, into an empty server,
 /// and look for each of `databases` there.
 async fn prove_dump_restore(
@@ -1790,13 +1779,13 @@ async fn prove_dump_restore(
 ) -> Result<()> {
     let data = scratch.join("data");
     initdb_simple(bindir, &data).await?;
-    let port = free_local_port()?;
-    start_postgres_temp(bindir, &data, port).await?;
+    start_scratch(bindir, &data, scratch).await?;
     let restored = async {
         let empty = backup.elsewhere(ServerAt {
             programs: bindir,
             data_dir: &data,
-            port,
+            host: scratch.to_str().context("a scratch directory of no name")?,
+            port: SCRATCH_PORT,
             user: PG_SUPERUSER,
         });
         let name = dump_path.file_name().and_then(|name| name.to_str());
@@ -1810,7 +1799,7 @@ async fn prove_dump_restore(
         Ok(())
     };
     let restored = restored.await;
-    drop(stop_postgres_temp(bindir, &data).await);
+    drop(stop_scratch(bindir, &data).await);
     restored
 }
 
@@ -1838,15 +1827,14 @@ async fn prove_full_backup_start(
         // Remove standby.signal so we can start read-write briefly.
         drop(fs::remove_file(data.join("standby.signal")));
         keep_to_itself(&data)?;
-        let port = free_local_port()?;
-        start_postgres_temp(bindir, &data, port).await?;
+        start_scratch(bindir, &data, scratch).await?;
         let psql = bindir.join("psql");
         let write = Command::new(&psql)
+            .arg("-h")
+            .arg(scratch)
             .args([
-                "-h",
-                "127.0.0.1",
                 "-p",
-                &port.to_string(),
+                &SCRATCH_PORT.to_string(),
                 "-U",
                 "postgres",
                 "-d",
@@ -1856,7 +1844,7 @@ async fn prove_full_backup_start(
             ])
             .status()
             .await?;
-        drop(stop_postgres_temp(bindir, &data).await);
+        drop(stop_scratch(bindir, &data).await);
         if !write.success() {
             bail!("Restored full backup did not accept a query");
         }
@@ -1918,42 +1906,48 @@ async fn initdb_simple(bindir: &Path, data: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn start_postgres_temp(bindir: &Path, data: &Path, port: u16) -> Result<()> {
-    // postgresql.conf overrides via -c
+/// In the name of a scratch server's socket.
+const SCRATCH_PORT: u16 = 5432;
+
+/// Start a server for a moment on `data`, which may be a copy of the live
+/// database. The one way in is its socket in `work`, for this user alone, so it
+/// asks for no password and needs no port that somebody else may take.
+async fn start_scratch(bindir: &Path, data: &Path, work: &Path) -> Result<()> {
+    let (rules, log) = (work.join("scratch_hba.conf"), work.join("scratch.log"));
+    fs::write(&rules, "local all all trust\n")?;
+    let options = format!(
+        "-p {SCRATCH_PORT} -c listen_addresses= -c unix_socket_permissions=0700 \
+         -c unix_socket_directories='{}' -c hba_file='{}'",
+        work.display(),
+        rules.display()
+    );
     let status = Command::new(bindir.join("pg_ctl"))
-        .args([
-            "-D",
-            &data.display().to_string(),
-            "-o",
-            &format!("-p {port} -c listen_addresses=127.0.0.1"),
-            "-w",
-            "start",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .arg("-D")
+        .arg(data)
+        .args(["-o", &options, "-l"])
+        .arg(&log)
+        .args(["-w", "start"])
         .status()
         .await
         .context("pg_ctl start")?;
     if !status.success() {
-        bail!("pg_ctl start failed on scratch at port {port}");
+        let log = fs::read_to_string(&log).unwrap_or_default();
+        bail!("no server starts on {}:\n{log}", data.display());
     }
     Ok(())
 }
 
-async fn stop_postgres_temp(bindir: &Path, data: &Path) -> Result<()> {
-    drop(
-        Command::new(bindir.join("pg_ctl"))
-            .args([
-                "-D",
-                &data.display().to_string(),
-                "-m",
-                "fast",
-                "-w",
-                "stop",
-            ])
-            .status()
-            .await,
-    );
+async fn stop_scratch(bindir: &Path, data: &Path) -> Result<()> {
+    let status = Command::new(bindir.join("pg_ctl"))
+        .arg("-D")
+        .arg(data)
+        .args(["-m", "fast", "-w", "stop"])
+        .status()
+        .await
+        .context("pg_ctl stop")?;
+    if !status.success() {
+        bail!("the server on {} did not stop", data.display());
+    }
     Ok(())
 }
 
@@ -1999,48 +1993,10 @@ async fn run_pg_upgrade_check(
     drop(fs::remove_file(old_data.join("standby.signal")));
     keep_to_itself(&old_data)?;
 
-    // Bring the copy up on an ephemeral port and stop cleanly so pg_control
-    // reports "shut down" rather than "in production".
-    let check_port = free_local_port()?;
-    let sock_dir = work.join("check_sockets");
-    fs::create_dir_all(&sock_dir)?;
-    let pg_ctl = old_bindir.join("pg_ctl");
-    let start = Command::new(&pg_ctl)
-        .args([
-            "-D",
-            &old_data.display().to_string(),
-            "-o",
-            &format!(
-                "-p {check_port} -c listen_addresses=127.0.0.1 -c unix_socket_directories={}",
-                sock_dir.display()
-            ),
-            "-l",
-            &work.join("check_old.log").display().to_string(),
-            "start",
-            "-w",
-        ])
-        .status()
-        .await
-        .context("pg_ctl start check_old")?;
-    if !start.success() {
-        let log = fs::read_to_string(work.join("check_old.log")).unwrap_or_default();
-        bail!("failed to start basebackup copy for clean shutdown:\n{log}");
-    }
-    let stop = Command::new(&pg_ctl)
-        .args([
-            "-D",
-            &old_data.display().to_string(),
-            "stop",
-            "-m",
-            "fast",
-            "-w",
-        ])
-        .status()
-        .await
-        .context("pg_ctl stop check_old")?;
-    if !stop.success() {
-        bail!("failed to stop basebackup copy cleanly before pg_upgrade --check");
-    }
+    // Bring the copy up and stop it cleanly, so pg_control reports "shut down"
+    // rather than "in production".
+    start_scratch(old_bindir, &old_data, work).await?;
+    stop_scratch(old_bindir, &old_data).await?;
 
     // initdb new cluster with matching parameters.
     let mut cmd = Command::new(new_bindir.join("initdb"));
@@ -3536,9 +3492,10 @@ backup_dir = \"/var/backups/pgbattery\"
         }
     }
 
-    /// Its WAL would take the place of the live server's in the archive.
+    /// Its WAL would take the place of the live server's in the archive. Nor does
+    /// it let anybody in from the network, to data that is still the cluster's.
     #[tokio::test]
-    async fn a_server_on_a_copy_of_the_database_archives_nothing() {
+    async fn a_server_on_a_copy_of_the_database_keeps_to_itself() {
         let dir = tempfile::tempdir().unwrap();
         let live = fake_datadir(dir.path(), "live", 18, true);
         // The last word on a setting, as the server has it.
@@ -3549,7 +3506,8 @@ backup_dir = \"/var/backups/pgbattery\"
         // `-D <directory>` comes first for each of them.
         let copies = format!("cp -R '{}' \"$2\"", live.display());
         let started = "case \"$*\" in *start*) \
-                       cat \"$2/postgresql.auto.conf\" >> \"$0.settings\"; echo -- >> \"$0.settings\" \
+                       cat \"$2/postgresql.auto.conf\" >> \"$0.settings\"; echo \"$4\" >> \"$0.settings\"; \
+                       echo -- >> \"$0.settings\" \
                        ;; esac";
         for (program, script) in [
             ("pg_basebackup", copies.as_str()),
@@ -3590,6 +3548,7 @@ backup_dir = \"/var/backups/pgbattery\"
                 .lines()
                 .rfind(|line| line.starts_with("archive_mode"));
             assert_eq!(archives, Some("archive_mode = off"), "{server}");
+            assert!(server.contains("-c listen_addresses= "), "{server}");
         }
     }
 

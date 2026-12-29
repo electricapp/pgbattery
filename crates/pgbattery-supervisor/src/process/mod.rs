@@ -251,6 +251,7 @@ impl Supervisor {
         ServerAt {
             programs: &self.config.pg_bin_dir,
             data_dir: &self.config.pg_data_dir,
+            host: ServerAt::THIS_HOST,
             port: self.config.pg_port,
             user: &self.config.pg_user,
         }

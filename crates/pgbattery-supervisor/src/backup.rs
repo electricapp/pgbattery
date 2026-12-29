@@ -48,8 +48,15 @@ const COPY_BUF: usize = 64 * 1024;
 pub struct ServerAt<'a> {
     pub programs: &'a Path,
     pub data_dir: &'a Path,
+    /// An address, or the directory of its socket.
+    pub host: &'a str,
     pub port: u16,
     pub user: &'a str,
+}
+
+impl ServerAt<'_> {
+    /// Where a node reaches its own server.
+    pub const THIS_HOST: &'static str = crate::session::LOCAL;
 }
 
 /// Which local backups a node makes, and where it keeps them.
@@ -201,7 +208,7 @@ impl<'a> Backups<'a> {
 
         let mut cmd = Command::new(&pg_basebackup);
         cmd.arg("-h")
-            .arg("localhost")
+            .arg(self.server.host)
             .arg("-p")
             .arg(self.server.port.to_string())
             .arg("-U")
@@ -344,7 +351,7 @@ impl<'a> Backups<'a> {
     async fn ask(&self, sql: &str) -> Result<String> {
         let mut cmd = Command::new(self.server.programs.join("psql"));
         cmd.arg("-h")
-            .arg("localhost")
+            .arg(self.server.host)
             .arg("-p")
             .arg(self.server.port.to_string())
             .arg("-U")
@@ -398,7 +405,7 @@ impl<'a> Backups<'a> {
 
         let mut cmd = Command::new(self.server.programs.join("pg_dumpall"));
         cmd.arg("-h")
-            .arg("localhost")
+            .arg(self.server.host)
             .arg("-p")
             .arg(self.server.port.to_string())
             .arg("-U")
@@ -637,7 +644,7 @@ impl Backups<'_> {
         // Build psql command
         let mut cmd = Command::new(&psql);
         cmd.arg("-h")
-            .arg("localhost")
+            .arg(self.server.host)
             .arg("-p")
             .arg(self.server.port.to_string())
             .arg("-U")
@@ -867,7 +874,7 @@ impl Backups<'_> {
         let pg_isready = self.server.programs.join("pg_isready");
         let mut cmd = Command::new(&pg_isready);
         cmd.arg("-h")
-            .arg("localhost")
+            .arg(self.server.host)
             .arg("-p")
             .arg(self.server.port.to_string())
             .arg("-U")
@@ -2354,6 +2361,7 @@ mod tests {
         let backups = manager.of(ServerAt {
             programs: &bin_dir,
             data_dir: &data,
+            host: ServerAt::THIS_HOST,
             port: 5432,
             user: "post-gres",
         });
@@ -2422,6 +2430,7 @@ mod tests {
         let backups = manager.of(ServerAt {
             programs: &bin_dir,
             data_dir: &data,
+            host: ServerAt::THIS_HOST,
             port: 5432,
             user: "postgres",
         });
@@ -2465,6 +2474,7 @@ mod tests {
         let backups = manager.of(ServerAt {
             programs: dir.path(),
             data_dir: &data,
+            host: ServerAt::THIS_HOST,
             port: 5432,
             user: "postgres",
         });
@@ -2514,6 +2524,7 @@ mod tests {
         let backups = manager.of(ServerAt {
             programs: &bin_dir,
             data_dir: &data_dir,
+            host: ServerAt::THIS_HOST,
             port: 5432,
             user: "postgres",
         });
@@ -2593,6 +2604,7 @@ mod tests {
         let backups = manager.of(ServerAt {
             programs: &bin_dir,
             data_dir: &data_dir,
+            host: ServerAt::THIS_HOST,
             port: 5432,
             user: "postgres",
         });
@@ -2620,6 +2632,7 @@ mod tests {
         let backups = manager.of(ServerAt {
             programs: &programs,
             data_dir: &data_dir,
+            host: ServerAt::THIS_HOST,
             port: 5432,
             user: "postgres",
         });
