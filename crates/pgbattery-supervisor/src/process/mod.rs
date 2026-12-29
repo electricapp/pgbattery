@@ -40,6 +40,7 @@ mod server_process;
 mod settle;
 mod spaces;
 mod standing;
+pub(crate) mod sync_name;
 mod timelines;
 mod upstream;
 mod whereabouts;

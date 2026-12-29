@@ -795,7 +795,8 @@ mod tests {
         std::fs::write(&conf, kept).unwrap();
         let supervisor = supervisor_on(dir.path().to_path_buf());
         let leader = "127.0.0.1:5434".parse().unwrap();
-        assert!(supervisor.configure_standby(leader).await.is_err());
+        let configured = supervisor.configure_standby(leader, Some(1)).await;
+        assert!(configured.is_err());
         assert_eq!(std::fs::read(&conf).unwrap(), kept);
     }
 

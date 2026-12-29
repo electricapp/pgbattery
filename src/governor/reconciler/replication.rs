@@ -82,7 +82,7 @@ pub(super) fn first(required: usize, names: &[String]) -> String {
     }
 }
 
-/// `application_name` of every voter but this node, sorted.
+/// The name in a sync list of every voter but this node, sorted.
 pub(crate) fn peer_voter_names(voter_ids: &HashSet<NodeId>, self_id: NodeId) -> Vec<String> {
     application_names(voter_ids.iter().filter(|id| **id != self_id))
 }

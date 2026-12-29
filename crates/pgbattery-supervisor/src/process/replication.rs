@@ -7,6 +7,7 @@ use std::time::Duration;
 use pgbattery_core::{Error, NodeId, ReplicationSlot, Result, parse_lsn};
 use tokio::time::sleep;
 
+use super::sync_name::{self, WRITTEN_TIMELINE};
 use super::{Supervisor, validate_pg_identifier};
 
 /// Whether two `synchronous_standby_names` values are semantically equal.
@@ -140,7 +141,8 @@ impl SyncState {
 /// Used to monitor replication health and compute lag metrics.
 #[derive(Debug, Clone)]
 pub struct ReplicationStat {
-    /// Standby's `application_name` (e.g., "`pgbattery_node_2`")
+    /// The member that streams (e.g., "`pgbattery_node_2`"), without the
+    /// timeline its `application_name` has
     pub application_name: String,
     /// Replication state
     pub state: ReplicationState,
@@ -411,13 +413,16 @@ impl Supervisor {
             .map_err(|_| Error::Postgres(format!("Unexpected standby count: {count:?}")))
     }
 
-    /// Get current replication statistics.
+    /// Current replication statistics of the members this primary's sync list can
+    /// count (`sync_name`).
     ///
     /// # Errors
     /// Returns an error if the `pg_stat_replication` query fails.
     pub async fn get_replication_stats(&self) -> Result<Vec<ReplicationStat>> {
-        let sql = r"
+        let sql = format!(
+            "
             SELECT
+                {WRITTEN_TIMELINE} as written,
                 application_name,
                 state,
                 -- Use pg_current_wal_lsn() not sent_lsn: during reconnect, sent_lsn < replay_lsn gives negative lag
@@ -428,9 +433,10 @@ impl Supervisor {
                 pg_wal_lsn_diff(pg_current_wal_flush_lsn(), '0/0') as primary_flushed
             FROM pg_stat_replication
             WHERE application_name LIKE 'pgbattery_node_%'
-        ";
+        "
+        );
 
-        let output = self.execute_sql(sql).await?;
+        let output = self.execute_sql(&sql).await?;
         let mut stats = Vec::new();
 
         for line in output.lines() {
@@ -447,7 +453,16 @@ impl Supervisor {
                     ))
                 })
             };
-            let application_name = field("application_name")?;
+            let written = field("written")?;
+            let written = written.parse().map_err(|e| {
+                Error::Postgres(format!(
+                    "Invalid timeline '{written}' in pg_stat_replication row: {e}"
+                ))
+            })?;
+            let name = field("application_name")?;
+            let Some(application_name) = sync_name::member_on(name, written) else {
+                continue;
+            };
             let state_str = field("state")?;
             let lag_bytes = wal_bytes("lag_bytes", field("lag_bytes")?)?;
             let lag_seconds_str = field("lag_seconds")?;
@@ -510,7 +525,29 @@ impl Supervisor {
         Ok((live.trim().to_string(), on_reload.trim().to_string()))
     }
 
-    /// Set `synchronous_standby_names` dynamically (idempotent).
+    /// Set `synchronous_standby_names` dynamically (idempotent), for the
+    /// timeline this primary writes on (`sync_name`).
+    ///
+    /// # Errors
+    /// Returns an error if a list names members and this is no primary, the
+    /// `ALTER SYSTEM` + reload fails, or the live GUC does not reflect the
+    /// requested value within the poll budget.
+    pub async fn set_sync_standby_names(&self, names: &str) -> Result<()> {
+        if !sync_name::names_members(names) {
+            return self.install_sync_list(names).await;
+        }
+        let written = self
+            .execute_sql(&format!("SELECT {WRITTEN_TIMELINE}"))
+            .await?;
+        let timeline = written
+            .trim()
+            .parse()
+            .map_err(|e| Error::Postgres(format!("Unexpected timeline {written:?}: {e}")))?;
+        self.install_sync_list(&sync_name::list_on(names, timeline))
+            .await
+    }
+
+    /// Install a list that says for which timeline it names whom.
     ///
     /// Reads the live GUC and the value the configuration files hold; if both
     /// already match `names` (after canonicalisation), returns without issuing
@@ -529,11 +566,7 @@ impl Supervisor {
     /// requested, poll `SHOW synchronous_standby_names` until it reflects
     /// the new value before returning. That sessions see it does not say that
     /// commits heed it ([`Self::commits_wait_for`]).
-    ///
-    /// # Errors
-    /// Returns an error if the `ALTER SYSTEM` + reload fails, or the live GUC
-    /// does not reflect the requested value within the poll budget.
-    pub async fn set_sync_standby_names(&self, names: &str) -> Result<()> {
+    pub(super) async fn install_sync_list(&self, names: &str) -> Result<()> {
         // Defense-in-depth: validate all application names in the sync standby config
         // Format: "FIRST n (name1, name2, ...)" or "ANY n (name1, name2, ...)"
         // Extract names from within parentheses and validate each one

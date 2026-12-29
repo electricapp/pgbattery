@@ -33,18 +33,6 @@ pub(super) fn with_writes_fenced(existing: &str) -> String {
     with_auto_conf_setting(existing, "default_transaction_read_only", Some("'on'"))
 }
 
-/// How a standby names itself to its leader, before its node id. The leader's
-/// sync list counts it by this name (`governor::reconciler::replication`).
-pub(super) const SYNC_NAME: &str = "application_name=pgbattery_node_";
-
-/// The name in its place that no sync list has.
-const WITHHELD_NAME: &str = "application_name=pgbattery_unplaced_";
-
-/// `postgresql.auto.conf` with the sync name taken out of its conninfo.
-pub(super) fn without_sync_name(existing: &str) -> String {
-    existing.replace(SYNC_NAME, WITHHELD_NAME)
-}
-
 /// `postgresql.auto.conf` that follows nobody.
 pub(super) fn without_upstream(existing: &str) -> String {
     with_auto_conf_setting(existing, "primary_conninfo", None)

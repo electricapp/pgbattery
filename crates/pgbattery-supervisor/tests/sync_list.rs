@@ -102,7 +102,7 @@ async fn a_standby_that_has_reported_nothing_is_not_level() {
         std::path::PathBuf::from(std::env::var("PGBATTERY_PG_BIN_DIR").unwrap())
             .join("pg_basebackup"),
     )
-    .env("PGAPPNAME", "pgbattery_node_2")
+    .env("PGAPPNAME", "pgbattery_node_2_on_1")
     .args(["-h", "127.0.0.1", "-U", "postgres", "--max-rate=32", "-p"])
     .arg(address.port().to_string())
     .arg("-D")
@@ -110,7 +110,7 @@ async fn a_standby_that_has_reported_nothing_is_not_level() {
     .spawn()
     .unwrap();
     let silent = "SELECT count(*) FROM pg_stat_replication \
-                  WHERE application_name = 'pgbattery_node_2' AND flush_lsn IS NULL";
+                  WHERE application_name = 'pgbattery_node_2_on_1' AND flush_lsn IS NULL";
     while primary.execute_sql(silent).await.unwrap().trim() == "0" {
         assert!(connected.try_wait().unwrap().is_none(), "it did not stay");
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -136,7 +136,11 @@ async fn commits_wait_for_a_list_once_the_checkpointer_has_read_it() {
 
     checkpointer(&primary, "STOP").await;
     let shown = primary.commits_wait_for(LIST, None).await.unwrap();
-    assert_eq!(primary.get_sync_standby_names().await.unwrap(), LIST);
+    let live = primary.get_sync_standby_names().await.unwrap();
+    assert_eq!(
+        live,
+        "FIRST 1 (pgbattery_node_2_on_1, pgbattery_node_3_on_1)"
+    );
     let alone = acknowledges_alone(&primary, "early").await;
     assert!(alone, "the fault did not bite");
     assert_eq!(shown, None, "took the list for its effect");

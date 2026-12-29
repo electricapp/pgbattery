@@ -70,8 +70,9 @@ pub(super) enum Ask {
     Follow {
         node: NodeId,
         from: WalEnd,
-        /// Whether it gives the name a sync list counts it by.
-        named: bool,
+        /// The timeline in the name that a sync list counts it by, if it gives
+        /// one.
+        named_on: Option<u32>,
     },
     /// Where the primary's WAL ends, and the way it came there.
     History,
@@ -114,8 +115,9 @@ pub(super) struct Postgres {
     newest_history: u32,
     pub(super) standby: bool,
     upstream: Option<SocketAddr>,
-    /// Whether it follows under the name a sync list counts it by.
-    named: bool,
+    /// The timeline of the leader it follows under the name a sync list counts
+    /// it by, if it does.
+    named_on: Option<u32>,
     readonly: bool,
     sync_names: String,
     slots: HashSet<String>,
@@ -157,8 +159,8 @@ pub(super) struct Server {
     commits_wait: bool,
     started: Duration,
     wal_moved: Arc<Notify>,
-    /// Whether this standby's receiver is streaming.
-    streaming: bool,
+    /// The timeline this standby's receiver is streaming, if it is.
+    streaming: Option<u32>,
     receiver: Option<JoinHandle<()>>,
     postmaster: JoinHandle<()>,
     housekeeper: JoinHandle<()>,
@@ -171,13 +173,21 @@ pub(super) struct Server {
 #[derive(Debug, Clone, Copy)]
 struct Walsender {
     node: NodeId,
-    named: bool,
+    named_on: Option<u32>,
     flushed: u64,
     /// Its WAL is another history's from some point on. `PostgreSQL` cannot
     /// tell; the oracle can.
     diverged: bool,
     /// When its standby last reported.
     heard: Duration,
+}
+
+impl Walsender {
+    /// Whether the sync list of a primary that writes on `timeline` can have its
+    /// name.
+    fn counts_on(&self, timeline: u32) -> bool {
+        self.named_on == Some(timeline)
+    }
 }
 
 struct Commit {
@@ -249,9 +259,10 @@ impl Postgres {
         let (Some((required, names)), Some(server)) = (self.sync_list(), &self.server) else {
             return Vec::new();
         };
+        let written = self.wal.end().timeline;
         let connections = |name: NodeId| {
             let on = server.standbys.iter();
-            on.filter(move |(_, standby)| standby.named && standby.node == name)
+            on.filter(move |(_, standby)| standby.counts_on(written) && standby.node == name)
                 .map(|(connection, _)| *connection)
         };
         names
@@ -303,7 +314,7 @@ impl DataDirectory {
             newest_history: 1,
             standby: node != primary,
             upstream: (node != primary).then(|| pg_addr(primary)),
-            named: false,
+            named_on: None,
             readonly: true,
             sync_names: if node == primary { "" } else { NO_STANDBY }.to_string(),
             slots: HashSet::new(),
@@ -399,8 +410,10 @@ impl DataDirectory {
         let Some(server) = &pg.server else {
             return 0;
         };
-        let named = server.standbys.values().filter(|standby| standby.named);
-        let nodes: HashSet<NodeId> = named.map(|standby| standby.node).collect();
+        let written = pg.wal.end().timeline;
+        let standbys = server.standbys.values();
+        let counted = standbys.filter(|standby| standby.counts_on(written));
+        let nodes: HashSet<NodeId> = counted.map(|standby| standby.node).collect();
         nodes.len()
     }
 
@@ -442,7 +455,7 @@ fn standing_by_numbers(ours: &WalHistory, theirs: &WalHistory, following: bool) 
     let same_timeline = ours.end.timeline == theirs.end.timeline;
     let behind = ours.end.lsn <= theirs.end.lsn;
     if same_timeline && behind || !following && (same_timeline || behind) {
-        return WalStanding::On;
+        return WalStanding::On(theirs.end.timeline);
     }
     match ours.fork_with(theirs) {
         Some(fork) if fork < ours.end => WalStanding::Past(Divergence {
@@ -597,7 +610,7 @@ impl Pg {
             commits_wait: !pg.sync_names.is_empty(),
             started: self.clock.elapsed(),
             wal_moved: Arc::new(Notify::new()),
-            streaming: false,
+            streaming: None,
             receiver: upstream.map(|upstream| tokio::spawn(self.clone().receive(upstream))),
             postmaster: tokio::spawn(self.clone().accept()),
             housekeeper: tokio::spawn(self.clone().keep_house()),
@@ -642,10 +655,16 @@ impl Pg {
     async fn serve(&self, connection: u64, mut stream: Stream) -> io::Result<()> {
         let ask = stream.recv().await?;
         self.takes(1..4).await;
-        if let Ask::Follow { node, from, named } = ask {
+        if let Ask::Follow {
+            node,
+            from,
+            named_on,
+        } = ask
+        {
+            let written = self.data.0.lock().wal.end().timeline;
             let standby = Walsender {
                 node,
-                named,
+                named_on: named_on.map(|on| if self.names_timelines() { on } else { written }),
                 flushed: from.lsn,
                 diverged: false,
                 heard: self.clock.elapsed(),
@@ -772,7 +791,7 @@ impl Pg {
         loop {
             drop(self.stream_from(upstream).await);
             if let Some(server) = self.data.0.lock().server.as_mut() {
-                server.streaming = false;
+                server.streaming = None;
             }
             sleep(RECEIVER_RETRY).await;
         }
@@ -781,12 +800,16 @@ impl Pg {
     async fn stream_from(&self, upstream: SocketAddr) -> io::Result<()> {
         let connect = self.net.connect(self.clock, self.node, upstream);
         let mut stream = timeout(PEER_TIMEOUT, connect).await??;
-        let (from, named) = {
+        let (from, named_on) = {
             let pg = self.data.0.lock();
-            (pg.wal.end(), pg.named)
+            (pg.wal.end(), pg.named_on)
         };
         let node = self.node;
-        stream.send(&Ask::Follow { node, from, named });
+        stream.send(&Ask::Follow {
+            node,
+            from,
+            named_on,
+        });
         let Answer::Following { timeline } = timeout(PEER_TIMEOUT, stream.recv()).await?? else {
             return Err(io::ErrorKind::ConnectionRefused.into());
         };
@@ -797,7 +820,7 @@ impl Pg {
             let Some(server) = pg.server.as_mut() else {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             };
-            server.streaming = true;
+            server.streaming = Some(timeline);
         }
         self.log(format_args!(
             "streams from node{} at {}/{:X}",
@@ -856,7 +879,7 @@ impl Pg {
         pg.upstream = upstream;
         pg.said = pg.said.filter(|_| upstream.is_none());
         if let Some(server) = pg.server.as_mut() {
-            server.streaming = false;
+            server.streaming = None;
             if let Some(receiver) = server.receiver.take() {
                 receiver.abort();
             }
@@ -932,9 +955,9 @@ impl Pg {
         }
     }
 
-    /// Start fenced, following nobody. Only a planted bug has it be `named`, and
-    /// go on with whom it followed.
-    async fn start_up(&self, named: bool) -> Result<()> {
+    /// Start fenced, following nobody, or `on` with its upstream by a name that
+    /// counts: a copy just rewound onto it, and any with a planted bug.
+    async fn start_up(&self, on: bool) -> Result<()> {
         self.takes(200..600).await;
         self.disk.takes_writes().await?;
         if self.over.load(Ordering::Relaxed) {
@@ -942,8 +965,9 @@ impl Pg {
         }
         let mut pg = self.data.0.lock();
         pg.readonly = true;
-        pg.named = named;
-        pg.upstream = pg.upstream.filter(|_| named);
+        // A copy has the histories of its source.
+        pg.named_on = on.then_some(pg.newest_history);
+        pg.upstream = pg.upstream.filter(|_| on);
         self.launch(&mut pg);
         let role = if pg.standby { "standby" } else { "primary" };
         drop(pg);
@@ -955,6 +979,11 @@ impl Pg {
     /// on its leader's history.
     fn shows_history(&self) -> bool {
         self.sabotage != Some(Sabotage::FollowsUnshown)
+    }
+
+    /// Whether that name says for which timeline.
+    fn names_timelines(&self) -> bool {
+        self.shows_history() && self.sabotage != Some(Sabotage::OneNameForAllTimelines)
     }
 
     /// Copy what differs. It ends with the server it is copied from.
@@ -1306,6 +1335,9 @@ impl PgControl for Pg {
             return Ok(Followed::Settled);
         }
         let short = self.given_up().await?.is_some();
+        // One that is short follows without the name, and one name for all
+        // timelines is the right one for any.
+        let by_timeline = !short && self.names_timelines();
         let (standby, following, streaming, (crashed, recovered_from), ours) = self
             .query(|pg| {
                 if self.shows_history() && pg.standby && pg.upstream != Some(leader) {
@@ -1313,13 +1345,15 @@ impl PgControl for Pg {
                     // else adds to this standby's WAL.
                     self.follow(pg, None);
                 }
-                let streaming = pg.server.as_ref().is_some_and(|server| server.streaming);
-                let following = pg.upstream == Some(leader) && (pg.named || short);
+                let streaming = pg.server.as_ref().and_then(|server| server.streaming);
+                let named_on = pg.named_on.or_else(|| short.then_some(0));
+                let following = named_on.filter(|_| pg.upstream == Some(leader));
                 let crash = (pg.crashed, pg.recovered_from);
                 (pg.standby, following, streaming, crash, pg.wal.history())
             })
             .await?;
-        if standby && following && streaming {
+        let streams = |on| streaming.is_some_and(|streaming| !by_timeline || streaming == on);
+        if standby && following.is_some_and(streams) {
             return Ok(Followed::Settled);
         }
         let Some(Answer::History { left, end }) =
@@ -1331,7 +1365,7 @@ impl PgControl for Pg {
         let standing = if self.shows_history() {
             WalStanding::of_node(&ours, crashed, recovered_from, &theirs)
         } else {
-            standing_by_numbers(&ours, &theirs, following)
+            standing_by_numbers(&ours, &theirs, following.is_some())
         };
         if !standby {
             return match action_to_step_down(standing) {
@@ -1347,26 +1381,26 @@ impl PgControl for Pg {
                 }
             };
         }
-        let action = if following {
-            action_to_go_on(standing)
-        } else {
-            action_to_follow(standing)
+        let action = match following {
+            Some(on) if by_timeline => action_to_go_on(standing, on),
+            Some(_) => action_to_go_on(standing, theirs.end.timeline),
+            None => action_to_follow(standing),
         };
         match action {
             StandbyAction::NoOp => Ok(Followed::Settled),
             StandbyAction::Defer => Ok(Followed::Deferred),
             StandbyAction::Attach => {
                 self.query(|pg| {
-                    pg.named = false;
+                    pg.named_on = None;
                     self.follow(pg, Some(leader));
                 })
                 .await?;
                 Ok(Followed::Deferred)
             }
-            StandbyAction::Repoint => {
+            StandbyAction::Repoint(timeline) => {
                 self.log(format_args!("re-points to node{}", node_at(leader)));
                 self.query(|pg| {
-                    pg.named = !short;
+                    pg.named_on = (!short).then_some(timeline);
                     pg.crashed &= short;
                     self.follow(pg, Some(leader));
                 })
@@ -1435,7 +1469,7 @@ impl PgControl for Pg {
                 .await;
         }
         self.query(|pg| {
-            let orphan = pg.standby && pg.server.as_ref().is_some_and(|s| !s.streaming);
+            let orphan = pg.standby && pg.server.as_ref().is_some_and(|s| s.streaming.is_none());
             if orphan && self.sabotage == Some(Sabotage::OrphansDoNotSettle) {
                 return SettledWal::Attached;
             }
@@ -1534,7 +1568,7 @@ impl PgControl for Pg {
         self.query(|pg| {
             let sync = pg.sync_standbys();
             let listed = pg.sync_list().map_or_default(|(_, names)| names);
-            let end = pg.wal.end().lsn;
+            let WalEnd { timeline, lsn: end } = pg.wal.end();
             let Some(server) = &mut pg.server else {
                 return Vec::new();
             };
@@ -1542,12 +1576,9 @@ impl PgControl for Pg {
             server
                 .standbys
                 .iter()
+                .filter(|(_, standby)| standby.counts_on(timeline))
                 .map(|(connection, standby)| ReplicationStat {
-                    application_name: if standby.named {
-                        format!("pgbattery_node_{}", standby.node)
-                    } else {
-                        format!("pgbattery_unplaced_{}", standby.node)
-                    },
+                    application_name: format!("pgbattery_node_{}", standby.node),
                     state: ReplicationState::Streaming,
                     lag_bytes: end.saturating_sub(standby.flushed),
                     lag_seconds: 0.0,
@@ -1711,10 +1742,10 @@ impl DrainSession for Pg {
 
     fn standby_trails(&self, node: NodeId) -> BoxFuture<'_, Result<Option<u64>>> {
         Box::pin(self.query(move |pg| {
-            let end = pg.wal.end().lsn;
+            let WalEnd { timeline, lsn } = pg.wal.end();
             let standbys = pg.server.iter().flat_map(|s| s.standbys.values());
-            let of_node = standbys.filter(|standby| standby.named && standby.node == node);
-            of_node.map(|it| end.saturating_sub(it.flushed)).min()
+            let of_node = standbys.filter(|it| it.counts_on(timeline) && it.node == node);
+            of_node.map(|it| lsn.saturating_sub(it.flushed)).min()
         }))
     }
 }

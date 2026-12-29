@@ -1,0 +1,5 @@
+{
+  "broke": "R2: node 3 is cut off from Raft, and not from node 1's PostgreSQL. Node 1 hands over to node 2, writes on, which only node 3 takes, follows node 2 from the fork, and leads again. Node 3 missed all of it. Its walreceiver asks at the old address every 5 s, and begins by naming its own end, past what node 1 writes now. While node 2's stream is broken, node 1 took that for its commits. A name says for which timeline a standby was placed, and every promotion has its own.",
+  "planted": ["OneNameForAllTimelines", "R2"],
+  "schedule": {"timings":{"disconnect_ms":60000},"strikes":[[7000,{"CutRaft":3},60000],[7150,{"Transfer":{"to":2}},0],[8300,{"HintBits":1},1700],[24000,{"Transfer":{"to":1}},0],[30300,{"Reset":[1,2]},0]],"over_ms":35000,"quorum":[1,2]}
+}

@@ -14,6 +14,7 @@ use pgbattery_core::{Error, Result, WalEnd, parse_lsn, quote_literal};
 use tokio::time::sleep;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
+use crate::process::sync_name::{self, WRITTEN_TIMELINE};
 use crate::process::{ServerProcess, SupervisorConfig};
 
 /// How long opening a session waits on the local server, handshake included:
@@ -551,17 +552,19 @@ impl FenceSession {
     }
 
     /// How many bytes of this primary's WAL `node`'s standby has yet to flush, or
-    /// `None` if it streams none, or has yet to say what it has: `greatest`
-    /// passes over a position that is null.
+    /// `None` if it streams none by the name that counts, or has yet to say what
+    /// it has: `greatest` passes over a position that is null.
     ///
     /// # Errors
     /// The server did not answer, or is not a primary.
     pub async fn standby_trails(&self, node: u64) -> Result<Option<u64>> {
+        let name = sync_name::of_node(node, "%s");
         let bytes = self
             .session
             .execute_sql(&format!(
                 "SELECT coalesce(min(greatest(pg_current_wal_flush_lsn() - flush_lsn, 0))::text, '') \
-                 FROM pg_stat_replication WHERE application_name = 'pgbattery_node_{node}' \
+                 FROM pg_stat_replication \
+                 WHERE application_name = format('{name}', {WRITTEN_TIMELINE}) \
                  AND flush_lsn IS NOT NULL"
             ))
             .await?;

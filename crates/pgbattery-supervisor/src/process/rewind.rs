@@ -205,7 +205,7 @@ impl Supervisor {
         }
         let auto_conf = copy.join("postgresql.auto.conf");
         let theirs = fs::read_to_string(&auto_conf)?;
-        let ours = Self::compute_standby_auto_conf(&theirs, source, &self.config);
+        let ours = Self::compute_standby_auto_conf(&theirs, source, None, &self.config);
         fs::write(&auto_conf, ours)?;
         fs::write(copy.join("standby.signal"), "")?;
         let mut sync = Command::new(bin.join("initdb"));

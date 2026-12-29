@@ -12,11 +12,11 @@ use tokio::process::Command;
 
 use super::clone::Deposal;
 use super::config_files::{
-    SYNC_NAME, conninfo_address, counting_nobody, with_auto_conf_setting, without_upstream,
+    conninfo_address, counting_nobody, with_auto_conf_setting, without_upstream,
 };
 use super::data_dir;
 use super::standing::{Divergence, WalStanding};
-use super::{PostmasterState, Supervisor, SupervisorConfig};
+use super::{PostmasterState, Supervisor, SupervisorConfig, sync_name};
 use crate::program;
 
 #[cfg(kani)]
@@ -153,7 +153,9 @@ const fn former_primary_action(timeline: TimelineCheck) -> FormerPrimaryAction {
 #[must_use]
 pub const fn action_to_step_down(standing: WalStanding) -> FormerPrimaryAction {
     match standing {
-        WalStanding::On | WalStanding::Short | WalStanding::Unreplayed => FormerPrimaryAction::Stop,
+        WalStanding::On(_) | WalStanding::Short | WalStanding::Unreplayed => {
+            FormerPrimaryAction::Stop
+        }
         WalStanding::Past(divergence) => FormerPrimaryAction::Rewind(divergence),
         WalStanding::Unplaced | WalStanding::Unknown => FormerPrimaryAction::Defer,
     }
@@ -175,10 +177,11 @@ pub enum StandbyAction {
     /// The leader's history cannot be held against this standby's WAL before
     /// that is replayed. Stream from it without the sync name, then retry.
     Attach,
-    /// All of this standby's WAL is on the leader's history — rewrite the
-    /// conninfo, sync name included, and reload; the walreceiver reconnects
-    /// to the new leader with no restart and no `pg_rewind`.
-    Repoint,
+    /// All of this standby's WAL is on the history of the leader, which is on
+    /// this timeline — rewrite the conninfo, with the sync name for it, and
+    /// reload; the walreceiver reconnects to the new leader with no restart and
+    /// no `pg_rewind`.
+    Repoint(u32),
     /// This standby holds WAL the leader's history does not have — `pg_rewind`
     /// a copy of it, or follow nobody if that may cost more than the RPO allows.
     Rewind(Divergence),
@@ -198,7 +201,7 @@ pub enum StandbyAction {
 #[must_use]
 pub const fn action_to_follow(standing: WalStanding) -> StandbyAction {
     match standing {
-        WalStanding::On => StandbyAction::Repoint,
+        WalStanding::On(timeline) => StandbyAction::Repoint(timeline),
         WalStanding::Past(divergence) => StandbyAction::Rewind(divergence),
         WalStanding::Unreplayed => StandbyAction::TurnBack,
         WalStanding::Short => StandbyAction::Reprovision,
@@ -207,12 +210,16 @@ pub const fn action_to_follow(standing: WalStanding) -> StandbyAction {
     }
 }
 
-/// The same of a standby that is configured for it and does not stream. On its
-/// history, `PostgreSQL` retries by itself.
+/// The same of a standby that follows it by the name for `named_on`, and does
+/// not stream that timeline.
+///
+/// On its history, `PostgreSQL` retries by itself, but a leader on another
+/// timeline does not count that name.
 #[must_use]
-pub const fn action_to_go_on(standing: WalStanding) -> StandbyAction {
+pub const fn action_to_go_on(standing: WalStanding, named_on: u32) -> StandbyAction {
     match standing {
-        WalStanding::On | WalStanding::Unplaced => StandbyAction::Defer,
+        WalStanding::On(timeline) if timeline == named_on => StandbyAction::Defer,
+        WalStanding::Unplaced => StandbyAction::Defer,
         standing => action_to_follow(standing),
     }
 }
@@ -257,49 +264,60 @@ impl Supervisor {
     /// or — worse — restart PG. Pushing the "is this a no-op?" question
     /// into the writer means the orchestration layer can stay dumb and
     /// trust this layer.
-    pub(super) async fn configure_standby(&self, leader_addr: SocketAddr) -> Result<bool> {
-        let follow =
-            |existing: &str| Self::compute_standby_auto_conf(existing, leader_addr, &self.config);
+    pub(super) async fn configure_standby(
+        &self,
+        leader_addr: SocketAddr,
+        placed_on: Option<u32>,
+    ) -> Result<bool> {
+        let follow = |existing: &str| {
+            Self::compute_standby_auto_conf(existing, leader_addr, placed_on, &self.config)
+        };
         let changed = self.rewrite_auto_conf(follow).await?;
-        tracing::debug!(leader = %leader_addr, changed, "Standby configured");
+        tracing::debug!(leader = %leader_addr, ?placed_on, changed, "Standby configured");
         Ok(changed)
     }
 
-    /// Idempotency check: would [`Self::configure_standby`] rewrite the file?
-    ///
-    /// Used by `demote` to decide whether the stop/restart path is needed
-    /// at all when we're already in recovery. A pure file read + string
-    /// compare; no PG queries.
-    async fn standby_config_would_change(&self, leader_addr: SocketAddr) -> Result<bool> {
+    /// For which timeline this node is configured to follow `leader_addr` by its
+    /// sync name; `None` if [`Self::configure_standby`] has yet to do that. A
+    /// file read and a comparison, with no query.
+    async fn named_on(&self, leader_addr: SocketAddr) -> Result<Option<u32>> {
         let existing = self.read_auto_conf().await?;
-        let new_config = Self::compute_standby_auto_conf(&existing, leader_addr, &self.config);
-        Ok(new_config != existing)
+        let named_on = sync_name::named_on(&existing, self.config.node_id);
+        let same = |named_on: &u32| {
+            let named_on = Some(*named_on);
+            Self::compute_standby_auto_conf(&existing, leader_addr, named_on, &self.config)
+                == existing
+        };
+        Ok(named_on.filter(same))
     }
 
     /// Pure: compute the postgresql.auto.conf contents we want for a standby
     /// of `leader_addr`, setting the replication settings we manage in place.
+    ///
+    /// It gets the name that a sync list counts only if it was `placed_on` the
+    /// history of that leader's timeline (`process/sync_name.rs`).
     pub(super) fn compute_standby_auto_conf(
         existing: &str,
         leader_addr: SocketAddr,
+        placed_on: Option<u32>,
         cfg: &SupervisorConfig,
     ) -> String {
-        let conninfo = format!("'{}'", Self::primary_conninfo_for(leader_addr, cfg));
+        let name = placed_on.map_or_else(
+            || sync_name::of_nobody_yet(cfg.node_id),
+            |timeline| sync_name::of_node(cfg.node_id, timeline),
+        );
+        let conninfo = format!(
+            "'{}user={} application_name={name}'",
+            conninfo_address(leader_addr),
+            cfg.pg_user
+        );
         let slot = format!("'{}'", ReplicationSlot::for_node(cfg.node_id));
         let text = with_auto_conf_setting(existing, "primary_conninfo", Some(&conninfo));
-        let text = with_auto_conf_setting(&text, "primary_slot_name", Some(&slot));
-        counting_nobody(&text)
-    }
-
-    /// Build the exact `primary_conninfo` value this node uses to follow
-    /// `leader_addr`. Single function so writer and idempotency-check stay
-    /// in lockstep.
-    fn primary_conninfo_for(leader_addr: SocketAddr, cfg: &SupervisorConfig) -> String {
-        format!(
-            "{}user={} {SYNC_NAME}{}",
-            conninfo_address(leader_addr),
-            cfg.pg_user,
-            cfg.node_id
-        )
+        counting_nobody(&with_auto_conf_setting(
+            &text,
+            "primary_slot_name",
+            Some(&slot),
+        ))
     }
 
     /// The timeline this standby's walreceiver is streaming, from
@@ -480,7 +498,14 @@ impl Supervisor {
     /// They are counted because they are the difference between a window that
     /// cannot be entered and one that can.
     async fn arm_promotion_write_gate(&self, sync_standby_names: &str) {
-        if let Err(e) = self.set_sync_standby_names(sync_standby_names).await {
+        let armed = async {
+            // The one that `pg_ctl promote` is about to create. A list for any
+            // other would count nobody.
+            let timeline = self.newest_timeline_history().await? + 1;
+            let list = sync_name::list_on(sync_standby_names, timeline);
+            self.install_sync_list(&list).await
+        };
+        if let Err(e) = armed.await {
             tracing::warn!(
                 error = %e,
                 sync_standby_names,
@@ -517,9 +542,7 @@ impl Supervisor {
         new_leader_addr: SocketAddr,
         lineage: LineageTerm,
     ) -> Result<(StandbyAction, Followed)> {
-        let config_changed = self.standby_config_would_change(new_leader_addr).await?;
-
-        if config_changed {
+        let Some(named_on) = self.named_on(new_leader_addr).await? else {
             // Config IS changing. Probe timeline so we know whether to rewind
             // or just restart with new conninfo.
             let check = self.check_timeline_state(new_leader_addr, lineage).await;
@@ -533,11 +556,12 @@ impl Supervisor {
                 TimelineCheck::Unknown | TimelineCheck::Foreign => StandbyAction::Defer,
             };
             return Ok((action, check.followed()));
-        }
+        };
 
-        // Config matches. Skip the remote timeline probe when streaming is
-        // healthy — by definition timelines align there.
-        if self.streaming_active().await {
+        // Config matches. Skip the remote timeline probe when it streams the
+        // timeline it is named for: that is the leader's, or was until just now.
+        let receives = self.timeline_received_from(new_leader_addr).await;
+        if receives == Some(named_on) {
             tracing::trace!(
                 new_leader = %new_leader_addr,
                 "Already streaming from this leader; demote is a no-op"
@@ -545,17 +569,23 @@ impl Supervisor {
             return Ok((StandbyAction::NoOp, Followed::Settled));
         }
 
-        // Streaming broken with unchanged config. Either transient (PG will
-        // retry) or the leader's history has left this standby behind (e.g.
-        // after a backup restore). Ask the leader which.
+        // Streaming broken with unchanged config, or another timeline. Either
+        // transient (PG will retry, and is on its way over the leader's older
+        // ones), or the node there was promoted again, or its history has left
+        // this standby behind (e.g. after a backup restore). Ask the leader which.
         let check = self.check_timeline_state(new_leader_addr, lineage).await;
         let action = match check {
             TimelineCheck::Match(_) | TimelineCheck::Mismatch(_) => {
-                match self.standing_against(new_leader_addr).await {
+                let standing = self.standing_against(new_leader_addr).await;
+                match action_to_go_on(standing, named_on) {
                     // Unless it is headed elsewhere, or the leader recycled
                     // what it needs.
-                    WalStanding::On => self.classify_streaming_gap(new_leader_addr).await,
-                    standing => action_to_go_on(standing),
+                    StandbyAction::Defer
+                        if standing == WalStanding::On(named_on) && receives.is_none() =>
+                    {
+                        self.classify_streaming_gap(new_leader_addr).await
+                    }
+                    action => action,
                 }
             }
             TimelineCheck::Unknown => {
@@ -660,9 +690,9 @@ impl Supervisor {
     ///   1. `take_wal_only_from`          — a local file read, and local SQL:
     ///      is a walreceiver open to anyone else? Its end comes before the
     ///      comparison, or this node could run past the fork after it.
-    ///   2. `standby_config_would_change` — local file read.
-    ///   3. `streaming_active`            — local SQL: is our
-    ///      `pg_stat_wal_receiver` row in 'streaming' state?
+    ///   2. `named_on`                    — local file read.
+    ///   3. `timeline_received_from`      — local SQL: does our walreceiver
+    ///      stream the timeline we are named for?
     ///   4. `check_timeline_state`        — remote psql to leader,
     ///      <=1.5s wall-clock, `Unknown` on unreachable.
     ///   5. `standing_against`            — a second one, for its history.
@@ -673,11 +703,13 @@ impl Supervisor {
     ///                  On                      Past       Short  Unplaced  Unknown
     /// config changes   repoint                 pg_rewind  clone  attach    defer
     /// it is the same   PG retries, or it is    pg_rewind  clone  defer     defer
-    ///                  turned back or cloned
+    ///                  turned back or cloned;
+    ///                  repoint if the leader is
+    ///                  on another timeline
     /// ```
     ///
-    /// Streaming under an unchanged config is the steady state, and asks the
-    /// leader nothing.
+    /// Streaming what an unchanged config is for is the steady state, and asks
+    /// the leader nothing.
     async fn repoint_standby(
         &mut self,
         new_leader_addr: SocketAddr,
@@ -689,7 +721,7 @@ impl Supervisor {
             .decide_standby_action(new_leader_addr, terms.lineage)
             .await?;
         let action = match action {
-            StandbyAction::Repoint if self.given_up().await?.is_some() => {
+            StandbyAction::Repoint(_) if self.given_up().await?.is_some() => {
                 self.catch_up(new_leader_addr).await?
             }
             action => action,
@@ -711,12 +743,12 @@ impl Supervisor {
                 self.turn_back(new_leader_addr, dead).await?;
                 return Ok(Followed::Deferred);
             }
-            StandbyAction::Repoint => {
+            StandbyAction::Repoint(timeline) => {
                 // `primary_conninfo` and `primary_slot_name` reload from
                 // PostgreSQL 13: the walreceiver reconnects to the new leader
                 // with no restart.
-                tracing::info!(new_leader = %new_leader_addr, "Re-pointing standby to new primary");
-                self.follow_by_name(new_leader_addr).await?;
+                tracing::info!(new_leader = %new_leader_addr, timeline, "Re-pointing standby to new primary");
+                self.follow_by_name(new_leader_addr, timeline).await?;
             }
             StandbyAction::Rewind(Divergence { held, fork }) => {
                 // Judged before anything stops: a refused node stays up and
@@ -740,12 +772,13 @@ impl Supervisor {
         Ok(followed)
     }
 
-    /// Follow `leader` by the name a sync list counts this standby by, once it
-    /// is shown to be on that leader's history and to hold what it gave up.
-    async fn follow_by_name(&self, leader: SocketAddr) -> Result<()> {
+    /// Follow `leader` by the name its sync list on `timeline` counts this
+    /// standby by, once it is shown to be on that history and to hold what it
+    /// gave up.
+    async fn follow_by_name(&self, leader: SocketAddr, timeline: u32) -> Result<()> {
         // First: a primary that crashed is one no longer once it follows.
         self.ensure_standby_signal().await?;
-        self.configure_standby(leader).await?;
+        self.configure_standby(leader, Some(timeline)).await?;
         self.reload_config().await
     }
 
@@ -753,7 +786,7 @@ impl Supervisor {
     /// up; what is to be done about it if it does not.
     async fn catch_up(&self, leader: SocketAddr) -> Result<StandbyAction> {
         self.attach_without_sync_name(leader).await?;
-        if self.streaming_active().await {
+        if self.timeline_received_from(leader).await.is_some() {
             return Ok(StandbyAction::Defer);
         }
         Ok(self.classify_streaming_gap(leader).await)
@@ -779,9 +812,10 @@ impl Supervisor {
             }
         };
         if tokio::time::timeout(PLACE_BUDGET, placed).await.is_ok()
-            && let (StandbyAction::Repoint, _) = self.decide_standby_action(leader, lineage).await?
+            && let (StandbyAction::Repoint(timeline), _) =
+                self.decide_standby_action(leader, lineage).await?
         {
-            self.follow_by_name(leader).await?;
+            self.follow_by_name(leader, timeline).await?;
         }
         Ok(())
     }
@@ -847,7 +881,7 @@ impl Supervisor {
                 self.reprovision_from(leader, lineage, deposed).await?;
                 Ok(Followed::Settled)
             }
-            WalStanding::On => {
+            WalStanding::On(_) => {
                 let dead = self.dead_after(pages.end.timeline, &leaders).await;
                 if !dead.is_empty() && self.lacks_wal(&pages).await != Some(false) {
                     self.turn_back(leader, dead).await?;
@@ -1087,34 +1121,6 @@ impl Supervisor {
         Ok(check.followed())
     }
 
-    /// Are we currently streaming WAL from the configured leader?
-    ///
-    /// Pure local query against `pg_stat_wal_receiver`. Fast (no network)
-    /// and authoritative for "is my replication healthy". When this returns
-    /// true:
-    /// - **Timeline matches** the leader's (PG would refuse to stream otherwise).
-    /// - **Role is standby** (`pg_stat_wal_receiver` is only populated in recovery).
-    ///
-    /// So we can skip the remote timeline probe entirely.
-    ///
-    /// Contract on the caller: this fast-path is only safe **after** the
-    /// caller has verified (a) `is_in_recovery() == true` and (b) the
-    /// configured `primary_conninfo` matches `expected_leader`. `demote()`
-    /// does both: the `in_recovery` check sits at the top of the function,
-    /// and `standby_config_would_change` returns false before this is
-    /// called. Without those, "streaming" doesn't tell us *what* we're
-    /// streaming from — it could in principle be a stale conninfo to an
-    /// old leader. Don't call this from other contexts without
-    /// re-establishing the role/config invariants.
-    ///
-    /// Returns false on any error (probe failure → fail-closed; caller
-    /// proceeds to the remote timeline probe).
-    async fn streaming_active(&self) -> bool {
-        self.execute_sql("SELECT count(*) FROM pg_stat_wal_receiver WHERE status = 'streaming';")
-            .await
-            .is_ok_and(|s| s.trim() == "1")
-    }
-
     /// Compare local timeline against the leader's current writing timeline.
     ///
     /// `Match` and `Mismatch` are derived from a successful probe; `Unknown`
@@ -1302,9 +1308,7 @@ mod tests {
 
     use pgbattery_core::{PgAuthMode, WalEnd, WalLevel};
 
-    use super::super::config_files::{
-        follows_another, with_writes_fenced, without_sync_name, without_upstream,
-    };
+    use super::super::config_files::{follows_another, with_writes_fenced, without_upstream};
     use super::super::fakes::supervisor_running;
     use super::*;
 
@@ -1444,7 +1448,10 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
 
     #[test]
     fn only_a_standby_on_the_leaders_history_follows_it_by_name() {
-        assert_eq!(action_to_follow(WalStanding::On), StandbyAction::Repoint);
+        assert_eq!(
+            action_to_follow(WalStanding::On(3)),
+            StandbyAction::Repoint(3)
+        );
         let divergence = Divergence {
             held: WalEnd {
                 timeline: 1,
@@ -1474,20 +1481,46 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
         assert_eq!(action_to_follow(WalStanding::Unknown), StandbyAction::Defer);
     }
 
-    /// What `start` leaves of the sync name: nothing that a sync list matches,
-    /// and a configuration the next pass finds changed.
+    /// The node at the leader's address was promoted again: a standby on its
+    /// history gets the name for that timeline, and `PostgreSQL` would keep the
+    /// old one.
     #[test]
-    fn a_start_takes_the_sync_name_and_a_pass_gives_it_back() {
-        let config = config();
+    fn a_standby_named_for_another_timeline_is_named_again() {
+        let on = WalStanding::On(5);
+        assert_eq!(action_to_go_on(on, 5), StandbyAction::Defer);
+        assert_eq!(action_to_go_on(on, 4), StandbyAction::Repoint(5));
+    }
+
+    /// A standby has the name that a sync list matches only once it was placed
+    /// on the leader's history, and for that timeline.
+    #[tokio::test]
+    async fn a_standby_is_named_for_the_timeline_it_was_placed_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = supervisor_running(dir.path(), &[]);
         let leader: SocketAddr = "172.28.0.12:5434".parse().unwrap();
-        let named = Supervisor::compute_standby_auto_conf("", leader, &config);
-        assert!(named.contains("application_name=pgbattery_node_1'"));
-        let started = without_sync_name(&named);
-        assert!(!started.contains("pgbattery_node_"), "{started}");
-        assert!(started.contains("host=172.28.0.12 port=5434"));
-        assert_eq!(without_sync_name(&started), started);
-        let given_back = Supervisor::compute_standby_auto_conf(&started, leader, &config);
-        assert_eq!(given_back, named);
+        let another = "172.28.0.1:5434".parse().unwrap();
+        let conf = dir.path().join("data/postgresql.auto.conf");
+        std::fs::write(&conf, "").unwrap();
+        for (placed_on, name) in [
+            (None, "pgbattery_unplaced_1"),
+            (Some(4), "pgbattery_node_1_on_4"),
+            (Some(5), "pgbattery_node_1_on_5"),
+            (None, "pgbattery_unplaced_1"),
+        ] {
+            supervisor
+                .configure_standby(leader, placed_on)
+                .await
+                .unwrap();
+            let written = std::fs::read_to_string(&conf).unwrap();
+            assert!(
+                written.contains(&format!(
+                    "'host=172.28.0.12 port=5434 user=postgres application_name={name}'"
+                )),
+                "{written}"
+            );
+            assert_eq!(supervisor.named_on(leader).await.unwrap(), placed_on);
+            assert_eq!(supervisor.named_on(another).await.unwrap(), None);
+        }
     }
 
     /// A standby attached without its sync name follows its leader as much as
@@ -1495,8 +1528,8 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
     #[test]
     fn a_standby_follows_another_by_address_and_not_by_name() {
         let leader: SocketAddr = "172.28.0.12:5434".parse().unwrap();
-        let named = Supervisor::compute_standby_auto_conf("", leader, &config());
-        for attached in [without_sync_name(&named), named] {
+        for placed_on in [None, Some(4)] {
+            let attached = Supervisor::compute_standby_auto_conf("", leader, placed_on, &config());
             assert!(!follows_another(&attached, Some(leader)));
             assert!(follows_another(&attached, None));
             let another = "172.28.0.1:5434".parse().unwrap();
@@ -1518,10 +1551,11 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
         let primary_before = "# Do not edit this file manually!\n\
                               default_transaction_read_only = 'off'\n\
                               synchronous_standby_names = 'FIRST 1 (a)'\n";
-        let standby = Supervisor::compute_standby_auto_conf(primary_before, leader, &config);
+        let on = Some(4);
+        let standby = Supervisor::compute_standby_auto_conf(primary_before, leader, on, &config);
         let started = with_writes_fenced(&standby);
         assert_eq!(
-            Supervisor::compute_standby_auto_conf(&started, leader, &config),
+            Supervisor::compute_standby_auto_conf(&started, leader, on, &config),
             started,
             "the standby config must be a fixed point after the start fence"
         );

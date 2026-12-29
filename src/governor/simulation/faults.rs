@@ -15,7 +15,7 @@ use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 
 use super::coverage::Situation;
-use super::net::Weather;
+use super::net::{Link, Traffic, Weather};
 use super::raft_disk::RaftDisk;
 use super::schedule::World;
 use super::storage_faults::{self, StorageFault};
@@ -32,6 +32,8 @@ pub(super) enum Fault {
         outbound: bool,
     },
     CutPair(NodeId, NodeId),
+    /// The node hears nobody and is not heard, and its `PostgreSQL` is.
+    CutRaft(NodeId),
     /// What one sends the other takes this much longer to arrive.
     Late {
         from: NodeId,
@@ -83,6 +85,7 @@ impl Fault {
         match self {
             Self::Cut { node, .. } => ("cut", Reach::Node(node)),
             Self::CutPair(a, b) => ("cut-pair", Reach::Link(a, b)),
+            Self::CutRaft(node) => ("cut-raft", Reach::Node(node)),
             Self::Late { from, to, .. } => ("late", Reach::Link(from, to)),
             Self::Crash(node) => ("crash", Reach::Node(node)),
             Self::Bounce(node) => ("bounce", Reach::Node(node)),
@@ -112,6 +115,7 @@ impl Fault {
             }
             | Self::Reset(one, other) => one.max(other),
             Self::Cut { node, .. }
+            | Self::CutRaft(node)
             | Self::Crash(node)
             | Self::Bounce(node)
             | Self::Suspend(node)
@@ -160,6 +164,12 @@ pub(super) const KINDS: &[Kind] = &[
         weight: 1,
         lasts: None,
         draw: |world, node| Fault::CutPair(node, world.other_than(node)),
+    },
+    Kind {
+        name: "cut-raft",
+        weight: 1,
+        lasts: None,
+        draw: |world, node| Fault::CutRaft([node, world.other_than(node)][world.pick(&[1, 1])]),
     },
     // Long enough for a vote to outlast every timer around it.
     Kind {
@@ -262,9 +272,9 @@ impl World {
             return false;
         }
         match fault {
-            Fault::Cut { .. } | Fault::CutPair(..) => {
-                for (from, to) in self.links(fault) {
-                    self.net.cut(from, to);
+            Fault::Cut { .. } | Fault::CutPair(..) | Fault::CutRaft(_) => {
+                for link in self.links(fault) {
+                    self.net.cut(link);
                 }
             }
             Fault::Late { from, to, by_ms } => {
@@ -340,9 +350,9 @@ impl World {
     pub(super) fn end(&mut self, fault: Fault) -> bool {
         let now = self.now;
         match fault {
-            Fault::Cut { .. } | Fault::CutPair(..) => {
-                for (from, to) in self.links(fault) {
-                    if self.net.heal(from, to, now) > 0 {
+            Fault::Cut { .. } | Fault::CutPair(..) | Fault::CutRaft(_) => {
+                for link in self.links(fault) {
+                    if self.net.heal(link, now) > 0 {
                         self.history.reached(Situation::SegmentsHeld);
                     }
                 }
@@ -369,20 +379,26 @@ impl World {
         true
     }
 
-    fn links(&self, fault: Fault) -> Vec<(NodeId, NodeId)> {
-        match fault {
+    fn links(&self, fault: Fault) -> Vec<Link> {
+        let around = |node, inbound, outbound| {
+            let others = self.members().filter(move |other| *other != node);
+            let both = move |other| [(outbound, (node, other)), (inbound, (other, node))];
+            let cut = others.flat_map(both).filter(|(cut, _)| *cut);
+            cut.map(|(_, ends)| ends).collect()
+        };
+        let (ends, of): (Vec<_>, &[Traffic]) = match fault {
             Fault::Cut {
                 node,
                 inbound,
                 outbound,
-            } => self
-                .members()
-                .filter(|other| *other != node)
-                .flat_map(|other| [(outbound, (node, other)), (inbound, (other, node))])
-                .filter_map(|(cut, link)| cut.then_some(link))
-                .collect(),
-            Fault::CutPair(a, b) => vec![(a, b), (b, a)],
-            _ => Vec::new(),
-        }
+            } => (around(node, inbound, outbound), &Traffic::ALL),
+            Fault::CutPair(a, b) => (vec![(a, b), (b, a)], &Traffic::ALL),
+            Fault::CutRaft(node) => (around(node, true, true), &[Traffic::Agents]),
+            _ => (Vec::new(), &[]),
+        };
+        let links = ends.into_iter();
+        links
+            .flat_map(|(from, to)| of.iter().map(move |of| (from, to, *of)))
+            .collect()
     }
 }

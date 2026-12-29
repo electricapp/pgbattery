@@ -6,7 +6,7 @@
 //! comes from the seed, and none is shorter than [`Net::MIN_LATENCY`], which is
 //! what lets the hosts run one at a time.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -57,6 +57,31 @@ pub(super) fn node_at(addr: SocketAddr) -> NodeId {
     }
 }
 
+/// Whose connections a cut holds up. One rule of a firewall can be about one of
+/// the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Traffic {
+    /// Raft's, and the questions the nodes ask each other.
+    Agents,
+    /// To a `PostgreSQL`, from anyone.
+    Postgres,
+}
+
+impl Traffic {
+    pub(super) const ALL: [Self; 2] = [Self::Agents, Self::Postgres];
+
+    fn to(addr: SocketAddr) -> Self {
+        if addr.port() == PG_PORT {
+            Self::Postgres
+        } else {
+            Self::Agents
+        }
+    }
+}
+
+/// `(from, to)`, and what of that.
+pub(super) type Link = (NodeId, NodeId, Traffic);
+
 /// How the network behaves apart from cuts.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Weather {
@@ -84,6 +109,7 @@ struct Chunk {
 struct Pipe {
     from: NodeId,
     to: NodeId,
+    of: Traffic,
     chunks: VecDeque<Chunk>,
     last_due: Duration,
     reader: Option<Waker>,
@@ -91,6 +117,12 @@ struct Pipe {
     reset: bool,
     /// Its writer has gone.
     closed: bool,
+}
+
+impl Pipe {
+    const fn link(&self) -> Link {
+        (self.from, self.to, self.of)
+    }
 }
 
 #[derive(Default)]
@@ -110,8 +142,9 @@ struct Half {
 struct Links {
     rng: SmallRng,
     weather: Weather,
-    /// `(from, to)`: what one sends the other does not arrive.
-    cut: BTreeSet<(NodeId, NodeId)>,
+    /// What one sends the other over these does not arrive, and how many cuts
+    /// hold each.
+    cut: BTreeMap<Link, u32>,
     /// `(from, to)`: how much later than usual it arrives.
     late: BTreeMap<(NodeId, NodeId), Duration>,
     ports: BTreeMap<SocketAddr, Port>,
@@ -141,7 +174,7 @@ impl Net {
         Self(Arc::new(Mutex::new(Links {
             rng: SmallRng::seed_from_u64(seed),
             weather: Weather::CALM,
-            cut: BTreeSet::new(),
+            cut: BTreeMap::new(),
             late: BTreeMap::new(),
             ports: BTreeMap::new(),
             pipes: BTreeMap::new(),
@@ -154,30 +187,34 @@ impl Net {
         self.0.lock().weather = weather;
     }
 
-    /// Stop delivering what `from` sends `to`.
-    pub(super) fn cut(&self, from: NodeId, to: NodeId) {
-        self.0.lock().cut.insert((from, to));
+    /// Stop delivering what is sent over `link`.
+    pub(super) fn cut(&self, link: Link) {
+        *self.0.lock().cut.entry(link).or_default() += 1;
     }
 
-    /// Deliver it again, starting with what the cut held back. Returns how
-    /// many segments that was.
-    pub(super) fn heal(&self, from: NodeId, to: NodeId, now: Duration) -> usize {
+    /// End one cut of `link`. After the last, deliver again, starting with what
+    /// they held back. Returns how many segments that was.
+    pub(super) fn heal(&self, link: Link, now: Duration) -> usize {
         let mut links = self.0.lock();
-        links.cut.remove(&(from, to));
+        let held = links.cut.remove(&link).unwrap_or_default();
+        if held > 1 {
+            links.cut.insert(link, held - 1);
+            return 0;
+        }
         let ids: Vec<u64> = links.pipes.keys().copied().collect();
         let mut released = 0;
         for id in ids {
             let pipe = links.pipes.get(&id);
-            if pipe.is_some_and(|pipe| (pipe.from, pipe.to) == (from, to)) {
+            if pipe.is_some_and(|pipe| pipe.link() == link) {
                 released += links.release_held(id, now);
             }
         }
         released
     }
 
-    /// Whether each hears the other.
+    /// Whether each hears the other's node.
     pub(super) fn connects(&self, a: NodeId, b: NodeId) -> bool {
-        !self.0.lock().is_cut(a, b)
+        !self.0.lock().is_cut(a, b, Traffic::Agents)
     }
 
     /// Have what `from` sends `to` from now on arrive this much later.
@@ -245,18 +282,18 @@ impl Net {
         from: NodeId,
         to: SocketAddr,
     ) -> io::Result<Stream> {
-        let peer = node_at(to);
+        let (peer, of) = (node_at(to), Traffic::to(to));
         let mut retry = Self::SYN_RETRY;
         loop {
             let round_trip = {
                 let mut links = self.0.lock();
-                (!links.is_cut(from, peer))
+                (!links.is_cut(from, peer, of))
                     .then(|| links.latency(from, peer) + links.latency(peer, from))
             };
             if let Some(round_trip) = round_trip {
                 tokio::time::sleep(round_trip).await;
                 let mut links = self.0.lock();
-                if !links.is_cut(from, peer) {
+                if !links.is_cut(from, peer, of) {
                     return links
                         .open(from, to, clock.elapsed())
                         .map(|half| Stream::new(self.clone(), clock, half));
@@ -278,8 +315,8 @@ impl Net {
 }
 
 impl Links {
-    fn is_cut(&self, a: NodeId, b: NodeId) -> bool {
-        self.cut.contains(&(a, b)) || self.cut.contains(&(b, a))
+    fn is_cut(&self, a: NodeId, b: NodeId, of: Traffic) -> bool {
+        self.cut.contains_key(&(a, b, of)) || self.cut.contains_key(&(b, a, of))
     }
 
     fn latency(&mut self, from: NodeId, to: NodeId) -> Duration {
@@ -295,12 +332,12 @@ impl Links {
     }
 
     fn open(&mut self, from: NodeId, to: SocketAddr, now: Duration) -> io::Result<Half> {
-        let peer = node_at(to);
+        let (peer, of) = (node_at(to), Traffic::to(to));
         if !self.ports.contains_key(&to) {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
-        let outbound = self.pipe(from, peer, now);
-        let inbound = self.pipe(peer, from, now);
+        let outbound = self.pipe((from, peer, of), now);
+        let inbound = self.pipe((peer, from, of), now);
         if let Some(port) = self.ports.get_mut(&to) {
             let theirs = Half {
                 peer: from,
@@ -319,7 +356,7 @@ impl Links {
         })
     }
 
-    fn pipe(&mut self, from: NodeId, to: NodeId, now: Duration) -> u64 {
+    fn pipe(&mut self, (from, to, of): Link, now: Duration) -> u64 {
         let id = self.next_pipe;
         self.next_pipe += 1;
         self.pipes.insert(
@@ -327,6 +364,7 @@ impl Links {
             Pipe {
                 from,
                 to,
+                of,
                 chunks: VecDeque::new(),
                 last_due: now,
                 reader: None,
@@ -355,7 +393,7 @@ impl Links {
         let Some(pipe) = self.pipes.get_mut(&id) else {
             return;
         };
-        let held = self.cut.contains(&(pipe.from, pipe.to))
+        let held = self.cut.contains_key(&pipe.link())
             || pipe.chunks.back().is_some_and(|chunk| chunk.due.is_none());
         let due = (!held).then(|| pipe.last_due.max(now + latency));
         self.history.segment(id, now, due, data.len());
@@ -593,4 +631,18 @@ impl Dial for Dialer {
             Ok(stream)
         })
     }
+}
+
+/// One node cut off as a whole, and another from Raft alone, share a link. The
+/// first of them to end reopened it for the other.
+#[test]
+fn a_link_is_cut_for_as_long_as_any_cut_holds_it() {
+    let net = Net::new(0, History::default());
+    let link = (1, 2, Traffic::Agents);
+    net.cut(link);
+    net.cut(link);
+    net.heal(link, Duration::ZERO);
+    assert!(!net.connects(1, 2), "the other cut is still on");
+    net.heal(link, Duration::ZERO);
+    assert!(net.connects(1, 2));
 }

@@ -133,7 +133,10 @@ fn a_history_leaves_a_timeline_where_the_loop_says() {
 /// is on it.
 fn fork(ours: &Way, leaders: &Way) -> WalEnd {
     match WalStanding::of(&ours.history(), &leaders.history()) {
-        WalStanding::On => ours.end(),
+        WalStanding::On(timeline) => {
+            assert!(timeline == leaders.end().timeline);
+            ours.end()
+        }
         WalStanding::Past(Divergence { held, fork }) => {
             assert!(held == ours.end() && fork != held);
             fork
@@ -203,7 +206,7 @@ fn must_fail_a_node_behind_the_leader_is_on_its_history() {
     let (ours, leaders) = any_two(1, 2);
     let standing = WalStanding::of(&ours.history(), &leaders.history());
     assert!(
-        ours.end().lsn > leaders.end().lsn || standing == WalStanding::On,
+        ours.end().lsn > leaders.end().lsn || matches!(standing, WalStanding::On(_)),
         "WAL the leader never had"
     );
 }

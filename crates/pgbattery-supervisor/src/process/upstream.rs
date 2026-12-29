@@ -6,7 +6,7 @@ use std::time::Duration;
 use pgbattery_core::{Error, Result};
 
 use super::Supervisor;
-use super::config_files::{follows_another, without_sync_name, without_upstream};
+use super::config_files::{follows_another, without_upstream};
 
 /// How long a walreceiver told to end may take: it flushes what it received.
 const RECEIVER_END_BUDGET: Duration = Duration::from_secs(2);
@@ -110,11 +110,7 @@ impl Supervisor {
     /// Stream from `leader` under a name no sync list has: what this standby
     /// reports then releases no commit.
     pub(super) async fn attach_without_sync_name(&self, leader: SocketAddr) -> Result<()> {
-        let attached = |existing: &str| {
-            let named = Self::compute_standby_auto_conf(existing, leader, &self.config);
-            without_sync_name(&named)
-        };
-        if self.rewrite_auto_conf(attached).await? {
+        if self.configure_standby(leader, None).await? {
             self.reload_config().await?;
         }
         Ok(())

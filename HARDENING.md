@@ -350,15 +350,6 @@ Tasks carry no size estimate: every one of them is in scope now. The first
 twelve are contracts that can be broken today or are not shown to hold, and go
 before all others.
 
-- [ ] **Count a standby only for the leader that placed it** (W1). A walreceiver
-      reconnects by itself, under its sync name, to the address it was given. The
-      node there may have been deposed, replaced and promoted again since, and
-      makes slots for all members. If the standby is past its fork, it reports its
-      own end first, and the leader acknowledges commits that nobody else has. A
-      standby cut off from Raft, and not from that node's PostgreSQL, comes to it.
-      **Done when** the name a leader counts a standby by is of its own term, and
-      a planted bug that keeps one name for all terms breaks W1 or R2.
-
 - [ ] **Rebuild a member though a page of its leader is damaged** (V2, R3).
       `pg_basebackup` checks every page and fails at a bad one. So a node that has
       to be cloned stays out for as long as such a leader leads, and the bad page
@@ -383,6 +374,16 @@ before all others.
       **Done when** leadership goes to a member that serves without a copy, the
       excuse is granted only where nobody could, and a planted bug that waits all
       the same is caught.
+
+- [ ] **Hand over though nobody streams** (V1). A leader that reaches no other
+      node's PostgreSQL, and hears one voter's Raft, keeps its lease by that
+      voter. Its commits wait for ever, though the two others could serve. It
+      hands over only to a standby that streams from it, since only that one has
+      all it wrote, and none does. In a simulated run, three nodes took no write
+      for the 35 s that it lasted.
+      **Done when** such a leader hands over to a voter that a cleared majority
+      follows, the simulation can cut PostgreSQL's port alone, and a planted bug
+      that asks only the streaming ones is caught.
 
 - [ ] **Count on no standby whose disk hangs** (V1). It answers Raft and keeps its
       connection, and confirms nothing. A leader counts it until

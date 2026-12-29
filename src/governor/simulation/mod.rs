@@ -122,6 +122,9 @@ enum Sabotage {
     /// on the leader's history: from every start, and on a re-point if it is
     /// behind the leader's position.
     FollowsUnshown,
+    /// A primary counts a standby by a name that does not say for which timeline
+    /// it was placed.
+    OneNameForAllTimelines,
     /// A voter says where its WAL ends, and still confirms an older leader's
     /// commits.
     SettlesWhileStreaming,

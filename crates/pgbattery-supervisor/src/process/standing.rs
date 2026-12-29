@@ -5,7 +5,7 @@
 //! every commit up to there before it tells a standby that is past the fork
 //! that its timeline ended earlier. So a standby gets the name a sync list
 //! counts it by only where [`Supervisor::standing_against`] has found it on
-//! the leader's history.
+//! the leader's history, and only for that leader's timeline (`sync_name`).
 
 use std::net::SocketAddr;
 
@@ -111,8 +111,9 @@ pub struct Divergence {
 /// Where a node stands against a leader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalStanding {
-    /// All of its WAL is on the leader's history.
-    On,
+    /// All of its WAL is on the history of the leader, which writes on this
+    /// timeline.
+    On(u32),
     /// It runs past the point where the two part.
     Past(Divergence),
     /// It has received WAL past that point and replayed none of it. That may be
@@ -152,7 +153,7 @@ impl WalStanding {
 
     pub(super) fn of(ours: &WalHistory, leaders: &WalHistory) -> Self {
         match ours.fork_with(leaders) {
-            Some(fork) if fork == ours.end => Self::On,
+            Some(fork) if fork == ours.end => Self::On(leaders.end.timeline),
             Some(fork) => Self::Past(Divergence {
                 held: ours.end,
                 fork,
@@ -198,7 +199,7 @@ impl Supervisor {
             // start sees to that too (`forget_timelines_outrun`).
             let received = self.timeline_received_from(leader).await;
             return if received == Some(leaders.end.timeline) {
-                WalStanding::On
+                WalStanding::On(leaders.end.timeline)
             } else {
                 WalStanding::Unplaced
             };
@@ -357,7 +358,7 @@ mod tests {
         ] {
             assert_eq!(
                 WalStanding::of(&ours, &leaders),
-                WalStanding::On,
+                WalStanding::On(4),
                 "{ours:?}"
             );
         }
@@ -415,7 +416,7 @@ mod tests {
         let standing =
             |lsn, from| WalStanding::of_crashed_primary(&history(&[], at(1, lsn)), from, &leaders);
         assert_eq!(standing(99, None), WalStanding::Short);
-        assert_eq!(standing(100, None), WalStanding::On);
+        assert_eq!(standing(100, None), WalStanding::On(2));
         let (held, fork) = (at(1, 101), at(1, 100));
         let past = WalStanding::Past(Divergence { held, fork });
         assert_eq!(standing(101, None), past);
@@ -423,7 +424,7 @@ mod tests {
         assert_eq!(standing(101, Some(at(1, 100))), past);
         assert_eq!(standing(101, Some(at(1, 99))), WalStanding::Short);
         let standby = history(&[], at(1, 99));
-        assert_eq!(WalStanding::of(&standby, &leaders), WalStanding::On);
+        assert_eq!(WalStanding::of(&standby, &leaders), WalStanding::On(2));
     }
 
     /// The same of a leader. It has nothing of timeline 1 past 80, whatever
@@ -440,6 +441,6 @@ mod tests {
             })
         );
         let ours = history(&[], at(1, 80));
-        assert_eq!(WalStanding::of(&ours, &leaders), WalStanding::On);
+        assert_eq!(WalStanding::of(&ours, &leaders), WalStanding::On(3));
     }
 }
