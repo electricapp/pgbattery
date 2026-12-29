@@ -11,8 +11,10 @@
 mod nodes;
 mod ports;
 
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use nodes::{Node, TERMS, cluster, has_all};
@@ -67,6 +69,50 @@ async fn with_a_damaged_standby(dir: &Path) -> [Node; 2] {
     let read = standby.server.execute_sql("SELECT count(*) FROM t").await;
     assert!(read.is_err(), "the page is not damaged");
     [primary, standby]
+}
+
+/// A program that connects to `leader` as a standby does, and stays so until it
+/// is killed; and whether the leader had a walsender for it.
+fn replication_connection(leader: &Node) -> (Child, bool) {
+    let config = &leader.config;
+    let address = format!(
+        "host=127.0.0.1 port={} user={} replication=true",
+        config.pg_port, config.pg_user
+    );
+    let mut psql = Command::new(config.pg_bin_dir.join("psql"))
+        .args(["-XAtq", &address])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // One that is refused ends, and may have by now.
+    let input = psql.stdin.as_mut().unwrap();
+    let asked = input.write_all(b"IDENTIFY_SYSTEM;\n").is_ok();
+    let mut answer = String::new();
+    let mut output = BufReader::new(psql.stdout.as_mut().unwrap());
+    let answered = output.read_line(&mut answer).unwrap() > 0;
+    (psql, asked && answered)
+}
+
+/// All four standbys of five are rebuilt at once, which nobody forbids: each has
+/// its stream, a copy and the WAL for that. A standby that connects again finds
+/// room all the same, since commits may wait for it.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_leader_has_room_for_its_standbys_while_all_are_cloned() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = cluster(dir.path(), 1).await;
+    let [leader] = <[Node; 1]>::try_from(nodes).ok().unwrap();
+    let wanted = 4 * 3 + 1;
+    let connections: Vec<_> = (0..wanted)
+        .map(|_| replication_connection(&leader))
+        .collect();
+    let taken = connections.iter().filter(|(_, taken)| *taken).count();
+    for (mut psql, _) in connections {
+        psql.kill().unwrap();
+        psql.wait().unwrap();
+    }
+    assert_eq!(taken, wanted, "the leader has too few walsenders");
 }
 
 /// `PostgreSQL` forgets in a crash what it counted, and a former primary is

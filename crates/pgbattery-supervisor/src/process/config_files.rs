@@ -265,13 +265,15 @@ impl Supervisor {
 listen_addresses = '*'
 port = {}
 wal_level = '{}'
-max_wal_senders = 10
+# A node takes up three while it streams and is cloned, and two slots. One that
+# finds no room confirms nothing.
+max_wal_senders = 64
+max_replication_slots = 64
 wal_sender_timeout = '{}s'
 # A primary ignores what a standby reports while its walsender still catches
 # up. A standby that reconnects with nothing left to fetch reports again only
 # after this long (10 s by default), and the commits it holds wait with it.
 wal_receiver_status_interval = '1s'
-max_replication_slots = 10
 hot_standby = on
 hot_standby_feedback = on
 # A standby can neither lead nor follow a new leader before it has replayed what
