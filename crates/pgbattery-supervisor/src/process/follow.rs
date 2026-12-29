@@ -124,9 +124,12 @@ fn segment_timeline(walfile: &str) -> Option<u32> {
 
 /// What a former primary should do about a demote request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FormerPrimaryAction {
-    /// Stop, and come back as a standby.
+pub enum FormerPrimaryAction {
+    /// Stop where it stands, and come back as a standby of nobody, which goes
+    /// by [`action_to_follow`].
     Stop,
+    /// Leave its own history, as of [`StandbyAction::Rewind`].
+    Rewind(Divergence),
     /// Stay up and retry on the next reconcile tick.
     Defer,
 }
@@ -143,13 +146,25 @@ const fn former_primary_action(timeline: TimelineCheck) -> FormerPrimaryAction {
     }
 }
 
+/// How a former primary steps down for a leader it may stop for, by where its
+/// WAL stands against that leader's history. Without that history, the start
+/// after a stop would not know either.
+#[must_use]
+pub const fn action_to_step_down(standing: WalStanding) -> FormerPrimaryAction {
+    match standing {
+        WalStanding::On | WalStanding::Short => FormerPrimaryAction::Stop,
+        WalStanding::Past(divergence) => FormerPrimaryAction::Rewind(divergence),
+        WalStanding::Unplaced | WalStanding::Unknown => FormerPrimaryAction::Defer,
+    }
+}
+
 /// What the demote path should do once we have probed local + leader state.
 ///
 /// Computed by [`Supervisor::decide_standby_action`] — extracting the
 /// outcomes from the decision tree keeps `demote()` short and makes the
-/// truth table grep-able.
+/// truth table grep-able. The simulation goes by it too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StandbyAction {
+pub enum StandbyAction {
     /// Already streaming from the requested leader on a matching timeline.
     NoOp,
     /// Decision deferred (leader unreachable or not a primary yet, transient
@@ -177,13 +192,24 @@ enum StandbyAction {
 
 /// How a standby follows a leader it is not configured for, by where its WAL
 /// stands against that leader's history.
-const fn action_to_follow(standing: WalStanding) -> StandbyAction {
+#[must_use]
+pub const fn action_to_follow(standing: WalStanding) -> StandbyAction {
     match standing {
         WalStanding::On => StandbyAction::Repoint,
         WalStanding::Past(divergence) => StandbyAction::Rewind(divergence),
         WalStanding::Short => StandbyAction::Reprovision,
         WalStanding::Unplaced => StandbyAction::Attach,
         WalStanding::Unknown => StandbyAction::Defer,
+    }
+}
+
+/// The same of a standby that is configured for it and does not stream. On its
+/// history, `PostgreSQL` retries by itself.
+#[must_use]
+pub const fn action_to_go_on(standing: WalStanding) -> StandbyAction {
+    match standing {
+        WalStanding::On | WalStanding::Unplaced => StandbyAction::Defer,
+        standing => action_to_follow(standing),
     }
 }
 
@@ -529,10 +555,10 @@ impl Supervisor {
         let action = match check {
             TimelineCheck::Match(_) | TimelineCheck::Mismatch(_) => {
                 match self.standing_against(new_leader_addr).await {
-                    WalStanding::Past(divergence) => StandbyAction::Rewind(divergence),
+                    // Unless it is headed elsewhere, or the leader recycled
+                    // what it needs.
                     WalStanding::On => self.classify_streaming_gap(new_leader_addr).await,
-                    WalStanding::Short => StandbyAction::Reprovision,
-                    WalStanding::Unplaced | WalStanding::Unknown => StandbyAction::Defer,
+                    standing => action_to_go_on(standing),
                 }
             }
             TimelineCheck::Unknown => {
@@ -954,15 +980,14 @@ impl Supervisor {
             );
             return Ok(Followed::Deferred);
         }
-        match self.standing_against(new_leader_addr).await {
-            // Without the leader's history the start below would not know either.
-            WalStanding::Unplaced | WalStanding::Unknown => return Ok(Followed::Deferred),
-            WalStanding::Past(divergence) => {
+        match action_to_step_down(self.standing_against(new_leader_addr).await) {
+            FormerPrimaryAction::Defer => return Ok(Followed::Deferred),
+            FormerPrimaryAction::Rewind(divergence) => {
                 self.leave_own_history(new_leader_addr, divergence, terms, deposed)
                     .await?;
                 return Ok(check.followed());
             }
-            WalStanding::On | WalStanding::Short => {}
+            FormerPrimaryAction::Stop => {}
         }
 
         // It comes back as a primary that crashed does, a standby of nobody,

@@ -44,16 +44,20 @@ mod upstream;
 
 pub use clone::Deposal;
 pub use controldata::read_system_identifier;
-pub use follow::{FollowTerms, Followed, LineageTerm, Timelines};
+pub use follow::{
+    FollowTerms, Followed, FormerPrimaryAction, LineageTerm, StandbyAction, Timelines,
+    action_to_follow, action_to_go_on, action_to_step_down,
+};
 pub use given_up::{GivenUpStore, InMemory};
 pub use list_in_force::CommitsWait;
 pub(crate) use locks::{LockOwner, lock_owner, lock_pid};
 pub use postmaster::PostmasterState;
 pub use replication::{ReplicationStat, ReplicationState, SyncState};
+pub use rewind::{RewindDecision, rewind_divergence_decision};
 pub(crate) use server_process::ServerProcess;
 pub use server_process::{ServerGuard, kill_with_all_it_started};
 pub use settle::{NO_STANDBY, SettledWal};
-pub use standing::WalHistory;
+pub use standing::{Divergence, WalHistory, WalStanding};
 
 /// How long one node's `PostgreSQL` waits on another's: a libpq client we
 /// spawn, to connect and to have data acknowledged; a walsender, for a standby

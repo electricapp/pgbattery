@@ -38,6 +38,8 @@ pgbattery-supervisor	process::standing::proofs::a_crashed_primary_is_cloned_exac
 pgbattery-supervisor	process::standing::proofs::the_wal_before_a_position_is_on_one_timeline	holds	push
 pgbattery-supervisor	process::follow::proofs::a_gap_costs_the_directory_only_on_an_answer	holds	push
 pgbattery-supervisor	process::follow::proofs::a_standby_follows_by_name_only_on_the_leaders_history	holds	push
+pgbattery-supervisor	process::follow::proofs::a_standby_that_follows_is_replaced_only_past_or_short_of_the_history	holds	push
+pgbattery-supervisor	process::follow::proofs::a_former_primary_steps_down_only_where_it_stands_is_known	holds	push
 pgbattery-supervisor	process::follow::proofs::a_former_primary_stops_for_no_leader_it_cannot_place	holds	push
 pgbattery-supervisor	process::follow::proofs::only_the_committed_lineage_is_followed	holds	push
 pgbattery-supervisor	process::follow::proofs::must_fail_two_unknown_lineages_match	fails: two unknowns are not a match	push

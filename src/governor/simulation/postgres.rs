@@ -20,7 +20,6 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
-use pgbattery_core::constants::PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
 use pgbattery_core::{Error, ReplicationSlot, Result, WalEnd};
 use rand::RngExt as _;
 use rand::rngs::SmallRng;
@@ -41,9 +40,10 @@ use super::wal::{Place, RECORD, Record, Wal};
 use crate::governor::pg_control::{DrainSession, MODEL_LINEAGE, PgControl, PgFence};
 use crate::governor::state_machine::{ClusterState, NodeId};
 use crate::supervisor::{
-    CommitsWait, Deposal, FollowTerms, Followed, NO_STANDBY, PgWriteState, PostmasterState,
-    ReadOnlyGuc, ReplicationStat, ReplicationState, SettledWal, SyncState, TimelineInfo,
-    WalHistory,
+    CommitsWait, Deposal, Divergence, FollowTerms, Followed, FormerPrimaryAction, NO_STANDBY,
+    PgWriteState, PostmasterState, ReadOnlyGuc, ReplicationStat, ReplicationState, RewindDecision,
+    SettledWal, StandbyAction, SyncState, TimelineInfo, WalHistory, WalStanding, action_to_follow,
+    action_to_go_on, action_to_step_down, rewind_divergence_decision,
 };
 use session::Clients;
 pub(super) use session::{Reply, Statement};
@@ -139,6 +139,8 @@ pub(super) struct Postgres {
     said: Option<(SocketAddr, WalEnd)>,
     /// What it has on record as given up.
     given_up: Option<WalEnd>,
+    /// Whether it crashed as a primary, and has followed nobody since.
+    crashed: bool,
     /// Where its WAL ended as it crashed as a primary, on record because its
     /// recovery wrote past that.
     recovered_from: Option<WalEnd>,
@@ -198,6 +200,11 @@ impl Server {
 impl Postgres {
     fn is_primary(&self) -> bool {
         self.server.is_some() && !self.standby
+    }
+
+    /// Whether its next start is that of a primary that crashed.
+    const fn crashed_as_primary(&self) -> bool {
+        self.crashed || (!self.standby && !self.shut_down)
     }
 
     /// Where the WAL ends that counts.
@@ -309,6 +316,7 @@ impl DataDirectory {
             promotions: 0,
             said: None,
             given_up: None,
+            crashed: false,
             recovered_from: None,
         })))
     }
@@ -323,6 +331,7 @@ impl DataDirectory {
         }
         pg.wal.lose_from_the_last(elsewhere);
         pg.given_up = Some(held);
+        pg.crashed = false;
         pg.recovered_from = None;
         pg.standby = true;
         pg.upstream = None;
@@ -424,6 +433,23 @@ impl DataDirectory {
         let mut pg = self.0.lock();
         pg.server = None;
         pg.exited = false;
+    }
+}
+
+/// Where a node stands by timeline numbers and positions alone, which nothing
+/// goes by ([`Sabotage::FollowsUnshown`]).
+fn standing_by_numbers(ours: &WalHistory, theirs: &WalHistory, following: bool) -> WalStanding {
+    let same_timeline = ours.end.timeline == theirs.end.timeline;
+    let behind = ours.end.lsn <= theirs.end.lsn;
+    if same_timeline && behind || !following && (same_timeline || behind) {
+        return WalStanding::On;
+    }
+    match ours.fork_with(theirs) {
+        Some(fork) if fork < ours.end => WalStanding::Past(Divergence {
+            held: ours.end,
+            fork,
+        }),
+        _ => WalStanding::Short,
     }
 }
 
@@ -541,6 +567,7 @@ impl Pg {
     /// Bring a server up on the directory as it stands.
     pub(super) fn launch(&self, pg: &mut Postgres) {
         if !pg.standby && !pg.shut_down {
+            pg.crashed = true;
             pg.standby = true;
             pg.upstream = None;
             // Under a transaction with many subtransactions no standby would
@@ -946,7 +973,7 @@ impl Pg {
     }
 
     /// Clone the leader's directory beside this one, and follow it on that once
-    /// it is whole. False if that one was `deposed` before.
+    /// it is whole. Deferred if that one was `deposed` before.
     ///
     /// A node that has only `diverged` rewinds a copy of its own instead, with
     /// its server down. What it has then is the same, and it takes as long,
@@ -956,7 +983,7 @@ impl Pg {
         leader: SocketAddr,
         diverged: bool,
         mut deposed: Deposal,
-    ) -> Result<bool> {
+    ) -> Result<Followed> {
         {
             let mut pg = self.data.0.lock();
             if pg.standby {
@@ -987,7 +1014,7 @@ impl Pg {
         let Some(copied) = copied else {
             self.log(format_args!("gave up a clone of node{}", node_at(leader)));
             self.history.reached(Situation::CloneGivenUp);
-            return Ok(false);
+            return Ok(Followed::Deferred);
         };
         let (wal, newest_history) = copied?;
         self.shut_down().await;
@@ -1005,6 +1032,7 @@ impl Pg {
             pg.redo = pg.wal.end().lsn;
             pg.bad_pages.clear();
             pg.given_up = None;
+            pg.crashed = false;
             pg.recovered_from = None;
             pg.standby = true;
             pg.upstream = Some(leader);
@@ -1014,7 +1042,7 @@ impl Pg {
         self.history.reached(Situation::Clone);
         self.log(format_args!("cloned node{}", node_at(leader)));
         self.start_up(!self.shows_history()).await?;
-        Ok(true)
+        Ok(Followed::Settled)
     }
 
     /// The leader's directory once it is copied, with all the WAL that came
@@ -1034,6 +1062,51 @@ impl Pg {
             }) if wal.end() >= had => Ok((wal, newest_history)),
             _ => Err(gone()),
         }
+    }
+
+    /// Go over to the history of `leader`, unless what that discards is refused:
+    /// then follow nobody, for an operator.
+    async fn leave_own_history(
+        &self,
+        leader: SocketAddr,
+        Divergence { held, fork }: Divergence,
+        terms: FollowTerms,
+        deposed: Deposal,
+    ) -> Result<Followed> {
+        let end = if self.sabotage == Some(Sabotage::PaddingTakenForWal) {
+            held.lsn
+        } else {
+            fork.lsn + self.data.0.lock().wal.bytes_past(fork.lsn)
+        };
+        let decided = rewind_divergence_decision(end, fork, terms.async_through);
+        if let RewindDecision::Refuse { divergence_bytes } = decided {
+            self.log(format_args!(
+                "does not rewind: {divergence_bytes} bytes past {}/{:X} are more than the RPO",
+                fork.timeline, fork.lsn
+            ));
+            if self.query(|pg| pg.standby).await? {
+                self.query(|pg| self.follow(pg, None)).await?;
+            } else {
+                self.come_back_as_standby().await?;
+            }
+            return Err(Error::Postgres("model: rewind past the RPO".to_string()));
+        }
+        if self.sabotage == Some(Sabotage::RewindsInPlace) {
+            self.rewind_onto(leader).await?;
+            return Ok(Followed::Settled);
+        }
+        self.clone_beside(leader, true, deposed).await
+    }
+
+    /// Shut down, and start as a standby of nobody.
+    async fn come_back_as_standby(&self) -> Result<()> {
+        self.shut_down().await;
+        {
+            let mut pg = self.data.0.lock();
+            pg.standby = true;
+            pg.upstream = None;
+        }
+        self.start_up(false).await
     }
 
     /// What nothing allows ([`Sabotage::RewindsInPlace`]): stop, discard what the
@@ -1073,6 +1146,7 @@ impl Pg {
             pg.upstream = None;
             pg.said = None;
             pg.given_up = Some(fork);
+            pg.crashed = false;
             pg.recovered_from = None;
             let (at, leader) = (self.clock.elapsed(), node_at(leader));
             let nothing = BTreeSet::new();
@@ -1179,6 +1253,7 @@ impl PgControl for Pg {
         pg.newest_history += 1;
         let timeline = pg.newest_history;
         pg.wal.begin_timeline(timeline);
+        pg.crashed = false;
         pg.recovered_from = None;
         pg.standby = false;
         pg.promotions += 1;
@@ -1198,16 +1273,10 @@ impl PgControl for Pg {
     }
 
     async fn restart_in_recovery(&mut self) -> Result<()> {
-        self.shut_down().await;
-        {
-            let mut pg = self.data.0.lock();
-            pg.standby = true;
-            pg.upstream = None;
-        }
-        self.start_up(false).await
+        self.come_back_as_standby().await
     }
 
-    /// The supervisor's decision tree, over the model's facts.
+    /// What the supervisor's own functions decide, done to the model.
     async fn demote(
         &mut self,
         leader: SocketAddr,
@@ -1217,15 +1286,19 @@ impl PgControl for Pg {
         if !self.has_postmaster() {
             {
                 let mut pg = self.data.0.lock();
-                pg.standby = true;
-                pg.upstream = Some(leader);
-                pg.said = None;
+                // One that crashed as a primary follows nobody before it has
+                // shown that it lost nothing.
+                if !pg.crashed_as_primary() {
+                    pg.standby = true;
+                    pg.upstream = Some(leader);
+                    pg.said = None;
+                }
             }
             self.start_up(!self.shows_history()).await?;
             return Ok(Followed::Settled);
         }
         let short = self.given_up().await?.is_some();
-        let (standby, following, streaming, ours) = self
+        let (standby, following, streaming, (crashed, recovered_from), ours) = self
             .query(|pg| {
                 if self.shows_history() && pg.standby && pg.upstream != Some(leader) {
                     // Before the comparison, which holds only while nobody
@@ -1234,7 +1307,8 @@ impl PgControl for Pg {
                 }
                 let streaming = pg.server.as_ref().is_some_and(|server| server.streaming);
                 let following = pg.upstream == Some(leader) && (pg.named || short);
-                (pg.standby, following, streaming, pg.wal.history())
+                let crash = (pg.crashed, pg.recovered_from);
+                (pg.standby, following, streaming, crash, pg.wal.history())
             })
             .await?;
         if standby && following && streaming {
@@ -1246,63 +1320,61 @@ impl PgControl for Pg {
             return Ok(Followed::Deferred);
         };
         let theirs = WalHistory { left, end };
-        // Every history begins on timeline 1.
-        let fork = ours.fork_with(&theirs).unwrap();
-        let on_their_history = if self.shows_history() {
-            fork == ours.end && self.data.0.lock().recovered_from.is_none()
+        let standing = if self.shows_history() {
+            WalStanding::of_node(&ours, crashed, recovered_from, &theirs)
         } else {
-            let same_timeline = ours.end.timeline == theirs.end.timeline;
-            let behind = ours.end.lsn <= theirs.end.lsn;
-            if following {
-                same_timeline && behind
-            } else {
-                same_timeline || behind
-            }
+            standing_by_numbers(&ours, &theirs, following)
         };
-        if on_their_history {
-            if !standby {
-                // It comes back as a primary that crashed does, a standby of
-                // nobody, and the next pass has it follow.
-                self.stop_where_it_stands().await;
-                self.start_up(!self.shows_history()).await?;
-                return Ok(Followed::Settled);
-            }
-            if following {
-                return Ok(Followed::Deferred);
-            }
-            self.log(format_args!("re-points to node{}", node_at(leader)));
-            self.query(|pg| {
-                pg.named = !short;
-                self.follow(pg, Some(leader));
-            })
-            .await?;
-            return Ok(Followed::Settled);
+        if !standby {
+            return match action_to_step_down(standing) {
+                FormerPrimaryAction::Defer => Ok(Followed::Deferred),
+                FormerPrimaryAction::Rewind(divergence) => {
+                    self.leave_own_history(leader, divergence, terms, deposed)
+                        .await
+                }
+                FormerPrimaryAction::Stop => {
+                    self.stop_where_it_stands().await;
+                    self.start_up(!self.shows_history()).await?;
+                    Ok(Followed::Settled)
+                }
+            };
         }
-        let discarded = if self.sabotage == Some(Sabotage::PaddingTakenForWal) {
-            ours.end.lsn.saturating_sub(fork.lsn)
+        let action = if following {
+            action_to_go_on(standing)
         } else {
-            self.data.0.lock().wal.bytes_past(fork.lsn)
+            action_to_follow(standing)
         };
-        let ran_async = (0..=terms.async_through).contains(&fork.timeline);
-        if ran_async && discarded > PG_REWIND_DIVERGENCE_THRESHOLD_BYTES {
-            self.log(format_args!(
-                "does not rewind: {discarded} bytes past {}/{:X} are more than the RPO",
-                fork.timeline, fork.lsn
-            ));
-            if standby {
-                self.query(|pg| self.follow(pg, None)).await?;
-            } else {
-                self.restart_in_recovery().await?;
+        match action {
+            StandbyAction::NoOp => Ok(Followed::Settled),
+            StandbyAction::Defer => Ok(Followed::Deferred),
+            StandbyAction::Attach => {
+                self.query(|pg| {
+                    pg.named = false;
+                    self.follow(pg, Some(leader));
+                })
+                .await?;
+                Ok(Followed::Deferred)
             }
-            return Err(Error::Postgres("model: rewind past the RPO".to_string()));
+            StandbyAction::Repoint => {
+                self.log(format_args!("re-points to node{}", node_at(leader)));
+                self.query(|pg| {
+                    pg.named = !short;
+                    pg.crashed &= short;
+                    self.follow(pg, Some(leader));
+                })
+                .await?;
+                Ok(Followed::Settled)
+            }
+            StandbyAction::Rewind(divergence) => {
+                self.leave_own_history(leader, divergence, terms, deposed)
+                    .await
+            }
+            StandbyAction::Reprovision => self.clone_beside(leader, false, deposed).await,
+            StandbyAction::TurnBack => {
+                let never = "model: no standby is headed for a timeline of its own";
+                Err(Error::Postgres(never.to_string()))
+            }
         }
-        let diverged = fork < ours.end && self.data.0.lock().recovered_from.is_none();
-        if self.sabotage == Some(Sabotage::RewindsInPlace) {
-            self.rewind_onto(leader).await?;
-        } else if !self.clone_beside(leader, diverged, deposed).await? {
-            return Ok(Followed::Deferred);
-        }
-        Ok(Followed::Settled)
     }
 
     async fn take_wal_only_from(&mut self, leader: SocketAddr) -> Result<()> {

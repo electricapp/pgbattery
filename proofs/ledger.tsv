@@ -42,6 +42,8 @@ rewind	padding_between	crates/pgbattery-supervisor/src/process/padding.rs	tested
 rewind	judge_discard	crates/pgbattery-supervisor/src/process/rewind.rs	tested	padding_between, then rewind_divergence_decision on what is left	-	-
 rewind	rewound_copy	crates/pgbattery-supervisor/src/process/rewind.rs	tested	Runs pg_rewind and a server on a copy. Unit tests hold what makes it whole, and tests/crashed_primary.rs runs it against a real PostgreSQL	-	-
 rewind	action_to_follow	crates/pgbattery-supervisor/src/process/follow.rs	proved	Every standing	a_standby_follows_by_name_only_on_the_leaders_history	-
+rewind	action_to_go_on	crates/pgbattery-supervisor/src/process/follow.rs	proved	Every standing	a_standby_that_follows_is_replaced_only_past_or_short_of_the_history	-
+rewind	action_to_step_down	crates/pgbattery-supervisor/src/process/follow.rs	proved	Every standing	a_former_primary_steps_down_only_where_it_stands_is_known	-
 rewind	streaming_gap_action	crates/pgbattery-supervisor/src/process/follow.rs	proved	Every input	a_gap_costs_the_directory_only_on_an_answer	-
 rewind	former_primary_action	crates/pgbattery-supervisor/src/process/follow.rs	proved	Every check that does not place the leader; the two that do are unit tested	a_former_primary_stops_for_no_leader_it_cannot_place	-
 rewind	decide_standby_action	crates/pgbattery-supervisor/src/process/follow.rs	blocked	Awaits a probe between its decisions; needs a pure core first	-	-

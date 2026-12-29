@@ -17,3 +17,9 @@ pub use pgbattery_supervisor::{
     SyncState, TimelineInfo, Timelines, WalHistory, data_dir, kill_with_all_it_started,
     one_statement, read_system_identifier,
 };
+/// What the supervisor decides by, for the simulation to go by too.
+#[cfg(test)]
+pub use pgbattery_supervisor::{
+    Divergence, FormerPrimaryAction, RewindDecision, StandbyAction, WalStanding, action_to_follow,
+    action_to_go_on, action_to_step_down, rewind_divergence_decision,
+};

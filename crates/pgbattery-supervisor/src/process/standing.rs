@@ -103,14 +103,14 @@ impl WalHistory {
 
 /// WAL of this node's that the leader's history does not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Divergence {
+pub struct Divergence {
     pub held: WalEnd,
     pub fork: WalEnd,
 }
 
 /// Where a node stands against a leader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WalStanding {
+pub enum WalStanding {
     /// All of its WAL is on the leader's history.
     On,
     /// It runs past the point where the two part.
@@ -128,6 +128,23 @@ pub(super) enum WalStanding {
 }
 
 impl WalStanding {
+    /// Where a node stands whose WAL came by `ours`. One that `crashed` as a
+    /// primary and has followed nobody since may have lost some; if it recovered
+    /// in place, that ended where it `recovered_from`.
+    #[must_use]
+    pub fn of_node(
+        ours: &WalHistory,
+        crashed: bool,
+        recovered_from: Option<WalEnd>,
+        leaders: &WalHistory,
+    ) -> Self {
+        if crashed {
+            Self::of_crashed_primary(ours, recovered_from, leaders)
+        } else {
+            Self::of(ours, leaders)
+        }
+    }
+
     fn of(ours: &WalHistory, leaders: &WalHistory) -> Self {
         match ours.fork_with(leaders) {
             Some(fork) if fork == ours.end => Self::On,
@@ -181,14 +198,10 @@ impl Supervisor {
                 WalStanding::Unplaced
             };
         };
-        let standing = if crashed_as_primary {
-            let Ok(recovered_from) = self.recovered_from().await else {
-                return WalStanding::Unknown;
-            };
-            WalStanding::of_crashed_primary(&ours, recovered_from, &leaders)
-        } else {
-            WalStanding::of(&ours, &leaders)
+        let Ok(recovered_from) = self.recovered_from().await else {
+            return WalStanding::Unknown;
         };
+        let standing = WalStanding::of_node(&ours, crashed_as_primary, recovered_from, &leaders);
         if let WalStanding::Past(Divergence { held, fork }) = standing {
             tracing::warn!(%leader, ?held, ?fork, "This node's WAL runs past the leader's history");
         }

@@ -230,9 +230,10 @@ What it models instead of running, so cannot find a bug in:
 - **PostgreSQL**, which is not ours to simulate. The simulation is only as true
   as its model, so a conformance test is to hold that to a real server, and
   Jepsen runs on the real thing (Tier 6).
-- **The supervisor crate.** Demoting, rewinding and promoting are written again
-  in `simulation/postgres.rs` as the model's own decisions, not
-  `process/follow.rs` and `process/rewind.rs`, which read a live server.
+- **How the supervisor learns and acts.** What a demotion does and what a rewind
+  may discard are the supervisor's own functions. The probes they are asked with
+  and the programs that carry them out are the model's: no probe is misread
+  there, no standby is headed for a dead timeline, and no WAL is recycled.
 - **The gateway.** Its clients ask its own `route`, `backend_stale` and lease
   where to go and when to stop, and some write past it, which finds a second
   primary. Nothing parks, migrates or replays a session, or parses the wire.
@@ -407,11 +408,6 @@ before all others.
       **Done when** it is shown closed for every quorum, by the proof of the
       lease and the settlement and with a planted bug that opens it, or is
       closed. The README's other known limits go by the rule above.
-
-- [ ] **Run the supervisor's own decisions in the simulation** instead of the
-      model's copy of them: what a demotion does, and what a rewind may discard.
-      **Done when** the model decides nothing that `process/follow.rs` or
-      `process/rewind.rs` does, and a wrong `StandbyAction` breaks a contract.
 
 - [ ] **Simulate the gateway, joining and membership**, at three and five nodes.
       **Done when** clients go through the gateway, nodes join, leave and return

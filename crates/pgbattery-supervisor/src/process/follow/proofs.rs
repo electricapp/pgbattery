@@ -20,16 +20,12 @@ fn a_gap_costs_the_directory_only_on_an_answer() {
     assert!(given_up || action == StandbyAction::Defer);
 }
 
-/// A standby follows a leader by the name a sync list counts only where all of
-/// its WAL was found on that leader's history. Only WAL past that is rewound,
-/// and only a node that lost some is cloned.
-#[kani::proof]
-fn a_standby_follows_by_name_only_on_the_leaders_history() {
+fn any_standing() -> WalStanding {
     let any_wal_end = || WalEnd {
         timeline: kani::any(),
         lsn: kani::any(),
     };
-    let standing = match kani::any_where(|kind: &u8| *kind < 5) {
+    match kani::any_where(|kind: &u8| *kind < 5) {
         0 => WalStanding::On,
         1 => WalStanding::Past(Divergence {
             held: any_wal_end(),
@@ -38,13 +34,58 @@ fn a_standby_follows_by_name_only_on_the_leaders_history() {
         2 => WalStanding::Short,
         3 => WalStanding::Unplaced,
         _ => WalStanding::Unknown,
-    };
+    }
+}
+
+/// A standby follows a leader by the name a sync list counts only where all of
+/// its WAL was found on that leader's history. Only WAL past that is rewound,
+/// and only a node that lost some is cloned.
+#[kani::proof]
+fn a_standby_follows_by_name_only_on_the_leaders_history() {
+    let standing = any_standing();
     match action_to_follow(standing) {
         StandbyAction::Repoint => assert!(standing == WalStanding::On),
         StandbyAction::Rewind(divergence) => assert!(standing == WalStanding::Past(divergence)),
         StandbyAction::Reprovision => assert!(standing == WalStanding::Short),
         StandbyAction::Attach => assert!(standing == WalStanding::Unplaced),
         action => assert!(action == StandbyAction::Defer && standing == WalStanding::Unknown),
+    }
+}
+
+/// One that is configured for its leader and does not stream loses its directory
+/// for the same two reasons, and otherwise is left to `PostgreSQL`.
+#[kani::proof]
+fn a_standby_that_follows_is_replaced_only_past_or_short_of_the_history() {
+    let standing = any_standing();
+    match action_to_go_on(standing) {
+        StandbyAction::Rewind(divergence) => assert!(standing == WalStanding::Past(divergence)),
+        StandbyAction::Reprovision => assert!(standing == WalStanding::Short),
+        action => {
+            assert!(action == StandbyAction::Defer);
+            assert!(standing != WalStanding::Short && !matches!(standing, WalStanding::Past(_)));
+        }
+    }
+}
+
+/// A former primary leaves its own history only when shown to be past the
+/// leader's, and stops for no leader whose history it could not hold its WAL
+/// against.
+#[kani::proof]
+fn a_former_primary_steps_down_only_where_it_stands_is_known() {
+    let standing = any_standing();
+    match action_to_step_down(standing) {
+        FormerPrimaryAction::Rewind(divergence) => {
+            assert!(standing == WalStanding::Past(divergence));
+        }
+        FormerPrimaryAction::Stop => {
+            assert!(matches!(standing, WalStanding::On | WalStanding::Short));
+        }
+        FormerPrimaryAction::Defer => {
+            assert!(matches!(
+                standing,
+                WalStanding::Unplaced | WalStanding::Unknown
+            ));
+        }
     }
 }
 

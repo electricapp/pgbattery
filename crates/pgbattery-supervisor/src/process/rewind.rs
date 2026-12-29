@@ -46,7 +46,7 @@ const FLUSH_WAL_SQL: &str = "SET synchronous_commit = local; \
 
 /// Outcome of the rewind data-loss gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RewindDecision {
+pub enum RewindDecision {
     /// Local WAL ends at or before the fork: nothing is discarded.
     Safe,
     /// The tail past the fork holds no acknowledged commit, or no more of them
@@ -57,14 +57,17 @@ enum RewindDecision {
     Refuse { divergence_bytes: u64 },
 }
 
-/// Pure decision for the rewind data-loss gate: what `pg_rewind` discards is
-/// local WAL past the fork, never local WAL past the source's current
-/// position, which shrinks to nothing once the new leader writes enough.
+/// Pure decision for the rewind data-loss gate.
+///
+/// What `pg_rewind` discards is local WAL past the fork, never local WAL past
+/// the source's current position, which shrinks to nothing once the new leader
+/// writes enough.
 ///
 /// A tail off a timeline newer than `async_through` ran under sync, so none
 /// of it was acknowledged, whatever its size. Any other may hold acknowledged
 /// commits, and only the published async RPO of it may go.
-const fn rewind_divergence_decision(
+#[must_use]
+pub const fn rewind_divergence_decision(
     local_end: u64,
     fork: WalEnd,
     async_through: u32,
