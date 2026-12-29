@@ -9,7 +9,7 @@ use pgbattery_core::{Error, PgAuthMode, Result, WalLevel};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
-use super::Supervisor;
+use super::{NO_STANDBY, Supervisor};
 
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
     s.get(..prefix.len())
@@ -48,6 +48,17 @@ pub(super) fn without_sync_name(existing: &str) -> String {
 /// `postgresql.auto.conf` that follows nobody.
 pub(super) fn without_upstream(existing: &str) -> String {
     with_auto_conf_setting(existing, "primary_conninfo", None)
+}
+
+/// `postgresql.auto.conf` with a standby's sync list, which names nobody.
+///
+/// A standby does not use it, and one that is promoted must not go by the names
+/// of an earlier term. It is not empty either: commits heed a list that follows
+/// an empty one only once the checkpointer has read it, and a failover would
+/// wait for the checkpoint that keeps it busy (`Supervisor::commits_wait_for`).
+pub(super) fn counting_nobody(existing: &str) -> String {
+    let nobody = format!("'{NO_STANDBY}'");
+    with_auto_conf_setting(existing, "synchronous_standby_names", Some(&nobody))
 }
 
 /// How a `primary_conninfo` for `leader` begins, whatever name follows.

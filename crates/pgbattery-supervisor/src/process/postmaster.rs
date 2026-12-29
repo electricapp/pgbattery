@@ -747,6 +747,44 @@ mod tests {
         assert!(told.contains("--data-checksums"), "initdb was told: {told}");
     }
 
+    /// A clone has its leader's list. Commits heed a list that follows an empty
+    /// one only once the checkpointer has read it, and a failover to this node
+    /// would wait for the checkpoint that keeps it busy. A node that is alone
+    /// needs no list, and its own stays.
+    #[tokio::test]
+    async fn who_is_to_follow_is_started_with_a_list_that_names_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        // It keeps the configuration it is started with, and exits.
+        let postgres = "case \"$*\" in *' -C '*) exit 0 ;; esac\n\
+                        cp \"$2/postgresql.auto.conf\" \"$(dirname \"$0\")/began\"; exit 1";
+        let programs = [("postgres", postgres), ("pg_isready", "exit 2")];
+        let mut supervisor = super::super::fakes::supervisor_running(dir.path(), &programs);
+        let data = dir.path().join("data");
+        std::fs::create_dir(data.join("global")).unwrap();
+        for name in ["PG_VERSION", "postgresql.conf", "pg_hba.conf"] {
+            std::fs::write(data.join(name), "").unwrap();
+        }
+        for name in ["global/pg_control", "standby.signal"] {
+            std::fs::write(data.join(name), "").unwrap();
+        }
+        let came_with = "synchronous_standby_names = ''\nprimary_conninfo = 'host=10.0.0.1'\n";
+        std::fs::write(data.join("postgresql.auto.conf"), came_with).unwrap();
+        let began = || {
+            let began = std::fs::read_to_string(dir.path().join("began")).unwrap();
+            assert!(!began.contains("primary_conninfo"), "{began}");
+            began
+        };
+
+        supervisor.start().await.unwrap_err();
+        assert!(began().contains("synchronous_standby_names = ''"));
+
+        let leader = "10.0.0.1:5434".parse().unwrap();
+        let lineage = super::super::LineageTerm::Unenforced;
+        supervisor.start_on(leader, lineage).await.unwrap_err();
+        let nobody = format!("synchronous_standby_names = '{}'", super::super::NO_STANDBY);
+        assert!(began().contains(&nobody));
+    }
+
     /// Settings an operator made with `ALTER SYSTEM` outlive a file this node
     /// could not read (here, one in another encoding).
     #[tokio::test]

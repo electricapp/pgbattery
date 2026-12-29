@@ -11,9 +11,10 @@ use tokio::fs;
 use tokio::process::Command;
 
 use super::clone::Deposal;
-use super::config_files::{SYNC_NAME, conninfo_address, with_auto_conf_setting, without_upstream};
+use super::config_files::{
+    SYNC_NAME, conninfo_address, counting_nobody, with_auto_conf_setting, without_upstream,
+};
 use super::data_dir;
-use super::settle::NO_STANDBY;
 use super::standing::{Divergence, WalStanding};
 use super::{PostmasterState, Supervisor, SupervisorConfig};
 use crate::program;
@@ -277,12 +278,6 @@ impl Supervisor {
 
     /// Pure: compute the postgresql.auto.conf contents we want for a standby
     /// of `leader_addr`, setting the replication settings we manage in place.
-    ///
-    /// The sync list becomes one that names nobody. A standby does not use it,
-    /// and one that is promoted must not go by the names of an earlier term.
-    /// It is not empty either: commits heed a list that follows an empty one
-    /// only once the checkpointer has read it, and a failover would wait for
-    /// the checkpoint that keeps it busy (`Supervisor::commits_wait_for`).
     pub(super) fn compute_standby_auto_conf(
         existing: &str,
         leader_addr: SocketAddr,
@@ -292,8 +287,7 @@ impl Supervisor {
         let slot = format!("'{}'", ReplicationSlot::for_node(cfg.node_id));
         let text = with_auto_conf_setting(existing, "primary_conninfo", Some(&conninfo));
         let text = with_auto_conf_setting(&text, "primary_slot_name", Some(&slot));
-        let nobody = format!("'{NO_STANDBY}'");
-        with_auto_conf_setting(&text, "synchronous_standby_names", Some(&nobody))
+        counting_nobody(&text)
     }
 
     /// Build the exact `primary_conninfo` value this node uses to follow
@@ -768,11 +762,16 @@ impl Supervisor {
     /// Start a standby that is to follow `leader`, and have it follow at once if
     /// it can show in time that it may: until then commits may wait for this
     /// standby alone. Anything else is left to the next pass.
+    ///
+    /// It starts with a standby's sync list, whichever its directory came with: a
+    /// clone has its leader's. A node without a leader to follow keeps its own,
+    /// since one that is alone is promoted without a list.
     pub(super) async fn start_on(
         &mut self,
         leader: SocketAddr,
         lineage: LineageTerm,
     ) -> Result<()> {
+        self.rewrite_auto_conf(counting_nobody).await?;
         self.start().await?;
         let placed = async {
             while !matches!(self.wal_end().await, Ok(Some(_))) {
@@ -1529,7 +1528,7 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
         assert_eq!(with_writes_fenced(&started), started);
         assert!(started.contains("default_transaction_read_only = 'on'"));
         assert!(started.contains("primary_slot_name = "));
-        let nobody = format!("synchronous_standby_names = '{NO_STANDBY}'");
+        let nobody = format!("synchronous_standby_names = '{}'", super::super::NO_STANDBY);
         assert!(started.contains(&nobody), "{started}");
     }
 
