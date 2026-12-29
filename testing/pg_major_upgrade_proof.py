@@ -63,6 +63,8 @@ TOKEN_ENV: Final[str] = "PGBATTERY_MANAGEMENT_API_TOKEN"
 # backup.backup_dir from config/pgupgrade/*.toml, container-side: where the
 # apply's fresh-backup preflight leaves its artifact.
 BACKUP_DIR: Final[str] = "/var/lib/postgresql/backups"
+# backup.wal_archive_dir from the same files.
+WAL_ARCHIVE_DIR: Final[str] = "/var/lib/postgresql/wal_archive"
 START_MARKER: Final[str] = "/tmp/pgb-harness-start"
 
 SHIM_MOUNT: Final[str] = "/opt/pg_upgrade_shim"
@@ -467,6 +469,37 @@ def _assert_preflight_backup_fresh(service: str) -> None:
     console.print(f"preflight backup fresh on {service}: {out.strip().splitlines()[0]}")
 
 
+def archive_verdict(compared: str) -> None:
+    """Refuse an archive that holds WAL which is not the cluster's own.
+
+    Args:
+        compared: a line per archived segment the old cluster still has, ``same``
+            or ``differs <segment>``.
+    """
+    lines = compared.split("\n")
+    foreign = [line for line in lines if line.startswith("differs")]
+    if foreign:
+        raise ContractFailure(f"the WAL archive holds segments of another server: {foreign}")
+    if "same" not in lines:
+        raise ContractFailure(f"no archived segment to compare: {compared!r}")
+
+
+def _assert_archive_is_the_clusters_own(service: str, old_data: str) -> None:
+    """The preflight's servers on copies of the database archived none of their WAL."""
+    compared = _probe(
+        service,
+        'for kept in "$1"/pg_wal/*; do archived="$2/${kept##*/}"; '
+        '[ -f "$archived" ] || continue; '
+        'cmp -s "$kept" "$archived" && echo same || echo "differs ${kept##*/}"; done',
+        old_data,
+        WAL_ARCHIVE_DIR,
+    )
+    archive_verdict(compared)
+    console.print(
+        f"WAL archive OK: {compared.split().count('same')} segments are the cluster's own"
+    )
+
+
 def _seed(gateway_port: int) -> None:
     with psycopg.connect(
         host="127.0.0.1",
@@ -793,6 +826,9 @@ def main(
         paths = node_paths(leader.service, _active_files())
         _assert_leftover_discarded(leader, target_datadir(paths.pg_data_dir, majors.new))
     _assert_preflight_backup_fresh(leader.service)
+    _assert_archive_is_the_clusters_own(
+        leader.service, node_paths(leader.service, _active_files()).pg_data_dir
+    )
 
     _assert_majors(majors.new)
     _assert_acked_survived(cli, writer.acked)

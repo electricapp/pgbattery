@@ -1837,6 +1837,7 @@ async fn prove_full_backup_start(
         copy_dir_recursive(backup_path, &data)?;
         // Remove standby.signal so we can start read-write briefly.
         drop(fs::remove_file(data.join("standby.signal")));
+        keep_to_itself(&data)?;
         let port = free_local_port()?;
         start_postgres_temp(bindir, &data, port).await?;
         let psql = bindir.join("psql");
@@ -1865,6 +1866,24 @@ async fn prove_full_backup_start(
         bail!("Full backup path does not exist: {}", backup_path.display());
     }
     Ok(BackupProof::ExistenceOnly)
+}
+
+/// Have whatever server starts on `copy`, a copy of the live database, act on
+/// nothing outside it. It has the configuration of the live one.
+///
+/// It goes on writing WAL where the copy ends, and would archive that under the
+/// name of a segment the live server has yet to archive, which is then taken for
+/// archived: a restore would end there. And it would log in to the publishers of
+/// the live server's subscriptions, by their slots.
+fn keep_to_itself(copy: &Path) -> Result<()> {
+    let path = copy.join("postgresql.auto.conf");
+    let mut settings = match fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        read => read.with_context(|| format!("reading {}", path.display()))?,
+    };
+    // The last line for a setting is the one that holds.
+    settings.push_str("\narchive_mode = off\nmax_logical_replication_workers = 0\n");
+    fs::write(&path, settings).with_context(|| format!("writing {}", path.display()))
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
@@ -1978,6 +1997,7 @@ async fn run_pg_upgrade_check(
         bail!("pg_basebackup for pg_upgrade --check failed");
     }
     drop(fs::remove_file(old_data.join("standby.signal")));
+    keep_to_itself(&old_data)?;
 
     // Bring the copy up on an ephemeral port and stop cleanly so pg_control
     // reports "shut down" rather than "in production".
@@ -3513,6 +3533,63 @@ backup_dir = \"/var/backups/pgbattery\"
             assert!(refused.contains(because), "{refused}");
             assert!(supervisor.has_postmaster(), "{because}");
             assert_eq!(fs::read_to_string(data.join("PG_VERSION")).unwrap(), "17");
+        }
+    }
+
+    /// Its WAL would take the place of the live server's in the archive.
+    #[tokio::test]
+    async fn a_server_on_a_copy_of_the_database_archives_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = fake_datadir(dir.path(), "live", 18, true);
+        // The last word on a setting, as the server has it.
+        fs::write(live.join("postgresql.auto.conf"), "archive_mode = on").unwrap();
+        fs::write(live.join("postmaster.pid"), "1\n/live\n0\n5434\n").unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        // `-D <directory>` comes first for each of them.
+        let copies = format!("cp -R '{}' \"$2\"", live.display());
+        let started = "case \"$*\" in *start*) \
+                       cat \"$2/postgresql.auto.conf\" >> \"$0.settings\"; echo -- >> \"$0.settings\" \
+                       ;; esac";
+        for (program, script) in [
+            ("pg_basebackup", copies.as_str()),
+            ("pg_ctl", started),
+            ("psql", ""),
+            ("initdb", ""),
+            ("pg_upgrade", ""),
+        ] {
+            stand_in(&bin.join(program), script);
+        }
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+
+        let proof = prove_full_backup_start(&bin, &work, &live).await.unwrap();
+        assert_eq!(proof, BackupProof::RestoredAndStarted);
+        let initdb = InitdbParams {
+            encoding: "UTF8".to_string(),
+            lc_collate: "C".to_string(),
+            lc_ctype: "C".to_string(),
+            locale_provider: "c".to_string(),
+            icu_locale: None,
+            data_checksums: true,
+            wal_segsize_mb: None,
+        };
+        run_pg_upgrade_check(&bin, &bin, &live, &work, &initdb, TransferMode::Copy)
+            .await
+            .unwrap();
+
+        let settings = fs::read_to_string(bin.join("pg_ctl.settings")).unwrap();
+        let servers: Vec<_> = settings
+            .trim_end()
+            .trim_end_matches("--")
+            .split("--")
+            .collect();
+        assert_eq!(servers.len(), 2, "{settings}");
+        for server in servers {
+            let archives = server
+                .lines()
+                .rfind(|line| line.starts_with("archive_mode"));
+            assert_eq!(archives, Some("archive_mode = off"), "{server}");
         }
     }
 

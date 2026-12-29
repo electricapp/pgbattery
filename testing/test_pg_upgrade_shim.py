@@ -179,6 +179,12 @@ class OracleReadings(unittest.TestCase):
             with self.assertRaises(proof.ContractFailure):
                 proof.freeze_verdict(answered, error, 3.0, after)
 
+    def test_an_archive_may_hold_only_the_clusters_own_wal(self) -> None:
+        proof.archive_verdict("same\nsame")
+        for compared in ("same\ndiffers 000000010000000000000007", ""):
+            with self.assertRaises(proof.ContractFailure):
+                proof.archive_verdict(compared)
+
     def test_target_datadir_follows_the_product_convention(self) -> None:
         self.assertEqual(
             proof.target_datadir("/var/lib/postgresql/data", 18), "/var/lib/postgresql/data_18"
