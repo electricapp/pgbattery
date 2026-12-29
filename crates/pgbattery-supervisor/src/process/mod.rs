@@ -194,7 +194,7 @@ pub struct Supervisor {
     exited: Option<PostmasterState>,
     session: SqlSession,
     given_up: Arc<dyn GivenUpStore>,
-    /// `config.pg_data_dir`, for those without this supervisor's lock.
+    /// The two directories of `config`, for those without this supervisor's lock.
     whereabouts: Whereabouts,
 }
 
@@ -212,7 +212,7 @@ impl Supervisor {
     #[must_use]
     pub fn new(config: SupervisorConfig, given_up: Arc<dyn GivenUpStore>) -> Self {
         let session = SqlSession::new(Arc::new(SessionTarget::new(&config)));
-        let whereabouts = Whereabouts::new(config.pg_data_dir.clone());
+        let whereabouts = Whereabouts::new(config.pg_bin_dir.clone(), config.pg_data_dir.clone());
         Self {
             whereabouts,
             config,
@@ -231,12 +231,13 @@ impl Supervisor {
     ///
     /// Must be called while the postmaster is stopped.
     pub fn retarget_paths(&mut self, bin_dir: PathBuf, data_dir: PathBuf) {
+        self.whereabouts.moved_to(bin_dir.clone(), data_dir.clone());
         self.config.pg_bin_dir = bin_dir;
-        self.whereabouts.moved_to(data_dir.clone());
         self.config.pg_data_dir = data_dir;
     }
 
-    /// Where the database is now, whatever [`Self::retarget_paths`] does later.
+    /// Where the database and its programs are, whatever
+    /// [`Self::retarget_paths`] does later.
     #[must_use]
     pub fn whereabouts(&self) -> Whereabouts {
         self.whereabouts.clone()
@@ -443,12 +444,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut supervisor = fakes::supervisor_running(dir.path(), &[]);
         let whereabouts = supervisor.whereabouts();
-        assert_eq!(whereabouts.now(), supervisor.data_dir());
+        assert_eq!(whereabouts.data_dir(), supervisor.data_dir());
+        assert_eq!(whereabouts.programs(), supervisor.bin_dir());
 
-        let elsewhere = dir.path().join("data_19");
-        supervisor.retarget_paths(dir.path().to_path_buf(), elsewhere.clone());
-        assert_eq!(whereabouts.now(), elsewhere);
+        let (programs, elsewhere) = (dir.path().join("bin_19"), dir.path().join("data_19"));
+        supervisor.retarget_paths(programs.clone(), elsewhere.clone());
+        assert_eq!(whereabouts.data_dir(), elsewhere);
+        assert_eq!(whereabouts.programs(), programs);
         assert_eq!(supervisor.data_dir(), elsewhere);
+        assert_eq!(supervisor.bin_dir(), programs);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use std::time::Duration;
 use chrono::{DateTime, Local};
 use tokio::process::Command;
 
+use crate::Whereabouts;
 use crate::process::{LockOwner, lock_owner, lock_pid};
 use crate::program;
 use pgbattery_core::{BackupConfig, BackupType, Error, Result};
@@ -44,8 +45,8 @@ const COPY_BUF: usize = 64 * 1024;
 #[derive(Debug)]
 pub struct BackupManager {
     config: BackupConfig,
-    pg_bin_dir: PathBuf,
-    pg_data_dir: PathBuf,
+    /// Asked at each step: an upgrade moves the node while this lives on.
+    database: Whereabouts,
     pg_port: u16,
     pg_user: String,
     /// Serializes create + rotate. Backup names have second resolution, so
@@ -70,19 +71,30 @@ pub struct BackupInfo {
 }
 
 impl BackupManager {
-    /// Create a new backup manager.
+    /// The backups of a server that stays in its directories.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         config: BackupConfig,
         pg_bin_dir: PathBuf,
         pg_data_dir: PathBuf,
         pg_port: u16,
         pg_user: String,
     ) -> Self {
+        let database = Whereabouts::new(pg_bin_dir, pg_data_dir);
+        Self::of_node(config, database, pg_port, pg_user)
+    }
+
+    /// The backups of a node, wherever its database is at the time.
+    #[must_use]
+    pub const fn of_node(
+        config: BackupConfig,
+        database: Whereabouts,
+        pg_port: u16,
+        pg_user: String,
+    ) -> Self {
         Self {
             config,
-            pg_bin_dir,
-            pg_data_dir,
+            database,
             pg_port,
             pg_user,
             op_lock: tokio::sync::Mutex::const_new(()),
@@ -181,7 +193,7 @@ impl BackupManager {
             self.config.backup_dir.join(&backup_name)
         };
 
-        let pg_basebackup = self.pg_bin_dir.join("pg_basebackup");
+        let pg_basebackup = self.database.programs().join("pg_basebackup");
 
         let mut cmd = Command::new(&pg_basebackup);
         cmd.arg("-h")
@@ -252,7 +264,7 @@ impl BackupManager {
     /// partial/corrupt backup is removed and an error is returned so the
     /// caller never records it as usable.
     async fn verify_full_backup(&self, backup_path: &Path) -> Result<()> {
-        let pg_verifybackup = self.pg_bin_dir.join("pg_verifybackup");
+        let pg_verifybackup = self.database.programs().join("pg_verifybackup");
 
         let mut cmd = Command::new(&pg_verifybackup);
         if self.config.compress {
@@ -321,7 +333,7 @@ impl BackupManager {
 
     /// The server's answer to `sql`.
     async fn ask(&self, sql: &str) -> Result<String> {
-        let mut cmd = Command::new(self.pg_bin_dir.join("psql"));
+        let mut cmd = Command::new(self.database.programs().join("psql"));
         cmd.arg("-h")
             .arg("localhost")
             .arg("-p")
@@ -374,7 +386,7 @@ impl BackupManager {
         let _removes_it = PartialFileGuard::new(&sql_path);
         apply_secret_file_perms(&sql, &sql_path)?;
 
-        let mut cmd = Command::new(self.pg_bin_dir.join("pg_dumpall"));
+        let mut cmd = Command::new(self.database.programs().join("pg_dumpall"));
         cmd.arg("-h")
             .arg("localhost")
             .arg("-p")
@@ -570,7 +582,7 @@ impl BackupManager {
         compressed: bool,
         database: Option<&str>,
     ) -> Result<()> {
-        let psql = self.pg_bin_dir.join("psql");
+        let psql = self.database.programs().join("psql");
 
         tracing::info!(
             path = %backup_path.display(),
@@ -663,10 +675,11 @@ impl BackupManager {
     }
 
     async fn restore_full_backup(&self, backup_path: &Path, compressed: bool) -> Result<()> {
+        let data_dir = self.database.data_dir();
         tracing::info!(
             path = %backup_path.display(),
             compressed = compressed,
-            data_dir = %self.pg_data_dir.display(),
+            data_dir = %data_dir.display(),
             "Starting full backup restore"
         );
 
@@ -675,7 +688,7 @@ impl BackupManager {
 
         self.ensure_postgres_stopped().await?;
 
-        if let Some(parent) = self.pg_data_dir.parent() {
+        if let Some(parent) = data_dir.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 Error::Postgres(format!(
                     "Failed to create pg_data_dir parent {}: {}",
@@ -686,21 +699,21 @@ impl BackupManager {
         }
 
         let staged_old_data = self.stage_existing_data_dir()?;
-        std::fs::create_dir_all(&self.pg_data_dir).map_err(|e| {
+        std::fs::create_dir_all(&data_dir).map_err(|e| {
             Error::Postgres(format!(
                 "Failed to create pg_data_dir {}: {}",
-                self.pg_data_dir.display(),
+                data_dir.display(),
                 e
             ))
         })?;
 
         let backup = backup_path.to_path_buf();
-        let data_dir = self.pg_data_dir.clone();
+        let target = data_dir.clone();
         let restore_result = run_blocking("full restore", move || {
             if compressed {
-                restore_compressed_full_backup(&backup, &data_dir)?;
+                restore_compressed_full_backup(&backup, &target)?;
             } else if backup.is_dir() {
-                copy_directory_contents(&backup, &data_dir)?;
+                copy_directory_contents(&backup, &target)?;
             } else {
                 return Err(Error::Postgres(format!(
                     "Uncompressed full backup path is not a directory: {}",
@@ -711,7 +724,7 @@ impl BackupManager {
             // sometimes preserve weaker modes and `fs::copy` inherits
             // the umask, either of which can quietly leave us with an
             // unbootable cluster. Enforce the mode centrally.
-            finalize_restored_data_dir(&data_dir)
+            finalize_restored_data_dir(&target)
         })
         .await;
 
@@ -723,7 +736,7 @@ impl BackupManager {
 
                 tracing::info!(
                     path = %backup_path.display(),
-                    data_dir = %self.pg_data_dir.display(),
+                    data_dir = %data_dir.display(),
                     "Full backup restore completed"
                 );
                 Ok(())
@@ -750,7 +763,7 @@ impl BackupManager {
                 // Persist the removal of the staging entry so a later crash
                 // can't resurrect a stale rollback candidate next to the
                 // restored PGDATA.
-                if let Some(parent) = self.pg_data_dir.parent()
+                if let Some(parent) = self.database.data_dir().parent()
                     && let Err(e) = fsync_dir(parent)
                 {
                     tracing::warn!(
@@ -778,7 +791,7 @@ impl BackupManager {
         staged_old_data: Option<PathBuf>,
         restore_err: Error,
     ) -> Error {
-        let data_dir = self.pg_data_dir.clone();
+        let data_dir = self.database.data_dir();
         let rollback = run_blocking("restore rollback", move || {
             if data_dir.exists()
                 && let Err(e) = std::fs::remove_dir_all(&data_dir)
@@ -835,7 +848,7 @@ impl BackupManager {
     }
 
     async fn ensure_postgres_stopped(&self) -> Result<()> {
-        let pg_isready = self.pg_bin_dir.join("pg_isready");
+        let pg_isready = self.database.programs().join("pg_isready");
         let mut cmd = Command::new(&pg_isready);
         cmd.arg("-h")
             .arg("localhost")
@@ -876,7 +889,7 @@ impl BackupManager {
     /// Refuse unless no live postmaster owns `pg_data_dir`: there is no
     /// `postmaster.pid`, or the postmaster it names is certainly gone.
     async fn confirm_no_live_postmaster(&self) -> Result<()> {
-        let pid_file = self.pg_data_dir.join("postmaster.pid");
+        let pid_file = self.database.data_dir().join("postmaster.pid");
         let content = match tokio::fs::read_to_string(&pid_file).await {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -907,15 +920,16 @@ impl BackupManager {
     }
 
     fn stage_existing_data_dir(&self) -> Result<Option<PathBuf>> {
-        if !self.pg_data_dir.exists() {
+        let data_dir = self.database.data_dir();
+        if !data_dir.exists() {
             return Ok(None);
         }
 
-        let staged_path = make_staged_data_dir_path(&self.pg_data_dir)?;
-        std::fs::rename(&self.pg_data_dir, &staged_path).map_err(|e| {
+        let staged_path = make_staged_data_dir_path(&data_dir)?;
+        std::fs::rename(&data_dir, &staged_path).map_err(|e| {
             Error::Postgres(format!(
                 "Failed to stage existing pg_data_dir {} to {}: {}",
-                self.pg_data_dir.display(),
+                data_dir.display(),
                 staged_path.display(),
                 e
             ))
@@ -928,7 +942,7 @@ impl BackupManager {
         if let Some(parent) = staged_path.parent()
             && let Err(e) = fsync_dir(parent)
         {
-            let undo = std::fs::rename(&staged_path, &self.pg_data_dir);
+            let undo = std::fs::rename(&staged_path, &data_dir);
             return Err(Error::Postgres(format!(
                 "Failed to fsync {} after staging pg_data_dir: {e}{}",
                 parent.display(),
@@ -938,7 +952,7 @@ impl BackupManager {
                         "; undo rename also failed: {undo_err}. MANUAL INTERVENTION \
                          REQUIRED: move {} back to {}",
                         staged_path.display(),
-                        self.pg_data_dir.display()
+                        data_dir.display()
                     ),
                 }
             )));
@@ -2503,6 +2517,36 @@ mod tests {
             "table data"
         );
         assert!(!data_dir.join("old.txt").exists());
+    }
+
+    /// After an upgrade a restore into the directory the node started with would
+    /// report success and leave the database it runs on as it was.
+    #[tokio::test]
+    async fn a_restore_goes_where_the_database_is_now() {
+        let dir = tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["backups", "data_18", "data_19", "bin_18", "bin_19"] {
+            std::fs::create_dir_all(at(name)).unwrap();
+        }
+        // Either major's says that no server runs.
+        for programs in ["bin_18", "bin_19"] {
+            crate::process::fakes::stand_in(&at(programs).join("pg_isready"), "exit 2");
+        }
+        let name = "full_backup_20240115_143000";
+        std::fs::create_dir_all(at("backups").join(name)).unwrap();
+        std::fs::write(at("backups").join(name).join("PG_VERSION"), "19\n").unwrap();
+        let config = BackupConfig {
+            enabled: true,
+            backup_dir: at("backups"),
+            ..Default::default()
+        };
+        let database = Whereabouts::new(at("bin_18"), at("data_18"));
+        let manager = BackupManager::of_node(config, database.clone(), 1, "postgres".to_string());
+
+        database.moved_to(at("bin_19"), at("data_19"));
+        manager.restore_backup(name, None).await.unwrap();
+        assert!(at("data_19").join("PG_VERSION").exists());
+        assert!(!at("data_18").join("PG_VERSION").exists());
     }
 
     #[cfg(unix)]

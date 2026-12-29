@@ -216,8 +216,8 @@ impl App {
 
         let raft = Arc::new(governor.raft().clone());
         let cluster_state = governor.cluster_state_ref();
+        let backup_manager = self.create_backup_manager(supervisor.whereabouts());
         let postgres_manager = Arc::new(tokio::sync::Mutex::new(supervisor));
-        let backup_manager = self.create_backup_manager();
 
         let handles = self
             .spawn_data_node_tasks(DataNodeSpawnInputs {
@@ -542,14 +542,13 @@ impl App {
         Ok(())
     }
 
-    fn create_backup_manager(&self) -> Option<Arc<BackupManager>> {
+    fn create_backup_manager(&self, database: Whereabouts) -> Option<Arc<BackupManager>> {
         if !self.config.backup.enabled {
             return None;
         }
-        Some(Arc::new(BackupManager::new(
+        Some(Arc::new(BackupManager::of_node(
             self.config.backup.clone(),
-            self.config.pg_bin_dir.clone(),
-            self.config.pg_data_dir.clone(),
+            database,
             self.config.pg_internal_port,
             self.config.pg_user.clone(),
         )))

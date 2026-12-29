@@ -68,7 +68,7 @@ impl Vitals {
     async fn disks(&self) {
         let takes_writes = (self.takes_a_write)().await;
         metrics::gauge!(DISK_TAKES_WRITES_GAUGE).set(f64::from(u8::from(takes_writes)));
-        let data = self.disks.database.now();
+        let data = self.disks.database.data_dir();
         let wal = data.join("pg_wal");
         let raft = self.disks.raft.clone();
         for (holds, path) in [("data", data), ("wal", wal), ("raft", raft)] {

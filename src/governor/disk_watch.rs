@@ -61,7 +61,7 @@ pub(crate) struct NodeDisks {
 
 impl Disks for NodeDisks {
     async fn write(&self) -> io::Result<()> {
-        let wal = self.database.now().join("pg_wal");
+        let wal = self.database.data_dir().join("pg_wal");
         DataDisks(vec![wal, self.raft.clone()]).write().await
     }
 }
@@ -73,7 +73,10 @@ pub(crate) struct DisksInUse(pub NodeDisks);
 
 impl Disks for DisksInUse {
     async fn write(&self) -> io::Result<()> {
-        let dirs = [self.0.database.now().join("pg_wal"), self.0.raft.clone()];
+        let dirs = [
+            self.0.database.data_dir().join("pg_wal"),
+            self.0.raft.clone(),
+        ];
         let touch_those_there = move || {
             let written = dirs.iter().map(|dir| touch(dir));
             written
@@ -257,7 +260,7 @@ mod tests {
         let data = |name: &str| dir.path().join(name);
         std::fs::create_dir_all(data("old/pg_wal")).unwrap();
         std::fs::create_dir_all(data("new/pg_wal")).unwrap();
-        let database = Whereabouts::new(data("old"));
+        let database = Whereabouts::new(PathBuf::new(), data("old"));
         let disks = NodeDisks {
             database: database.clone(),
             raft: dir.path().to_path_buf(),
@@ -270,7 +273,7 @@ mod tests {
         let in_use = takes_a_write(DisksInUse(disks));
         assert!(in_use().await, "a directory that is away is no broken disk");
 
-        database.moved_to(data("new"));
+        database.moved_to(PathBuf::new(), data("new"));
         assert!(take_a_write().await, "it looks where the database is");
         assert!(in_use().await);
     }
