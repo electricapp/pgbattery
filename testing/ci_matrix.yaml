@@ -66,6 +66,7 @@
         "follower-gateway-deposed-primary",
         "status-names-the-fault",
         "stopped-pgbattery-frees-its-clients",
+        "passwords-from-trust-to-failover",
         "trace-validation",
         "rewind-refused-on-data-loss-risk",
         "rewind-past-recycled-wal"
@@ -4701,6 +4702,25 @@
           "type": "cmd",
           "cmd": "testing/stopped_node.py",
           "timeout_sec": 600
+        }
+      ]
+    },
+    {
+      "id": "passwords-from-trust-to-failover",
+      "contracts": ["V1", "W1"],
+      "description": "The cluster is changed from `trust` to passwords the way docs/DEPLOYMENT.md says: a password for every role, then one node after another restarted with `scram`, the leader last. After that nobody may get in without a password, over the network, from the node itself, through its socket or through its gateway, though `pg_hba.conf` still has the rules `initdb` wrote. Then the leader is killed: a session that was idle on it has to end with SQLSTATE 08006, since the gateway has nobody's password, its client has to find every acknowledged row when it logs in again, and the killed node has to come back as a standby, which takes a clone or a rewind and a walreceiver that log in.",
+      "actions": [
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "timeout_sec": 90,
+          "min_healthy_replicas": 2
+        },
+        {
+          "type": "cmd",
+          "cmd": "testing/with_passwords.py",
+          "timeout_sec": 1500
         }
       ]
     },

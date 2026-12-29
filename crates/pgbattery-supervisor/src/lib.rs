@@ -9,6 +9,7 @@
 
 pub mod backup;
 mod identify;
+pub mod passfile;
 mod process;
 mod program;
 mod session;

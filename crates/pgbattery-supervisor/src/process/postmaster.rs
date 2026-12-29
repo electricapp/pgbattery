@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pgbattery_core::constants::{PG_CTL_RELOAD_TIMEOUT_MS, PG_CTL_STOP_TIMEOUT_MS};
-use pgbattery_core::{Error, Result};
+use pgbattery_core::{Error, PgAuthMode, Result};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::sleep;
 
 use super::Supervisor;
-use super::config_files::without_upstream;
+use super::config_files::{auth_method, without_upstream};
 use super::data_dir;
 use super::locks::release_if_stale;
 use crate::program;
@@ -237,10 +237,12 @@ impl Supervisor {
     /// a lineage no peer follows.
     ///
     /// # Errors
-    /// The directory could not be cleared or `initdb` failed.
+    /// There is no password for its superuser, the directory could not be
+    /// cleared, or `initdb` failed.
     pub async fn initialize(&mut self) -> Result<()> {
+        let password = self.session.target().password("postgres").await?;
         let incoming = data_dir::begin(&self.config.pg_data_dir, Vec::new()).await?;
-        self.init_db(&incoming.dir).await?;
+        self.init_db(&incoming.dir, &password).await?;
         self.replace_with(&incoming.dir).await
     }
 
@@ -402,8 +404,8 @@ impl Supervisor {
         locks
     }
 
-    /// Run `initdb` into `dir`.
-    async fn init_db(&self, dir: &Path) -> Result<()> {
+    /// Run `initdb` into `dir`, for a superuser with `password`.
+    async fn init_db(&self, dir: &Path, password: &str) -> Result<()> {
         let initdb_path = self.config.pg_bin_dir.join("initdb");
 
         tracing::info!(
@@ -411,6 +413,7 @@ impl Supervisor {
             "Initializing PostgreSQL database"
         );
 
+        let method = auth_method(self.config.pg_auth_mode)?;
         let mut initdb = Command::new(&initdb_path);
         initdb
             .arg("-D")
@@ -418,14 +421,17 @@ impl Supervisor {
             .arg("--encoding=UTF8")
             .arg("--locale=C")
             .arg("--data-checksums")
-            .arg("--auth=trust")
-            .arg("--auth-host=trust")
-            .arg("--auth-local=trust")
+            .arg(format!("--auth={method}"))
             .arg("--username")
             .arg(&self.config.pg_user);
-        let status = program::status(&mut initdb)
-            .await
-            .map_err(|e| Error::InitDb(format!("Failed to run initdb: {e}")))?;
+        let status = if self.config.pg_auth_mode == PgAuthMode::Trust {
+            program::status(&mut initdb).await
+        } else {
+            // Through a pipe: neither a command line nor a file of its own has it.
+            initdb.arg("--pwfile=/dev/stdin");
+            program::status_told(&mut initdb, format!("{password}\n")).await
+        };
+        let status = status.map_err(|e| Error::InitDb(format!("Failed to run initdb: {e}")))?;
 
         if !status.success() {
             return Err(Error::InitDb(format!(
@@ -714,7 +720,7 @@ impl Supervisor {
 mod tests {
     use std::sync::Arc;
 
-    use pgbattery_core::{PgAuthMode, WalLevel};
+    use pgbattery_core::WalLevel;
 
     use super::super::{InMemory, SupervisorConfig};
     use super::*;
@@ -742,9 +748,25 @@ mod tests {
             dir.path(),
             &[("initdb", "echo \"$@\" > \"$(dirname \"$0\")/told\"")],
         );
-        supervisor.init_db(dir.path()).await.unwrap();
+        supervisor.init_db(dir.path(), "").await.unwrap();
         let told = std::fs::read_to_string(dir.path().join("told")).unwrap();
         assert!(told.contains("--data-checksums"), "initdb was told: {told}");
+    }
+
+    /// `ps` shows a command line to every user of the host.
+    #[tokio::test]
+    async fn a_new_cluster_is_given_its_password_through_a_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let initdb = "cd \"$(dirname \"$0\")\"; echo \"$@\" > told; cat /dev/stdin > read";
+        let mut supervisor =
+            super::super::fakes::supervisor_running(dir.path(), &[("initdb", initdb)]);
+        supervisor.config.pg_auth_mode = PgAuthMode::Scram;
+        supervisor.init_db(dir.path(), "a secret").await.unwrap();
+        let read = |name| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("read"), "a secret\n");
+        let told = read("told");
+        assert!(!told.contains("secret"), "{told}");
+        assert!(told.contains("--auth=scram-sha-256"), "{told}");
     }
 
     /// A clone has its leader's list. Commits heed a list that follows an empty

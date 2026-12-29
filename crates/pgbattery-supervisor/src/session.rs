@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pgbattery_core::{Error, Result, WalEnd, parse_lsn, quote_literal};
+use pgbattery_core::{Error, PgAuthMode, RedactedSecret, Result, WalEnd, parse_lsn, quote_literal};
 use tokio::time::sleep;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
+use crate::passfile::{self, Login};
 use crate::process::sync_name::{self, WRITTEN_TIMELINE};
 use crate::process::{ServerProcess, SupervisorConfig};
 
@@ -35,6 +36,9 @@ const READONLY_RELOAD_POLL: Duration = Duration::from_millis(25);
 /// SQLSTATE `cannot_connect_now`: the server is starting up, shutting down or
 /// in recovery, and says so instead of taking the connection.
 const CANNOT_CONNECT_NOW: &str = "57P03";
+
+/// SQLSTATE `invalid_password`: the server compared the password with its own.
+pub(crate) const INVALID_PASSWORD: &str = "28P01";
 
 /// Receive (or replay, before the walreceiver starts) on a standby; write on
 /// a primary. One round trip, lazy CASE arms.
@@ -62,8 +66,11 @@ fn server_answered(sqlstate: Option<&str>) -> bool {
 /// Whether the server said, instead of taking a connection, that it takes none
 /// now: it is starting, or shutting down.
 fn turns_away(error: &tokio_postgres::Error) -> bool {
-    let said = error.code().map(tokio_postgres::error::SqlState::code);
-    said == Some(CANNOT_CONNECT_NOW)
+    said(error) == Some(CANNOT_CONNECT_NOW)
+}
+
+fn said(error: &tokio_postgres::Error) -> Option<&str> {
+    error.code().map(tokio_postgres::error::SqlState::code)
 }
 
 /// Whether the postmaster on this directory has yet to let anybody in, by what
@@ -119,6 +126,9 @@ fn classify(error: &tokio_postgres::Error) -> Error {
         text.push_str("; HINT: ");
         text.push_str(hint);
     }
+    if code == INVALID_PASSWORD {
+        text.push_str("; pgbattery has the password from PGPASSFILE, else ~/.pgpass");
+    }
     if server_answered(Some(code)) {
         Error::Postgres(text)
     } else {
@@ -155,11 +165,15 @@ fn render_messages(messages: &[SimpleQueryMessage]) -> String {
     }))
 }
 
+/// Where the local server is reached.
+pub(crate) const LOCAL: &str = "127.0.0.1";
+
 /// Where pgbattery's local sessions connect.
 #[derive(Debug)]
 pub(crate) struct SessionTarget {
     pg_port: u16,
     pg_user: String,
+    pg_auth_mode: PgAuthMode,
     /// Carried by every pgbattery session, so the fence's client termination
     /// spares them. Random per process: a client cannot claim it.
     application_name: String,
@@ -174,6 +188,7 @@ impl SessionTarget {
         Self {
             pg_port: config.pg_port,
             pg_user: config.pg_user.clone(),
+            pg_auth_mode: config.pg_auth_mode,
             application_name: format!("pgbattery-{nonce:016x}"),
         }
     }
@@ -181,7 +196,8 @@ impl SessionTarget {
     /// A connection of its own to the local server, over loopback TCP, which
     /// the managed `pg_hba.conf` admits.
     async fn connect(&self) -> Result<Client> {
-        self.open().await.map_err(|refused| {
+        let password = self.password("postgres").await?;
+        self.open(&password).await.map_err(|refused| {
             refused.map_or_else(
                 || {
                     Error::PostgresNotReady(format!(
@@ -194,13 +210,32 @@ impl SessionTarget {
         })
     }
 
+    /// What to log in to `database` with, if the server asks. Under `trust` it
+    /// does not.
+    pub(crate) async fn password(&self, database: &str) -> Result<RedactedSecret> {
+        if self.pg_auth_mode == PgAuthMode::Trust {
+            return Ok(RedactedSecret::new(String::new()));
+        }
+        let login = Login {
+            host: LOCAL,
+            port: self.pg_port,
+            database,
+            user: &self.pg_user,
+        };
+        passfile::password_for(login).await
+    }
+
     /// The same, or why there is none: `None` if the server took too long.
-    async fn open(&self) -> std::result::Result<Client, Option<tokio_postgres::Error>> {
+    async fn open(
+        &self,
+        password: &str,
+    ) -> std::result::Result<Client, Option<tokio_postgres::Error>> {
         let mut config = tokio_postgres::Config::new();
         config
-            .host("127.0.0.1")
+            .host(LOCAL)
             .port(self.pg_port)
             .user(&self.pg_user)
+            .password(password)
             .dbname("postgres")
             .application_name(&self.application_name)
             .connect_timeout(CONNECT_TIMEOUT);
@@ -263,9 +298,11 @@ impl SqlSession {
     /// Where the server's WAL ends, on a replication connection of its own,
     /// bounded like any other connection this session opens.
     pub(crate) async fn identify_system(&self) -> Result<WalEnd> {
+        let password = self.target.password(passfile::REPLICATION).await?;
         crate::identify::identify_system(
             self.target.pg_port,
             &self.target.pg_user,
+            &password,
             &self.target.application_name,
             CONNECT_TIMEOUT,
         )
@@ -592,13 +629,18 @@ impl LivenessProbe {
 
     /// Whether the server answered a new connection within `budget`. One that
     /// says that it takes no session yet is alive: a restart would only have it
-    /// begin again. One that says so as it shuts down, and stays, is not.
+    /// begin again. One that says so as it shuts down, and stays, is not. One
+    /// that refuses the password is alive as well, and no restart mends that.
     pub async fn answers(&self, budget: Duration) -> bool {
         let probe = async {
-            match self.target.open().await {
+            let password = self.target.password("postgres").await;
+            // Without one, the server's refusal still shows that it lives.
+            let password = password.as_deref().unwrap_or_default();
+            match self.target.open(password).await {
                 Ok(client) => client.simple_query("SELECT 1").await.is_ok(),
                 Err(Some(refused)) if turns_away(&refused) => is_starting(&self.data_dir).await,
-                Err(_) => false,
+                Err(Some(refused)) => said(&refused) == Some(INVALID_PASSWORD),
+                Err(None) => false,
             }
         };
         matches!(tokio::time::timeout(budget, probe).await, Ok(true))
@@ -792,6 +834,39 @@ mod tests {
             let answers = probe.answers(Duration::from_secs(60)).await;
             assert_eq!(answers, alive, "{status}");
         }
+    }
+
+    /// A server that asks each client for a password and refuses whatever it
+    /// says.
+    async fn refuses_passwords(listener: tokio::net::TcpListener) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        // AuthenticationCleartextPassword.
+        const ASK: &[u8] = b"R\0\0\0\x08\0\0\0\x03";
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let mut inbound = [0_u8; 1_024];
+            assert_ne!(conn.read(&mut inbound).await.unwrap(), 0, "startup");
+            conn.write_all(ASK).await.unwrap();
+            assert_ne!(conn.read(&mut inbound).await.unwrap(), 0, "password");
+            let refused = fatal(b"SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed\0\0");
+            conn.write_all(&refused).await.unwrap();
+        }
+    }
+
+    /// A restart mends no password: a wrong one in the file would have a
+    /// healthy server killed over and over. Nor is it a server that serves
+    /// nothing, which is what the fence takes `PostgresNotReady` for.
+    #[tokio::test]
+    async fn a_server_that_refuses_the_password_lives() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(refuses_passwords(listener));
+        let probe = LivenessProbe::new(target(port), PathBuf::from("/nonexistent"));
+        assert!(probe.answers(Duration::from_secs(60)).await);
+
+        let session = SqlSession::new(target(port));
+        let refused = session.execute_sql("SELECT 1").await.unwrap_err();
+        assert!(matches!(refused, Error::Postgres(_)), "{refused:?}");
+        assert!(refused.to_string().contains("PGPASSFILE"), "{refused}");
     }
 
     /// A server that ends the first session under its query, as a shutdown or

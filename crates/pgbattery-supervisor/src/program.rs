@@ -9,12 +9,28 @@ use std::io;
 use std::process::{ExitStatus, Output, Stdio};
 
 use rustix::process::{Pid, Signal, kill_process_group};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
 /// Run `command` to its end.
 pub(crate) async fn status(command: &mut Command) -> io::Result<ExitStatus> {
     Running::start(command)?.wait().await
+}
+
+/// [`status`], with `input` to read. One that ends without reading it all says
+/// why by its status.
+pub(crate) async fn status_told(command: &mut Command, input: String) -> io::Result<ExitStatus> {
+    let mut running = Running::start(command.stdin(Stdio::piped()))?;
+    let pipe = running.child.stdin.take();
+    let tell = async {
+        if let Some(mut pipe) = pipe
+            && let Err(e) = pipe.write_all(input.as_bytes()).await
+        {
+            tracing::debug!(error = %e, "A program did not read all it was given");
+        }
+    };
+    let (status, ()) = tokio::join!(running.wait(), tell);
+    status
 }
 
 /// [`status`], and what it wrote.

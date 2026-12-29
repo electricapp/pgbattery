@@ -11,27 +11,31 @@ use std::time::Duration;
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 use pgbattery_core::{Error, Result, WalEnd, parse_lsn};
+use postgres_protocol::authentication::sasl::{ChannelBinding, SCRAM_SHA_256, ScramSha256};
 use postgres_protocol::message::{backend, frontend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Connect as `user` to the server on `port` and ask where its WAL ends,
-/// all within `budget`: a hung postmaster takes the connection into its
+use crate::session::{INVALID_PASSWORD, LOCAL};
+
+/// Connect as `user` to the server on `port`, with `password` if it asks for
+/// one, and ask where its WAL ends, all within `budget`: a hung postmaster takes the connection into its
 /// listen backlog and never answers, and an unbounded wait would stall the
 /// caller's pass along with the liveness probe that runs after it.
 ///
 /// # Errors
 /// `PostgresNotReady` when nothing accepts the connection, the server
 /// refuses it (still starting, shutting down), or the exchange outlasts
-/// `budget`; `Postgres` for any other answer that is not a timeline and a
-/// position.
+/// `budget`; `Postgres` for a password it refuses, and any other answer that is
+/// not a timeline and a position.
 pub(crate) async fn identify_system(
     port: u16,
     user: &str,
+    password: &str,
     application_name: &str,
     budget: Duration,
 ) -> Result<WalEnd> {
-    tokio::time::timeout(budget, exchange(port, user, application_name))
+    tokio::time::timeout(budget, exchange(port, user, password, application_name))
         .await
         .map_err(|_| {
             Error::PostgresNotReady(format!(
@@ -41,8 +45,8 @@ pub(crate) async fn identify_system(
         })?
 }
 
-async fn exchange(port: u16, user: &str, application_name: &str) -> Result<WalEnd> {
-    let stream = TcpStream::connect(("127.0.0.1", port))
+async fn exchange(port: u16, user: &str, password: &str, application_name: &str) -> Result<WalEnd> {
+    let stream = TcpStream::connect((LOCAL, port))
         .await
         .map_err(|e| Error::PostgresNotReady(format!("replication connection: {e}")))?;
     let mut conn = Connection {
@@ -60,20 +64,39 @@ async fn exchange(port: u16, user: &str, application_name: &str) -> Result<WalEn
         &mut out,
     )?;
     conn.send(&mut out).await?;
+    let mut scram = ScramSha256::new(password.as_bytes(), ChannelBinding::unsupported());
     loop {
         match conn.next().await? {
             backend::Message::ReadyForQuery(_) => break,
+            backend::Message::AuthenticationSasl(offered)
+                if offered.mechanisms().any(|name| Ok(name == SCRAM_SHA_256))? =>
+            {
+                frontend::sasl_initial_response(SCRAM_SHA_256, scram.message(), &mut out)?;
+                conn.send(&mut out).await?;
+            }
+            backend::Message::AuthenticationSaslContinue(body) => {
+                scram.update(body.data())?;
+                frontend::sasl_response(scram.message(), &mut out)?;
+                conn.send(&mut out).await?;
+            }
+            backend::Message::AuthenticationSaslFinal(body) => scram.finish(body.data())?,
             backend::Message::AuthenticationOk
             | backend::Message::ParameterStatus(_)
             | backend::Message::BackendKeyData(_)
             | backend::Message::NoticeResponse(_) => {}
             backend::Message::ErrorResponse(body) => {
-                return Err(Error::PostgresNotReady(error_text(&body)));
+                let text = error_text(&body);
+                let sqlstate = error_field(&body, b'C');
+                return Err(if sqlstate == INVALID_PASSWORD {
+                    Error::Postgres(text)
+                } else {
+                    Error::PostgresNotReady(text)
+                });
             }
             _ => {
                 return Err(Error::Postgres(
-                    "the replication connection asked for authentication pgbattery does not \
-                     provide"
+                    "the replication connection asked for authentication other than \
+                     scram-sha-256"
                         .to_string(),
                 ));
             }
@@ -153,14 +176,18 @@ fn parse_row(row: &backend::DataRowBody) -> Result<WalEnd> {
 }
 
 fn error_text(body: &backend::ErrorResponseBody) -> String {
+    error_field(body, b'M')
+}
+
+fn error_field(body: &backend::ErrorResponseBody, field_type: u8) -> String {
     let mut fields = body.fields();
-    let mut message = String::new();
+    let mut value = String::new();
     while let Ok(Some(field)) = fields.next() {
-        if field.type_() == b'M' {
-            message = String::from_utf8_lossy(field.value_bytes()).into_owned();
+        if field.type_() == field_type {
+            value = String::from_utf8_lossy(field.value_bytes()).into_owned();
         }
     }
-    message
+    value
 }
 
 #[cfg(test)]
@@ -182,6 +209,7 @@ mod tests {
             identify_system(
                 port,
                 "postgres",
+                "",
                 "pgbattery-test",
                 Duration::from_millis(200),
             ),

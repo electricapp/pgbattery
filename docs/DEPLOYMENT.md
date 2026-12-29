@@ -28,6 +28,50 @@
 - Set a shared management API token on every node:
   `PGBATTERY_MANAGEMENT_API_TOKEN=<long-random-secret>`
 
+## Passwords
+
+With `pg_auth_mode = "scram"`, the default, everybody logs in with a password,
+from the node itself too. pgbattery logs in as `pg_user`, and has the password
+from PostgreSQL's own
+[password file](https://www.postgresql.org/docs/current/libpq-pgpass.html): the
+one that `PGPASSFILE` names, else `~/.pgpass` of the user it runs as. Before the
+first start, on every node:
+
+```bash
+install -m 600 /dev/null ~/.pgpass
+echo '*:*:*:postgres:<long-random-secret>' > ~/.pgpass
+```
+
+- The password is the same on every node. Keep the `*` for the host:
+  `pg_upgrade` connects through a socket.
+- A node does not start without a password, or with a file that others may read.
+- `run --bootstrap` creates the database with that password.
+- Applications log in as with any PostgreSQL. Create a role for each
+  (`CREATE ROLE app LOGIN PASSWORD '…'`): the gateway passes logins through.
+- **A failover ends idle connections**, with SQLSTATE 08006, and the application
+  connects again. The gateway has nobody's password, so it cannot log in to the
+  new leader for them. Under `trust` they move without noticing.
+- Rules of your own go above pgbattery's block in `pg_hba.conf`, on every node.
+  The first rule that fits is the one that holds.
+
+With `pg_auth_mode = "trust"` whoever reaches the PostgreSQL port or the gateway
+is a superuser. That is for a network nobody else is on.
+
+**To change the password**, no restart is needed. Run
+`ALTER ROLE postgres PASSWORD '…'` through the gateway, and right after that
+write the new one to the file on every node. In between, connections that are
+open go on, and new logins of pgbattery are refused. A backup from before the
+change has the old password in it ([RUNBOOK.md](RUNBOOK.md) §5).
+
+**To change from `trust`**:
+
+1. Write the password file on every node. If it is not `~/.pgpass`, restart the
+   nodes one at a time with `PGPASSFILE` set. Nothing asks for the password yet.
+2. Run `ALTER ROLE postgres PASSWORD '…'` through the gateway, and give every
+   other role that logs in one of its own.
+3. Set `pg_auth_mode = "scram"` on every node, and restart them one at a time,
+   the leader last.
+
 ## Bootstrap the First Node
 
 ```bash

@@ -14,8 +14,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use crate::config::Config;
 use crate::config::constants;
+use crate::config::{Config, PgAuthMode};
 use crate::gateway::Gateway;
 use crate::governor::Governor;
 use crate::governor::core::{Core, spawn_component};
@@ -36,6 +36,7 @@ use crate::startup::http::{HttpPeers, management_client};
 use crate::startup::{self, JoinOptions, Place, Remains, Start};
 use crate::supervisor::{
     BackupManager, FenceSession, LivenessProbe, ServerGuard, Supervisor, Whereabouts, data_dir,
+    passfile,
 };
 
 use openraft::BasicNode;
@@ -143,6 +144,7 @@ impl App {
         // Initialize observability
         crate::observability::logging::init_logging(self.config.log_json);
         crate::observability::metrics::init_metrics(self.config.metrics_addr)?;
+        self.check_passwords().await?;
 
         self.run_data_node(if bootstrap {
             Start::Bootstrap
@@ -464,6 +466,18 @@ impl App {
     }
 
     /// The configured peers' management APIs.
+    /// Refuse to run without a password this node will need, before it does
+    /// anything: for its own server, and for each it may have to follow.
+    async fn check_passwords(&self) -> Result<()> {
+        if self.config.pg_auth_mode == PgAuthMode::Trust {
+            return Ok(());
+        }
+        let own = SocketAddr::from(([127, 0, 0, 1], self.config.pg_internal_port));
+        let peers = self.config.peers.iter().map(|peer| peer.pg_addr);
+        let servers = std::iter::once(own).chain(peers);
+        Ok(passfile::check(&self.config.pg_user, servers).await?)
+    }
+
     fn peer_addrs(&self) -> Vec<String> {
         let peers = self.config.peers.iter();
         peers.map(|p| p.get_mgmt_addr().to_string()).collect()
@@ -1021,6 +1035,7 @@ impl App {
     pub async fn run_join_flow(self, told: JoinOptions) -> Result<()> {
         crate::observability::logging::init_logging(self.config.log_json);
         crate::observability::metrics::init_metrics(self.config.metrics_addr)?;
+        self.check_passwords().await?;
         let (peers, others) = (HttpPeers::new(&self.config)?, self.peer_addrs());
         let node_id = self.config.node_id;
         let start = startup::join(&peers, &self, node_id, &told, &others).await?;

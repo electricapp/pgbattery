@@ -90,7 +90,7 @@ cargo run --release -- doctor --discover localhost:9081   # pre-deploy health ga
 
 pgbattery is a single binary for PostgreSQL HA: leader election, fencing, backups, metrics, and TLS, without etcd or a separate load balancer.
 
-Idle connections migrate transparently to the new leader with no client reconnect: in the local 3-node benchmark, an idle connection kept through a leader SIGKILL was served again 7.5 s after the kill. A request caught mid-failover, COMMIT included, gets SQLSTATE 08006 with its outcome unknown, and the client resolves it as it would any in-doubt transaction. It also includes a CLI, REST API, Prometheus metrics, `pg_basebackup`/`pg_dump` automation, and a built-in upgrade workflow. Safety work includes a TLA+ election spec, chaos tooling, LSN-aware promotions, and lease-based fencing for stale primaries.
+Under `trust`, idle connections migrate transparently to the new leader with no client reconnect: in the local 3-node benchmark, an idle connection kept through a leader SIGKILL was served again 7.5 s after the kill. A request caught mid-failover, COMMIT included, gets SQLSTATE 08006 with its outcome unknown, and the client resolves it as it would any in-doubt transaction. It also includes a CLI, REST API, Prometheus metrics, `pg_basebackup`/`pg_dump` automation, and a built-in upgrade workflow. Safety work includes a TLA+ election spec, chaos tooling, LSN-aware promotions, and lease-based fencing for stale primaries.
 
 ## Architecture
 
@@ -222,7 +222,7 @@ brew install uv                                       # or: pipx install uv
 
 ### What Works
 
-- Leader failure: idle connections keep their connection and resume on the new leader once it opens; a request in flight, COMMIT included, gets SQLSTATE 08006 with its outcome unknown
+- Leader failure: idle connections resume on the new leader once it opens (under `trust`; with passwords they reconnect); a request in flight, COMMIT included, gets SQLSTATE 08006 with its outcome unknown
 - Network partition: layered fencing (Raft pre-vote, lease expiry, gateway routing, PG read-only + backend termination) keeps writes on one node
 - Connection migration: idle transactions survive failover; sessions carrying backend-local state are severed with SQLSTATE 08006 rather than silently migrated
 - Data integrity: synchronous replication, LSN-aware promotion, and timeline verification
@@ -232,7 +232,8 @@ brew install uv                                       # or: pipx install uv
 Stated explicitly because they bound what the contracts above guarantee. Where one lets a contract be broken it is a defect, and an open task in [HARDENING.md](HARDENING.md):
 
 - **Fencing asks PostgreSQL first.** A deposed primary is fenced by `default_transaction_read_only` plus termination of client backends. One that does not take that within five attempts is killed, and so is one that a shutdown leaves behind.
-- **The internal PostgreSQL port trusts the cluster network.** Managed `pg_hba` uses `trust`, so the fencing perimeter assumes only the gateway and cluster peers reach port 5434. Firewall it in production.
+- **Passwords end idle connections at a failover.** With `pg_auth_mode = "scram"`, the default, the gateway cannot log in to the new leader for a session, so that ends with SQLSTATE 08006 and the client reconnects. `trust` moves it, on a network where whoever reaches PostgreSQL may be a superuser. See [DEPLOYMENT.md](docs/DEPLOYMENT.md#passwords).
+- **The internal PostgreSQL port is for the cluster.** A client that connects to port 5434 rather than to a gateway is not led to the leader. Firewall it in production.
 - **A crashed PostgreSQL backend restarts its node.** An OOM kill or a segfault ends PostgreSQL (`restart_after_crash = off`) rather than having it recover in place, so that the node has to win an election with the WAL it really has. Its clients are held as in any failover, and the node needs a restart policy to come back.
 - **PostgreSQL 13 and newer; CI tests 17, 18 and 19.** Every push runs on 18, and upgrades to 19 with 18 and 17 as the start; the HA suites run on 19 every night. On 19 a failover ends sessions that used session state in 19-only syntax, since the gateway's SQL parser knows 18's grammar. See [UPGRADING.md](docs/UPGRADING.md#postgresql-majors).
 - **Commits wait for a standby.** Of three nodes, with one down and the other being cloned, nobody can confirm a write, so none is acknowledged until that is done. `async_fallback_after_ms` has the leader go on alone after that long; what it acknowledges then is lost with it, up to 16 MB.

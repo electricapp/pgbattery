@@ -148,6 +148,10 @@ the backup replaces it, and counts for no commit until it has caught up to there
 
 After restore, restart the node and allow it to catch up.
 
+A backup has the password of its day. If that has changed since, pgbattery is
+refused (`password authentication failed`) until the password file has the old
+one again; then change it as before ([DEPLOYMENT.md](DEPLOYMENT.md#passwords)).
+
 ## 6. Replica Lag
 
 Check metrics:

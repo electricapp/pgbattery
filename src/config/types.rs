@@ -123,12 +123,10 @@ pub struct Config {
 
     /// `PostgreSQL` authentication mode for `pg_hba.conf`.
     ///
-    /// Only 'trust' currently forms a working cluster: pgbattery does not
-    /// provision credentials, so 'scram'/'md5' are refused at validation
-    /// (replication and internal probes would fail to authenticate) and
-    /// 'peer' cannot serve TCP replication. Run 'trust' on an isolated
-    /// network only — any client that can reach the `PostgreSQL` port has
-    /// unauthenticated superuser access.
+    /// 'scram': everybody logs in with a password. pgbattery has that of
+    /// `pg_user` from libpq's password file: the one `PGPASSFILE` names, else
+    /// `~/.pgpass`. 'trust': whoever reaches the `PostgreSQL` port is a
+    /// superuser, for an isolated network only.
     #[serde(default)]
     pub pg_auth_mode: PgAuthMode,
 
@@ -643,28 +641,14 @@ impl Config {
         if self.pg_data_dir.as_os_str().is_empty() {
             anyhow::bail!("pg_data_dir is required");
         }
-        if self.pg_auth_mode == PgAuthMode::Peer {
+        if matches!(self.pg_auth_mode, PgAuthMode::Md5 | PgAuthMode::Peer) {
             anyhow::bail!(
-                "pg_auth_mode 'peer' is not supported for HA TCP replication; use 'trust' on an \
-                 isolated network"
-            );
-        }
-        // scram/md5 hba rules would be written, but no component provisions
-        // credentials: `primary_conninfo`, `pg_rewind --source-server`,
-        // `pg_basebackup`, and the supervisor's TCP probes all connect
-        // passwordless (no PGPASSWORD / passfile plumbing exists), so
-        // cross-node replication and the health probes authenticate-fail and
-        // the cluster cannot form. Refuse at config parse — a clear error
-        // now beats a cluster that half-starts and then wedges — until
-        // credential provisioning is implemented end-to-end.
-        if matches!(self.pg_auth_mode, PgAuthMode::Scram | PgAuthMode::Md5) {
-            anyhow::bail!(
-                "pg_auth_mode '{}' is not yet supported: pgbattery does not provision PostgreSQL \
-                 credentials, so replication and internal probes would fail to authenticate. Set \
-                 pg_auth_mode = \"trust\" and run the cluster on an isolated network.",
-                match self.pg_auth_mode {
-                    PgAuthMode::Scram => "scram",
-                    _ => "md5",
+                "pg_auth_mode '{}' is not supported: use 'scram', or 'trust' on an isolated \
+                 network",
+                if self.pg_auth_mode == PgAuthMode::Md5 {
+                    "md5"
+                } else {
+                    "peer"
                 }
             );
         }
@@ -672,7 +656,7 @@ impl Config {
         // gateway bind that is unauthenticated superuser access to PostgreSQL —
         // the same exposure the management-API token check guards against. We
         // warn rather than hard-fail because clusters legitimately run `trust`
-        // on an isolated network (and no credentialed mode exists yet).
+        // on an isolated network.
         if self.pg_auth_mode == PgAuthMode::Trust && !self.listen_addr.ip().is_loopback() {
             warn!(
                 listen_addr = %self.listen_addr,
@@ -1088,16 +1072,10 @@ mod tests {
         );
     }
 
-    /// Credentialed auth modes are refused until credential provisioning
-    /// exists: nothing plumbs a password into `primary_conninfo`,
-    /// `pg_rewind`, `pg_basebackup`, or the probes, so a scram/md5 cluster
-    /// half-starts (localhost trust from initdb keeps local probes alive)
-    /// and then fails cross-node replication. The default (`scram`) refuses
-    /// too — an operator must explicitly choose `trust`, the only mode that
-    /// currently forms a working cluster.
+    /// Passwords are what a config that says nothing gets.
     #[test]
-    fn test_pg_auth_mode_credentialed_modes_are_refused() {
-        for mode_line in ["", "pg_auth_mode = \"scram\"", "pg_auth_mode = \"md5\""] {
+    fn a_config_asks_for_passwords_unless_it_says_trust() {
+        let load = |mode_line: &str| {
             let toml = format!(
                 r#"
                 node_id = 1
@@ -1110,20 +1088,21 @@ mod tests {
                 {mode_line}
             "#
             );
-
             let mut file = NamedTempFile::new().unwrap();
             file.write_all(toml.as_bytes()).unwrap();
-            let result = Config::load_from(file.path().to_str().unwrap());
-            assert!(result.is_err(), "config with `{mode_line}` must be refused");
-            let message = result.err().map_or_default(|e| e.to_string());
+            Config::load_from(file.path().to_str().unwrap())
+        };
+        for mode_line in ["", "pg_auth_mode = \"scram\""] {
+            assert_eq!(load(mode_line).unwrap().pg_auth_mode, PgAuthMode::Scram);
+        }
+        for mode in ["md5", "peer"] {
+            let refused = load(&format!("pg_auth_mode = \"{mode}\"")).unwrap_err();
+            let message = refused.to_string();
             assert!(
-                message.contains("not yet supported"),
-                "refusal must explain itself: {message}"
+                message.contains(&format!("'{mode}' is not supported")),
+                "{message}"
             );
-            assert!(
-                message.contains("trust"),
-                "refusal must name the working alternative: {message}"
-            );
+            assert!(message.contains("use 'scram'"), "{message}");
         }
     }
 
@@ -1147,27 +1126,6 @@ mod tests {
         let supervisor_config = config.supervisor_config();
 
         assert_eq!(supervisor_config.pg_auth_mode, PgAuthMode::Trust);
-    }
-
-    #[test]
-    fn test_pg_auth_mode_peer_is_rejected() {
-        let toml = r#"
-            node_id = 1
-            listen_addr = "0.0.0.0:5432"
-            raft_addr = "0.0.0.0:5433"
-            metrics_addr = "0.0.0.0:9090"
-            management_api_token = "test-token"
-            pg_bin_dir = "/usr/lib/postgresql/16/bin"
-            pg_data_dir = "/var/lib/postgresql/data"
-            pg_auth_mode = "peer"
-        "#;
-
-        let mut file = NamedTempFile::new().unwrap();
-        file.write_all(toml.as_bytes()).unwrap();
-        let result = Config::load_from(file.path().to_str().unwrap());
-        assert!(result.is_err());
-        let message = result.err().map_or_default(|e| e.to_string());
-        assert!(message.contains("pg_auth_mode 'peer' is not supported"));
     }
 
     #[test]

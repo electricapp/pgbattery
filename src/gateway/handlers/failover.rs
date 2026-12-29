@@ -682,11 +682,11 @@ impl ConnectionHandler {
     /// are drained before touching the socket, and any bytes after the
     /// `ReadyForQuery` are left in `buf` for the proxy loop to process.
     ///
-    /// Transparent migration requires `trust` auth on the internal
-    /// `PostgreSQL` port: the gateway replays only the startup message and
-    /// holds no credentials, so an auth *challenge* ('R' with a non-zero
-    /// code) can never be answered. It severs immediately (08006) instead
-    /// of absorbing the challenge until the connection timeout expires.
+    /// The gateway replays only the startup message and has nobody's password,
+    /// so an auth *challenge* ('R' with a non-zero code), which any mode but
+    /// `trust` begins with, can never be answered. It severs immediately
+    /// (08006) instead of absorbing the challenge until the connection timeout
+    /// expires, and the client logs in again.
     async fn wait_for_ready(
         &mut self,
         backend: &mut SessionStream,
@@ -719,11 +719,10 @@ impl ConnectionHandler {
                 })
             }
             Ok(Ok(WaitOutcome::AuthChallenge(code))) => {
-                tracing::error!(
+                tracing::info!(
                     conn_id = self.id,
                     auth_code = code,
-                    "Backend demanded authentication during migration; transparent migration \
-                     requires trust auth on the internal PostgreSQL port"
+                    "The new leader asks for a password, which only the client has; severing"
                 );
                 metrics::counter!("pgbattery_connections_severed", "reason" => "auth_challenge")
                     .increment(1);

@@ -513,8 +513,8 @@ wiring the reverse stream, are operator steps described below.
 - Each cluster reaches the other's internal PostgreSQL port and management
   port. The recipient subscribes to the donor, the donor's gateways relay to
   the recipient after the cutover, and the donor later subscribes to the
-  recipient. The managed `pg_hba.conf` trusts every address, so the firewall is
-  the boundary.
+  recipient. The managed `pg_hba.conf` lets in every address, under `trust`
+  without a password, so the firewall is the boundary.
 - On the donor, every node's `pg_bin_dirs` maps the target major: `--check`
   audits extensions against that major's control files.
 - Logical slots on the donor that nothing consumes are dropped. The handoff's

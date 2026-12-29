@@ -32,6 +32,7 @@ for version in "${versions[@]}"; do
     docker run --rm --user postgres --entrypoint /tests \
       --mount "type=bind,source=$binary,target=/tests,readonly" \
       --env PGBATTERY_PG_BIN_DIR="/usr/lib/postgresql/$version/bin" \
+      --env PGPASSFILE=/tmp/pgpass \
       "postgres:$version" --ignored --nocapture --test-threads=1
   done | tee "$log"
   grep -qE '^test result: ok\. [1-9]' "$log" || {

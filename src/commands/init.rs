@@ -100,8 +100,11 @@ mgmt_addr = "127.0.0.1:9091"
 pg_bin_dir = "{pg_bin}"
 pg_data_dir = "{pg_data_dir}"
 
-# Authentication mode for PostgreSQL connections
-# Options: "scram" (default, secure), "md5" (legacy), "trust" (development only)
+# "scram": everybody logs in with a password. pgbattery has that of its
+# superuser from the file PGPASSFILE names, else ~/.pgpass (mode 600), the same
+# on every node:
+#   *:*:*:postgres:<password>
+# "trust": whoever reaches PostgreSQL is a superuser. Development only.
 pg_auth_mode = "scram"
 
 # Cluster peers (add after bootstrapping first node)
@@ -129,7 +132,9 @@ pg_auth_mode = "scram"
     cprintln!("{BOLD}Next steps:{RESET}");
     cprintln!("  1. Review and adjust the configuration as needed");
     cprintln!("  2. Ensure pg_data_dir exists: mkdir -p {pg_data_dir}");
-    cprintln!("  3. Bootstrap the first node:");
+    cprintln!("  3. Give the superuser a password: a line in ~/.pgpass, mode 600:");
+    cprintln!("     {DIM}*:*:*:postgres:<password>{RESET}");
+    cprintln!("  4. Bootstrap the first node:");
     cprintln!("     {DIM}pgbattery --config {output} run --bootstrap{RESET}");
     cprintln!();
     cprintln!("  To add more nodes to the cluster:");

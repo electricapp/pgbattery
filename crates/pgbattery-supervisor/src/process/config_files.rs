@@ -135,6 +135,59 @@ fn upsert_managed_block(
     out
 }
 
+/// How `pg_hba.conf` and `initdb` name a mode.
+///
+/// # Errors
+/// One that no cluster runs under.
+pub(super) fn auth_method(mode: PgAuthMode) -> Result<&'static str> {
+    match mode {
+        PgAuthMode::Trust => Ok("trust"),
+        PgAuthMode::Scram => Ok("scram-sha-256"),
+        PgAuthMode::Md5 | PgAuthMode::Peer => Err(Error::Postgres(format!(
+            "pg_auth_mode {mode:?} is not supported: use 'scram', or 'trust' on an isolated network"
+        ))),
+    }
+}
+
+const HBA_BEGIN: &str = "# BEGIN pgbattery managed hba";
+const HBA_END: &str = "# END pgbattery managed hba";
+
+/// `pg_hba.conf` with pgbattery's rules in it.
+///
+/// The server goes by the first rule that fits. With passwords ours come first,
+/// or a rule from `initdb` would let whoever connects from this host in without
+/// one, and so every client of this node's gateway. What an operator puts above
+/// them stays there.
+fn managed_hba(existing: &str, user: &str, method: &str) -> String {
+    if method == "trust" {
+        let rules = format!(
+            "{HBA_BEGIN} (auth_mode: {method})
+host replication {user} 0.0.0.0/0 {method}
+host replication {user} ::/0 {method}
+host all all 0.0.0.0/0 {method}
+host all all ::/0 {method}
+{HBA_END}"
+        );
+        return upsert_managed_block(existing, HBA_BEGIN, HBA_END, &rules);
+    }
+    let begin = format!("{HBA_BEGIN} (auth_mode: {method})");
+    let rules = format!(
+        "{begin}
+local all all {method}
+local replication all {method}
+host all all all {method}
+host replication all all {method}
+{HBA_END}"
+    );
+    let first = if existing.contains(&begin) {
+        existing.to_owned()
+    } else {
+        let others = upsert_managed_block(existing, HBA_BEGIN, HBA_END, "");
+        format!("{rules}\n\n{others}")
+    };
+    upsert_managed_block(&first, HBA_BEGIN, HBA_END, &rules)
+}
+
 /// Durably install `bytes` at `path`, atomically. Returns `true` when the
 /// file was (re)written, `false` when the on-disk content already matched
 /// and nothing was touched.
@@ -322,65 +375,23 @@ effective_cache_size = '512MB'
         self.write_file_durably(&conf_path, conf_updated.as_bytes())
             .await?;
 
-        // Configure pg_hba.conf based on auth mode. Config validation in the
-        // root crate refuses scram/md5/peer before a Supervisor exists; the
-        // arms here are the same refusal restated at this crate's boundary
-        // (the supervisor cannot assume its caller validated).
-        let auth_method = match self.config.pg_auth_mode {
-            PgAuthMode::Trust => {
-                // A property of the configuration, not of this start: once per
-                // process, or every restart repeats it.
-                static TRUST_WARNED: std::sync::Once = std::sync::Once::new();
-                TRUST_WARNED.call_once(|| {
-                    tracing::warn!(
-                        "pg_auth_mode is 'trust': any client that can reach the PostgreSQL \
-                         port has unauthenticated superuser access — run the cluster on an \
-                         isolated network"
-                    );
-                });
-                "trust"
-            }
-            // No component provisions credentials (primary_conninfo,
-            // pg_rewind, pg_basebackup, and the TCP probes all connect
-            // passwordless), so a credentialed hba would break replication
-            // and health checks rather than secure anything.
-            PgAuthMode::Scram | PgAuthMode::Md5 => {
-                return Err(Error::Postgres(
-                    "pg_auth_mode 'scram'/'md5' is not yet supported: credential provisioning \
-                     does not exist, so replication and internal probes would fail to \
-                     authenticate. Use 'trust' on an isolated network."
-                        .to_string(),
-                ));
-            }
-            PgAuthMode::Peer => {
-                return Err(Error::Postgres(
-                    "pg_auth_mode 'peer' is not supported for HA TCP replication".to_string(),
-                ));
-            }
-        };
-
-        let hba_block = format!(
-            r"
-# BEGIN pgbattery managed hba (auth_mode: {auth_method})
-host replication {user} 0.0.0.0/0 {auth_method}
-host replication {user} ::/0 {auth_method}
-host all all 0.0.0.0/0 {auth_method}
-host all all ::/0 {auth_method}
-# END pgbattery managed hba
-",
-            auth_method = auth_method,
-            user = self.config.pg_user
-        );
-
+        let method = auth_method(self.config.pg_auth_mode)?;
+        if self.config.pg_auth_mode == PgAuthMode::Trust {
+            // A property of the configuration, not of this start: once per
+            // process, or every restart repeats it.
+            static TRUST_WARNED: std::sync::Once = std::sync::Once::new();
+            TRUST_WARNED.call_once(|| {
+                tracing::warn!(
+                    "pg_auth_mode is 'trust': any client that can reach the PostgreSQL \
+                     port has unauthenticated superuser access — run the cluster on an \
+                     isolated network"
+                );
+            });
+        }
         let hba_existing = fs::read_to_string(&hba_path)
             .await
             .map_err(|e| Error::Postgres(format!("Failed to read pg_hba.conf: {e}")))?;
-        let hba_updated = upsert_managed_block(
-            &hba_existing,
-            "# BEGIN pgbattery managed hba",
-            "# END pgbattery managed hba",
-            &hba_block,
-        );
+        let hba_updated = managed_hba(&hba_existing, &self.config.pg_user, method);
         self.write_file_durably(&hba_path, hba_updated.as_bytes())
             .await?;
 
@@ -470,6 +481,45 @@ mod tests {
         let archived = archive.join("000000010000000000000001");
         assert_eq!(std::fs::read(&archived).unwrap().len(), 1024 * 1024);
         assert!(run(&command), "already archived");
+    }
+
+    /// The method of the first rule for a connection of `kind`, by its first
+    /// two columns: how the server chooses one.
+    fn first_rule<'a>(hba: &'a str, kind: &str, database: &str) -> Option<&'a str> {
+        hba.lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .find(|rule| rule.first() == Some(&kind) && rule.get(1) == Some(&database))
+            .and_then(|rule| rule.last().copied())
+    }
+
+    /// The gateway connects from this host, so what `initdb` trusts there would
+    /// be every client.
+    #[test]
+    fn with_passwords_nobody_gets_in_without_one() {
+        let from_initdb = "# rules\nlocal all all trust\nhost all all 127.0.0.1/32 trust\n\
+                           local replication all trust\n\
+                           host replication all 127.0.0.1/32 trust\n";
+        let trusted = managed_hba(from_initdb, "postgres", "trust");
+        assert_eq!(managed_hba(&trusted, "postgres", "trust"), trusted);
+        for before in [from_initdb, &trusted, ""] {
+            let hba = managed_hba(before, "postgres", "scram-sha-256");
+            for kind in ["local", "host"] {
+                for database in ["all", "replication"] {
+                    let method = first_rule(&hba, kind, database);
+                    assert_eq!(method, Some("scram-sha-256"), "{kind} {database} in\n{hba}");
+                }
+            }
+            assert_eq!(hba.matches(HBA_BEGIN).count(), 1, "{hba}");
+            assert_eq!(managed_hba(&hba, "postgres", "scram-sha-256"), hba);
+        }
+    }
+
+    #[test]
+    fn a_rule_an_operator_puts_above_ours_stays_above() {
+        let ours = managed_hba("", "postgres", "scram-sha-256");
+        let with_theirs = format!("host all all 10.9.0.0/16 reject\n\n{ours}");
+        let kept = managed_hba(&with_theirs, "postgres", "scram-sha-256");
+        assert_eq!(first_rule(&kept, "host", "all"), Some("reject"), "{kept}");
     }
 
     #[tokio::test]

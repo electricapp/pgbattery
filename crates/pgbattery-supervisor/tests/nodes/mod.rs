@@ -1,6 +1,9 @@
-//! Nodes with a real `PostgreSQL` each, without the cluster around them.
+//! Nodes with a real `PostgreSQL` each, without the cluster around them. They
+//! log in with passwords, from the file that `PGPASSFILE` names.
 
+use std::io::Write;
 use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -20,6 +23,19 @@ pub(super) const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
     lineage: LineageTerm::Unenforced,
 };
+
+/// The superuser's, on every node. The colon and the backslash are escaped in a
+/// password file.
+pub(super) const PASSWORD: &str = r"a:pass\word";
+
+/// Have pgbattery and every program it starts find `password`.
+pub(super) fn know(password: &str) {
+    let path = std::env::var("PGPASSFILE").expect("PGPASSFILE is not set");
+    let mut file = std::fs::OpenOptions::new();
+    let file = file.write(true).create(true).truncate(true).mode(0o600);
+    let password = password.replace('\\', r"\\").replace(':', r"\:");
+    writeln!(file.open(path).unwrap(), "*:*:*:postgres:{password}").unwrap();
+}
 
 /// Asked of a primary: `node`, by a name that says where it was placed, has all
 /// it wrote.
@@ -42,7 +58,8 @@ pub(super) struct Node {
 }
 
 impl Node {
-    fn new(dir: &Path, node_id: u64) -> Self {
+    pub(super) fn under(pg_auth_mode: PgAuthMode, dir: &Path, node_id: u64) -> Self {
+        know(PASSWORD);
         let pg_data_dir = dir.join(format!("node{node_id}"));
         std::fs::create_dir(&pg_data_dir).unwrap();
         let bin = std::env::var("PGBATTERY_PG_BIN_DIR").expect("PGBATTERY_PG_BIN_DIR is not set");
@@ -53,7 +70,7 @@ impl Node {
             pg_user: "postgres".to_string(),
             wal_level: WalLevel::Replica,
             node_id,
-            pg_auth_mode: PgAuthMode::Trust,
+            pg_auth_mode,
             wal_archive_dir: None,
         };
         let server = supervisor(&config);
@@ -116,7 +133,8 @@ impl Node {
 
 /// Node 1 leads the others, with a table that has yet to be written to.
 pub(super) async fn cluster(dir: &Path, size: u64) -> Vec<Node> {
-    let mut nodes: Vec<Node> = (1..=size).map(|id| Node::new(dir, id)).collect();
+    let node = |id| Node::under(PgAuthMode::Scram, dir, id);
+    let mut nodes: Vec<Node> = (1..=size).map(node).collect();
     let (primary, standbys) = nodes.split_first_mut().unwrap();
     primary.server.initialize().await.unwrap();
     primary.server.start().await.unwrap();
