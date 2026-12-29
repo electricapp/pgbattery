@@ -8,7 +8,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use parking_lot::RwLock;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use super::disk_watch::TakesAWrite;
+use super::disk_watch::{NodeDisks, TakesAWrite};
 use super::network::{RaftRpcClient, RpcType};
 use super::state_machine::{ClusterState, NodeId};
 use crate::observability::metrics::{
@@ -34,19 +34,11 @@ const INTERVAL: Duration = Duration::from_secs(5);
 /// before it answers.
 const BUDGET: Duration = Duration::from_millis(1_500);
 
-/// A directory whose file system this node needs room on.
-#[derive(Debug, Clone)]
-pub(crate) struct Volume {
-    /// Its label in the metrics.
-    pub holds: &'static str,
-    pub path: PathBuf,
-}
-
 /// Looks at one node, again and again.
 pub(crate) struct Vitals {
     pub node_id: NodeId,
     pub postgres: LivenessProbe,
-    pub volumes: Vec<Volume>,
+    pub disks: NodeDisks,
     pub takes_a_write: TakesAWrite,
     pub members: Arc<RwLock<ClusterState>>,
     pub peers: RaftRpcClient,
@@ -76,20 +68,19 @@ impl Vitals {
     async fn disks(&self) {
         let takes_writes = (self.takes_a_write)().await;
         metrics::gauge!(DISK_TAKES_WRITES_GAUGE).set(f64::from(u8::from(takes_writes)));
-        for volume in &self.volumes {
-            let path = volume.path.clone();
+        let data = self.disks.database.now();
+        let wal = data.join("pg_wal");
+        let raft = self.disks.raft.clone();
+        for (holds, path) in [("data", data), ("wal", wal), ("raft", raft)] {
             // A file system that hangs keeps this thread, and its last figures.
             let room = tokio::task::spawn_blocking(move || room_on(&path));
             match timeout(BUDGET, room).await {
-                Ok(Ok(Ok(room))) => room.publish(volume.holds),
+                Ok(Ok(Ok(room))) => room.publish(holds),
                 Ok(Ok(Err(e))) => {
-                    tracing::debug!(holds = volume.holds, error = %e, "Could not read a disk's room");
+                    tracing::debug!(holds, error = %e, "Could not read a disk's room");
                 }
                 Ok(Err(_)) | Err(_) => {
-                    tracing::debug!(
-                        holds = volume.holds,
-                        "A disk did not say how much room it has"
-                    );
+                    tracing::debug!(holds, "A disk did not say how much room it has");
                 }
             }
         }

@@ -23,6 +23,7 @@ use tracing::{error, warn};
 use super::SharedLeaseState;
 use crate::error::{Error, Result};
 use crate::observability::metrics::DISK_TAKES_WRITES_GAUGE;
+use crate::supervisor::Whereabouts;
 
 /// How often a leader's disks are written to, and a write that has yet to end is
 /// looked at again.
@@ -48,6 +49,38 @@ impl Disks for DataDisks {
         let dirs = self.0.clone();
         let touch_all = move || dirs.iter().try_for_each(|dir| touch(dir));
         tokio::task::spawn_blocking(touch_all).await?
+    }
+}
+
+/// The disks of a node, wherever its database is at each write.
+#[derive(Debug, Clone)]
+pub(crate) struct NodeDisks {
+    pub database: Whereabouts,
+    pub raft: PathBuf,
+}
+
+impl Disks for NodeDisks {
+    async fn write(&self) -> io::Result<()> {
+        let wal = self.database.now().join("pg_wal");
+        DataDisks(vec![wal, self.raft.clone()]).write().await
+    }
+}
+
+/// Of the same disks, those that a directory is there to say something of. One
+/// that is about to be cloned or replaced is no fault of its disk.
+#[derive(Debug, Clone)]
+pub(crate) struct DisksInUse(pub NodeDisks);
+
+impl Disks for DisksInUse {
+    async fn write(&self) -> io::Result<()> {
+        let dirs = [self.0.database.now().join("pg_wal"), self.0.raft.clone()];
+        let touch_those_there = move || {
+            let written = dirs.iter().map(|dir| touch(dir));
+            written
+                .filter(|end| !matches!(end, Err(e) if e.kind() == io::ErrorKind::NotFound))
+                .collect::<io::Result<()>>()
+        };
+        tokio::task::spawn_blocking(touch_those_there).await?
     }
 }
 
@@ -215,6 +248,31 @@ mod tests {
         assert!(!works().await);
         let gone = DataDisks(vec![PathBuf::from("no/such/pg_wal")]);
         assert!(!takes_a_write(gone)().await);
+    }
+
+    /// An upgrade and its rollback leave the directory a node started with.
+    #[tokio::test]
+    async fn the_disks_are_those_of_where_the_database_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(data("old/pg_wal")).unwrap();
+        std::fs::create_dir_all(data("new/pg_wal")).unwrap();
+        let database = Whereabouts::new(data("old"));
+        let disks = NodeDisks {
+            database: database.clone(),
+            raft: dir.path().to_path_buf(),
+        };
+        let take_a_write = takes_a_write(disks.clone());
+        assert!(take_a_write().await);
+
+        std::fs::rename(data("old"), data("discarded")).unwrap();
+        assert!(!take_a_write().await, "nothing is where it looks");
+        let in_use = takes_a_write(DisksInUse(disks));
+        assert!(in_use().await, "a directory that is away is no broken disk");
+
+        database.moved_to(data("new"));
+        assert!(take_a_write().await, "it looks where the database is");
+        assert!(in_use().await);
     }
 
     #[tokio::test(start_paused = true)]

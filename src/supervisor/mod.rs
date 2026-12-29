@@ -14,8 +14,8 @@ pub use pgbattery_supervisor::{
     BackupManager, CommitsWait, Deposal, FenceSession, FollowTerms, Followed, GivenUpStore,
     LineageTerm, LivenessProbe, NO_STANDBY, PgWriteState, PostmasterState, ReadOnlyGuc,
     ReplicationStat, ReplicationState, ServerGuard, SettledWal, Supervisor, SupervisorConfig,
-    SyncState, TimelineInfo, Timelines, WalHistory, data_dir, kill_with_all_it_started,
-    one_statement, read_system_identifier,
+    SyncState, TimelineInfo, Timelines, WalHistory, Whereabouts, data_dir,
+    kill_with_all_it_started, one_statement, read_system_identifier,
 };
 /// What the supervisor decides by, for the simulation to go by too.
 #[cfg(test)]

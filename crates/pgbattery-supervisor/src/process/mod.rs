@@ -41,6 +41,7 @@ mod spaces;
 mod standing;
 mod timelines;
 mod upstream;
+mod whereabouts;
 
 pub use clone::Deposal;
 pub use controldata::read_system_identifier;
@@ -58,6 +59,7 @@ pub(crate) use server_process::ServerProcess;
 pub use server_process::{ServerGuard, kill_with_all_it_started};
 pub use settle::{NO_STANDBY, SettledWal};
 pub use standing::{Divergence, WalHistory, WalStanding};
+pub use whereabouts::Whereabouts;
 
 /// How long one node's `PostgreSQL` waits on another's: a libpq client we
 /// spawn, to connect and to have data acknowledged; a walsender, for a standby
@@ -192,6 +194,8 @@ pub struct Supervisor {
     exited: Option<PostmasterState>,
     session: SqlSession,
     given_up: Arc<dyn GivenUpStore>,
+    /// `config.pg_data_dir`, for those without this supervisor's lock.
+    whereabouts: Whereabouts,
 }
 
 impl std::fmt::Debug for Supervisor {
@@ -208,7 +212,9 @@ impl Supervisor {
     #[must_use]
     pub fn new(config: SupervisorConfig, given_up: Arc<dyn GivenUpStore>) -> Self {
         let session = SqlSession::new(Arc::new(SessionTarget::new(&config)));
+        let whereabouts = Whereabouts::new(config.pg_data_dir.clone());
         Self {
+            whereabouts,
             config,
             child: None,
             server: ServerGuard::default(),
@@ -226,7 +232,14 @@ impl Supervisor {
     /// Must be called while the postmaster is stopped.
     pub fn retarget_paths(&mut self, bin_dir: PathBuf, data_dir: PathBuf) {
         self.config.pg_bin_dir = bin_dir;
+        self.whereabouts.moved_to(data_dir.clone());
         self.config.pg_data_dir = data_dir;
+    }
+
+    /// Where the database is now, whatever [`Self::retarget_paths`] does later.
+    #[must_use]
+    pub fn whereabouts(&self) -> Whereabouts {
+        self.whereabouts.clone()
     }
 
     /// Current data directory (for upgrade orchestration probes).
@@ -423,6 +436,20 @@ impl Supervisor {
 )]
 mod tests {
     use super::*;
+
+    /// As an upgrade does, and its rollback, while the node runs.
+    #[test]
+    fn who_knows_where_the_database_is_learns_that_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = fakes::supervisor_running(dir.path(), &[]);
+        let whereabouts = supervisor.whereabouts();
+        assert_eq!(whereabouts.now(), supervisor.data_dir());
+
+        let elsewhere = dir.path().join("data_19");
+        supervisor.retarget_paths(dir.path().to_path_buf(), elsewhere.clone());
+        assert_eq!(whereabouts.now(), elsewhere);
+        assert_eq!(supervisor.data_dir(), elsewhere);
+    }
 
     #[test]
     fn test_valid_identifiers() {

@@ -19,7 +19,7 @@ use crate::config::constants;
 use crate::gateway::Gateway;
 use crate::governor::Governor;
 use crate::governor::core::{Core, spawn_component};
-use crate::governor::disk_watch::{self, DataDisks, takes_a_write};
+use crate::governor::disk_watch::{self, DisksInUse, NodeDisks, takes_a_write};
 use crate::governor::network::{RaftRpcClient, RaftRpcServer};
 use crate::governor::raft::{FenceState, Raft};
 use crate::governor::reconciler;
@@ -28,14 +28,14 @@ use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::NodeId;
 use crate::governor::storage::RedbLogStorage;
 use crate::governor::tls::RaftTlsConfig;
-use crate::governor::vitals::{Vitals, Volume};
+use crate::governor::vitals::Vitals;
 use crate::governor::voter_change::SharedVoterChange;
 use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{ManagementApiState, start_management_api};
 use crate::startup::http::{HttpPeers, management_client};
 use crate::startup::{self, JoinOptions, Place, Remains, Start};
 use crate::supervisor::{
-    BackupManager, FenceSession, LivenessProbe, ServerGuard, Supervisor, data_dir,
+    BackupManager, FenceSession, LivenessProbe, ServerGuard, Supervisor, Whereabouts, data_dir,
 };
 
 use openraft::BasicNode;
@@ -195,7 +195,7 @@ impl App {
 
         let server = supervisor.server_guard();
         let found_primary = self.start_supervisor(&mut supervisor, place).await?;
-        disk_watch::until_written(&self.disks()).await;
+        disk_watch::until_written(&self.disks(supervisor.whereabouts())).await;
 
         let raft_tls_config = self.setup_raft_tls()?;
         let lease_state = Self::create_lease_state();
@@ -451,40 +451,30 @@ impl App {
         Ok(false)
     }
 
-    /// The disks a commit waits for on this node.
-    fn disks(&self) -> DataDisks {
-        DataDisks(vec![
-            self.config.pg_data_dir.join("pg_wal"),
-            self.config.get_raft_data_dir(),
-        ])
+    /// The disks a commit waits for on this node, wherever `database` is.
+    fn disks(&self, database: Whereabouts) -> NodeDisks {
+        NodeDisks {
+            database,
+            raft: self.config.get_raft_data_dir(),
+        }
     }
 
     /// What tells operators how this node is.
     fn vitals(
         &self,
         postgres: LivenessProbe,
+        disks: NodeDisks,
         members: &Arc<parking_lot::RwLock<crate::governor::state_machine::ClusterState>>,
         peers: RaftRpcClient,
     ) -> Vitals {
         Vitals {
             node_id: self.config.node_id,
             postgres,
-            volumes: self.volumes(),
-            takes_a_write: takes_a_write(self.disks()),
+            takes_a_write: takes_a_write(DisksInUse(disks.clone())),
+            disks,
             members: Arc::clone(members),
             peers,
         }
-    }
-
-    /// The directories whose disks this node needs room on.
-    fn volumes(&self) -> Vec<Volume> {
-        let pg_data = &self.config.pg_data_dir;
-        let volume = |holds, path| Volume { holds, path };
-        vec![
-            volume("data", pg_data.clone()),
-            volume("wal", pg_data.join("pg_wal")),
-            volume("raft", self.config.get_raft_data_dir()),
-        ]
     }
 
     /// The configured peers' management APIs.
@@ -604,23 +594,24 @@ impl App {
             RaftRpcClient::new(raft_tls_config.as_ref()),
             found_primary,
         )?;
-        let (fence_session, drain, liveness) = {
+        let (fence_session, drain, liveness, disks) = {
             let supervisor = postgres_manager.lock().await;
             (
                 supervisor.fence_session(),
                 supervisor.fence_session(),
                 supervisor.liveness_probe(),
+                self.disks(supervisor.whereabouts()),
             )
         };
         let peers = RaftRpcClient::new(raft_tls_config.as_ref());
-        let vitals = self.vitals(liveness, &cluster_state, peers);
+        let vitals = self.vitals(liveness, disks.clone(), &cluster_state, peers);
 
         let rpc_server = RaftRpcServer::new_with_tls(
             self.config.raft_addr,
             raft.clone(),
             following,
             Arc::clone(&lease_state),
-            takes_a_write(self.disks()),
+            takes_a_write(disks.clone()),
             raft_tls_config,
             shutdown_rx.clone(),
         )
@@ -651,7 +642,7 @@ impl App {
             fence_session,
             lease: lease_state,
             rpc_server: rpc_server.run(),
-            disks: self.disks(),
+            disks,
         };
         let mut components = core.spawn(&shutdown_tx, shutdown_rx.clone());
         components.extend([
