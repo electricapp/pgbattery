@@ -189,6 +189,29 @@ pub async fn run_promote(
     Ok(())
 }
 
+/// Move leadership to the voter `node_id`.
+///
+/// # Errors
+/// Returns an error if the leader cannot be resolved, or stays the leader.
+pub async fn run_transfer(
+    node_id: u64,
+    leader: Option<String>,
+    config_path: Option<String>,
+) -> Result<()> {
+    let config = try_load_config(config_path.as_deref())?;
+    let explicit_addr = leader.as_deref().is_some_and(is_explicit_addr);
+    let client = build_client(config.as_ref(), config_path.as_deref(), explicit_addr, 30)?;
+    let leader_addr = match leader {
+        Some(s) => resolve_node_or_id(Some(s), &client, config.as_ref()).await?,
+        None => client.discover_leader().await?,
+    };
+
+    ceprintln!("Moving leadership to node {node_id} from leader {leader_addr}");
+    client.transfer_leadership(&leader_addr, node_id).await?;
+    cprintln!("+ Node {node_id} leads the cluster");
+    Ok(())
+}
+
 /// Commit the newest feature level every member decodes.
 ///
 /// # Errors

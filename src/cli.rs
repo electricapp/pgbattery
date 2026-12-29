@@ -504,6 +504,16 @@ pub enum ClusterCommands {
         leader: Option<String>,
     },
 
+    /// Move leadership to another voter, and writes with it
+    Transfer {
+        /// Node ID of the voter that takes over
+        node_id: u64,
+
+        /// Address of cluster leader (host:port, or node ID to resolve)
+        #[arg(long)]
+        leader: Option<String>,
+    },
+
     /// Commit the newest feature level every member decodes, after a rolling upgrade
     FinalizeUpgrade {
         /// Address of cluster leader (host:port, or node ID to resolve)

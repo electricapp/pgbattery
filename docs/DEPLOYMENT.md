@@ -59,14 +59,15 @@ lag drops below the threshold.
 
 ## Operational Commands
 
-| Task            | Command / Endpoint                                  |
-| --------------- | --------------------------------------------------- |
-| View status     | `pgbattery status --discover <mgmt>`                |
-| Find leader     | `pgbattery cluster leader --json`                   |
-| Promote learner | `pgbattery cluster promote <node-id> --leader <id>` |
-| Remove node     | `pgbattery cluster remove <node-id> --leader <id>`  |
-| Snapshot backup | `pgbattery backup create --node <id>`               |
-| Restore backup  | `pgbattery backup restore <file> --node <id>`       |
+| Task            | Command / Endpoint                                     |
+| --------------- | ------------------------------------------------------ |
+| View status     | `pgbattery status --discover <mgmt>`                   |
+| Find leader     | `pgbattery cluster leader --json`                      |
+| Promote learner | `pgbattery cluster promote <node-id> --leader <id>`    |
+| Move the leader | `pgbattery cluster transfer <node-id> --leader <mgmt>` |
+| Remove node     | `pgbattery cluster remove <node-id> --leader <id>`     |
+| Snapshot backup | `pgbattery backup create --node <id>`                  |
+| Restore backup  | `pgbattery backup restore <file> --node <id>`          |
 
 All commands accept `--config <path>` if the default `pgbattery.toml` is not
 present.

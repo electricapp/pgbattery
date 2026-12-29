@@ -439,6 +439,9 @@ impl ClusterClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_error_body(resp).await;
+            if let Ok(refusal) = serde_json::from_str::<TransferResponse>(&body) {
+                anyhow::bail!("Leadership was not transferred: {}", refusal.message);
+            }
             anyhow::bail!(management_api_failure(
                 "Transfer request",
                 status,
@@ -452,7 +455,7 @@ impl ClusterClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to parse transfer response: {e}"))?;
         if !transfer.success {
-            anyhow::bail!("Leadership transfer did not complete: {}", transfer.message);
+            anyhow::bail!("Leadership was not transferred: {}", transfer.message);
         }
 
         Ok(())
@@ -1294,6 +1297,33 @@ impl ClusterClient {
 )]
 mod tests {
     use super::*;
+
+    /// A leader that keeps leading says why, and the operator reads that.
+    #[tokio::test]
+    async fn a_refused_transfer_shows_the_leaders_reason() {
+        let why = "Node 3 is not a voter";
+        for status in [
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::http::StatusCode::OK,
+        ] {
+            let refuse = move || async move {
+                let body = serde_json::json!({"success": false, "message": why});
+                (status, axum::Json(body))
+            };
+            let path = "/api/v1/cluster/transfer-leadership/{id}";
+            let app = axum::Router::new().route(path, axum::routing::post(refuse));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+
+            let client = ClusterClient::new(5).unwrap();
+            let refused = client.transfer_leadership(&addr, 3).await.unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!("Leadership was not transferred: {why}")
+            );
+        }
+    }
 
     #[test]
     fn test_cluster_client_new() {

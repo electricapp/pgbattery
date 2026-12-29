@@ -100,16 +100,19 @@ is corrupt, wipe the `raft/` directory but keep PostgreSQL data.
 
 ## 4. Manual Failover
 
-Use only when you want to force a new leader despite the old one being healthy.
+To move the leader while it is healthy, as before maintenance on its machine:
 
 ```bash
-pgbattery cluster leader           # find current leader ID
-pgbattery cluster promote <node> --leader <current-leader>
-pgbattery cluster remove --self --leader <new-leader>  # optional drain
+pgbattery status --discover <mgmt>    # HEALTHY, and the target is SYNC
+pgbattery cluster transfer <node-id> --leader <mgmt-of-current-leader>
 ```
 
-Promoting a follower forces Raft to elect it. Clients will reconnect once the
-gateway sees the new leader address.
+The command returns once the target leads. Writes stop for a few seconds. Idle
+sessions move to the new leader, and one with a transaction open ends with
+SQLSTATE 08006. If the target does not take over, the old leader goes on and the
+command says why.
+
+`cluster promote` does something else: it makes a learner a voter.
 
 ## 5. Backup & Restore
 
