@@ -32,6 +32,7 @@ OVERLAY: Final[str] = "docker-compose.one-command.yml"
 COMPOSE_TIMEOUT_S: Final[float] = 300.0
 STATE_TIMEOUT_S: Final[float] = 300.0
 """Ends a hang."""
+ROWS: Final[int] = 100
 GOES_ON_ASKING: Final[str] = "no peer lists it"
 """Said by a node that has asked all its peers many times over."""
 
@@ -93,17 +94,26 @@ def founds_nothing(waiting: Sequence[Node], founder: Node) -> None:
     console.print(f"{[node.service for node in waiting]} wait, and found nothing")
 
 
-def rows(node: Node, sql: str) -> int:
-    with psycopg.connect(
+def write_rows(node: Node) -> None:
+    with connect(node) as conn:
+        conn.execute(f"CREATE TABLE kept AS SELECT generate_series(1, {ROWS}) AS id")
+
+
+def count_rows(node: Node) -> int:
+    with connect(node) as conn:
+        found = conn.execute("SELECT count(*) FROM kept").fetchone()
+    return int(found[0]) if found else 0
+
+
+def connect(node: Node) -> psycopg.Connection:
+    return psycopg.connect(
         host="127.0.0.1",
         port=node.gateway_port,
         user="postgres",
         dbname="postgres",
         connect_timeout=5,
         autocommit=True,
-    ) as conn:
-        found = conn.execute(sql).fetchone()
-    return int(found[0]) if found else 0
+    )
 
 
 def lose_disks(node: Node) -> None:
@@ -131,10 +141,7 @@ def main() -> None:
     leader = settle.await_settled(nodes)
     console.print(f"with {last.service} they are a cluster of {len(nodes)} voters")
 
-    kept = rows(
-        leader,
-        "CREATE TABLE kept AS SELECT generate_series(1, 100) AS id; SELECT count(*) FROM kept",
-    )
+    write_rows(leader)
     before = lineage(leader)
     compose("stop")
     lose_disks(founder)
@@ -142,9 +149,9 @@ def main() -> None:
     founds_nothing([founder], founder)
     compose(f"start {' '.join(node.service for node in others)}")
     leader = settle.await_settled(nodes)
-    after = (rows(leader, "SELECT count(*) FROM kept"), lineage(founder))
-    if after != (kept, before) or kept != 100:
-        raise WrongCluster(f"{kept} rows of lineage {before} became {after}")
+    after = (count_rows(leader), lineage(founder))
+    if after != (ROWS, before):
+        raise WrongCluster(f"{ROWS} rows of lineage {before} became {after}")
     console.print(f"{founder.service} lost its disks, and is back in the same cluster")
 
 
