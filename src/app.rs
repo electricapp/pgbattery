@@ -19,7 +19,7 @@ use crate::config::constants;
 use crate::gateway::Gateway;
 use crate::governor::Governor;
 use crate::governor::core::{Core, spawn_component};
-use crate::governor::disk_watch::{self, DisksInUse, NodeDisks, takes_a_write};
+use crate::governor::disk_watch::{self, DataDisks, DisksInUse, NodeDisks, takes_a_write};
 use crate::governor::network::{RaftRpcClient, RaftRpcServer};
 use crate::governor::raft::{FenceState, Raft};
 use crate::governor::reconciler::{self, Found};
@@ -195,7 +195,9 @@ impl App {
 
         let server = supervisor.server_guard();
         let found = self.start_supervisor(&mut supervisor, place).await?;
-        disk_watch::until_written(&self.disks(supervisor.whereabouts())).await;
+        let wal = supervisor.data_dir().join("pg_wal");
+        let disks = DataDisks(vec![wal, self.config.get_raft_data_dir()]);
+        disk_watch::until_written(&disks).await;
 
         let raft_tls_config = self.setup_raft_tls()?;
         let lease_state = Self::create_lease_state();
@@ -216,7 +218,7 @@ impl App {
 
         let raft = Arc::new(governor.raft().clone());
         let cluster_state = governor.cluster_state_ref();
-        let backup_manager = self.create_backup_manager(supervisor.whereabouts());
+        let backup_manager = self.create_backup_manager();
         let postgres_manager = Arc::new(tokio::sync::Mutex::new(supervisor));
 
         let handles = self
@@ -526,16 +528,11 @@ impl App {
         Ok(())
     }
 
-    fn create_backup_manager(&self, database: Whereabouts) -> Option<Arc<BackupManager>> {
+    fn create_backup_manager(&self) -> Option<Arc<BackupManager>> {
         if !self.config.backup.enabled {
             return None;
         }
-        Some(Arc::new(BackupManager::of_node(
-            self.config.backup.clone(),
-            database,
-            self.config.pg_internal_port,
-            self.config.pg_user.clone(),
-        )))
+        Some(Arc::new(BackupManager::new(self.config.backup.clone())))
     }
 
     async fn spawn_data_node_tasks(
@@ -856,6 +853,8 @@ impl App {
                     data_dir: self.config.pg_data_dir.clone(),
                     bin_dirs: self.config.pg_bin_dirs.clone(),
                     wal_archive_dir: self.config.backup.wal_archive_dir.clone(),
+                    port: self.config.pg_internal_port,
+                    user: self.config.pg_user.clone(),
                 },
             )),
             config_path: self.config_path.clone(),

@@ -121,7 +121,15 @@ pub(super) async fn create_backup(
     };
 
     // Create backup
-    match backup_manager.create_backup_with_type(backup_type).await {
+    let paths = state.pg_paths.lock().clone();
+    let made = match paths {
+        Some(at) => {
+            let backups = backup_manager.of(at.server());
+            backups.create_backup_with_type(backup_type).await
+        }
+        None => Err(no_server()),
+    };
+    match made {
         Ok(info) => (
             StatusCode::OK,
             Json(BackupCreateResponse {
@@ -411,11 +419,22 @@ pub(super) async fn restore_backup(
         execute_full_restore(&state, supervisor, &backup_manager, &query).await
     } else {
         // Dump restore — PG keeps running; no lock needed across the call.
-        let result = backup_manager
-            .restore_backup(&query.filename, query.database.as_deref())
-            .await;
+        let paths = state.pg_paths.lock().clone();
+        let result = match paths {
+            Some(at) => {
+                let backups = backup_manager.of(at.server());
+                let database = query.database.as_deref();
+                backups.restore_backup(&query.filename, database).await
+            }
+            None => Err(no_server()),
+        };
         restore_response(&query.filename, result)
     }
+}
+
+/// A witness runs no `PostgreSQL`.
+fn no_server() -> crate::error::Error {
+    crate::error::Error::Postgres("this node runs no PostgreSQL".to_string())
 }
 
 /// Build the HTTP response for a completed restore.
@@ -487,6 +506,7 @@ async fn execute_full_restore(
         return fail(format!("Failed to stop PostgreSQL before restore: {e}"));
     }
     let result = backup_manager
+        .of(pg.server())
         .restore_backup(&query.filename, query.database.as_deref())
         .await;
     // pg_basebackup output carries no standby.signal, so the restored dir would

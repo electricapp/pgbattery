@@ -11,10 +11,10 @@
 
 pub use pgbattery_supervisor::backup::recover_interrupted_restore;
 pub use pgbattery_supervisor::{
-    BackupManager, CommitsWait, Deposal, FenceSession, FollowTerms, Followed, GivenUpStore,
-    LineageTerm, LivenessProbe, NO_STANDBY, PgWriteState, PostmasterState, ReadOnlyGuc,
-    ReplicationStat, ReplicationState, ServerGuard, SettledWal, Supervisor, SupervisorConfig,
-    SyncState, TimelineInfo, Timelines, WalHistory, Whereabouts, data_dir,
+    BackupManager, Backups, CommitsWait, Deposal, FenceSession, FollowTerms, Followed,
+    GivenUpStore, LineageTerm, LivenessProbe, NO_STANDBY, PgWriteState, PostmasterState,
+    ReadOnlyGuc, ReplicationStat, ReplicationState, ServerAt, ServerGuard, SettledWal, Supervisor,
+    SupervisorConfig, SyncState, TimelineInfo, Timelines, WalHistory, Whereabouts, data_dir,
     kill_with_all_it_started, one_statement, read_system_identifier,
 };
 /// What the supervisor decides by, for the simulation to go by too.

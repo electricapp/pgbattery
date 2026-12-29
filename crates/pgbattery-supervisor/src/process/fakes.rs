@@ -24,7 +24,7 @@ pub(crate) fn stand_in(program: &Path, script: &str) {
 }
 
 /// A supervisor on `dir/data` that finds each `(name, script)` as a program.
-pub(super) fn supervisor_running(dir: &Path, programs: &[(&str, &str)]) -> Supervisor {
+pub(crate) fn supervisor_running(dir: &Path, programs: &[(&str, &str)]) -> Supervisor {
     let pg_data_dir = dir.join("data");
     std::fs::create_dir(&pg_data_dir).unwrap();
     for (name, script) in programs {

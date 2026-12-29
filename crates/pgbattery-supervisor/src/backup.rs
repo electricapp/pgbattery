@@ -20,7 +20,6 @@ use std::time::Duration;
 use chrono::{DateTime, Local};
 use tokio::process::Command;
 
-use crate::Whereabouts;
 use crate::process::{LockOwner, lock_owner, lock_pid};
 use crate::program;
 use pgbattery_core::{BackupConfig, BackupType, Error, Result};
@@ -41,18 +40,33 @@ const SQL_PROBE_BUDGET: Duration = Duration::from_secs(30);
 /// large physical PG data files; see [`copy_file_buffered`].
 const COPY_BUF: usize = 64 * 1024;
 
-/// Backup manager for local `PostgreSQL` backups.
+/// A server, as lent by whoever runs it: where it is, and how to reach it.
+///
+/// An upgrade of `PostgreSQL` and its rollback move a node to other directories
+/// while it runs, so this is borrowed for one operation and kept by nobody.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerAt<'a> {
+    pub programs: &'a Path,
+    pub data_dir: &'a Path,
+    pub port: u16,
+    pub user: &'a str,
+}
+
+/// Which local backups a node makes, and where it keeps them.
 #[derive(Debug)]
 pub struct BackupManager {
     config: BackupConfig,
-    /// Asked at each step: an upgrade moves the node while this lives on.
-    database: Whereabouts,
-    pg_port: u16,
-    pg_user: String,
     /// Serializes create + rotate. Backup names have second resolution, so
     /// two concurrent creates collide on both temp and final paths, and
     /// rotation must never observe a sibling create mid-write.
     op_lock: tokio::sync::Mutex<()>,
+}
+
+/// The backups a node keeps, and the server one is made of or restored into.
+#[derive(Debug, Clone, Copy)]
+pub struct Backups<'a> {
+    kept: &'a BackupManager,
+    server: ServerAt<'a>,
 }
 
 /// Information about a completed backup.
@@ -71,34 +85,18 @@ pub struct BackupInfo {
 }
 
 impl BackupManager {
-    /// The backups of a server that stays in its directories.
     #[must_use]
-    pub fn new(
-        config: BackupConfig,
-        pg_bin_dir: PathBuf,
-        pg_data_dir: PathBuf,
-        pg_port: u16,
-        pg_user: String,
-    ) -> Self {
-        let database = Whereabouts::new(pg_bin_dir, pg_data_dir);
-        Self::of_node(config, database, pg_port, pg_user)
-    }
-
-    /// The backups of a node, wherever its database is at the time.
-    #[must_use]
-    pub const fn of_node(
-        config: BackupConfig,
-        database: Whereabouts,
-        pg_port: u16,
-        pg_user: String,
-    ) -> Self {
+    pub const fn new(config: BackupConfig) -> Self {
         Self {
             config,
-            database,
-            pg_port,
-            pg_user,
             op_lock: tokio::sync::Mutex::const_new(()),
         }
+    }
+
+    /// These backups, for an operation on `server`.
+    #[must_use]
+    pub const fn of<'a>(&'a self, server: ServerAt<'a>) -> Backups<'a> {
+        Backups { kept: self, server }
     }
 
     /// Check if backups are enabled.
@@ -106,7 +104,9 @@ impl BackupManager {
     pub const fn is_enabled(&self) -> bool {
         self.config.enabled
     }
+}
 
+impl<'a> Backups<'a> {
     /// Create a new backup.
     ///
     /// Returns information about the created backup.
@@ -115,7 +115,8 @@ impl BackupManager {
     /// Returns an error if the backup command fails or its output cannot be
     /// recorded.
     pub async fn create_backup(&self) -> Result<BackupInfo> {
-        self.create_backup_with_type(self.config.backup_type).await
+        self.create_backup_with_type(self.kept.config.backup_type)
+            .await
     }
 
     /// Create a new backup with an explicit backup type override.
@@ -127,17 +128,17 @@ impl BackupManager {
     /// Returns an error if the underlying `pg_basebackup`/`pg_dump` command
     /// fails, or the backup artifact cannot be written.
     pub async fn create_backup_with_type(&self, backup_type: BackupType) -> Result<BackupInfo> {
-        if !self.config.enabled {
+        if !self.kept.config.enabled {
             return Err(Error::Postgres("Backups are not enabled".into()));
         }
 
-        let _serialized = self.op_lock.lock().await;
+        let _serialized = self.kept.op_lock.lock().await;
 
         // Ensure backup directory exists
-        std::fs::create_dir_all(&self.config.backup_dir).map_err(|e| {
+        std::fs::create_dir_all(&self.kept.config.backup_dir).map_err(|e| {
             Error::Postgres(format!(
                 "Failed to create backup directory {}: {}",
-                self.config.backup_dir.display(),
+                self.kept.config.backup_dir.display(),
                 e
             ))
         })?;
@@ -160,8 +161,8 @@ impl BackupManager {
         // The backup above is verified and on disk; a rotation failure must
         // not convert that success into an error (the operator would retry
         // and create yet another backup). Log + count it instead.
-        let backup_dir = self.config.backup_dir.clone();
-        let retention = self.config.retention_count as usize;
+        let backup_dir = self.kept.config.backup_dir.clone();
+        let retention = self.kept.config.retention_count as usize;
         if let Err(e) = run_blocking("backup rotation", move || {
             rotate_backups_in(&backup_dir, retention)
         })
@@ -187,26 +188,29 @@ impl BackupManager {
         self.ensure_no_custom_tablespaces().await?;
 
         let backup_name = format!("full_backup_{timestamp_str}");
-        let backup_path = if self.config.compress {
-            self.config.backup_dir.join(format!("{backup_name}.tar.gz"))
+        let backup_path = if self.kept.config.compress {
+            self.kept
+                .config
+                .backup_dir
+                .join(format!("{backup_name}.tar.gz"))
         } else {
-            self.config.backup_dir.join(&backup_name)
+            self.kept.config.backup_dir.join(&backup_name)
         };
 
-        let pg_basebackup = self.database.programs().join("pg_basebackup");
+        let pg_basebackup = self.server.programs.join("pg_basebackup");
 
         let mut cmd = Command::new(&pg_basebackup);
         cmd.arg("-h")
             .arg("localhost")
             .arg("-p")
-            .arg(self.pg_port.to_string())
+            .arg(self.server.port.to_string())
             .arg("-U")
-            .arg(&self.pg_user)
+            .arg(self.server.user)
             .arg("-X")
             .arg("fetch") // Include WAL files
             .arg("--checkpoint=fast");
 
-        if self.config.compress {
+        if self.kept.config.compress {
             cmd.arg("-Ft") // Tar format
                 .arg("-z") // Gzip compression
                 .arg("-D")
@@ -250,7 +254,7 @@ impl BackupManager {
             timestamp,
             backup_type: BackupType::Full,
             size_bytes,
-            compressed: self.config.compress,
+            compressed: self.kept.config.compress,
         })
     }
 
@@ -264,10 +268,10 @@ impl BackupManager {
     /// partial/corrupt backup is removed and an error is returned so the
     /// caller never records it as usable.
     async fn verify_full_backup(&self, backup_path: &Path) -> Result<()> {
-        let pg_verifybackup = self.database.programs().join("pg_verifybackup");
+        let pg_verifybackup = self.server.programs.join("pg_verifybackup");
 
         let mut cmd = Command::new(&pg_verifybackup);
-        if self.config.compress {
+        if self.kept.config.compress {
             cmd.arg("-n");
         }
         cmd.arg(backup_path)
@@ -326,20 +330,25 @@ impl BackupManager {
 
     /// The same backups, for restoring one into another server.
     #[must_use]
-    pub fn for_server(&self, pg_bin_dir: PathBuf, pg_data_dir: PathBuf, pg_port: u16) -> Self {
-        let (config, pg_user) = (self.config.clone(), self.pg_user.clone());
-        Self::new(config, pg_bin_dir, pg_data_dir, pg_port, pg_user)
+    pub const fn elsewhere<'b>(&self, server: ServerAt<'b>) -> Backups<'b>
+    where
+        'a: 'b,
+    {
+        Backups {
+            kept: self.kept,
+            server,
+        }
     }
 
     /// The server's answer to `sql`.
     async fn ask(&self, sql: &str) -> Result<String> {
-        let mut cmd = Command::new(self.database.programs().join("psql"));
+        let mut cmd = Command::new(self.server.programs.join("psql"));
         cmd.arg("-h")
             .arg("localhost")
             .arg("-p")
-            .arg(self.pg_port.to_string())
+            .arg(self.server.port.to_string())
             .arg("-U")
-            .arg(&self.pg_user)
+            .arg(self.server.user)
             .arg("-d")
             .arg("postgres")
             .arg("-XtA")
@@ -363,16 +372,17 @@ impl BackupManager {
         timestamp_str: &str,
         timestamp: DateTime<Local>,
     ) -> Result<BackupInfo> {
-        let compress = self.config.compress;
+        let compress = self.kept.config.compress;
         let extension = if compress { "sql.gz" } else { "sql" };
         let backup_path = self
+            .kept
             .config
             .backup_dir
             .join(format!("dump_{timestamp_str}.{extension}"));
 
         // Not in memory, where it may not fit, and under the name of a backup
         // only once it is one.
-        let sql_path = self.config.backup_dir.join(format!(
+        let sql_path = self.kept.config.backup_dir.join(format!(
             ".dump_{timestamp_str}_{}_{}.sql.tmp",
             std::process::id(),
             unix_nanos()
@@ -386,13 +396,13 @@ impl BackupManager {
         let _removes_it = PartialFileGuard::new(&sql_path);
         apply_secret_file_perms(&sql, &sql_path)?;
 
-        let mut cmd = Command::new(self.database.programs().join("pg_dumpall"));
+        let mut cmd = Command::new(self.server.programs.join("pg_dumpall"));
         cmd.arg("-h")
             .arg("localhost")
             .arg("-p")
-            .arg(self.pg_port.to_string())
+            .arg(self.server.port.to_string())
             .arg("-U")
-            .arg(&self.pg_user)
+            .arg(self.server.user)
             .stdout(sql)
             .stderr(Stdio::piped());
 
@@ -404,7 +414,8 @@ impl BackupManager {
             return Err(Error::Postgres(format!("pg_dumpall failed: {stderr}")));
         }
 
-        let (sql, made, user) = (sql_path.clone(), backup_path.clone(), self.pg_user.clone());
+        let (sql, made) = (sql_path.clone(), backup_path.clone());
+        let user = self.server.user.to_string();
         run_blocking("dump completion", move || {
             require_whole_dump(&sql)?;
             leave_out_role(&sql, &user)?;
@@ -426,7 +437,9 @@ impl BackupManager {
             compressed: compress,
         })
     }
+}
 
+impl BackupManager {
     /// List all existing backups, including sizes.
     ///
     /// Sizing a plain full backup walks its whole tree, so only the listing
@@ -495,7 +508,9 @@ impl BackupManager {
     pub const fn retention_count(&self) -> u32 {
         self.config.retention_count
     }
+}
 
+impl Backups<'_> {
     /// Restore from a backup.
     ///
     /// - For dump backups: Uses psql to restore the SQL dump
@@ -519,7 +534,7 @@ impl BackupManager {
         }
 
         // Find the backup file
-        let backup_path = self.config.backup_dir.join(filename);
+        let backup_path = self.kept.config.backup_dir.join(filename);
 
         // Double-check: canonicalize and verify the path is within backup_dir
         // This catches edge cases like symlinks or encoded characters
@@ -530,10 +545,10 @@ impl BackupManager {
                 e
             ))
         })?;
-        let canonical_backup_dir = self.config.backup_dir.canonicalize().map_err(|e| {
+        let canonical_backup_dir = self.kept.config.backup_dir.canonicalize().map_err(|e| {
             Error::Postgres(format!(
                 "Backup directory not found: {} ({})",
-                self.config.backup_dir.display(),
+                self.kept.config.backup_dir.display(),
                 e
             ))
         })?;
@@ -559,9 +574,10 @@ impl BackupManager {
         }
 
         // Parse backup info to determine type
-        let info = Self::parse_backup_filename(filename, &backup_path).ok_or_else(|| {
-            Error::Postgres(format!("Could not parse backup filename: {filename}"))
-        })?;
+        let info =
+            BackupManager::parse_backup_filename(filename, &backup_path).ok_or_else(|| {
+                Error::Postgres(format!("Could not parse backup filename: {filename}"))
+            })?;
 
         match info.backup_type {
             BackupType::Dump => {
@@ -582,7 +598,7 @@ impl BackupManager {
         compressed: bool,
         database: Option<&str>,
     ) -> Result<()> {
-        let psql = self.database.programs().join("psql");
+        let psql = self.server.programs.join("psql");
 
         tracing::info!(
             path = %backup_path.display(),
@@ -595,7 +611,7 @@ impl BackupManager {
         // This avoids buffering large restores in memory.
         let mut temp_restore_path: Option<PathBuf> = None;
         let restore_sql_path = if compressed {
-            let temp_path = self.config.backup_dir.join(format!(
+            let temp_path = self.kept.config.backup_dir.join(format!(
                 ".restore_{}_{}.sql.tmp",
                 std::process::id(),
                 unix_nanos()
@@ -623,9 +639,9 @@ impl BackupManager {
         cmd.arg("-h")
             .arg("localhost")
             .arg("-p")
-            .arg(self.pg_port.to_string())
+            .arg(self.server.port.to_string())
             .arg("-U")
-            .arg(&self.pg_user);
+            .arg(self.server.user);
 
         // If a specific database is specified, use it; otherwise connect to postgres
         // (pg_dumpall output creates databases, so connecting to postgres is fine)
@@ -675,7 +691,7 @@ impl BackupManager {
     }
 
     async fn restore_full_backup(&self, backup_path: &Path, compressed: bool) -> Result<()> {
-        let data_dir = self.database.data_dir();
+        let data_dir = self.server.data_dir;
         tracing::info!(
             path = %backup_path.display(),
             compressed = compressed,
@@ -699,7 +715,7 @@ impl BackupManager {
         }
 
         let staged_old_data = self.stage_existing_data_dir()?;
-        std::fs::create_dir_all(&data_dir).map_err(|e| {
+        std::fs::create_dir_all(data_dir).map_err(|e| {
             Error::Postgres(format!(
                 "Failed to create pg_data_dir {}: {}",
                 data_dir.display(),
@@ -708,7 +724,7 @@ impl BackupManager {
         })?;
 
         let backup = backup_path.to_path_buf();
-        let target = data_dir.clone();
+        let target = data_dir.to_path_buf();
         let restore_result = run_blocking("full restore", move || {
             if compressed {
                 restore_compressed_full_backup(&backup, &target)?;
@@ -763,7 +779,7 @@ impl BackupManager {
                 // Persist the removal of the staging entry so a later crash
                 // can't resurrect a stale rollback candidate next to the
                 // restored PGDATA.
-                if let Some(parent) = self.database.data_dir().parent()
+                if let Some(parent) = self.server.data_dir.parent()
                     && let Err(e) = fsync_dir(parent)
                 {
                     tracing::warn!(
@@ -791,7 +807,7 @@ impl BackupManager {
         staged_old_data: Option<PathBuf>,
         restore_err: Error,
     ) -> Error {
-        let data_dir = self.database.data_dir();
+        let data_dir = self.server.data_dir.to_path_buf();
         let rollback = run_blocking("restore rollback", move || {
             if data_dir.exists()
                 && let Err(e) = std::fs::remove_dir_all(&data_dir)
@@ -848,14 +864,14 @@ impl BackupManager {
     }
 
     async fn ensure_postgres_stopped(&self) -> Result<()> {
-        let pg_isready = self.database.programs().join("pg_isready");
+        let pg_isready = self.server.programs.join("pg_isready");
         let mut cmd = Command::new(&pg_isready);
         cmd.arg("-h")
             .arg("localhost")
             .arg("-p")
-            .arg(self.pg_port.to_string())
+            .arg(self.server.port.to_string())
             .arg("-U")
-            .arg(&self.pg_user)
+            .arg(self.server.user)
             .stdout(Stdio::null());
         let output = run_with_timeout(cmd, PG_ISREADY_BUDGET, "pg_isready").await?;
 
@@ -889,7 +905,7 @@ impl BackupManager {
     /// Refuse unless no live postmaster owns `pg_data_dir`: there is no
     /// `postmaster.pid`, or the postmaster it names is certainly gone.
     async fn confirm_no_live_postmaster(&self) -> Result<()> {
-        let pid_file = self.database.data_dir().join("postmaster.pid");
+        let pid_file = self.server.data_dir.join("postmaster.pid");
         let content = match tokio::fs::read_to_string(&pid_file).await {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -920,13 +936,13 @@ impl BackupManager {
     }
 
     fn stage_existing_data_dir(&self) -> Result<Option<PathBuf>> {
-        let data_dir = self.database.data_dir();
+        let data_dir = self.server.data_dir;
         if !data_dir.exists() {
             return Ok(None);
         }
 
-        let staged_path = make_staged_data_dir_path(&data_dir)?;
-        std::fs::rename(&data_dir, &staged_path).map_err(|e| {
+        let staged_path = make_staged_data_dir_path(data_dir)?;
+        std::fs::rename(data_dir, &staged_path).map_err(|e| {
             Error::Postgres(format!(
                 "Failed to stage existing pg_data_dir {} to {}: {}",
                 data_dir.display(),
@@ -942,7 +958,7 @@ impl BackupManager {
         if let Some(parent) = staged_path.parent()
             && let Err(e) = fsync_dir(parent)
         {
-            let undo = std::fs::rename(&staged_path, &data_dir);
+            let undo = std::fs::rename(&staged_path, data_dir);
             return Err(Error::Postgres(format!(
                 "Failed to fsync {} after staging pg_data_dir: {e}{}",
                 parent.display(),
@@ -2073,13 +2089,7 @@ mod tests {
             ..Default::default()
         };
 
-        let manager = BackupManager::new(
-            config,
-            PathBuf::from("/usr/lib/postgresql/16/bin"),
-            dir.path().join("data"),
-            5432,
-            "postgres".to_string(),
-        );
+        let manager = BackupManager::new(config);
 
         let backups = manager.list_backups().unwrap();
         assert!(backups.is_empty());
@@ -2164,13 +2174,7 @@ mod tests {
             backup_dir: dir.path().to_path_buf(),
             ..Default::default()
         };
-        let manager = BackupManager::new(
-            config,
-            PathBuf::from("/usr/lib/postgresql/16/bin"),
-            dir.path().join("data"),
-            5432,
-            "postgres".to_string(),
-        );
+        let manager = BackupManager::new(config);
 
         let backups = manager.list_backups().unwrap();
         assert_eq!(backups.len(), 3);
@@ -2346,8 +2350,14 @@ mod tests {
             ..Default::default()
         };
         let data = dir.path().join("data");
-        let manager = BackupManager::new(config, bin_dir, data, 5432, "post-gres".to_string());
-        let made = manager.create_backup_with_type(BackupType::Dump).await;
+        let manager = BackupManager::new(config);
+        let backups = manager.of(ServerAt {
+            programs: &bin_dir,
+            data_dir: &data,
+            port: 5432,
+            user: "post-gres",
+        });
+        let made = backups.create_backup_with_type(BackupType::Dump).await;
         let left = std::fs::read_dir(manager.backup_dir()).unwrap().count();
         assert_eq!(left, usize::from(made.is_ok()), "left behind");
 
@@ -2407,15 +2417,16 @@ mod tests {
             backup_dir,
             ..Default::default()
         };
-        let manager = BackupManager::new(
-            config,
-            bin_dir,
-            dir.path().join("data"),
-            5432,
-            "postgres".to_string(),
-        );
+        let manager = BackupManager::new(config);
+        let data = dir.path().join("data");
+        let backups = manager.of(ServerAt {
+            programs: &bin_dir,
+            data_dir: &data,
+            port: 5432,
+            user: "postgres",
+        });
 
-        let err = manager
+        let err = backups
             .restore_dump_backup(&restore_sql, false, None)
             .await
             .unwrap_err();
@@ -2449,15 +2460,16 @@ mod tests {
             backup_dir,
             ..Default::default()
         };
-        let manager = BackupManager::new(
-            config,
-            dir.path().to_path_buf(),
-            dir.path().join("data"),
-            5432,
-            "postgres".to_string(),
-        );
+        let manager = BackupManager::new(config);
+        let data = dir.path().join("data");
+        let backups = manager.of(ServerAt {
+            programs: dir.path(),
+            data_dir: &data,
+            port: 5432,
+            user: "postgres",
+        });
 
-        let err = manager.restore_backup(backup_name, None).await.unwrap_err();
+        let err = backups.restore_backup(backup_name, None).await.unwrap_err();
         let msg = match err {
             Error::Postgres(msg) => msg,
             other => panic!("expected postgres error, got: {other:?}"),
@@ -2498,15 +2510,15 @@ mod tests {
             backup_dir,
             ..Default::default()
         };
-        let manager = BackupManager::new(
-            config,
-            bin_dir,
-            data_dir.clone(),
-            5432,
-            "postgres".to_string(),
-        );
+        let manager = BackupManager::new(config);
+        let backups = manager.of(ServerAt {
+            programs: &bin_dir,
+            data_dir: &data_dir,
+            port: 5432,
+            user: "postgres",
+        });
 
-        manager.restore_backup(backup_name, None).await.unwrap();
+        backups.restore_backup(backup_name, None).await.unwrap();
 
         assert_eq!(
             std::fs::read_to_string(data_dir.join("PG_VERSION")).unwrap(),
@@ -2523,30 +2535,30 @@ mod tests {
     /// report success and leave the database it runs on as it was.
     #[tokio::test]
     async fn a_restore_goes_where_the_database_is_now() {
+        // Either major's says that no server runs.
+        const NO_SERVER: &str = "exit 2";
         let dir = tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
-        for name in ["backups", "data_18", "data_19", "bin_18", "bin_19"] {
+        let mut node =
+            crate::process::fakes::supervisor_running(dir.path(), &[("pg_isready", NO_SERVER)]);
+        let started_with = node.data_dir().to_path_buf();
+        for name in ["backups/full_backup_20240115_143000", "data_19", "bin_19"] {
             std::fs::create_dir_all(at(name)).unwrap();
         }
-        // Either major's says that no server runs.
-        for programs in ["bin_18", "bin_19"] {
-            crate::process::fakes::stand_in(&at(programs).join("pg_isready"), "exit 2");
-        }
+        crate::process::fakes::stand_in(&at("bin_19").join("pg_isready"), NO_SERVER);
         let name = "full_backup_20240115_143000";
-        std::fs::create_dir_all(at("backups").join(name)).unwrap();
         std::fs::write(at("backups").join(name).join("PG_VERSION"), "19\n").unwrap();
-        let config = BackupConfig {
+        let manager = BackupManager::new(BackupConfig {
             enabled: true,
             backup_dir: at("backups"),
             ..Default::default()
-        };
-        let database = Whereabouts::new(at("bin_18"), at("data_18"));
-        let manager = BackupManager::of_node(config, database.clone(), 1, "postgres".to_string());
+        });
 
-        database.moved_to(at("bin_19"), at("data_19"));
-        manager.restore_backup(name, None).await.unwrap();
+        node.retarget_paths(at("bin_19"), at("data_19"));
+        let backups = manager.of(node.server());
+        backups.restore_backup(name, None).await.unwrap();
         assert!(at("data_19").join("PG_VERSION").exists());
-        assert!(!at("data_18").join("PG_VERSION").exists());
+        assert!(!started_with.join("PG_VERSION").exists());
     }
 
     #[cfg(unix)]
@@ -2577,9 +2589,15 @@ mod tests {
             backup_dir,
             ..Default::default()
         };
-        let manager = BackupManager::new(config, bin_dir, data_dir, 5432, "postgres".to_string());
+        let manager = BackupManager::new(config);
+        let backups = manager.of(ServerAt {
+            programs: &bin_dir,
+            data_dir: &data_dir,
+            port: 5432,
+            user: "postgres",
+        });
 
-        let err = manager.restore_backup(backup_name, None).await.unwrap_err();
+        let err = backups.restore_backup(backup_name, None).await.unwrap_err();
         let msg = match err {
             Error::Postgres(msg) => msg,
             other => panic!("expected postgres error, got: {other:?}"),
@@ -2597,26 +2615,27 @@ mod tests {
             backup_dir: dir.path().join("backups"),
             ..Default::default()
         };
-        let manager = BackupManager::new(
-            config,
-            dir.path().join("bin"),
-            data_dir.clone(),
-            5432,
-            "postgres".to_string(),
-        );
+        let manager = BackupManager::new(config);
+        let programs = dir.path().join("bin");
+        let backups = manager.of(ServerAt {
+            programs: &programs,
+            data_dir: &data_dir,
+            port: 5432,
+            user: "postgres",
+        });
         let pid_file = data_dir.join("postmaster.pid");
 
         // No pid file → no postmaster → proceed.
-        assert!(manager.confirm_no_live_postmaster().await.is_ok());
+        assert!(backups.confirm_no_live_postmaster().await.is_ok());
 
         // Present but unparseable pid file → cannot confirm dead → refuse.
         std::fs::write(&pid_file, "not-a-pid\n").unwrap();
-        assert!(manager.confirm_no_live_postmaster().await.is_err());
+        assert!(backups.confirm_no_live_postmaster().await.is_err());
 
         // A pid no process has: certain only where there is a /proc to ask.
         std::fs::write(&pid_file, "2147480000\n/var/lib/pgdata\n").unwrap();
         assert_eq!(
-            manager.confirm_no_live_postmaster().await.is_ok(),
+            backups.confirm_no_live_postmaster().await.is_ok(),
             cfg!(target_os = "linux")
         );
     }

@@ -29,24 +29,18 @@ async fn server(dir: &Path, node_id: u64, compress: bool) -> (Supervisor, Backup
         pg_auth_mode: PgAuthMode::Trust,
         wal_archive_dir: None,
     };
-    let backups = BackupManager::new(
-        BackupConfig {
-            enabled: true,
-            backup_dir: dir.join("backups"),
-            compress,
-            ..BackupConfig::default()
-        },
-        config.pg_bin_dir.clone(),
-        config.pg_data_dir.clone(),
-        config.pg_port,
-        config.pg_user.clone(),
-    );
+    let kept = BackupManager::new(BackupConfig {
+        enabled: true,
+        backup_dir: dir.join("backups"),
+        compress,
+        ..BackupConfig::default()
+    });
     std::fs::create_dir(&config.pg_data_dir).unwrap();
     let mut server = Supervisor::new(config, Arc::new(InMemory::default()));
     server.initialize().await.unwrap();
     server.start().await.unwrap();
     server.set_readonly(false).await.unwrap();
-    (server, backups)
+    (server, kept)
 }
 
 #[tokio::test]
@@ -54,7 +48,8 @@ async fn server(dir: &Path, node_id: u64, compress: bool) -> (Supervisor, Backup
 async fn a_dump_brings_back_what_was_there() {
     for compress in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let (dumped, backups) = server(dir.path(), 1, compress).await;
+        let (dumped, kept) = server(dir.path(), 1, compress).await;
+        let backups = kept.of(dumped.server());
         for sql in [
             "CREATE ROLE app LOGIN",
             "CREATE DATABASE app OWNER app",
@@ -69,7 +64,8 @@ async fn a_dump_brings_back_what_was_there() {
         let made = made.file_name().unwrap().to_str().unwrap();
         let databases = backups.databases().await.unwrap();
 
-        let (empty, backups) = server(dir.path(), 2, compress).await;
+        let (empty, kept) = server(dir.path(), 2, compress).await;
+        let backups = kept.of(empty.server());
         backups.restore_backup(made, None).await.unwrap();
         assert_eq!(backups.databases().await.unwrap(), databases);
         for (sql, answer) in [

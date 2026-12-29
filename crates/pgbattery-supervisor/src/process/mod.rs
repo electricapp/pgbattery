@@ -9,6 +9,7 @@ use tokio::process::Child;
 
 use pgbattery_core::{Error, NodeId, PgAuthMode, Result, WalLevel};
 
+use crate::backup::ServerAt;
 use crate::session::{
     FenceSession, LivenessProbe, PgWriteState, REPORTABLE_LSN_SQL, SessionTarget, SqlSession,
     is_starting,
@@ -61,7 +62,7 @@ pub(crate) use server_process::ServerProcess;
 pub use server_process::{ServerGuard, kill_with_all_it_started};
 pub use settle::{NO_STANDBY, SettledWal};
 pub use standing::{Divergence, WalHistory, WalStanding};
-pub use whereabouts::Whereabouts;
+pub use whereabouts::{Home, Whereabouts};
 
 /// How long one node's `PostgreSQL` waits on another's: a libpq client we
 /// spawn, to connect and to have data acknowledged; a walsender, for a standby
@@ -199,8 +200,8 @@ pub struct Supervisor {
     exited: Option<PostmasterState>,
     session: SqlSession,
     given_up: Arc<dyn GivenUpStore>,
-    /// The two directories of `config`, for those without this supervisor's lock.
-    whereabouts: Whereabouts,
+    /// `config.pg_data_dir`, for those that cannot be lent this supervisor.
+    home: Home,
 }
 
 impl std::fmt::Debug for Supervisor {
@@ -217,9 +218,9 @@ impl Supervisor {
     #[must_use]
     pub fn new(config: SupervisorConfig, given_up: Arc<dyn GivenUpStore>) -> Self {
         let session = SqlSession::new(Arc::new(SessionTarget::new(&config)));
-        let whereabouts = Whereabouts::new(config.pg_bin_dir.clone(), config.pg_data_dir.clone());
+        let home = Home::new(config.pg_data_dir.clone());
         Self {
-            whereabouts,
+            home,
             config,
             child: None,
             server: ServerGuard::default(),
@@ -237,16 +238,27 @@ impl Supervisor {
     ///
     /// Must be called while the postmaster is stopped.
     pub fn retarget_paths(&mut self, bin_dir: PathBuf, data_dir: PathBuf) {
-        self.whereabouts.moved_to(bin_dir.clone(), data_dir.clone());
+        self.home.moves_to(data_dir.clone());
         self.config.pg_bin_dir = bin_dir;
         self.config.pg_data_dir = data_dir;
     }
 
-    /// Where the database and its programs are, whatever
-    /// [`Self::retarget_paths`] does later.
+    /// This node's server, lent for one operation.
+    #[must_use]
+    pub fn server(&self) -> ServerAt<'_> {
+        ServerAt {
+            programs: &self.config.pg_bin_dir,
+            data_dir: &self.config.pg_data_dir,
+            port: self.config.pg_port,
+            user: &self.config.pg_user,
+        }
+    }
+
+    /// A view of where the database is, for a task that cannot be lent this
+    /// supervisor.
     #[must_use]
     pub fn whereabouts(&self) -> Whereabouts {
-        self.whereabouts.clone()
+        self.home.whereabouts()
     }
 
     /// Current data directory (for upgrade orchestration probes).
@@ -464,14 +476,13 @@ mod tests {
         let mut supervisor = fakes::supervisor_running(dir.path(), &[]);
         let whereabouts = supervisor.whereabouts();
         assert_eq!(whereabouts.data_dir(), supervisor.data_dir());
-        assert_eq!(whereabouts.programs(), supervisor.bin_dir());
 
         let (programs, elsewhere) = (dir.path().join("bin_19"), dir.path().join("data_19"));
         supervisor.retarget_paths(programs.clone(), elsewhere.clone());
         assert_eq!(whereabouts.data_dir(), elsewhere);
-        assert_eq!(whereabouts.programs(), programs);
         assert_eq!(supervisor.data_dir(), elsewhere);
-        assert_eq!(supervisor.bin_dir(), programs);
+        assert_eq!(supervisor.server().programs, programs);
+        assert_eq!(supervisor.server().data_dir, elsewhere);
     }
 
     #[test]

@@ -160,6 +160,20 @@ pub struct PgPaths {
     pub data_dir: std::path::PathBuf,
     pub bin_dirs: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub wal_archive_dir: Option<std::path::PathBuf>,
+    pub port: u16,
+    pub user: String,
+}
+
+impl PgPaths {
+    /// This node's server, lent for one operation.
+    pub(crate) fn server(&self) -> crate::supervisor::ServerAt<'_> {
+        crate::supervisor::ServerAt {
+            programs: &self.bin_dir,
+            data_dir: &self.data_dir,
+            port: self.port,
+            user: &self.user,
+        }
+    }
 }
 
 impl ManagementApiState {

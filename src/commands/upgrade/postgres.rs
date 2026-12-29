@@ -24,7 +24,7 @@ use crate::commands::doctor::{AFTER_UPGRADE, BEFORE_UPGRADE, await_doctor_strict
 use crate::config::Config;
 use crate::governor::state_machine::PgUpgradeState;
 use crate::observability::management_api::{PostgresUpgradeRejoinRequest, UpgradeRecordStep};
-use crate::supervisor::{Deposal, LineageTerm};
+use crate::supervisor::{Deposal, LineageTerm, ServerAt};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_CONFIG_PATH: &str = "pgbattery.toml";
@@ -1554,7 +1554,8 @@ pub async fn run_local_preflight(
         let Some(backup) = backup_manager else {
             bail!("No backup manager configured; create backups or pass --allow-no-backup");
         };
-        prove_backup_restore_and_start(backup, &old_bindir, &work).await?;
+        let backups = backup.of(supervisor.server());
+        prove_backup_restore_and_start(backups, &old_bindir, &work).await?;
     }
 
     // pg_upgrade --check against a basebackup of the primary (no freeze).
@@ -1699,7 +1700,7 @@ async fn collect_initdb_params(
 }
 
 async fn prove_backup_restore_and_start(
-    backup: &crate::supervisor::BackupManager,
+    backup: crate::supervisor::Backups<'_>,
     old_bindir: &Path,
     work: &Path,
 ) -> Result<()> {
@@ -1712,7 +1713,7 @@ async fn prove_backup_restore_and_start(
 }
 
 async fn prove_backup_restore_in(
-    backup: &crate::supervisor::BackupManager,
+    backup: crate::supervisor::Backups<'_>,
     old_bindir: &Path,
     scratch: &Path,
 ) -> Result<()> {
@@ -1781,7 +1782,7 @@ fn free_local_port() -> Result<u16> {
 /// Restore the dump at `dump_path` as an operator would, into an empty server,
 /// and look for each of `databases` there.
 async fn prove_dump_restore(
-    backup: &crate::supervisor::BackupManager,
+    backup: crate::supervisor::Backups<'_>,
     bindir: &Path,
     scratch: &Path,
     dump_path: &Path,
@@ -1792,7 +1793,12 @@ async fn prove_dump_restore(
     let port = free_local_port()?;
     start_postgres_temp(bindir, &data, port).await?;
     let restored = async {
-        let empty = backup.for_server(bindir.to_path_buf(), data.clone(), port);
+        let empty = backup.elsewhere(ServerAt {
+            programs: bindir,
+            data_dir: &data,
+            port,
+            user: PG_SUPERUSER,
+        });
         let name = dump_path.file_name().and_then(|name| name.to_str());
         let name = name.context("a dump without a name")?;
         empty.restore_backup(name, None).await?;
