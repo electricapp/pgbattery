@@ -13,6 +13,7 @@ mod transactions;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -442,6 +443,7 @@ pub(super) struct Pg {
     /// This process starts no server any more.
     pub over: Arc<AtomicBool>,
     pub archiving: bool,
+    pub shares_blocks: bool,
     /// What this node has applied of the log, once its Raft runs: the oracle's
     /// view of which mode an acknowledgement was given under.
     pub log_state: Arc<OnceLock<Arc<RwLock<ClusterState>>>>,
@@ -465,7 +467,7 @@ impl Pg {
         self.history.event(self.clock.elapsed(), self.node, what);
     }
 
-    pub(super) async fn takes(&self, millis: std::ops::Range<u64>) {
+    pub(super) async fn takes(&self, millis: Range<u64>) {
         let millis = self.rng.lock().random_range(millis);
         sleep(Duration::from_millis(millis)).await;
     }
@@ -927,12 +929,9 @@ impl Pg {
     }
 
     /// Copy what differs. It ends with the server it is copied from.
-    async fn copy_from(&self, leader: SocketAddr, least_ms: u64) -> Result<()> {
+    async fn copy_from(&self, leader: SocketAddr, takes_ms: Range<u64>) -> Result<()> {
         const LOOK: Duration = Duration::from_secs(1);
-        let mut left = Duration::from_millis({
-            let mut rng = self.rng.lock();
-            rng.random_range(least_ms..self.copy_ms)
-        });
+        let mut left = Duration::from_millis(self.rng.lock().random_range(takes_ms));
         while left > LOOK {
             sleep(LOOK).await;
             left -= LOOK;
@@ -950,8 +949,8 @@ impl Pg {
     /// it is whole. False if that one was `deposed` before.
     ///
     /// A node that has only `diverged` rewinds a copy of its own instead, with
-    /// its server down. What it has then is the same, and it takes as long as a
-    /// clone or next to nothing, by whether its file system shares blocks.
+    /// its server down. What it has then is the same, and it takes as long,
+    /// unless its file system shares blocks.
     async fn clone_beside(
         &self,
         leader: SocketAddr,
@@ -965,7 +964,11 @@ impl Pg {
                 self.follow(&mut pg, None);
             }
         }
-        let least_ms = self.copy_ms / if diverged { 100 } else { 5 };
+        let takes_ms = if diverged && self.shares_blocks {
+            self.copy_ms / 100..self.copy_ms / 10
+        } else {
+            self.copy_ms / 5..self.copy_ms
+        };
         if diverged {
             self.shut_down().await;
         }
@@ -976,7 +979,7 @@ impl Pg {
         self.history.clones(self.node, Some(node_at(leader)));
         let copied = tokio::select! {
             biased;
-            copied = self.copy_whole(leader, least_ms) => Some(copied),
+            copied = self.copy_whole(leader, takes_ms) => Some(copied),
             () = deposed.comes() => None,
         };
         self.history.clones(self.node, None);
@@ -1016,13 +1019,13 @@ impl Pg {
 
     /// The leader's directory once it is copied, with all the WAL that came
     /// meanwhile. Refused if it is short of where that ended before.
-    async fn copy_whole(&self, leader: SocketAddr, least_ms: u64) -> Result<(Wal, u32)> {
+    async fn copy_whole(&self, leader: SocketAddr, takes_ms: Range<u64>) -> Result<(Wal, u32)> {
         let gone = || Error::Postgres("model: clone source gone".to_string());
         let had = self.ask(leader, Ask::History, LEADER_PROBE).await;
         let Some(Answer::History { end: had, .. }) = had else {
             return Err(gone());
         };
-        self.copy_from(leader, least_ms).await?;
+        self.copy_from(leader, takes_ms).await?;
         self.disk.takes_writes().await?;
         match self.ask(leader, Ask::Directory, PEER_TIMEOUT).await {
             Some(Answer::Directory {
@@ -1077,7 +1080,8 @@ impl Pg {
             wal
         });
         self.history.begins(self.node, Situation::CloneCutShort);
-        let copied = match self.copy_from(leader, self.copy_ms / 5).await {
+        let takes_ms = self.copy_ms / 5..self.copy_ms;
+        let copied = match self.copy_from(leader, takes_ms).await {
             Ok(()) => self.disk.takes_writes().await,
             Err(gone) => Err(gone),
         };

@@ -73,6 +73,7 @@ pub(super) struct Seat {
     pub pause_ms: u64,
     /// Whether `PostgreSQL` archives its WAL (`wal_archive_dir`).
     pub archiving: bool,
+    pub shares_blocks: bool,
     pub disk: DiskHealth,
     pub sabotage: Option<Sabotage>,
 }
@@ -174,7 +175,8 @@ impl Host {
                     let vote = store.load_vote().unwrap();
                     if !vote.committed && vote.term > 0 {
                         let term = vote.term - 1;
-                        store.save_vote(&Vote { term, ..vote }).unwrap();
+                        // On a disk that fails now it remembers its vote.
+                        store.save_vote(&Vote { term, ..vote }).unwrap_or_default();
                     }
                 }
                 Some(store)
@@ -221,6 +223,7 @@ impl Host {
             copy_ms: self.seat.timings.copy_ms,
             over: Arc::default(),
             archiving: self.seat.archiving,
+            shares_blocks: self.seat.shares_blocks,
             log_state: Arc::default(),
             sabotage: self.seat.sabotage,
         };

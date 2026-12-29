@@ -77,6 +77,7 @@ fn smaller(schedule: &Schedule) -> Vec<Schedule> {
         };
     });
     offer(&|s| s.archiving = ordinary.archiving);
+    offer(&|s| s.shares_blocks = ordinary.shares_blocks);
     offer(&|s| s.clients = ordinary.clients);
     offer(&|s| s.pause_ms = ordinary.pause_ms);
 
@@ -136,6 +137,7 @@ mod tests {
             schedule.timings.election_ms != ordinary.timings.election_ms,
             schedule.timings.heartbeat_ms != ordinary.timings.heartbeat_ms,
             schedule.archiving != ordinary.archiving,
+            schedule.shares_blocks != ordinary.shares_blocks,
             schedule.clients != ordinary.clients,
             schedule.pause_ms != ordinary.pause_ms,
         ];

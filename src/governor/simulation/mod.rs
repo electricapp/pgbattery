@@ -166,9 +166,8 @@ enum Sabotage {
 }
 
 /// Those that drawn schedules catch. A kept failure names each of the others.
-const SABOTAGES: [(Sabotage, &str); 22] = [
+const SABOTAGES: [(Sabotage, &str); 21] = [
     (Sabotage::LeaseIgnoresQuorum, "L1"),
-    (Sabotage::VotesAgain, "L1"),
     (Sabotage::FenceClosesNothing, "L2"),
     (Sabotage::FenceEndsFirst, "L2"),
     (Sabotage::OpensWithoutAsking, "L3"),

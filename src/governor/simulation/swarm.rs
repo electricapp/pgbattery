@@ -31,6 +31,9 @@ pub(super) struct Schedule {
     pub timings: Timings,
     /// Whether the servers archive their WAL.
     pub archiving: bool,
+    /// Whether copies of a file share its blocks, so that a rewind copies next
+    /// to nothing. Without that it takes as long as a clone.
+    pub shares_blocks: bool,
     /// Client sessions on each node.
     pub clients: usize,
     /// The longest a client waits before its next write.
@@ -78,6 +81,7 @@ impl Default for Schedule {
             nodes: 3,
             timings: Timings::default(),
             archiving: false,
+            shares_blocks: false,
             clients: 2,
             pause_ms: 150,
             strikes: Vec::new(),
@@ -161,6 +165,7 @@ pub(super) fn draw(rng: &mut SmallRng) -> (Schedule, Mix) {
             copy_ms: one_of(rng, &[ordinary.copy_ms, ordinary.copy_ms, 30_000]),
         },
         archiving: rng.random_bool(0.25),
+        shares_blocks: rng.random_bool(0.5),
         clients: rng.random_range(1..=3),
         pause_ms: one_of(rng, &[30, 150, 1_000]),
         strikes: Vec::new(),

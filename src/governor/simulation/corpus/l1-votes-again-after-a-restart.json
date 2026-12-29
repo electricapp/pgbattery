@@ -1,0 +1,6 @@
+{
+  "broke": "L1: node1 and node3 both lead term 2. A voter that restarts before it hears who won has forgotten its vote, and gives it again in the same term.",
+  "planted": ["VotesAgain", "L1"],
+  "seed": 723,
+  "schedule": {"clients":1,"over_ms":32641,"shares_blocks":true,"strikes":[[1326,{"Shutdown":{"held":true,"node":1}},0],[2421,{"Crash":1},2407],[2543,{"SlowDisk":1},7505],[2634,"Storm",9407],[2833,{"SlowDisk":2},8774],[3612,{"Shutdown":{"held":false,"node":2}},0],[4464,{"Cut":{"inbound":true,"node":3,"outbound":false}},3320],[6173,{"Storage":[1,"Full"]},9405],[7038,{"Crash":2},5217],[8391,{"Storage":[3,{"SpoiltStore":{"damage":"Rot","stopped":true}}]},2506]]}
+}

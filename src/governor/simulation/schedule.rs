@@ -132,6 +132,7 @@ impl World {
                     clients: schedule.clients,
                     pause_ms: schedule.pause_ms,
                     archiving: schedule.archiving,
+                    shares_blocks: schedule.shares_blocks,
                     disk: DiskHealth::sound(history.clone()),
                     sabotage,
                 })
