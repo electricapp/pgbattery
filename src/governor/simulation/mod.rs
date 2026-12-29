@@ -380,7 +380,13 @@ fn every_sabotage_is_caught() {
 #[test]
 fn a_failure_shrinks_to_a_schedule_that_still_fails() {
     let sabotage = Some(Sabotage::OpensWithoutAsking);
-    let found = sweep(0..400, None, "L3", sabotage).failed.unwrap();
+    // One with more faults than it takes: two do.
+    let found = search(0..400, None, |seed| {
+        let verdict = Verdict::of(seed, Plan::Drawn, sabotage);
+        let fails = verdict.breaks("L3") && verdict.schedule.strikes.len() > 4;
+        fails.then_some(verdict)
+    });
+    let found = found.unwrap();
     let (seed, drawn) = (found.seed, found.schedule.clone());
     let least = shrink::shrink(found, sabotage);
     println!("from {drawn}\nto   {}", least.schedule);

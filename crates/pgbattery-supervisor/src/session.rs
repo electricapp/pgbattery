@@ -6,6 +6,7 @@
 //! half-written for the next query to inherit, and every server error carries
 //! its SQLSTATE.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,22 @@ const READ_ONLY_ON_RELOAD_SQL: &str = "COALESCE((SELECT setting::bool FROM pg_fi
 /// own refusal to take one, is a server that serves nothing.
 fn server_answered(sqlstate: Option<&str>) -> bool {
     sqlstate.is_some_and(|code| code != CANNOT_CONNECT_NOW)
+}
+
+/// Whether the server said, instead of taking a connection, that it takes none
+/// now: it is starting, or shutting down.
+fn turns_away(error: &tokio_postgres::Error) -> bool {
+    let said = error.code().map(tokio_postgres::error::SqlState::code);
+    said == Some(CANNOT_CONNECT_NOW)
+}
+
+/// Whether the postmaster on this directory has yet to let anybody in, by what
+/// it notes of itself in `postmaster.pid` (`LOCK_FILE_LINE_PM_STATUS`).
+pub(crate) async fn is_starting(data_dir: &Path) -> bool {
+    let noted = tokio::fs::read_to_string(data_dir.join("postmaster.pid")).await;
+    let noted = noted.unwrap_or_default();
+    let status = noted.lines().nth(7);
+    status.is_some_and(|status| status.trim() == "starting")
 }
 
 /// Refuse anything but exactly one statement.
@@ -163,6 +180,21 @@ impl SessionTarget {
     /// A connection of its own to the local server, over loopback TCP, which
     /// the managed `pg_hba.conf` admits.
     async fn connect(&self) -> Result<Client> {
+        self.open().await.map_err(|refused| {
+            refused.map_or_else(
+                || {
+                    Error::PostgresNotReady(format!(
+                        "local PostgreSQL did not finish a connection within {} ms",
+                        CONNECT_TIMEOUT.as_millis()
+                    ))
+                },
+                |error| classify(&error),
+            )
+        })
+    }
+
+    /// The same, or why there is none: `None` if the server took too long.
+    async fn open(&self) -> std::result::Result<Client, Option<tokio_postgres::Error>> {
         let mut config = tokio_postgres::Config::new();
         config
             .host("127.0.0.1")
@@ -173,13 +205,8 @@ impl SessionTarget {
             .connect_timeout(CONNECT_TIMEOUT);
         let (client, connection) = tokio::time::timeout(CONNECT_TIMEOUT, config.connect(NoTls))
             .await
-            .map_err(|_| {
-                Error::PostgresNotReady(format!(
-                    "local PostgreSQL did not finish a connection within {} ms",
-                    CONNECT_TIMEOUT.as_millis()
-                ))
-            })?
-            .map_err(|e| classify(&e))?;
+            .map_err(|_| None)?
+            .map_err(Some)?;
         tokio::spawn(async move {
             if let Err(e) = connection.await {
                 tracing::debug!(error = %e, "Local PostgreSQL session ended");
@@ -552,23 +579,26 @@ impl FenceSession {
 #[derive(Debug, Clone)]
 pub struct LivenessProbe {
     target: Arc<SessionTarget>,
+    data_dir: PathBuf,
 }
 
 impl LivenessProbe {
-    pub(crate) const fn new(target: Arc<SessionTarget>) -> Self {
-        Self { target }
+    pub(crate) const fn new(target: Arc<SessionTarget>, data_dir: PathBuf) -> Self {
+        Self { target, data_dir }
     }
 
-    /// Whether the server took a new connection and answered within `budget`.
+    /// Whether the server answered a new connection within `budget`. One that
+    /// says that it takes no session yet is alive: a restart would only have it
+    /// begin again. One that says so as it shuts down, and stays, is not.
     pub async fn answers(&self, budget: Duration) -> bool {
         let probe = async {
-            let client = self.target.connect().await?;
-            client
-                .simple_query("SELECT 1")
-                .await
-                .map_err(|e| classify(&e))
+            match self.target.open().await {
+                Ok(client) => client.simple_query("SELECT 1").await.is_ok(),
+                Err(Some(refused)) if turns_away(&refused) => is_starting(&self.data_dir).await,
+                Err(_) => false,
+            }
         };
-        matches!(tokio::time::timeout(budget, probe).await, Ok(Ok(_)))
+        matches!(tokio::time::timeout(budget, probe).await, Ok(true))
     }
 }
 
@@ -702,7 +732,6 @@ fn parse_role_readonly(raw: &str) -> Result<PgWriteState> {
 mod tests {
     use super::*;
     use pgbattery_core::{PgAuthMode, WalLevel};
-    use std::path::PathBuf;
 
     const fn guc(live: bool, on_reload: bool) -> ReadOnlyGuc {
         ReadOnlyGuc { live, on_reload }
@@ -714,6 +743,51 @@ mod tests {
             read_only,
             sync_list_empty: false,
             sync_standbys: 1,
+        }
+    }
+
+    /// An `ErrorResponse` of these fields.
+    fn fatal(fields: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(fields.len() + 4).unwrap();
+        [b"E", length.to_be_bytes().as_slice(), fields].concat()
+    }
+
+    fn target(pg_port: u16) -> Arc<SessionTarget> {
+        Arc::new(SessionTarget::new(&SupervisorConfig {
+            pg_bin_dir: PathBuf::from("/nonexistent"),
+            pg_data_dir: PathBuf::from("/nonexistent"),
+            pg_port,
+            pg_user: "postgres".to_string(),
+            wal_level: WalLevel::Replica,
+            node_id: 1,
+            pg_auth_mode: PgAuthMode::Trust,
+            wal_archive_dir: None,
+        }))
+    }
+
+    /// A standby that waits for WAL is left to wait. A smart shutdown turns new
+    /// sessions away with the same code for as long as an old one lasts, and a
+    /// leader may not go on like that.
+    #[tokio::test]
+    async fn a_server_that_turns_sessions_away_lives_while_it_starts() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut startup = [0_u8; 1_024];
+                assert_ne!(conn.read(&mut startup).await.unwrap(), 0);
+                let refused = fatal(b"SFATAL\0VFATAL\0C57P03\0Mnot now\0\0");
+                conn.write_all(&refused).await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let probe = LivenessProbe::new(target(port), dir.path().to_path_buf());
+        for (status, alive) in [("starting", true), ("stopping", false)] {
+            let noted = format!("1\n/data\n0\n5434\n/tmp\n*\n  5432001 0\n{status}\n");
+            std::fs::write(dir.path().join("postmaster.pid"), noted).unwrap();
+            let answers = probe.answers(Duration::from_secs(60)).await;
+            assert_eq!(answers, alive, "{status}");
         }
     }
 
@@ -730,11 +804,8 @@ mod tests {
             conn.write_all(READY).await.unwrap();
             assert_ne!(conn.read(&mut inbound).await.unwrap(), 0, "query");
             if session == 0 {
-                let fields = b"SFATAL\0VFATAL\0C57P01\0Mterminating connection\0\0";
-                let length = u32::try_from(fields.len() + 4).unwrap();
-                conn.write_all(b"E").await.unwrap();
-                conn.write_all(&length.to_be_bytes()).await.unwrap();
-                conn.write_all(fields).await.unwrap();
+                let ended = fatal(b"SFATAL\0VFATAL\0C57P01\0Mterminating connection\0\0");
+                conn.write_all(&ended).await.unwrap();
             } else {
                 conn.write_all(b"C\0\0\0\x08SET\0").await.unwrap();
                 conn.write_all(READY).await.unwrap();
@@ -749,16 +820,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(ends_its_first_session(listener));
-        let session = SqlSession::new(Arc::new(SessionTarget::new(&SupervisorConfig {
-            pg_bin_dir: PathBuf::from("/nonexistent"),
-            pg_data_dir: PathBuf::from("/nonexistent"),
-            pg_port: port,
-            pg_user: "postgres".to_string(),
-            wal_level: WalLevel::Replica,
-            node_id: 1,
-            pg_auth_mode: PgAuthMode::Trust,
-            wal_archive_dir: None,
-        })));
+        let session = SqlSession::new(target(port));
         session.execute_sql("SET a = 1").await.unwrap();
     }
 

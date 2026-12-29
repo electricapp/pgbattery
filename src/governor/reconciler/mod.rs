@@ -504,15 +504,17 @@ impl NodeReconciler {
     async fn pass<P: PgControl>(&mut self, pg: &mut P, view: &View) -> Outcome {
         let now = self.lease.read().now();
         let mut out = Outcome::default();
-        let gave_up = pg.given_up().await.is_ok_and(|end| end.is_some());
+        // The record of what this node gave up ends as it is asked, once the
+        // server has all of that again.
+        if let Err(e) = pg.given_up().await {
+            warn!(error = %e, "Could not look up what this node gave up");
+        }
         match pg.postmaster_state() {
             Ok(PostmasterState::Exited { .. }) => {
                 out.died = true;
                 return out;
             }
-            // One that has yet to be consistent takes no session, and no
-            // restart changes that.
-            Ok(PostmasterState::Running) => out.running = !gave_up,
+            Ok(PostmasterState::Running) => out.running = true,
             // A standby that would not open is left down for the follow
             // below to rewind or rebuild.
             Ok(PostmasterState::NotRunning) => {}
@@ -550,7 +552,7 @@ impl NodeReconciler {
                     Some(addr) => {
                         // Its primary is about to come up, and opens writes
                         // only once a standby streams from it.
-                        if self.follow(pg, addr, view, gave_up).await == Followed::Deferred
+                        if self.follow(pg, addr, view).await == Followed::Deferred
                             && view.primary == PrimaryRecord::NotYet
                         {
                             out.again_in = Some(OPENING_INTERVAL);
@@ -607,14 +609,13 @@ impl NodeReconciler {
     /// one where ours ends, and attach to it once it is cleared. An uncleared
     /// one may lack WAL this node has, and following it could discard that.
     ///
-    /// A node that `gave_up` its WAL confirms nothing to anyone, and its server
-    /// may take no session in which it could be told to leave an older leader.
+    /// A standby that has yet to be consistent confirms nothing to anyone, and
+    /// takes no session in which it could be told to leave an older leader.
     async fn follow<P: PgControl>(
         &mut self,
         pg: &mut P,
         leader: SocketAddr,
         view: &View,
-        gave_up: bool,
     ) -> Followed {
         let term = view.term;
         if follow::leaves_stopped_standby(
@@ -625,8 +626,8 @@ impl NodeReconciler {
             self.clearance.has_settled(term, Answer::Settled(None));
             return Followed::Settled;
         }
-        let takes_sessions = !gave_up || pg.is_in_recovery().await.is_ok();
-        if takes_sessions && !follow::leave_older_leaders(pg, leader, &mut self.commits_wait).await
+        if !pg.has_yet_to_be_consistent().await
+            && !follow::leave_older_leaders(pg, leader, &mut self.commits_wait).await
         {
             return Followed::Deferred;
         }
@@ -1082,6 +1083,13 @@ fn publish_sync_durability(confirmed: Option<usize>, required: usize) {
     }
 }
 
+/// Whose database a node finds in its directory as it boots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Found {
+    Standby,
+    Primary,
+}
+
 /// Everything the loop around the passes needs.
 pub(crate) struct Driver<P, M> {
     pub reconciler: NodeReconciler,
@@ -1095,8 +1103,8 @@ pub(crate) struct Driver<P, M> {
     pub management: M,
     /// For asking the voters.
     pub peers: RaftRpcClient,
-    /// This node booted on a primary's directory, and has yet to start it.
-    pub found_primary: bool,
+    /// The database this node booted on, which has yet to be started.
+    pub found: Option<Found>,
 }
 
 impl<P, M> std::fmt::Debug for Driver<P, M> {
@@ -1131,8 +1139,8 @@ impl<P: PgControl, M: Management> Driver<P, M> {
         reason = "the supervisor guard spans the pass so it decides after the wait"
     )]
     async fn passes(&mut self) {
-        if self.found_primary {
-            self.start_found_primary().await;
+        if let Some(found) = self.found {
+            self.start_found(found).await;
         }
         let mut wait = Duration::ZERO;
         let mut probe_failures: u32 = 0;
@@ -1195,18 +1203,29 @@ impl<P: PgControl, M: Management> Driver<P, M> {
         }
     }
 
-    /// Start the primary this node found as it booted, fenced as every start is.
+    /// Start the server this node found as it booted, fenced as every start is,
+    /// while Raft runs.
     ///
-    /// It shows every commit its last sessions still waited on, and the process
-    /// that ran here before may have promised a follower reads
+    /// A primary shows every commit its last sessions still waited on, and the
+    /// process that ran here before may have promised a follower reads
     /// (`LeaseState::promise`). Nobody remembers until when, so this waits out
-    /// the longest promise there is, while Raft runs.
-    async fn start_found_primary(&self) {
-        tokio::time::sleep(LONGEST_PROMISE).await;
-        if let Err(e) = self.postgres.lock().await.start().await {
-            error!(error = %e, "PostgreSQL did not start; shutting down");
-            let _ = self.shutdown_tx.send(true);
+    /// the longest promise there is.
+    ///
+    /// A standby that does not open is repaired from the leader, which the
+    /// passes know.
+    async fn start_found(&self, found: Found) {
+        if found == Found::Primary {
+            tokio::time::sleep(LONGEST_PROMISE).await;
         }
+        let Err(e) = self.postgres.lock().await.start().await else {
+            return;
+        };
+        if found == Found::Standby {
+            error!(error = %e, "The standby found here did not open");
+            return;
+        }
+        error!(error = %e, "PostgreSQL did not start; shutting down");
+        let _ = self.shutdown_tx.send(true);
     }
 
     /// Whether committed async lasts until this leader proposes sync again. A
@@ -2269,7 +2288,7 @@ mod tests {
         let mut pg = ModelPg {
             in_recovery: true,
             // Rewound onto that leader, its server waits for WAL and takes no
-            // session: a fence would fail, and so would a liveness probe.
+            // session: a fence would fail.
             fails: Some(ModelOp::IsInRecovery),
             given_up: Some(MODEL_WAL_END),
             ..ModelPg::default()
@@ -2282,8 +2301,7 @@ mod tests {
             pg_addr: Some(SocketAddr::from(([10, 0, 0, 2], 5_434))),
             mgmt_addr: None,
         };
-        let out = node.pass(&mut pg, &view).await;
-        assert!(!out.running, "taken for hung, the node would be shut down");
+        node.pass(&mut pg, &view).await;
         assert!(!pg.calls().iter().any(|call| call == "set_readonly(true)"));
         let ask = AskSettled {
             term: 3,
@@ -2325,6 +2343,39 @@ mod tests {
             "{:?}",
             out.effects
         );
+    }
+
+    /// Its server may replay for minutes yet, or wait for WAL that a disk lost.
+    /// Node 3 has settled. As a follower it says only that it cannot say.
+    #[tokio::test]
+    async fn a_leader_that_has_yet_to_be_consistent_leaves_the_lead_to_another() {
+        let mut pg = ModelPg {
+            in_recovery: true,
+            fails: Some(ModelOp::IsInRecovery),
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        node.clearance.hear(3, 2, Answer::Silent);
+        let settled = Answer::Settled(Some(MODEL_WAL_END));
+        node.clearance.hear(3, 3, settled);
+        let out = node.pass(&mut pg, &view).await;
+        let hands_over = out.effects.contains(&Effect::HandOver(3));
+        assert!(hands_over, "{:?}", out.effects);
+
+        view.role = Role::Follower {
+            leader: 2,
+            pg_addr: Some(SocketAddr::from(([10, 0, 0, 2], 5_434))),
+            mgmt_addr: None,
+        };
+        node.pass(&mut pg, &view).await;
+        let ask = AskSettled {
+            term: 3,
+            cleared: false,
+        };
+        let answer = node.clearance.following.write().answer(ask);
+        assert_eq!(answer, Answer::NotYet(Unsettled::Replaying));
     }
 
     /// The clone never began, so once its server runs it has what it gave up,

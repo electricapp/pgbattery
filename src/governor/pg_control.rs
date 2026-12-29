@@ -52,6 +52,9 @@ pub trait PgControl: Send + Sync {
     /// `pg_is_in_recovery()`. True for a standby.
     fn is_in_recovery(&self) -> impl Future<Output = Result<bool>> + Send;
 
+    /// Whether a standby runs here that says it takes no session yet.
+    fn has_yet_to_be_consistent(&self) -> impl Future<Output = bool> + Send;
+
     /// Timeline and LSN checks that must hold before this node may promote.
     fn verify_promotion_safe(&self) -> impl Future<Output = Result<TimelineInfo>> + Send;
 
@@ -269,6 +272,10 @@ impl PgControl for crate::supervisor::Supervisor {
 
     async fn is_in_recovery(&self) -> Result<bool> {
         Self::is_in_recovery(self).await
+    }
+
+    async fn has_yet_to_be_consistent(&self) -> bool {
+        Self::has_yet_to_be_consistent(self).await
     }
 
     async fn verify_promotion_safe(&self) -> Result<TimelineInfo> {
@@ -581,6 +588,15 @@ impl ModelPg {
         self
     }
 
+    fn refuses_a_session(&self) -> Result<()> {
+        if self.fails == Some(ModelOp::IsInRecovery) {
+            return Err(pgbattery_core::Error::Postgres(
+                "model: the database system is not yet accepting connections".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The timeline the server is on now.
     #[must_use]
     pub fn current_timeline(&self) -> u32 {
@@ -637,12 +653,12 @@ impl PgControl for ModelPg {
 
     async fn is_in_recovery(&self) -> Result<bool> {
         self.note("is_in_recovery");
-        if self.fails == Some(ModelOp::IsInRecovery) {
-            return Err(pgbattery_core::Error::Postgres(
-                "model: the database system is not yet accepting connections".to_string(),
-            ));
-        }
+        self.refuses_a_session()?;
         Ok(self.in_recovery)
+    }
+
+    async fn has_yet_to_be_consistent(&self) -> bool {
+        self.in_recovery && self.fails == Some(ModelOp::IsInRecovery)
     }
 
     async fn verify_promotion_safe(&self) -> Result<TimelineInfo> {
@@ -735,8 +751,11 @@ impl PgControl for ModelPg {
         if self.no_database {
             return Ok(SettledWal::Gone(None));
         }
-        let settled = SettledWal::Ends(MODEL_WAL_END);
-        Ok(self.given_up.map_or(settled, SettledWal::GaveUp))
+        if let Some(end) = self.given_up {
+            return Ok(SettledWal::GaveUp(end));
+        }
+        self.refuses_a_session()?;
+        Ok(SettledWal::Ends(MODEL_WAL_END))
     }
 
     async fn given_up(&self) -> Result<Option<WalEnd>> {
@@ -745,6 +764,7 @@ impl PgControl for ModelPg {
 
     async fn wal_end(&self) -> Result<Option<WalEnd>> {
         self.note("wal_end");
+        self.refuses_a_session()?;
         let end = WalEnd {
             timeline: self.current_timeline(),
             ..MODEL_WAL_END

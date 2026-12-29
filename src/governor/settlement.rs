@@ -34,7 +34,8 @@ pub enum Unsettled {
     Unseen,
     /// It may still confirm a commit of an older leader.
     Attached,
-    /// It restarted, and says where its WAL ends once it has replayed it all.
+    /// It restarted, and says where its WAL ends once it has replayed it all. If
+    /// a disk lost some of that, it never does, and only a cleared leader helps.
     Replaying,
     /// Its `PostgreSQL` does not answer.
     NoServer,

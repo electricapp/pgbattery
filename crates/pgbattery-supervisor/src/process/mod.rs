@@ -11,6 +11,7 @@ use pgbattery_core::{Error, NodeId, PgAuthMode, Result, WalLevel};
 
 use crate::session::{
     FenceSession, LivenessProbe, PgWriteState, REPORTABLE_LSN_SQL, SessionTarget, SqlSession,
+    is_starting,
 };
 
 mod clone;
@@ -189,6 +190,9 @@ pub struct Supervisor {
     /// Whether the running server was told by a leader that the WAL it needs
     /// next is recycled there.
     wal_recycled: Arc<AtomicBool>,
+    /// Whether the running standby was started on WAL that ends short of its
+    /// pages. It follows nobody then, so none is added before a leader opens.
+    wal_lost: bool,
     /// The `Exited` state of a postmaster reaped since the last start or stop,
     /// so every poll reads the exit rather than whichever came first.
     exited: Option<PostmasterState>,
@@ -220,6 +224,7 @@ impl Supervisor {
             server: ServerGuard::default(),
             log_relay: None,
             wal_recycled: Arc::default(),
+            wal_lost: false,
             exited: None,
             session,
             given_up,
@@ -356,7 +361,8 @@ impl Supervisor {
     /// check that runs outside the supervisor lock.
     #[must_use]
     pub fn liveness_probe(&self) -> LivenessProbe {
-        LivenessProbe::new(Arc::clone(self.session.target()))
+        let data_dir = self.config.pg_data_dir.clone();
+        LivenessProbe::new(Arc::clone(self.session.target()), data_dir)
     }
 
     #[cfg(test)]
@@ -374,6 +380,18 @@ impl Supervisor {
     /// Returns an error if the `pg_is_in_recovery()` query fails.
     pub async fn is_in_recovery(&self) -> Result<bool> {
         self.session.is_in_recovery().await
+    }
+
+    /// Whether this directory is a standby's.
+    fn stands_by(&self) -> bool {
+        self.config.pg_data_dir.join("standby.signal").exists()
+    }
+
+    /// Whether a standby runs here that has yet to be consistent, and takes no
+    /// session before that. It confirms no commit: no start leaves it a sync
+    /// name, and it gets one in a session.
+    pub async fn has_yet_to_be_consistent(&self) -> bool {
+        self.has_postmaster() && self.stands_by() && is_starting(&self.config.pg_data_dir).await
     }
 
     /// Get current LSN (Log Sequence Number).

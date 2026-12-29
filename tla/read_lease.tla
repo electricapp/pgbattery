@@ -35,7 +35,7 @@
  * ends no session until the last one it gave has run out. Nor is a primary found
  * at boot started before then: that shows the same commits, and is Fence here.
  * CODE: governor/lease.rs promise, promised_for; governor/fence.rs evict;
- * governor/reconciler/mod.rs follow, start_found_primary; governor/transfer.rs
+ * governor/reconciler/mod.rs follow, start_found; governor/transfer.rs
  * hand_leadership_to.
  *
  * Every part is load-bearing, and each has a constant that removes it:

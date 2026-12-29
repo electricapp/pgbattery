@@ -28,8 +28,9 @@ pub enum SettledWal {
     /// show whether it holds that again.
     GaveUp(WalEnd),
     /// What it held is gone, this much if it can say: its directory is empty or
-    /// between two databases, or its server shows that it ends short of that. A
-    /// voter has held WAL, or it had not been made one.
+    /// between two databases, or its server shows that it ends short of that, or
+    /// a disk lost WAL that its pages need. A voter has held WAL, or it had not
+    /// been made one.
     Gone(Option<WalEnd>),
     /// An older leader may still add to it.
     Attached,
@@ -78,6 +79,10 @@ impl Supervisor {
                 Ok(false) | Err(_) => None,
             };
             return Ok(SettledWal::having_given_up(end, holds));
+        }
+        // It confirms nothing: no start leaves it a sync name.
+        if self.wal_lost && self.has_yet_to_be_consistent().await {
+            return Ok(SettledWal::Gone(None));
         }
         if !self.takes_wal_only_from(leader).await? {
             return Ok(SettledWal::Attached);

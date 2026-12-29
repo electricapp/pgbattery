@@ -13,7 +13,7 @@ use pgbattery_core::{WalEnd, parse_hex32, parse_lsn};
 use tokio::fs;
 
 use super::Supervisor;
-use super::controldata::read_stopped_wal_end;
+use super::controldata::{read_pages_end, read_stopped_wal_end};
 use super::timelines::history_file_name;
 
 #[cfg(kani)]
@@ -150,7 +150,7 @@ impl WalStanding {
         }
     }
 
-    fn of(ours: &WalHistory, leaders: &WalHistory) -> Self {
+    pub(super) fn of(ours: &WalHistory, leaders: &WalHistory) -> Self {
         match ours.fork_with(leaders) {
             Some(fork) if fork == ours.end => Self::On,
             Some(fork) => Self::Past(Divergence {
@@ -244,7 +244,7 @@ impl Supervisor {
     }
 
     /// The same of a node on timeline `own`.
-    async fn dead_after(&self, own: u32, leaders: &WalHistory) -> Vec<u32> {
+    pub(super) async fn dead_after(&self, own: u32, leaders: &WalHistory) -> Vec<u32> {
         let mut dead = Vec::new();
         for timeline in own + 1..leaders.end.timeline {
             let passed = leaders.left.iter().any(|left| left.timeline == timeline);
@@ -269,6 +269,17 @@ impl Supervisor {
             let stopped = read_stopped_wal_end(&self.config.pg_bin_dir, &self.config.pg_data_dir);
             stopped.await.ok()??
         };
+        self.history_to(end).await
+    }
+
+    /// The way to where the pages of this directory go. A standby that has yet
+    /// to be consistent holds WAL up to there, or has lost it.
+    pub(super) async fn pages_history(&self) -> Option<WalHistory> {
+        let end = read_pages_end(&self.config.pg_bin_dir, &self.config.pg_data_dir);
+        self.history_to(end.await.ok()??).await
+    }
+
+    async fn history_to(&self, end: WalEnd) -> Option<WalHistory> {
         let file = if end.timeline == 1 {
             String::new()
         } else {

@@ -8,12 +8,14 @@
 //! placeholder history file, which the probe only ever tests for existence,
 //! so the promotion lands on the claim.
 
+use std::cmp::Ordering;
+
 use pgbattery_core::{Error, Result, WalEnd, parse_hex32};
 use tokio::fs;
 
 use super::Supervisor;
 use super::config_files::{with_auto_conf_setting, write_file_durably_in};
-use super::controldata::read_last_checkpoint;
+use super::controldata::{Checkpoint, read_last_checkpoint};
 use super::standing::WalHistory;
 
 #[cfg(kani)]
@@ -104,33 +106,45 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Remove the placeholders of a promotion that never came: those past the
-    /// newest timeline whose history is known here.
+    /// Leave no history here that a start would head for in vain.
     ///
-    /// A standby starts towards the newest history file in its directory. On a
-    /// placeholder it finds none of its own WAL to belong there, and waits for
-    /// ever without taking a session. The ones further down stay: a standby of
-    /// this node fetches every file up to its timeline.
+    /// # Errors
+    /// `pg_wal` could not be read, or a file not removed.
+    pub(super) async fn forget_vain_timelines(&self) -> Result<()> {
+        self.forget_timelines_outrun().await?;
+        // What came after a placeholder may be gone only now.
+        self.release_held_timelines().await
+    }
+
+    /// Remove the placeholders that no timeline came of: those with no history
+    /// right after them, or after the placeholders that follow.
+    ///
+    /// A standby probes for one number after the other as it starts, and heads
+    /// for the last there is. On a placeholder it finds none of its own WAL to
+    /// belong there, and waits for ever without taking a session. The others
+    /// stay: a standby of this node fetches every file up to its timeline.
     ///
     /// # Errors
     /// `pg_wal` could not be read, or a placeholder not removed.
-    pub(super) async fn release_held_timelines(&self) -> Result<()> {
+    async fn release_held_timelines(&self) -> Result<()> {
         let pg_wal = self.config.pg_data_dir.join("pg_wal");
         if !fs::try_exists(&pg_wal).await? {
             // `PostgreSQL` refuses the directory, which has it rebuilt.
             return Ok(());
         }
+        let mut leads_on = false;
         for timeline in (2..=self.newest_timeline_history().await?).rev() {
             let path = pg_wal.join(history_file_name(timeline));
-            match fs::read_to_string(&path).await {
-                Ok(history) if history.starts_with(HELD) => {
+            leads_on = match fs::read_to_string(&path).await {
+                Ok(history) if history.starts_with(HELD) && !leads_on => {
                     fs::remove_file(&path).await?;
                     tracing::info!(timeline, "Released a timeline held for a promotion");
+                    false
                 }
-                Ok(_) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => return Err(e.into()),
-            }
+            };
         }
         Ok(())
     }
@@ -147,7 +161,7 @@ impl Supervisor {
     ///
     /// # Errors
     /// `pg_wal` could not be read, or a history not removed.
-    pub(super) async fn forget_timelines_outrun(&self) -> Result<()> {
+    async fn forget_timelines_outrun(&self) -> Result<()> {
         let (bin, data) = (&self.config.pg_bin_dir, &self.config.pg_data_dir);
         let last = match read_last_checkpoint(bin, data).await {
             Ok(last) => last,
@@ -164,12 +178,16 @@ impl Supervisor {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 read => read?,
             };
+            if history.starts_with(HELD) {
+                continue;
+            }
             let lsn = u64::MAX;
             let way = WalHistory::ending_at(WalEnd { timeline, lsn }, &history);
             let Some(way) = way else {
                 break;
             };
-            if !self.ran_past(own, &last.redo, &way).await {
+            let parts = self.parts_from(&last, &way.left, &way).await;
+            if parts != Some(Ordering::Greater) {
                 break;
             }
             self.forget_history_of(timeline).await?;
@@ -182,28 +200,48 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Whether the WAL here, on timeline `own` from `redo` on, goes past a point
-    /// where `way` left the timeline it is on. False if that cannot be told, as
-    /// where a promotion renamed the old timeline's last file to archive it.
-    async fn ran_past(&self, own: u32, redo: &str, way: &WalHistory) -> bool {
-        let mut start = redo.to_string();
-        let left = way.left.iter().map(|left| left.timeline);
-        let on_the_way: Vec<u32> = left.filter(|timeline| *timeline >= own).collect();
+    /// Whether the WAL here ends short of its own `pages`: a disk lost some, and
+    /// no start opens on the rest. `None` if that cannot be told.
+    pub(super) async fn lacks_wal(&self, pages: &WalHistory) -> Option<bool> {
+        let last = read_last_checkpoint(&self.config.pg_bin_dir, &self.config.pg_data_dir);
+        let last = last.await.ok()?;
+        let points = [pages.left.as_slice(), &[pages.end]].concat();
+        let parts = self.parts_from(&last, &points, pages).await?;
+        Some(parts == Ordering::Less)
+    }
+
+    /// Where the WAL here, read from the `last` checkpoint on, first parts from
+    /// `way` at one of its `points`: greater if it goes past where `way` left
+    /// that timeline, less if it ends before. `None` if that cannot be told:
+    /// before `PostgreSQL` 15 `pg_waldump` does not say, nor where a promotion
+    /// renamed the old timeline's last file to archive it.
+    async fn parts_from(
+        &self,
+        last: &Checkpoint,
+        points: &[WalEnd],
+        way: &WalHistory,
+    ) -> Option<Ordering> {
+        let own: u32 = last.timeline.parse().ok()?;
+        let mut start = last.redo.clone();
+        let timelines = points.iter().map(|point| point.timeline);
+        let on_the_way: Vec<u32> = timelines.filter(|timeline| *timeline >= own).collect();
         if !on_the_way.contains(&own) {
-            return true;
+            return Some(Ordering::Greater);
         }
+        let mut forked = None;
         for timeline in on_the_way {
             let ends = self.wal_ends(&timeline.to_string(), &start).await;
-            let (Some(ends), Some(left)) = (ends, way.until(timeline)) else {
-                return false;
-            };
+            // With nothing to read past a fork, it ends there.
+            let ends = ends.or(forked)?;
+            let left = way.until(timeline)?;
             if ends != left.lsn {
-                return ends > left.lsn;
+                return Some(ends.cmp(&left.lsn));
             }
             // It went on to the next one there, if it did.
             start = format!("{:X}/{:X}", ends >> 32, ends & 0xFFFF_FFFF);
+            forked = Some(ends);
         }
-        false
+        Some(Ordering::Equal)
     }
 
     /// Put this primary back into recovery with no upstream, so that its next
@@ -269,6 +307,8 @@ mod tests {
             (&["1\t0/5000001\treason\n"][..], 2),
             (&[ONE, PAST_ONE][..], 2),
             (&[PAST_ONE, PAST_ONE][..], 1),
+            // With what it was past gone, nothing came of the placeholder.
+            (&[HELD, PAST_ONE][..], 1),
             // Startup finds 3 only by way of 2.
             (&[PAST_ONE, ONE][..], 3),
             (
@@ -302,7 +342,7 @@ mod tests {
             for (timeline, history) in (2..).zip(histories) {
                 std::fs::write(pg_wal.join(history_file_name(timeline)), history).unwrap();
             }
-            supervisor.forget_timelines_outrun().await.unwrap();
+            supervisor.forget_vain_timelines().await.unwrap();
             let found = supervisor.newest_timeline_history().await.unwrap();
             assert_eq!(found, newest, "{histories:?}");
         }
@@ -325,5 +365,25 @@ mod tests {
         supervisor.release_held_timelines().await.unwrap();
         assert_eq!(supervisor.newest_timeline_history().await.unwrap(), 3);
         assert!(pg_wal.join("00000002.history").exists());
+    }
+
+    /// Startup looks for one number after the other, and takes the last before
+    /// one that is missing. Here that is a placeholder, once the history that
+    /// came after it is forgotten.
+    #[tokio::test]
+    async fn no_start_is_towards_a_timeline_that_is_only_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = super::super::fakes::supervisor_running(dir.path(), &[]);
+        let pg_wal = dir.path().join("data/pg_wal");
+        std::fs::create_dir(&pg_wal).unwrap();
+        let real = "1\t0/3000148\tno recovery target specified\n";
+        for timeline in [3, 5, 6] {
+            std::fs::write(pg_wal.join(history_file_name(timeline)), real).unwrap();
+        }
+        supervisor.prepare_promotion_onto(6).await.unwrap();
+        supervisor.forget_history_of(5).await.unwrap();
+        supervisor.release_held_timelines().await.unwrap();
+        let here = |timeline| pg_wal.join(history_file_name(timeline)).exists();
+        assert_eq!([2, 3, 4, 6].map(here), [true, true, false, true]);
     }
 }

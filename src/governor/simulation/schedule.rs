@@ -315,9 +315,9 @@ impl World {
         }
     }
 
-    /// Whether the leader, of the quorum or not, has too few standbys in it
-    /// without those that are cloning that very leader. One that clones anybody
-    /// else, a deposed leader too, is only held up.
+    /// Whether the newest leader, of the quorum or not, has too few standbys in
+    /// it that it hears and that are not cloning it. One that clones anybody
+    /// else is only held up.
     fn waits_for_a_clone(&self, quorum: &[NodeId]) -> bool {
         let needed = required_sync_standbys(self.hosts.len() - 1);
         let members = self.members().zip(&self.hosts);
@@ -325,7 +325,8 @@ impl World {
         led.max().is_some_and(|(_, leader)| {
             let clones = self.history.cloning(leader);
             let others = quorum.iter().filter(|id| **id != leader);
-            let free = others.filter(|id| !clones.contains(id)).count();
+            let heard = others.filter(|id| self.net.connects(leader, **id));
+            let free = heard.filter(|id| !clones.contains(id)).count();
             !clones.is_empty() && free < needed
         })
     }

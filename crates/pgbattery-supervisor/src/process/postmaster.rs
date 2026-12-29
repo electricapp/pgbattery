@@ -14,13 +14,13 @@ use tokio::process::Command;
 use tokio::time::sleep;
 
 use super::Supervisor;
-use super::config_files::without_sync_name;
+use super::config_files::without_upstream;
 use super::data_dir;
 use super::locks::release_if_stale;
 use crate::program;
 
-/// How long a start waits for a server to be consistent on a directory that was
-/// put in place of this node's. The next pass looks again.
+/// How long a start waits for a standby to be consistent. The next pass looks
+/// again.
 const CONSISTENCY_BUDGET: Duration = Duration::from_secs(5);
 
 /// What a liveness poll found of the postmaster.
@@ -245,13 +245,13 @@ impl Supervisor {
     }
 
     /// Start `PostgreSQL` on an existing data directory. A primary that did not
-    /// stop cleanly comes up as a standby. One that gave its own directory up
-    /// may take no session yet when this returns.
+    /// stop cleanly comes up as a standby. A standby may take no session yet
+    /// when this returns.
     ///
-    /// Without the sync name, if it has an upstream: the leader at that
-    /// address may have forked before the WAL here ends, and would take it for
-    /// a standby that has every commit up to there. It gets the name back once
-    /// the running server has shown where it stands (`start_on`, or a pass).
+    /// It follows nobody. Whoever it followed last may have lost WAL since, and
+    /// written other WAL in its place, which a standby takes for the rest of its
+    /// own. It follows a leader once the running server has shown where it
+    /// stands (`start_on`, or a pass).
     ///
     /// # Errors
     /// `PostgresRefusedToOpen` when there is no data directory or the
@@ -259,7 +259,7 @@ impl Supervisor {
     /// failures.
     pub async fn start(&mut self) -> Result<()> {
         self.complete_replacement().await?;
-        self.rewrite_auto_conf(without_sync_name).await?;
+        self.rewrite_auto_conf(without_upstream).await?;
 
         // Always reconnect SQL client after PostgreSQL restarts.
         self.invalidate_sql_client().await;
@@ -275,8 +275,7 @@ impl Supervisor {
         // Configure for replication
         self.configure_postgresql().await?;
         self.fence_writes_at_start().await?;
-        self.release_held_timelines().await?;
-        self.forget_timelines_outrun().await?;
+        self.forget_vain_timelines().await?;
         self.remove_timelines_cut_short().await?;
 
         // Ensure correct permissions on data directory (PostgreSQL requires 700)
@@ -323,6 +322,7 @@ impl Supervisor {
         // it leaves those undiagnosable from the outside — including from the
         // logs CI keeps as a failure's evidence.
         self.wal_recycled = Arc::default();
+        self.wal_lost = false;
         if let Some(stderr) = child.stderr.take() {
             let relay = relay_postgres_log(stderr, Arc::clone(&self.wal_recycled));
             self.log_relay = Some(tokio::spawn(relay));
@@ -331,8 +331,7 @@ impl Supervisor {
         self.child = Some(child);
 
         // Wait for PostgreSQL to be ready
-        let replaced = self.on_record().await?.is_some();
-        if let Err(e) = self.wait_for_ready(30, replaced).await {
+        if let Err(e) = self.wait_for_ready(30).await {
             // A postmaster that gave up on this directory will give up on it
             // again; one still running was merely slow, and one killed from
             // outside says nothing about the directory at all. Read that before
@@ -457,15 +456,18 @@ impl Supervisor {
     /// - exit 2/3 (no response / probe not attempted) — only the caller's
     ///   base `timeout_secs` applies.
     ///
-    /// A server that is alive on a directory `replaced` by another node's is
-    /// given [`CONSISTENCY_BUDGET`] and left up. It may wait for WAL that only a
-    /// lost leader has, and a pass that waits with it holds the supervisor lock.
-    async fn wait_for_ready(&mut self, timeout_secs: u64, replaced: bool) -> Result<()> {
+    /// A standby that is alive is given [`CONSISTENCY_BUDGET`] and left up. It
+    /// may wait for WAL that nobody sends it yet, and a pass that waits with it
+    /// holds the supervisor lock. One that crashed as a primary has all the WAL
+    /// it will get, and if it takes no session on that, it is judged stopped.
+    async fn wait_for_ready(&mut self, timeout_secs: u64) -> Result<()> {
         /// Budget for a postmaster that is alive and replaying WAL
         /// (`pg_isready` exit 1). Sized for worst-case crash recovery of a
         /// busy node, not for connection establishment.
         const RECOVERY_TIMEOUT_SECS: u64 = 600;
 
+        let left_up = self.on_record().await?.is_some()
+            || (self.stands_by() && !self.crashed_as_primary().await);
         let pg_isready = self.config.pg_bin_dir.join("pg_isready");
         let start = Instant::now();
         let base_deadline = start + Duration::from_secs(timeout_secs);
@@ -511,8 +513,29 @@ impl Supervisor {
                 base_deadline
             };
             let now = Instant::now();
-            if rejecting && replaced && now >= start + CONSISTENCY_BUDGET {
+            if rejecting && left_up && now >= start + CONSISTENCY_BUDGET {
                 tracing::warn!("PostgreSQL has yet to reach a consistent state; leaving it to");
+                if self.on_record().await?.is_none() {
+                    let pages = self.pages_history().await;
+                    let lacks = match &pages {
+                        Some(pages) => self.lacks_wal(pages).await,
+                        None => None,
+                    };
+                    self.wal_lost = lacks == Some(true);
+                    match lacks {
+                        Some(false) => {}
+                        Some(true) => tracing::error!(
+                            ?pages,
+                            "A disk lost WAL that the pages of this standby need. It takes no \
+                             session before a leader that opened has sent it that again"
+                        ),
+                        None => tracing::warn!(
+                            ?pages,
+                            "Cannot read whether the WAL here goes as far as the pages of this \
+                             standby. If it does not, it never takes a session by itself"
+                        ),
+                    }
+                }
                 return Ok(());
             }
             if now >= deadline {

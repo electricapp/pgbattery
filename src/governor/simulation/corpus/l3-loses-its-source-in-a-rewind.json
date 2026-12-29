@@ -1,5 +1,5 @@
 {
-  "broke": "L3: node 3 is cut off, so only 1 and 2 have the last writes. Leadership moves to 2, and node 1 dies while it rewinds onto that, and 2 with it. Node 1 had those writes, and has them no more when it meets node 3 again. A node keeps its directory until a whole clone is beside it.",
+  "broke": "L3: node 3 is cut off, so only 1 and 2 have the last writes. Leadership moves to 2, node 1 writes on past the fork, and dies while it rewinds onto that, and 2 with it. Node 1 had those writes, and has them no more when it meets node 3 again. A node keeps its directory until a whole clone is beside it.",
   "planted": ["RewindsInPlace", "W1"],
-  "schedule": {"timings":{"disconnect_ms":60000},"strikes":[[2000,{"Reset":[1,3]},0],[2000,{"Cut":{"node":3,"inbound":true,"outbound":true}},8000],[4150,{"Transfer":{"to":2}},0],[8000,{"Crash":1},1000],[8000,{"Crash":2},25000]],"over_ms":33000}
+  "schedule": {"timings":{"copy_ms":30000,"disconnect_ms":60000},"strikes":[[2000,{"Reset":[1,3]},0],[2000,{"Cut":{"node":3,"inbound":true,"outbound":true}},12000],[4150,{"HintBits":1},6000],[4150,{"Transfer":{"to":2}},0],[12000,{"Crash":1},1000],[12000,{"Crash":2},25000]],"over_ms":37000}
 }

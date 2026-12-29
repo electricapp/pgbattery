@@ -46,7 +46,7 @@ use crate::governor::network::{RaftRpcClient, RpcService, serve_peer};
 use crate::governor::pg_control::PgControl as _;
 use crate::governor::propose::finalize_feature_level;
 use crate::governor::raft::{FenceState, Raft, known_leader};
-use crate::governor::reconciler::{ClientFenceConfig, Driver, Management, NodeReconciler};
+use crate::governor::reconciler::{ClientFenceConfig, Driver, Found, Management, NodeReconciler};
 use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::{ClusterState, FEATURE_LEVEL, NodeId};
 use crate::governor::storage::{RedbLogStorage, Vote};
@@ -604,9 +604,12 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
     let clock = pg.clock;
     let node = seat.node;
     let forgets = seat.sabotage == Some(Sabotage::PromisesForgotten);
-    let found_primary = pg.data.is_a_primarys() && !forgets;
-    if !found_primary && let Err(e) = pg.clone().start().await {
-        // Its reconciler starts it, or follows the leader without.
+    let found = if pg.data.is_a_primarys() {
+        Found::Primary
+    } else {
+        Found::Standby
+    };
+    if forgets && let Err(e) = pg.clone().start().await {
         pg.log(format_args!("PostgreSQL did not start: {e}"));
     }
     let disks = Watched {
@@ -715,7 +718,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
             shutdown_tx: shutdown_tx.clone(),
             management,
             peers: RaftRpcClient::over(seat.net.dialer(node, clock)),
-            found_primary,
+            found: (!forgets).then_some(found),
         },
         fence_session: FenceSession {
             pg: pg.clone(),

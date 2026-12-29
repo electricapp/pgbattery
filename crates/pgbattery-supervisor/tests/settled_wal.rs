@@ -590,13 +590,14 @@ async fn an_overtaken_standby_comes_back_after(stop: &str) {
 
     pair.standby = supervisor(pair.configs[1].clone());
     pair.standby.start().await.unwrap();
-    // Before the first pass it was sent all there is, or was turned away.
-    let answered = format!(
-        "SELECT restart_lsn = pg_current_wal_lsn() \
-         OR (NOT active AND restart_lsn <> '{}') {slot}",
+    // Before the first pass it asks nobody for WAL.
+    let receivers = "SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'walreceiver'";
+    eventually(&pair.standby, receivers).await;
+    let unasked = format!(
+        "SELECT NOT active AND restart_lsn = '{}' {slot}",
         reserved.trim()
     );
-    eventually(&pair.primary, &answered).await;
+    eventually(&pair.primary, &unasked).await;
     let has = "SELECT string_agg(id::text, ',') = '3' FROM acked";
     pair.standby_follows_until(has).await;
     pair.stop().await;

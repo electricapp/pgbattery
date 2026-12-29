@@ -66,15 +66,29 @@ pub(crate) async fn read_stopped_wal_end(
     Ok(stopped_wal_end(&parse_controldata_fields(&stdout)))
 }
 
+/// How far the pages of a data directory go, whatever became of its last
+/// server: that notes it before it writes one. A standby takes no session
+/// before it has replayed as much.
+///
+/// # Errors
+/// `pg_controldata` failed or timed out.
+pub(super) async fn read_pages_end(
+    pg_bin_dir: &Path,
+    pg_data_dir: &Path,
+) -> Result<Option<WalEnd>> {
+    let stdout = run_pg_controldata(pg_bin_dir, pg_data_dir).await?;
+    Ok(pages_end(&parse_controldata_fields(&stdout)))
+}
+
+fn stopped_wal_end(fields: &HashMap<&str, &str>) -> Option<WalEnd> {
+    let state = fields.get("Database cluster state");
+    let shut_down = matches!(state, Some(&("shut down" | "shut down in recovery")));
+    pages_end(fields).filter(|_| shut_down)
+}
+
 /// The later of the last checkpoint and the replay position, each with the
 /// timeline the control file records for it.
-fn stopped_wal_end(fields: &HashMap<&str, &str>) -> Option<WalEnd> {
-    if !matches!(
-        fields.get("Database cluster state"),
-        Some(&("shut down" | "shut down in recovery"))
-    ) {
-        return None;
-    }
+fn pages_end(fields: &HashMap<&str, &str>) -> Option<WalEnd> {
     let at = |timeline: &str, lsn: &str| {
         Some(WalEnd {
             timeline: fields.get(timeline)?.parse().ok()?,

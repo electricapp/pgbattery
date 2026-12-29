@@ -187,10 +187,10 @@ impl Supervisor {
     }
 
     /// Confirm no write from here on: what replaces this directory might not
-    /// have it. A node with something on record confirms none, and its server
-    /// may not answer.
+    /// have it. A node with something on record, or one that has yet to be
+    /// consistent, confirms none, and its server may not answer.
     pub(super) async fn confirm_no_more(&self) -> Result<()> {
-        if self.on_record().await?.is_none() {
+        if self.on_record().await?.is_none() && !self.has_yet_to_be_consistent().await {
             self.take_wal_only_from(None).await?;
         }
         Ok(())

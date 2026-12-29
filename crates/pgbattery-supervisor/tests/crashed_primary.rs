@@ -749,10 +749,9 @@ async fn keeps_its_promotion(last: LastWal, archives: bool) {
     let follows = successor.demote(address(&first), TERMS, stays);
     follows.await.unwrap();
     // Its commits are to wait for nobody, and a checkpointer that is held does
-    // not say so: the next one reads that as it starts.
+    // not say so. It reads that before it serves the next request.
     successor.set_sync_standby_names("").await.unwrap();
-    successor.stop().await.unwrap();
-    successor.start().await.unwrap();
+    successor.execute_sql("CHECKPOINT").await.unwrap();
     let streams = "SELECT count(*) FROM pg_stat_replication \
                    WHERE state = 'streaming' AND flush_lsn >= pg_current_wal_lsn()";
     insert(&server, 0..3).await;

@@ -203,6 +203,7 @@ impl Clearance {
             Ok(SettledWal::Gone(end)) => return settled(Answer::Gone(end)),
             Ok(SettledWal::Attached) => Unsettled::Attached,
             Ok(SettledWal::Replaying) => Unsettled::Replaying,
+            Err(_) if pg.has_yet_to_be_consistent().await => Unsettled::Replaying,
             Err(e) => {
                 warn!(error = %e, "Could not tell where this node's WAL ends");
                 Unsettled::NoServer
@@ -264,7 +265,9 @@ impl Clearance {
     }
 
     /// Judge this leader, whose own `PostgreSQL` is at `addr`, by what its
-    /// voters have answered; `None` while it cannot place its own WAL.
+    /// voters have answered; `None` while it cannot place its own WAL. A standby
+    /// that has yet to be consistent may never be: whoever has settled leads
+    /// before it does.
     pub(super) async fn judge<P: PgControl>(
         &mut self,
         pg: &P,
@@ -275,10 +278,11 @@ impl Clearance {
         let term = view.term;
         let wal = pg.wal_end().await.ok().flatten();
         let holds_none = wal.is_none()
-            && matches!(
-                pg.settled_wal(addr).await,
-                Ok(SettledWal::GaveUp(_) | SettledWal::Gone(_))
-            );
+            && (pg.has_yet_to_be_consistent().await
+                || matches!(
+                    pg.settled_wal(addr).await,
+                    Ok(SettledWal::GaveUp(_) | SettledWal::Gone(_))
+                ));
         let mut heard = self.heard.lock();
         heard.enter(term);
         let before = heard.cleared;

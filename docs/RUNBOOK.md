@@ -20,7 +20,8 @@ leader logs `Not cleared to open`, the lost node may be the last to hold
 acknowledged writes. In the answers of that line, `Gone(..)` is a node that no
 longer has what it had confirmed: how far its WAL went, if a backup that ends
 earlier was put in its directory's place, or `None` if it cannot say, as when its
-data volume was replaced by an empty one.
+data volume was replaced by an empty one, or when its log says `A disk lost WAL
+that the pages of this standby need`.
 
 1. Bring the lost node back, if its disk is intact. Once it answers, the cluster
    opens with every acknowledged write, and nothing below is needed.
@@ -50,6 +51,16 @@ open, which may hold such writes too. Its own log says why. It keeps that databa
 until it has cloned a leader that opened, so this one waits for it. Repair it, or,
 if that is hopeless, stop the node, move its data directory away, and start it: it
 then answers `Gone(None)`.
+
+A node that answers `NotYet(Replaying)` has yet to replay its WAL, and answers
+once it has. Wait for it.
+
+If a node goes on answering `NotYet(..)` and cannot be helped, as when its log
+says `Cannot read whether the WAL here goes as far as the pages of this standby`,
+give up what it holds: stop it, move its PostgreSQL data directory aside, and
+start it again. Leave its Raft directory where it is. It answers `Gone(None)`
+then, and the steps above apply. Keep the directory: it may hold acknowledged
+writes that nobody else has.
 
 If a node logs `No leader takes node <id> in`, it lost its Raft log and waits for
 a leader. With three voters the two others elect one, and it needs nothing. Of two

@@ -932,7 +932,8 @@ impl Pg {
         }
     }
 
-    /// Start fenced, and without the sync name unless `named`.
+    /// Start fenced, following nobody. Only a planted bug has it be `named`, and
+    /// go on with whom it followed.
     async fn start_up(&self, named: bool) -> Result<()> {
         self.takes(200..600).await;
         self.disk.takes_writes().await?;
@@ -942,6 +943,7 @@ impl Pg {
         let mut pg = self.data.0.lock();
         pg.readonly = true;
         pg.named = named;
+        pg.upstream = pg.upstream.filter(|_| named);
         self.launch(&mut pg);
         let role = if pg.standby { "standby" } else { "primary" };
         drop(pg);
@@ -1208,6 +1210,12 @@ impl PgControl for Pg {
             return Ok(());
         }
         self.start_up(!self.shows_history()).await
+    }
+
+    /// Its standbys have replayed what they hold as they start, and no disk here
+    /// loses WAL that their pages need.
+    async fn has_yet_to_be_consistent(&self) -> bool {
+        false
     }
 
     async fn is_in_recovery(&self) -> Result<bool> {

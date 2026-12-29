@@ -29,7 +29,7 @@
   "saw_writes_open",
   "show_leader_lease",
 ]
-"governor/reconciler/mod.rs" = ["follow", "open_writes", "start_found_primary"]
+"governor/reconciler/mod.rs" = ["follow", "open_writes", "start_found"]
 "governor/transfer.rs" = ["hand_leadership_to"]
 
 [clearance]

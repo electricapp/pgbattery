@@ -175,6 +175,11 @@ impl Net {
         released
     }
 
+    /// Whether each hears the other.
+    pub(super) fn connects(&self, a: NodeId, b: NodeId) -> bool {
+        !self.0.lock().is_cut(a, b)
+    }
+
     /// Have what `from` sends `to` from now on arrive this much later.
     pub(super) fn delay(&self, from: NodeId, to: NodeId, by: Duration) {
         self.0.lock().late.insert((from, to), by);

@@ -347,8 +347,61 @@ Rules that apply to every task, so they are not repeated per line:
   where the account of the work goes.
 
 Tasks carry no size estimate: every one of them is in scope now. The first
-seven are contracts that can be broken today or are not shown to hold, and go
+twelve are contracts that can be broken today or are not shown to hold, and go
 before all others.
+
+- [ ] **Count a standby only for the leader that placed it** (W1). A walreceiver
+      reconnects by itself, under its sync name, to the address it was given. The
+      node there may have been deposed, replaced and promoted again since, and
+      makes slots for all members. If the standby is past its fork, it reports its
+      own end first, and the leader acknowledges commits that nobody else has. A
+      standby cut off from Raft, and not from that node's PostgreSQL, comes to it.
+      **Done when** the name a leader counts a standby by is of its own term, and
+      a planted bug that keeps one name for all terms breaks W1 or R2.
+
+- [ ] **Rebuild a member though a page of its leader is damaged** (V2, R3).
+      `pg_basebackup` checks every page and fails at a bad one. So a node that has
+      to be cloned stays out for as long as such a leader leads, and the bad page
+      stays where every client reads it. The model's clone succeeds.
+      **Done when** a leader whose copy fails for its own page hands over to a
+      node that has a good one, and is rebuilt itself; the simulation refuses the
+      copy as PostgreSQL does, and a planted bug that leaves it at that is caught.
+
+- [ ] **Let no query on a standby hold up a new leader** (V1). A query can hold a
+      standby's replay for `max_standby_streaming_delay`, and until it ends that
+      standby follows nobody over a fork: a commit that needs it waits as long.
+      **Done when** following a cleared leader ends what holds the replay, and the
+      simulation has such queries.
+
+- [ ] **Wait for no copy where a majority could serve without one** (V1). A leader
+      cut off from node 2 hears node 1 alone, which wrote past the fork and has to
+      be rewound or cloned. Commits wait for that copy, hours for a large database,
+      though node 1 has every acknowledged write and node 2 could stream from it
+      as it is. The simulation excuses it (`waits_for_a_clone` in `schedule.rs`):
+      6 of 150 runs of two cuts broke V1 once it asked whether anybody could do
+      better.
+      **Done when** leadership goes to a member that serves without a copy, the
+      excuse is granted only where nobody could, and a planted bug that waits all
+      the same is caught.
+
+- [ ] **Count on no standby whose disk hangs** (V1). It answers Raft and keeps its
+      connection, and confirms nothing. A leader counts it until
+      `wal_sender_timeout` ends that, and waits 10 s more for standbys before it
+      hands over. With slow links and a leader that lost WAL besides, three
+      healthy nodes of five took no write for 35 s
+      (`corpus/v1-counts-on-a-disk-that-hangs.json`): in 43 of 60 runs, and in
+      none without the hung disk. Why the next leader opens no writes in the 5 s
+      after three standbys stream from it is not known.
+      **Done when** no commit waits for a voter that says its disk takes no write
+      (`RpcType::CouldConfirm`), and that schedule is kept as one that stays fixed.
+
+- [ ] **Tell where a node's WAL ends whenever a decision rests on it** (L3, V2).
+      `pg_waldump` says it from PostgreSQL 15 on, and 13 is supported. It does not
+      where a promotion renamed the old timeline's last file to archive it. A
+      crashed primary can then claim more than it holds, and a standby whose disk
+      lost WAL waits for an operator, who cannot tell either.
+      **Done when** the end is read on every supported version and past a renamed
+      file, or the versions that cannot are refused, with a test for each.
 
 - [ ] **Destroy no confirmed copy before another exists** (W1). A clone and a
       rewound copy are made beside what a node holds. Two paths still ask nobody.

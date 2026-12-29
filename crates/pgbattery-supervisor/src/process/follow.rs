@@ -11,7 +11,7 @@ use tokio::fs;
 use tokio::process::Command;
 
 use super::clone::Deposal;
-use super::config_files::{SYNC_NAME, conninfo_address, with_auto_conf_setting};
+use super::config_files::{SYNC_NAME, conninfo_address, with_auto_conf_setting, without_upstream};
 use super::data_dir;
 use super::settle::NO_STANDBY;
 use super::standing::{Divergence, WalStanding};
@@ -714,12 +714,7 @@ impl Supervisor {
             }
             StandbyAction::TurnBack => {
                 let dead = self.dead_branches(new_leader_addr).await;
-                tracing::warn!(new_leader = %new_leader_addr, ?dead, "Restarting to turn back");
-                self.stop().await?;
-                for timeline in dead {
-                    self.forget_history_of(timeline).await?;
-                }
-                self.start().await?;
+                self.turn_back(new_leader_addr, dead).await?;
                 return Ok(Followed::Deferred);
             }
             StandbyAction::Repoint => {
@@ -770,19 +765,14 @@ impl Supervisor {
         Ok(self.classify_streaming_gap(leader).await)
     }
 
-    /// Start as a standby of `leader`, and give it its sync name at once if it
-    /// can show in time that it may have it: until then commits may wait for
-    /// this standby alone. Anything else is left to the next pass.
+    /// Start a standby that is to follow `leader`, and have it follow at once if
+    /// it can show in time that it may: until then commits may wait for this
+    /// standby alone. Anything else is left to the next pass.
     pub(super) async fn start_on(
         &mut self,
         leader: SocketAddr,
         lineage: LineageTerm,
     ) -> Result<()> {
-        // A crashed primary follows nobody before it has shown that it lost
-        // nothing.
-        if !self.crashed_as_primary().await {
-            self.configure_standby(leader).await?;
-        }
         self.start().await?;
         let placed = async {
             while !matches!(self.wal_end().await, Ok(Some(_))) {
@@ -797,23 +787,91 @@ impl Supervisor {
         Ok(())
     }
 
-    /// See to a server that runs on a backup put in place of this node's
-    /// directory and takes no session yet: it replays what came with that, and
-    /// may need more from the leader. Once that one has recycled what it needs
-    /// it would wait for ever, and is cloned.
+    /// See to a standby that takes no session yet. It replays what it has, or
+    /// waits for WAL that its pages need: a backup came without it, or a disk
+    /// lost it. The cleared `leader` can send that if it has it. If it has
+    /// recycled that WAL or turned off before it, this node would wait for ever,
+    /// and is cloned.
     async fn await_consistency(
         &mut self,
         leader: SocketAddr,
-        lineage: LineageTerm,
+        terms: FollowTerms,
         deposed: &mut Deposal,
     ) -> Result<Followed> {
+        let lineage = terms.lineage;
         if self.wal_recycled.load(Ordering::Acquire) {
             report_wal_hole(leader);
             self.reprovision_from(leader, lineage, deposed).await?;
             return Ok(Followed::Settled);
         }
-        self.attach_without_sync_name(leader).await?;
-        Ok(Followed::Deferred)
+        // A crashed primary follows nobody before it has shown that it lost
+        // nothing.
+        let crashed = self.crashed_as_primary().await && self.on_record().await?.is_none();
+        if crashed || !serves_cluster_lineage(lineage, self.peer_lineage(leader).await) {
+            return Ok(Followed::Deferred);
+        }
+        let (Some(pages), Some(leaders)) =
+            (self.pages_history().await, self.history_of(leader).await)
+        else {
+            return Ok(Followed::Deferred);
+        };
+        match WalStanding::of(&pages, &leaders) {
+            // `PostgreSQL` compares the two only as it starts, and only with
+            // the histories that are here then. It would replay the leader's
+            // WAL over pages of another history, and serve them.
+            WalStanding::Past(Divergence { held, fork }) => {
+                // Judged as before a rewind, by the last it can be shown to
+                // have held.
+                let judged = match self.lacks_wal(&pages).await {
+                    Some(false) => return Ok(Followed::Deferred),
+                    Some(true) => {
+                        self.judge_discard(held.lsn, fork, terms.async_through)
+                            .await
+                    }
+                    None => Err(Error::Postgres(
+                        "this standby takes no session, its pages are past the leader's history, \
+                         and where its WAL ends cannot be read: an operator has to decide \
+                         (docs/RUNBOOK.md)"
+                            .to_string(),
+                    )),
+                };
+                if let Err(refused) = judged {
+                    if self.rewrite_auto_conf(without_upstream).await? {
+                        self.reload_config().await?;
+                    }
+                    return Err(refused);
+                }
+                tracing::error!(
+                    %leader, ?held, ?fork,
+                    "A disk lost WAL that this node's pages need, and the leader does not have it"
+                );
+                self.reprovision_from(leader, lineage, deposed).await?;
+                Ok(Followed::Settled)
+            }
+            WalStanding::On => {
+                let dead = self.dead_after(pages.end.timeline, &leaders).await;
+                if !dead.is_empty() && self.lacks_wal(&pages).await != Some(false) {
+                    self.turn_back(leader, dead).await?;
+                }
+                self.attach_without_sync_name(leader).await?;
+                Ok(Followed::Deferred)
+            }
+            WalStanding::Short
+            | WalStanding::Unreplayed
+            | WalStanding::Unplaced
+            | WalStanding::Unknown => Ok(Followed::Deferred),
+        }
+    }
+
+    /// Restart this standby without the histories of `dead` timelines, one of
+    /// which it is headed for.
+    async fn turn_back(&mut self, leader: SocketAddr, dead: Vec<u32>) -> Result<()> {
+        tracing::warn!(new_leader = %leader, ?dead, "Restarting to turn back");
+        self.stop().await?;
+        for timeline in dead {
+            self.forget_history_of(timeline).await?;
+        }
+        self.start().await
     }
 
     /// Have a former primary or a stopped node past the leader's history leave
@@ -940,9 +998,11 @@ impl Supervisor {
         }
         let in_recovery = match self.is_in_recovery().await {
             Ok(in_recovery) => in_recovery,
-            Err(_) if self.on_record().await?.is_some() => {
+            Err(_)
+                if self.on_record().await?.is_some() || self.has_yet_to_be_consistent().await =>
+            {
                 return self
-                    .await_consistency(new_leader_addr, terms.lineage, deposed)
+                    .await_consistency(new_leader_addr, terms, deposed)
                     .await;
             }
             Err(e) => {

@@ -22,7 +22,7 @@ use crate::governor::core::{Core, spawn_component};
 use crate::governor::disk_watch::{self, DisksInUse, NodeDisks, takes_a_write};
 use crate::governor::network::{RaftRpcClient, RaftRpcServer};
 use crate::governor::raft::{FenceState, Raft};
-use crate::governor::reconciler;
+use crate::governor::reconciler::{self, Found};
 use crate::governor::roster::Roster;
 use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::NodeId;
@@ -99,7 +99,7 @@ struct DataNodeSpawnInputs {
     shutdown_rx: watch::Receiver<bool>,
     lease_state: crate::governor::SharedLeaseState,
     raft_tls_config: Option<RaftTlsConfig>,
-    found_primary: bool,
+    found: Option<Found>,
 }
 
 impl std::fmt::Debug for DataNodeSpawnInputs {
@@ -194,7 +194,7 @@ impl App {
         };
 
         let server = supervisor.server_guard();
-        let found_primary = self.start_supervisor(&mut supervisor, place).await?;
+        let found = self.start_supervisor(&mut supervisor, place).await?;
         disk_watch::until_written(&self.disks(supervisor.whereabouts())).await;
 
         let raft_tls_config = self.setup_raft_tls()?;
@@ -234,7 +234,7 @@ impl App {
                 shutdown_rx: shutdown_rx.clone(),
                 lease_state,
                 raft_tls_config,
-                found_primary,
+                found,
             })
             .await?;
 
@@ -394,28 +394,13 @@ impl App {
         Ok(())
     }
 
-    /// Start a stored standby, or leave `PostgreSQL` down for the reconcile
-    /// loop to repair against the leader.
-    ///
-    /// `PostgreSQL` refuses to open a standby whose last checkpoint sits on
-    /// the leader's timeline fork rather than before it, and refuses it again
-    /// at every start. Failing here makes that a restart loop with no repair
-    /// in it: `demote` can rewind or rebuild the directory onto the leader,
-    /// and Raft has not started yet, so this path does not know who that is.
-    async fn start_standby_or_defer_repair(supervisor: &mut Supervisor) {
-        if let Err(e) = supervisor.start().await {
-            metrics::counter!("pgbattery_standby_start_deferred_to_repair").increment(1);
-            error!(
-                error = %e,
-                "Stored standby did not open — leaving PostgreSQL down for the reconcile \
-                 loop to repair it against the leader"
-            );
-        }
-    }
-
-    /// Start `PostgreSQL`, or leave it down for the reconcile loop. Returns
-    /// whether that one is to start a primary found here.
-    async fn start_supervisor(&self, supervisor: &mut Supervisor, place: Place) -> Result<bool> {
+    /// Create and start a new cluster's database. Any other start is the
+    /// reconciler's, so that Raft waits for none: returns what it finds here.
+    async fn start_supervisor(
+        &self,
+        supervisor: &mut Supervisor,
+        place: Place,
+    ) -> Result<Option<Found>> {
         // A full restore interrupted by process death leaves a partial tree at
         // the canonical PGDATA with the intact pre-restore copy staged beside
         // it. Roll that back before probing the directory, so the role
@@ -426,14 +411,13 @@ impl App {
             // standby.signal takes precedence: a node demoted to standby stays
             // one, even if --bootstrap was passed.
             if self.config.pg_data_dir.join("standby.signal").exists() {
-                info!("Starting as replica (standby.signal present)");
-                Self::start_standby_or_defer_repair(supervisor).await;
-                return Ok(false);
+                info!("Found a standby's data (standby.signal present)");
+                return Ok(Some(Found::Standby));
             }
             // Last a primary, so its data may be on a stale timeline by now, and
-            // followers may still relay to it (`Driver::start_found_primary`).
+            // followers may still relay to it (`Driver::start_found`).
             info!("Found a primary's data; starting it, fenced, once no old promise can run");
-            return Ok(true);
+            return Ok(Some(Found::Primary));
         }
 
         match place {
@@ -448,7 +432,7 @@ impl App {
                 supervisor.start().await?;
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// The disks a commit waits for on this node, wherever `database` is.
@@ -572,7 +556,7 @@ impl App {
             shutdown_rx,
             lease_state,
             raft_tls_config,
-            found_primary,
+            found,
         } = input;
 
         // Cloned before the gateway takes ownership of these receivers.
@@ -591,7 +575,7 @@ impl App {
             (Arc::clone(&wal_positions), Arc::clone(&voter_change)),
             Arc::clone(&following),
             RaftRpcClient::new(raft_tls_config.as_ref()),
-            found_primary,
+            found,
         )?;
         let (fence_session, drain, liveness, disks) = {
             let supervisor = postgres_manager.lock().await;
@@ -686,7 +670,7 @@ impl App {
         (wal_positions, voter_change): (SharedWalPositions, SharedVoterChange),
         following: SharedFollowing,
         peers: RaftRpcClient,
-        found_primary: bool,
+        found: Option<Found>,
     ) -> Result<reconciler::Driver<Supervisor, reconciler::HttpManagement>> {
         let token = self
             .config
@@ -736,7 +720,7 @@ impl App {
                 mgmt_port: self.config.get_mgmt_addr().port(),
             },
             peers,
-            found_primary,
+            found,
         })
     }
 
@@ -1124,8 +1108,8 @@ fn are_paths_on_same_mount(_path1: &PathBuf, _path2: &PathBuf) -> Result<bool> {
 )]
 pub(crate) mod tests {
     use super::{
-        App, Arc, HttpPeers, JoinOptions, Place, RedbLogStorage, Supervisor, data_dir, startup,
-        watch,
+        App, Arc, Found, HttpPeers, JoinOptions, Place, RedbLogStorage, Supervisor, data_dir,
+        startup, watch,
     };
     use crate::observability::management_api::{ClusterIdentityResponse, LeaderResponse};
     use axum::http::StatusCode;
@@ -1215,15 +1199,16 @@ pub(crate) mod tests {
         let store = Arc::new(RedbLogStorage::new(dir.path().join("raft.db")).unwrap());
         let mut supervisor = Supervisor::new(app.config.supervisor_config(), store);
         let member = app.start_supervisor(&mut supervisor, Place::Member).await;
-        assert!(!member.unwrap());
+        assert_eq!(member.unwrap(), None);
         let founder = app.start_supervisor(&mut supervisor, Place::Founder).await;
         founder.unwrap_err();
     }
 
-    /// Followers may still relay to it on the word of the process before this
-    /// one. There is no `PostgreSQL` here to start: it would fail.
+    /// Raft waits for neither. Followers may still relay to a primary on the
+    /// word of the process before this one, and a standby can wait for WAL that
+    /// nobody has. There is no `PostgreSQL` here to start: it would fail.
     #[tokio::test]
-    async fn a_primary_found_at_boot_is_left_for_the_reconcile_loop() {
+    async fn a_database_found_at_boot_is_left_for_the_reconcile_loop() {
         let dir = tempfile::tempdir().unwrap();
         let app = app_in(dir.path());
         let data = dir.path().join("data");
@@ -1232,11 +1217,15 @@ pub(crate) mod tests {
         let store = Arc::new(RedbLogStorage::new(dir.path().join("raft.db")).unwrap());
         let mut supervisor = Supervisor::new(app.config.supervisor_config(), store);
         let found = app.start_supervisor(&mut supervisor, Place::Member);
-        assert!(found.await.unwrap());
+        assert_eq!(found.await.unwrap(), Some(Found::Primary));
 
         std::fs::write(data.join("standby.signal"), "").unwrap();
         let found = app.start_supervisor(&mut supervisor, Place::Member);
-        assert!(!found.await.unwrap(), "a standby promised nobody anything");
+        assert_eq!(found.await.unwrap(), Some(Found::Standby));
+        assert!(
+            !data.join("postgresql.auto.conf").exists(),
+            "it was started"
+        );
     }
 
     /// A leader on the cluster of lineage 7 that answers every join with
