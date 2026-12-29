@@ -71,7 +71,24 @@ voters the other cannot lead without it, and nobody writes until you act:
    answer, bring the learner back and repeat step 3. Only if it is gone for good,
    add `--accept-write-loss`: what only it holds is lost.
 
-## 2. Add or Replace a Node
+## 2. `status` Says DEGRADED
+
+Writes work, and something is wrong. Each `FAULT` line names the node and the
+part, whichever node you run the command on. `doctor` fails on the same faults.
+
+| Fault                                         | Look at                                                                                                                               |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| PostgreSQL on node N is down                  | pgbattery's log on N says why it does not start. A full disk has a line of its own.                                                   |
+| The disk on node N is full or almost full     | Free room on it. PostgreSQL starts again by itself. On a leader, look for a slot that keeps WAL (`pgbattery_replication_slot_stuck`). |
+| pgbattery on node N does not answer           | The process is frozen: restart it.                                                                                                    |
+| pgbattery on node N is not running            | Its machine, its service, or every link to it is down.                                                                                |
+| Nodes N and M do not reach each other         | The network between those two, and the Raft port (`nc -z <peer> 5433`).                                                               |
+| The standby on node N does not stream or lags | See [Replica Lag](#6-replica-lag).                                                                                                    |
+
+"One more failure can stop them" means that the sound nodes are only just a
+majority. Repair the fault before you restart or upgrade any other node.
+
+## 3. Add or Replace a Node
 
 ```bash
 pgbattery join --peer <leader-mgmt> --write-config nodeX.toml --node-id X
@@ -81,7 +98,7 @@ pgbattery --config nodeX.toml run
 A restarted node with intact data will rejoin automatically. If its raft state
 is corrupt, wipe the `raft/` directory but keep PostgreSQL data.
 
-## 3. Manual Failover
+## 4. Manual Failover
 
 Use only when you want to force a new leader despite the old one being healthy.
 
@@ -94,7 +111,7 @@ pgbattery cluster remove --self --leader <new-leader>  # optional drain
 Promoting a follower forces Raft to elect it. Clients will reconnect once the
 gateway sees the new leader address.
 
-## 4. Backup & Restore
+## 5. Backup & Restore
 
 Create backup:
 
@@ -113,7 +130,7 @@ the backup replaces it, and counts for no commit until it has caught up to there
 
 After restore, restart the node and allow it to catch up.
 
-## 5. Replica Lag
+## 6. Replica Lag
 
 Check metrics:
 
@@ -142,7 +159,7 @@ data directory only while another standby is in sync with the leader
 (`pg_stat_replication` there): with this node's copy gone, that one is the only
 other.
 
-## 6. Management API Hints
+## 7. Management API Hints
 
 - `GET /api/v1/cluster/leader` – who’s leader right now?
 - `GET /api/v1/cluster/members` – list of voters/learners.
@@ -160,7 +177,7 @@ export PGBATTERY_MANAGEMENT_API_TOKEN=<your-token>
 
 Token header accepted by API: `x-pgbattery-token` (or `Authorization: Bearer ...`).
 
-## 7. Log Files Worth Checking
+## 8. Log Files Worth Checking
 
 | Component   | Location / Command                                    |
 | ----------- | ----------------------------------------------------- |
@@ -171,7 +188,7 @@ Token header accepted by API: `x-pgbattery-token` (or `Authorization: Bearer ...
 Always capture logs before restarting nodes in an incident; once the process
 exits, the context is gone.
 
-## 8. Debug Endpoints
+## 9. Debug Endpoints
 
 For chaos testing and deep troubleshooting, two debug endpoints are available:
 
@@ -227,7 +244,7 @@ Response:
 }
 ```
 
-## 9. Verbose Logging
+## 10. Verbose Logging
 
 By default, INFO-level logs show meaningful events (leader changes, failovers,
 client migrations). For deeper debugging, enable DEBUG logs for specific modules:

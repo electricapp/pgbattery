@@ -22,7 +22,7 @@ use scrape::{DISCOVERY_TIMEOUT, discover_nodes, fetch_cluster_status};
 pub use model::{ClusterStatus, NodeStatus, RaftState};
 
 use crate::cli::OutputFormat;
-use crate::commands::common::try_http_client;
+use crate::commands::common::probe_client;
 
 /// Exit code for one-shot `status` when no leader exists or no node is
 /// reachable. Deliberately not 1 (generic failure), so automation can
@@ -44,7 +44,7 @@ pub async fn run_status(
     // One client for the whole session. A per-tick client discards the
     // keep-alive pool, so every tick reconnects to every node. The two
     // deadlines are per-request instead.
-    let client = try_http_client(DISCOVERY_TIMEOUT.as_secs())?;
+    let client = probe_client(DISCOVERY_TIMEOUT.as_secs())?;
 
     // Parse initial node addresses with optional node IDs. `rediscover_addr` is
     // the mgmt address to re-query on each --watch tick so membership changes

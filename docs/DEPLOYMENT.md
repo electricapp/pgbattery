@@ -94,7 +94,8 @@ file is readable only by the pgbattery user.
 
 ## Verification Checklist
 
-1. `pgbattery status` shows one leader and the expected followers.
+1. `pgbattery status` says `HEALTHY` and shows one leader and the expected
+   followers. It says so only while nothing is wrong on any node.
 2. `psql -h <gateway> -p 5432` can read/write.
 3. `curl http://<mgmt>:9091/api/v1/cluster/members` lists each node.
 4. Prometheus sees `pgbattery_raft_is_leader` / `pgbattery_connections_active`
@@ -109,15 +110,19 @@ them and build alerts around the handful of signals that actually matter.
 
 ## Core Metrics
 
-| Metric                                                    | Meaning                                          | Action                                                                                                                       |
-| --------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| `pgbattery_raft_is_leader`                                | 1 if this node is leader                         | Sum across cluster; if nobody reports 1, the cluster is leaderless.                                                          |
-| `pgbattery_raft_has_quorum`                               | 1 when the leader has quorum                     | Alert if the leader has quorum=0 for >30s.                                                                                   |
-| `pgbattery_lease_valid`                                   | 1 when writes are allowed                        | If the leader’s lease expires, clients are already fenced. Investigate network partitions.                                   |
-| `pgbattery_replica_lag_bytes{node}`                       | Lag per replica                                  | Alert when lag exceeds your RPO threshold (e.g., 16MB).                                                                      |
-| `pgbattery_connections_active`                            | Active client connections                        | Track trends; sudden drops often coincide with failovers.                                                                    |
-| `pgbattery_connections_migrated` / `..._severed`          | Counters for migration vs. forced disconnects    | Spikes of “severed” connections indicate transactions were cut mid-flight.                                                   |
-| `pgbattery_gateway_unmodeled_statements_total{node_type}` | Statements the session classifier has no arm for | These are treated as migratable without being examined. A node type appearing here in volume is a candidate for its own arm. |
+| Metric                                                                       | Meaning                                                     | Action                                                                                                                       |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `pgbattery_raft_is_leader`                                                   | 1 if this node is leader                                    | Sum across cluster; if nobody reports 1, the cluster is leaderless.                                                          |
+| `pgbattery_raft_has_quorum`                                                  | 1 when the leader has quorum                                | Alert if the leader has quorum=0 for >30s.                                                                                   |
+| `pgbattery_lease_valid`                                                      | 1 when writes are allowed                                   | If the leader’s lease expires, clients are already fenced. Investigate network partitions.                                   |
+| `pgbattery_replica_lag_bytes{node}`                                          | Lag per replica                                             | Alert when lag exceeds your RPO threshold (e.g., 16MB).                                                                      |
+| `pgbattery_pg_answers`                                                       | 1 when the node's PostgreSQL takes a connection and answers | Alert on 0 for >30s: the node can neither confirm writes nor take over.                                                      |
+| `pgbattery_disk_available_bytes{holds}` / `pgbattery_disk_size_bytes{holds}` | Room on the disks with the data, the WAL and the Raft store | Alert below 10%. `status` and `doctor` report a fault below 5%.                                                              |
+| `pgbattery_disk_takes_writes`                                                | 1 when the node's disks take a write within a second        | Alert on 0: a disk hangs.                                                                                                    |
+| `pgbattery_peer_answers{node}`                                               | 1 when another member answers this node                     | 0 from one node only is a cut link; 0 from all is a node that is down or frozen.                                             |
+| `pgbattery_connections_active`                                               | Active client connections                                   | Track trends; sudden drops often coincide with failovers.                                                                    |
+| `pgbattery_connections_migrated` / `..._severed`                             | Counters for migration vs. forced disconnects               | Spikes of “severed” connections indicate transactions were cut mid-flight.                                                   |
+| `pgbattery_gateway_unmodeled_statements_total{node_type}`                    | Statements the session classifier has no arm for            | These are treated as migratable without being examined. A node type appearing here in volume is a candidate for its own arm. |
 
 ## Minimal Prometheus Scrape
 
@@ -144,6 +149,20 @@ scrape_configs:
   labels: { severity: critical }
   annotations:
     description: "Leader lost quorum. Expect fencing/failover."
+
+- alert: PgBatteryPostgresDown
+  expr: pgbattery_pg_answers == 0
+  for: 30s
+  labels: { severity: critical }
+  annotations:
+    description: "PostgreSQL on this node does not answer. One more failure can stop writes."
+
+- alert: PgBatteryDiskFilling
+  expr: pgbattery_disk_available_bytes / pgbattery_disk_size_bytes < 0.1
+  for: 5m
+  labels: { severity: warning }
+  annotations:
+    description: "Less than 10% left on the disk with the node's {{ $labels.holds }}."
 
 - alert: PgBatteryReplicaLag
   expr: max(pgbattery_replica_lag_bytes) > 16*1024*1024

@@ -25,6 +25,7 @@ pub mod state_machine;
 pub mod storage;
 pub mod tls;
 pub(crate) mod transfer;
+pub(crate) mod vitals;
 pub mod voter_change;
 pub mod wal_positions;
 

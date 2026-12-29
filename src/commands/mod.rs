@@ -6,6 +6,7 @@
 mod backup;
 mod cluster;
 pub(crate) mod common;
+mod diagnosis;
 mod doctor;
 mod init;
 mod join;

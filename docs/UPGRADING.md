@@ -138,7 +138,8 @@ The same checks run before every roll. The command refuses unless:
 - The target is in the running major or the next one. A jump of two majors, or
   to an older major, is refused.
 - `pgbattery doctor --strict` passes within 30 seconds. It fails unless the
-  leader's synchronous standbys meet the required count.
+  leader's synchronous standbys meet the required count, every PostgreSQL
+  answers, every disk has room, and every node reaches every other.
 - The entry node's backup inventory holds a backup less than 24 hours old, or
   `--allow-no-backup` is given.
 

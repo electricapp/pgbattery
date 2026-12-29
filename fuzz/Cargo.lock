@@ -2548,6 +2548,7 @@ dependencies = [
  "redb",
  "regex",
  "reqwest",
+ "rustix 1.1.6",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",

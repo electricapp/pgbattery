@@ -57,6 +57,7 @@ fn write_sync(frame: &mut Frame, p: &Palette, status: &ClusterStatus, node: &Nod
         && let Some(&sync_state) = status.replica_sync_status.get(&actual_id)
     {
         match sync_state {
+            ReplicaSyncState::Detached => (p.red, "NONE"),
             ReplicaSyncState::Sync => (p.green, "SYNC"),
             ReplicaSyncState::Potential => (p.cyan, "READY"),
             ReplicaSyncState::Async => (p.red, "ASYNC"),

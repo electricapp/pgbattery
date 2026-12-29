@@ -64,6 +64,7 @@
         "lsn-leaderless-livelock-recovery",
         "standby-elected-after-leader-dies-mid-load",
         "follower-gateway-deposed-primary",
+        "status-names-the-fault",
         "trace-validation",
         "rewind-refused-on-data-loss-risk",
         "rewind-past-recycled-wal"
@@ -4661,6 +4662,25 @@
           "type": "cmd",
           "cmd": "testing/follower_gateway_routing.py",
           "timeout_sec": 600
+        }
+      ]
+    },
+    {
+      "id": "status-names-the-fault",
+      "contracts": ["V1"],
+      "description": "A standby that can no longer confirm writes or take over must not hide behind a cluster that still takes them. Its PostgreSQL is stopped and cannot start, then its container is paused, then its Raft link to the leader alone is cut. During each, `pgbattery status` on every node that works has to say DEGRADED and name the node and the part, and after each all three have to say HEALTHY again.",
+      "actions": [
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "timeout_sec": 90,
+          "min_healthy_replicas": 2
+        },
+        {
+          "type": "cmd",
+          "cmd": "testing/named_faults.py",
+          "timeout_sec": 900
         }
       ]
     },

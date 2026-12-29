@@ -1,18 +1,23 @@
 //! The `--format plain` renderer: one line per node, for scripts and logs.
 
-use super::model::{ClusterStatus, RaftState};
+use super::model::{ClusterStatus, Headline, RaftState};
 use crate::commands::common::cprintln;
 use crate::commands::render::format_lsn;
 
 pub(super) fn render_plain(status: &ClusterStatus) {
-    let label = if !status.healthy {
-        "UNHEALTHY"
-    } else if !status.sync_replicated {
-        "HEALTHY (RPO_RISK: no sync replica)"
-    } else {
-        "HEALTHY"
+    let label = match status.headline() {
+        Headline::Unhealthy => "UNHEALTHY",
+        Headline::RpoRisk => "DEGRADED (RPO_RISK: no sync replica)",
+        Headline::Degraded => "DEGRADED",
+        Headline::Healthy => "HEALTHY",
     };
     cprintln!("Cluster Status: {label}");
+    for fault in &status.faults {
+        cprintln!("Fault: {}", fault.message);
+    }
+    if !status.outlook().is_empty() {
+        cprintln!("{}", status.outlook());
+    }
     cprintln!("Term: {}", status.term);
     cprintln!(
         "Leader: {}",

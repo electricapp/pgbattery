@@ -24,6 +24,7 @@ pub(super) fn render(frame: &mut Frame, status: &ClusterStatus) {
     rows::render(frame, p, status, l.addr_width);
     chrome::footer(frame, p, status, l.width);
     chrome::key(frame, p, l.width);
+    chrome::faults(frame, p, status);
     frame.endl();
 }
 
@@ -74,6 +75,8 @@ pub(super) mod tests {
             term: 42,
             healthy: true,
             sync_replicated: true,
+            faults: Vec::new(),
+            survives_another_loss: true,
             replica_sync_status,
             replica_lag_bytes,
         }

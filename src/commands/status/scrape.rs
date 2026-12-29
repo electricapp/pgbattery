@@ -8,7 +8,10 @@ use anyhow::Result;
 use super::model::{
     ClusterStatus, DiscoveredNode, NodeStatus, RaftState, ReplicaMetrics, ReplicaSyncState,
 };
-use crate::commands::common::{hints, metric_to_u64, parse_prometheus_metric_line};
+use crate::commands::common::{
+    hints, metric_to_u64, parse_node_label, parse_prometheus_metric_line,
+};
+use crate::commands::diagnosis::{Facts, Reply, Seen, diagnose, survives_another_loss};
 
 /// Per-node scrape deadline. Short, so one slow node cannot stall the frame.
 pub(super) const SCRAPE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -77,8 +80,9 @@ pub(super) async fn fetch_cluster_status(
         join_set.spawn(async move { (idx, fetch_node_status(&client, &addr, node_id).await) });
     }
 
-    let mut results: Vec<Option<(NodeStatus, ReplicaMetrics)>> =
+    let mut results: Vec<Option<(NodeStatus, ReplicaMetrics, Reply)>> =
         (0..discovered.len()).map(|_| None).collect();
+    let mut seen = Vec::with_capacity(discovered.len());
     while let Some(joined) = join_set.join_next().await {
         if let Ok((idx, scraped)) = joined
             && let Some(slot) = results.get_mut(idx)
@@ -88,10 +92,13 @@ pub(super) async fn fetch_cluster_status(
     }
 
     for (disc, scraped) in discovered.iter().zip(results) {
-        let Some((node, replica_metrics)) = scraped else {
-            nodes.push(unreachable_node(&disc.metrics_addr, disc.node_id));
-            continue;
-        };
+        let (node, replica_metrics, answer) =
+            scraped.unwrap_or_else(|| no_answer(&disc.metrics_addr, disc.node_id, Reply::Silent));
+        seen.push(Seen {
+            id: disc.node_id,
+            addr: disc.metrics_addr.clone(),
+            reply: answer,
+        });
         if node.term > max_term {
             max_term = node.term;
         }
@@ -114,6 +121,8 @@ pub(super) async fn fetch_cluster_status(
         .values()
         .any(|s| matches!(s, ReplicaSyncState::Sync));
 
+    let faults = diagnose(&seen);
+
     ClusterStatus {
         nodes,
         leader_addr,
@@ -121,6 +130,8 @@ pub(super) async fn fetch_cluster_status(
         term: max_term,
         healthy,
         sync_replicated,
+        survives_another_loss: survives_another_loss(&seen, &faults),
+        faults,
         replica_sync_status,
         replica_lag_bytes,
     }
@@ -130,16 +141,30 @@ async fn fetch_node_status(
     client: &reqwest::Client,
     addr: &str,
     node_id: Option<u64>,
-) -> (NodeStatus, ReplicaMetrics) {
+) -> (NodeStatus, ReplicaMetrics, Reply) {
     let url = format!("http://{addr}/metrics");
 
-    match client.get(&url).timeout(SCRAPE_TIMEOUT).send().await {
-        Ok(resp) if resp.status().is_success() => resp.text().await.map_or_else(
-            |_| (unreachable_node(addr, node_id), ReplicaMetrics::default()),
-            |body| parse_prometheus_metrics(addr, node_id, &body),
-        ),
-        _ => (unreachable_node(addr, node_id), ReplicaMetrics::default()),
+    let answer = match client.get(&url).timeout(SCRAPE_TIMEOUT).send().await {
+        Ok(resp) if resp.status().is_success() => resp.text().await,
+        Ok(_) => return no_answer(addr, node_id, Reply::Silent),
+        Err(e) => Err(e),
+    };
+    match answer {
+        Ok(body) => {
+            let (node, replicas) = parse_prometheus_metrics(addr, node_id, &body);
+            (node, replicas, Reply::Told(Facts::read(&body)))
+        }
+        Err(e) => no_answer(addr, node_id, Reply::from_error(&e)),
     }
+}
+
+fn no_answer(
+    addr: &str,
+    node_id: Option<u64>,
+    answer: Reply,
+) -> (NodeStatus, ReplicaMetrics, Reply) {
+    let node = unreachable_node(addr, node_id);
+    (node, ReplicaMetrics::default(), answer)
 }
 
 fn unreachable_node(addr: &str, node_id: Option<u64>) -> NodeStatus {
@@ -184,6 +209,7 @@ fn parse_prometheus_metrics(
 ) -> (NodeStatus, ReplicaMetrics) {
     let mut m = NodeMetrics::default();
     let mut replica_metrics = ReplicaMetrics::default();
+    let mut detached = Vec::new();
 
     for line in body.lines() {
         let Some(parsed) = parse_prometheus_metric_line(line) else {
@@ -211,6 +237,9 @@ fn parse_prometheus_metrics(
                         .insert(node_id, ReplicaSyncState::from_metric_value(value));
                 }
             }
+            "pgbattery_replica_health" if value < 0.25 => {
+                detached.extend(parse_node_label(parsed.metric_part));
+            }
             "pgbattery_replica_lag_bytes" => {
                 if let Some(node_id) = parse_node_label(parsed.metric_part) {
                     replica_metrics
@@ -220,6 +249,14 @@ fn parse_prometheus_metrics(
             }
             _ => {}
         }
+    }
+
+    // A standby that no longer streams keeps the last lag it had.
+    for id in detached {
+        replica_metrics.lag_bytes.remove(&id);
+        replica_metrics
+            .sync_status
+            .insert(id, ReplicaSyncState::Detached);
     }
 
     let node = NodeStatus {
@@ -240,18 +277,15 @@ fn parse_prometheus_metrics(
     (node, replica_metrics)
 }
 
-/// Extract node ID from metric label like `metric{node="2"}`.
-fn parse_node_label(metric_part: &str) -> Option<u64> {
-    let start = metric_part.find("node=\"")?;
-    let rest = metric_part.get(start + 6..)?;
-    let end = rest.find('"')?;
-    rest.get(..end)?.parse().ok()
-}
-
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
 mod tests {
     use super::*;
     use crate::alloc_meter::measure;
+    use crate::commands::status::model::Headline;
     use std::fmt::Write as _;
 
     /// Every unlabeled metric family the exporter describes, so the fixture
@@ -404,6 +438,81 @@ pgbattery_connections_active 127
         assert_eq!(status.node_id, Some(1));
     }
 
+    /// Serve `body` as a node's `/metrics`, and return its address.
+    async fn node_saying(body: String) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let metrics = axum::routing::get(move || std::future::ready(body.clone()));
+        let app = axum::Router::new().route("/metrics", metrics);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    /// The kernel takes connections for a process that is stopped, so its
+    /// clients see the first of these, and a dead one's the second.
+    #[tokio::test]
+    async fn a_node_that_takes_the_connection_and_says_nothing_is_frozen_not_gone() {
+        let unanswered = |id| {
+            let body = crate::commands::diagnosis::tests::healthy_body(id, 3);
+            body.replace(
+                "pgbattery_peer_answers{node=\"3\"} 1",
+                "pgbattery_peer_answers{node=\"3\"} 0",
+            )
+        };
+        let stopped = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addrs = [
+            node_saying(unanswered(1)).await,
+            node_saying(unanswered(2)).await,
+            stopped.local_addr().unwrap().to_string(),
+        ];
+        let nodes: Vec<_> = (1..)
+            .zip(addrs)
+            .map(|(id, metrics_addr)| DiscoveredNode {
+                node_id: Some(id),
+                metrics_addr,
+            })
+            .collect();
+        let client = crate::commands::common::probe_client(5).unwrap();
+
+        let status = fetch_cluster_status(&client, &nodes).await;
+        assert_eq!(status.headline(), Headline::Degraded, "{:?}", status.faults);
+        let messages = |status: &ClusterStatus| {
+            let messages = status.faults.iter().map(|fault| fault.message.clone());
+            messages.collect::<Vec<_>>().join("; ")
+        };
+        assert!(
+            messages(&status).contains("node 3 takes connections"),
+            "{}",
+            messages(&status)
+        );
+
+        drop(stopped);
+        let status = fetch_cluster_status(&client, &nodes).await;
+        assert!(
+            messages(&status).contains("node 3 is not running"),
+            "{}",
+            messages(&status)
+        );
+        assert!(!status.survives_another_loss);
+        assert_ne!(status.outlook(), "");
+    }
+
+    #[tokio::test]
+    async fn a_healthy_cluster_says_so() {
+        let mut nodes = Vec::new();
+        for id in 1..=3 {
+            nodes.push(DiscoveredNode {
+                node_id: Some(id),
+                metrics_addr: node_saying(crate::commands::diagnosis::tests::healthy_body(id, 3))
+                    .await,
+            });
+        }
+        let client = crate::commands::common::probe_client(5).unwrap();
+        let status = fetch_cluster_status(&client, &nodes).await;
+        assert_eq!(status.headline(), Headline::Healthy, "{:?}", status.faults);
+        assert_eq!(status.outlook(), "");
+    }
+
     /// A labeled family must land in the replica maps keyed by node, not
     /// collapse onto one entry the way a name-keyed map did.
     #[test]
@@ -416,6 +525,20 @@ pgbattery_connections_active 127
             replicas.sync_status.get(&2),
             Some(&ReplicaSyncState::Sync),
             "value 2 is SYNC"
+        );
+    }
+
+    /// The leader keeps the last lag of a standby it lost, often zero.
+    #[test]
+    fn a_standby_that_no_longer_streams_shows_no_lag() {
+        let body = "pgbattery_replica_health{node=\"3\"} 0\n\
+                    pgbattery_replica_is_sync{node=\"3\"} 0\n\
+                    pgbattery_replica_lag_bytes{node=\"3\"} 0";
+        let (_, replicas) = parse_prometheus_metrics("127.0.0.1:9090", Some(1), body);
+        assert_eq!(replicas.lag_bytes.get(&3), None);
+        assert_eq!(
+            replicas.sync_status.get(&3),
+            Some(&ReplicaSyncState::Detached)
         );
     }
 

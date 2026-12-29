@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 
 use super::common::{
-    colors, cprintln, hints, http_client, metric_to_u64, parse_prometheus_metric_line,
-    parse_prometheus_metrics_map,
+    colors, cprintln, hints, http_client, metric_to_u64, parse_node_label,
+    parse_prometheus_metric_line, parse_prometheus_metrics_map, probe_client,
 };
+use super::diagnosis::{Facts, Part, Reply, Seen, diagnose};
 use super::render::format_size;
 use crate::cli::OutputFormat;
 use crate::observability::metrics::{SYNC_STANDBYS_CONFIRMED_GAUGE, SYNC_STANDBYS_REQUIRED_GAUGE};
@@ -48,8 +49,9 @@ pub(super) struct DoctorReport {
 enum ProbeError {
     /// Endpoint responded with a non-success HTTP status.
     Http(String),
-    /// Transport-level failure (connect, timeout, body read).
-    Unreachable(String),
+    /// Transport-level failure (connect, timeout, body read), and how far the
+    /// request got.
+    Unreachable(String, Reply),
 }
 
 /// Successful metrics snapshot from one node.
@@ -64,6 +66,7 @@ struct ProbeData {
 /// shared by every check, so a dead node costs one timeout — not one per
 /// check pass.
 struct NodeProbe {
+    id: Option<u64>,
     addr: String,
     /// Wall time of the single fetch (operator → node).
     latency: Duration,
@@ -85,8 +88,8 @@ pub(crate) async fn collect_doctor_report(
     skip_disk: bool,
     config_path: Option<String>,
 ) -> Result<DoctorReport> {
-    let node_addrs = discover_nodes(nodes, discover, config_path).await?;
-    let probes = probe_nodes(&node_addrs).await;
+    let members = discover_nodes(nodes, discover, config_path).await?;
+    let probes = probe_nodes(&members).await;
 
     let mut checks = Vec::new();
     checks.extend(check_node_connectivity(&probes));
@@ -95,9 +98,7 @@ pub(crate) async fn collect_doctor_report(
     if !skip_network && probes.len() > 1 {
         checks.extend(check_network_latency(&probes));
     }
-    if !skip_disk {
-        checks.push(disk_check_notice());
-    }
+    checks.extend(check_faults(&probes, skip_disk));
     checks.extend(check_configuration(&probes));
     checks.extend(check_pg_versions(&probes));
 
@@ -261,18 +262,19 @@ async fn discover_nodes(
     nodes: Option<String>,
     discover: Option<String>,
     config_path: Option<String>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(Option<u64>, String)>> {
     #[derive(serde::Deserialize)]
     struct NodesResponse {
         nodes: Vec<NodeInfo>,
     }
     #[derive(serde::Deserialize)]
     struct NodeInfo {
+        node_id: u64,
         metrics_addr: String,
     }
 
     if let Some(n) = nodes {
-        return Ok(n.split(',').map(|s| s.trim().to_string()).collect());
+        return Ok(n.split(',').map(|s| (None, s.trim().to_string())).collect());
     }
 
     // An explicit --discover that fails must NOT fall back to the local
@@ -293,7 +295,8 @@ async fn discover_nodes(
             .json()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to parse discovery response: {e}"))?;
-        return Ok(response.nodes.into_iter().map(|n| n.metrics_addr).collect());
+        let members = response.nodes.into_iter();
+        return Ok(members.map(|n| (Some(n.node_id), n.metrics_addr)).collect());
     }
 
     // Try config file
@@ -309,36 +312,37 @@ async fn discover_nodes(
         })?,
     };
 
-    let mut addrs = vec![config.metrics_addr.to_string()];
+    let mut members = vec![(Some(config.node_id), config.metrics_addr.to_string())];
     for peer in &config.peers {
-        addrs.push(peer.get_metrics_addr().to_string());
+        members.push((Some(peer.id), peer.get_metrics_addr().to_string()));
     }
-    Ok(addrs)
+    Ok(members)
 }
 
 /// Fetch every node's `/metrics` once, concurrently.
-async fn probe_nodes(nodes: &[String]) -> Vec<NodeProbe> {
-    let client = match http_client(5) {
+async fn probe_nodes(nodes: &[(Option<u64>, String)]) -> Vec<NodeProbe> {
+    let client = match probe_client(5) {
         Ok(c) => c,
         Err(e) => {
             // No HTTP client at all: every node is unprobeable for the same reason.
             let reason = format!("failed to create HTTP client: {e}");
             return nodes
                 .iter()
-                .map(|addr| NodeProbe {
+                .map(|(id, addr)| NodeProbe {
+                    id: *id,
                     addr: addr.clone(),
                     latency: Duration::ZERO,
-                    result: Err(ProbeError::Unreachable(reason.clone())),
+                    result: Err(ProbeError::Unreachable(reason.clone(), Reply::Unreached)),
                 })
                 .collect();
         }
     };
 
     let mut join_set = tokio::task::JoinSet::new();
-    for (idx, addr) in nodes.iter().enumerate() {
+    for (idx, (id, addr)) in nodes.iter().enumerate() {
         let client = client.clone();
-        let addr = addr.clone();
-        join_set.spawn(async move { (idx, probe_node(client, addr).await) });
+        let (id, addr) = (*id, addr.clone());
+        join_set.spawn(async move { (idx, probe_node(client, id, addr).await) });
     }
 
     let mut slots: Vec<Option<NodeProbe>> = (0..nodes.len()).map(|_| None).collect();
@@ -353,17 +357,21 @@ async fn probe_nodes(nodes: &[String]) -> Vec<NodeProbe> {
     slots
         .into_iter()
         .zip(nodes)
-        .map(|(slot, addr)| {
+        .map(|(slot, (id, addr))| {
             slot.unwrap_or_else(|| NodeProbe {
+                id: *id,
                 addr: addr.clone(),
                 latency: Duration::ZERO,
-                result: Err(ProbeError::Unreachable("probe task failed".to_string())),
+                result: Err(ProbeError::Unreachable(
+                    "probe task failed".to_string(),
+                    Reply::Silent,
+                )),
             })
         })
         .collect()
 }
 
-async fn probe_node(client: reqwest::Client, addr: String) -> NodeProbe {
+async fn probe_node(client: reqwest::Client, id: Option<u64>, addr: String) -> NodeProbe {
     let url = format!("http://{addr}/metrics");
     let start = Instant::now();
     let result = match client.get(&url).send().await {
@@ -372,14 +380,19 @@ async fn probe_node(client: reqwest::Client, addr: String) -> NodeProbe {
                 let metrics = parse_prometheus_metrics_map(&body);
                 Ok(ProbeData { body, metrics })
             }
-            Err(e) => Err(ProbeError::Unreachable(format!(
-                "failed to read metrics body: {e}"
-            ))),
+            Err(e) => Err(ProbeError::Unreachable(
+                format!("failed to read metrics body: {e}"),
+                Reply::Silent,
+            )),
         },
         Ok(resp) => Err(ProbeError::Http(resp.status().to_string())),
-        Err(e) => Err(ProbeError::Unreachable(e.to_string())),
+        Err(e) => Err(ProbeError::Unreachable(
+            e.to_string(),
+            Reply::from_error(&e),
+        )),
     };
     NodeProbe {
+        id,
         addr,
         latency: start.elapsed(),
         result,
@@ -415,7 +428,7 @@ fn check_node_connectivity(probes: &[NodeProbe]) -> Vec<CheckResult> {
                 message: format!("Node {} returned HTTP {status}", probe.addr),
                 details: None,
             },
-            Err(ProbeError::Unreachable(e)) => CheckResult {
+            Err(ProbeError::Unreachable(e, _)) => CheckResult {
                 name: format!("connectivity:{}", probe.addr),
                 status: CheckStatus::Fail,
                 message: format!("Node {} unreachable", probe.addr),
@@ -581,12 +594,15 @@ fn check_replication(probes: &[NodeProbe]) -> Vec<CheckResult> {
 
             // Check for lagging replicas (parse labeled metrics)
             let mut max_lag = 0u64;
+            let mut slowest = None;
             for line in data.body.lines() {
                 let Some(parsed) = parse_prometheus_metric_line(line) else {
                     continue;
                 };
-                if parsed.name == "pgbattery_replica_lag_bytes" {
-                    max_lag = max_lag.max(metric_to_u64(parsed.value));
+                let lag = metric_to_u64(parsed.value);
+                if parsed.name == "pgbattery_replica_lag_bytes" && lag > max_lag {
+                    max_lag = lag;
+                    slowest = parse_node_label(parsed.metric_part);
                 }
             }
 
@@ -602,7 +618,15 @@ fn check_replication(probes: &[NodeProbe]) -> Vec<CheckResult> {
                 results.push(CheckResult {
                     name: "replication:lag".to_string(),
                     status,
-                    message: format!("Max replication lag: {}", format_size(max_lag)),
+                    message: slowest.map_or_else(
+                        || format!("Max replication lag: {}", format_size(max_lag)),
+                        |node| {
+                            format!(
+                                "Max replication lag: {} (node {node})",
+                                format_size(max_lag)
+                            )
+                        },
+                    ),
                     details: if status == CheckStatus::Pass {
                         None
                     } else {
@@ -693,16 +717,61 @@ fn check_network_latency(probes: &[NodeProbe]) -> Vec<CheckResult> {
         .collect()
 }
 
-/// pgbattery exports no disk metrics, so there is nothing to measure here.
-/// Surface that explicitly at `Skip` severity: a permanent `Warn` would make
-/// `doctor --strict` permanently red and teach operators to bypass the gate.
-fn disk_check_notice() -> CheckResult {
-    CheckResult {
-        name: "disk:metrics".to_string(),
-        status: CheckStatus::Skip,
-        message: "Disk checks skipped: pgbattery nodes do not export disk metrics".to_string(),
-        details: Some("Monitor WAL/disk usage externally (e.g. node_exporter)".to_string()),
+/// Every fault `status` would name, and for each node without one that its
+/// `PostgreSQL` answers and how much room it has.
+fn check_faults(probes: &[NodeProbe], skip_disk: bool) -> Vec<CheckResult> {
+    let seen: Vec<Seen> = probes
+        .iter()
+        .map(|probe| Seen {
+            id: probe.id,
+            addr: probe.addr.clone(),
+            reply: match &probe.result {
+                Ok(data) => Reply::Told(Facts::read(&data.body)),
+                Err(ProbeError::Http(_)) => Reply::Silent,
+                Err(ProbeError::Unreachable(_, answer)) => answer.clone(),
+            },
+        })
+        .collect();
+    let faults = diagnose(&seen).into_iter();
+    let faults = faults.filter(|fault| !(skip_disk && fault.part == Part::Disk));
+    let mut results: Vec<_> = faults
+        .map(|fault| CheckResult {
+            name: format!("fault:{:?}", fault.part).to_lowercase(),
+            status: CheckStatus::Fail,
+            message: fault.message,
+            details: None,
+        })
+        .collect();
+    let sound = results.is_empty();
+    for node in &seen {
+        let Reply::Told(facts) = &node.reply else {
+            continue;
+        };
+        if !facts.speaks_of_itself() {
+            results.push(CheckResult {
+                name: format!("node:{}", node.addr),
+                status: CheckStatus::Skip,
+                message: format!("Node {} says nothing of its own condition yet", node.addr),
+                details: Some("The gauges appear within seconds of its start".to_string()),
+            });
+        } else if sound
+            && !skip_disk
+            && let Some((available, size)) = facts.least_room()
+        {
+            results.push(CheckResult {
+                name: format!("disk:{}", node.addr),
+                status: CheckStatus::Pass,
+                message: format!(
+                    "Node {} has {} of {} left on its fullest disk",
+                    node.addr,
+                    format_size(available),
+                    format_size(size)
+                ),
+                details: None,
+            });
+        }
     }
+    results
 }
 
 fn check_configuration(probes: &[NodeProbe]) -> Vec<CheckResult> {
@@ -916,6 +985,7 @@ mod tests {
             .map(|(name, value)| ((*name).to_string(), *value))
             .collect();
         NodeProbe {
+            id: None,
             addr: addr.to_string(),
             latency: Duration::ZERO,
             result: Ok(ProbeData {
@@ -927,9 +997,13 @@ mod tests {
 
     fn unreachable_probe(addr: &str) -> NodeProbe {
         NodeProbe {
+            id: None,
             addr: addr.to_string(),
             latency: Duration::ZERO,
-            result: Err(ProbeError::Unreachable("connection refused".to_string())),
+            result: Err(ProbeError::Unreachable(
+                "connection refused".to_string(),
+                Reply::Unreached,
+            )),
         }
     }
 
@@ -953,10 +1027,73 @@ mod tests {
     fn test_skip_does_not_count_as_warn_or_fail() {
         // `--strict` gates on warn/fail counts; an informational skip must
         // contribute to neither.
-        let report = build_report(vec![disk_check_notice()]);
+        let report = build_report(vec![make_check(CheckStatus::Skip, "a")]);
         assert_eq!(report.warn_count, 0);
         assert_eq!(report.fail_count, 0);
         assert_eq!(report.skip_count, 1);
+    }
+
+    /// Nodes 1 to 3 of a healthy cluster, node 3 with `gauge` at zero.
+    fn cluster_with_zero(gauge: &str) -> Vec<NodeProbe> {
+        let body = |id| crate::commands::diagnosis::tests::healthy_body(id, 3);
+        let third = body(3);
+        let broken = third.lines().map(|line| {
+            let (metric, _) = line.rsplit_once(' ').unwrap();
+            if metric.starts_with(gauge) {
+                format!("{metric} 0")
+            } else {
+                line.to_string()
+            }
+        });
+        let bodies = [body(1), body(2), broken.collect::<Vec<_>>().join("\n")];
+        let probes = (1..).zip(bodies).map(|(id, body)| NodeProbe {
+            id: Some(id),
+            addr: format!("10.0.0.{id}:9090"),
+            latency: Duration::ZERO,
+            result: Ok(ProbeData {
+                metrics: parse_prometheus_metrics_map(&body),
+                body,
+            }),
+        });
+        probes.collect()
+    }
+
+    fn failures(checks: &[CheckResult]) -> Vec<&str> {
+        let failed = checks.iter().filter(|c| c.status == CheckStatus::Fail);
+        failed.map(|c| c.message.as_str()).collect()
+    }
+
+    #[test]
+    fn a_dead_server_or_a_full_disk_fails_doctor_and_names_the_node() {
+        for gauge in ["pgbattery_pg_answers", "pgbattery_disk_available_bytes"] {
+            let checks = check_faults(&cluster_with_zero(gauge), false);
+            let failed = failures(&checks);
+            assert_eq!(failed.len(), 1, "{gauge}: {failed:?}");
+            assert!(failed.concat().contains("node 3"), "{gauge}: {failed:?}");
+            assert_eq!(strict_gate_violations(&checks).len(), 1, "{gauge}");
+        }
+    }
+
+    #[test]
+    fn skip_disk_leaves_out_disks_and_nothing_else() {
+        let full = cluster_with_zero("pgbattery_disk_available_bytes");
+        assert!(check_faults(&full, true).is_empty());
+        let dead = cluster_with_zero("pgbattery_pg_answers");
+        assert_eq!(failures(&check_faults(&dead, true)).len(), 1);
+    }
+
+    #[test]
+    fn a_healthy_cluster_shows_the_room_on_each_node() {
+        let checks = check_faults(&cluster_with_zero("no such gauge"), false);
+        assert_eq!(checks.len(), 3, "{checks:?}");
+        for check in &checks {
+            assert_eq!(check.status, CheckStatus::Pass);
+            assert!(
+                check.message.contains("60.0 GB of 100.0 GB"),
+                "{}",
+                check.message
+            );
+        }
     }
 
     #[test]
@@ -1076,7 +1213,7 @@ mod tests {
     async fn a_lag_that_is_gone_a_moment_later_refuses_no_upgrade() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let nodes = format!(r#"{{"nodes":[{{"metrics_addr":"{addr}"}}]}}"#);
+        let nodes = format!(r#"{{"nodes":[{{"node_id":1,"metrics_addr":"{addr}"}}]}}"#);
         let scrapes = std::sync::atomic::AtomicU32::new(0);
         let metrics = move || {
             let first = scrapes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;

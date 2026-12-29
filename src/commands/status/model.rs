@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use crate::commands::diagnosis::Fault;
+
 /// Node status information parsed from metrics.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct NodeStatus {
@@ -66,6 +68,11 @@ pub struct ClusterStatus {
     /// If `healthy && !sync_replicated`, the cluster will lose committed
     /// writes if the current leader is lost before a replica catches up.
     pub sync_replicated: bool,
+    /// Everything found wrong, each with its node and part. A cluster with one
+    /// may still be `healthy`: that only says that it takes writes now.
+    pub faults: Vec<Fault>,
+    /// True when writes go on whichever node is lost next.
+    pub survives_another_loss: bool,
     /// Per-node sync status from leader's metrics.
     #[serde(skip)]
     pub replica_sync_status: HashMap<u64, ReplicaSyncState>,
@@ -74,9 +81,47 @@ pub struct ClusterStatus {
     pub replica_lag_bytes: HashMap<u64, u64>,
 }
 
+/// The one word on the state of a cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Headline {
+    /// It takes no writes.
+    Unhealthy,
+    /// It takes writes that no standby confirms.
+    RpoRisk,
+    /// It takes writes, and something is wrong.
+    Degraded,
+    Healthy,
+}
+
+impl ClusterStatus {
+    pub(super) const fn headline(&self) -> Headline {
+        if !self.healthy {
+            Headline::Unhealthy
+        } else if !self.sync_replicated {
+            Headline::RpoRisk
+        } else if !self.faults.is_empty() {
+            Headline::Degraded
+        } else {
+            Headline::Healthy
+        }
+    }
+
+    /// What the faults mean for a cluster that takes writes. Empty when they
+    /// leave it a node to spare.
+    pub(super) const fn outlook(&self) -> &'static str {
+        if self.healthy && !self.faults.is_empty() && !self.survives_another_loss {
+            "Writes work, but one more failure can stop them."
+        } else {
+            ""
+        }
+    }
+}
+
 /// Replica sync state as reported by `pgbattery_replica_is_sync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaSyncState {
+    /// It does not stream.
+    Detached,
     Async,
     Potential,
     Sync,

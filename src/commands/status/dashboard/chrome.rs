@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 
 use super::super::frame::Frame;
-use super::super::model::ClusterStatus;
+use super::super::model::{ClusterStatus, Headline};
 use super::layout::{col, decimal_digits, head, legend, write_rule};
 use crate::commands::render::{Palette, char_width, format_number, write_clipped};
 
@@ -18,18 +18,12 @@ pub(super) fn header(
     term_digits: usize,
 ) {
     // Padded to head::BADGE, so the fields after it do not shift as it changes.
-    let health = if !status.healthy {
-        " DEGRADED "
-    } else if !status.sync_replicated {
+    let (health, health_bg) = match status.headline() {
+        Headline::Unhealthy => (" UNHEALTHY", p.bg_red),
         // Available but no sync replica — leader loss = data loss.
-        " RPO RISK "
-    } else {
-        " HEALTHY  "
-    };
-    let health_bg = if status.healthy && status.sync_replicated {
-        p.bg_green
-    } else {
-        p.bg_red
+        Headline::RpoRisk => (" RPO RISK ", p.bg_red),
+        Headline::Degraded => (" DEGRADED ", p.bg_yellow),
+        Headline::Healthy => (" HEALTHY  ", p.bg_green),
     };
     let term = status.term;
     // chrono's strftime path parses the format string and allocates; the
@@ -197,6 +191,24 @@ pub(super) fn footer(
     )
     .ok();
     frame.endl();
+}
+
+/// One line per fault, and what they mean together. Not cut to the box: a
+/// line that wraps can still be read.
+pub(super) fn faults(frame: &mut Frame, p: &Palette, status: &ClusterStatus) {
+    if status.faults.is_empty() {
+        return;
+    }
+    frame.endl();
+    for fault in &status.faults {
+        write!(frame, " {}FAULT{}  ", p.red, p.reset).ok();
+        write_clipped(frame, &fault.message, usize::MAX).ok();
+        frame.endl();
+    }
+    if !status.outlook().is_empty() {
+        write!(frame, " {}{}{}", p.yellow, status.outlook(), p.reset).ok();
+        frame.endl();
+    }
 }
 
 pub(super) fn key(frame: &mut Frame, p: &Palette, box_width: usize) {

@@ -279,6 +279,14 @@ pub(super) fn parse_prometheus_metric_line(line: &str) -> Option<ParsedPrometheu
     })
 }
 
+/// The node a metric is about, from its label: `metric{node="2"}`.
+pub(super) fn parse_node_label(metric_part: &str) -> Option<u64> {
+    let start = metric_part.find("node=\"")?;
+    let rest = metric_part.get(start + 6..)?;
+    let end = rest.find('"')?;
+    rest.get(..end)?.parse().ok()
+}
+
 /// Parse Prometheus text format into a metric-name map.
 pub(super) fn parse_prometheus_metrics_map(body: &str) -> HashMap<String, f64> {
     let mut metrics = HashMap::new();
@@ -311,6 +319,23 @@ pub(super) fn fsync_dir(_path: &std::path::Path) -> std::io::Result<()> {
 /// Returns Result instead of panicking, allowing callers to handle TLS
 /// initialization failures gracefully.
 pub(super) fn try_http_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+    build_client(http_client_builder(timeout_secs))
+}
+
+/// A client that asks nodes how they are. It gives up on a connection long
+/// before it does on an answer, so a node that is gone is told from one that
+/// takes the connection and stays silent.
+pub(super) fn probe_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+    build_client(http_client_builder(timeout_secs).connect_timeout(Duration::from_secs(1)))
+}
+
+fn build_client(builder: reqwest::ClientBuilder) -> anyhow::Result<reqwest::Client> {
+    builder
+        .build()
+        .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {e}. Check TLS configuration."))
+}
+
+fn http_client_builder(timeout_secs: u64) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         // Forbid an https->http downgrade across a redirect. None of our uses
@@ -334,8 +359,6 @@ pub(super) fn try_http_client(timeout_secs: u64) -> anyhow::Result<reqwest::Clie
                 attempt.follow()
             }
         }))
-        .build()
-        .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {e}. Check TLS configuration."))
 }
 
 /// Create a configured HTTP client, returning an error on failure.

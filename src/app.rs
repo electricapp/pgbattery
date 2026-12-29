@@ -28,12 +28,15 @@ use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::NodeId;
 use crate::governor::storage::RedbLogStorage;
 use crate::governor::tls::RaftTlsConfig;
+use crate::governor::vitals::{Vitals, Volume};
 use crate::governor::voter_change::SharedVoterChange;
 use crate::governor::wal_positions::SharedWalPositions;
 use crate::observability::management_api::{ManagementApiState, start_management_api};
 use crate::startup::http::{HttpPeers, management_client};
 use crate::startup::{self, JoinOptions, Place, Remains, Start};
-use crate::supervisor::{BackupManager, FenceSession, ServerGuard, Supervisor, data_dir};
+use crate::supervisor::{
+    BackupManager, FenceSession, LivenessProbe, ServerGuard, Supervisor, data_dir,
+};
 
 use openraft::BasicNode;
 
@@ -455,6 +458,34 @@ impl App {
         ])
     }
 
+    /// What tells operators how this node is.
+    fn vitals(
+        &self,
+        postgres: LivenessProbe,
+        members: &Arc<parking_lot::RwLock<crate::governor::state_machine::ClusterState>>,
+        peers: RaftRpcClient,
+    ) -> Vitals {
+        Vitals {
+            node_id: self.config.node_id,
+            postgres,
+            volumes: self.volumes(),
+            takes_a_write: takes_a_write(self.disks()),
+            members: Arc::clone(members),
+            peers,
+        }
+    }
+
+    /// The directories whose disks this node needs room on.
+    fn volumes(&self) -> Vec<Volume> {
+        let pg_data = &self.config.pg_data_dir;
+        let volume = |holds, path| Volume { holds, path };
+        vec![
+            volume("data", pg_data.clone()),
+            volume("wal", pg_data.join("pg_wal")),
+            volume("raft", self.config.get_raft_data_dir()),
+        ]
+    }
+
     /// The configured peers' management APIs.
     fn peer_addrs(&self) -> Vec<String> {
         let peers = self.config.peers.iter();
@@ -572,10 +603,16 @@ impl App {
             RaftRpcClient::new(raft_tls_config.as_ref()),
             found_primary,
         )?;
-        let (fence_session, drain) = {
+        let (fence_session, drain, liveness) = {
             let supervisor = postgres_manager.lock().await;
-            (supervisor.fence_session(), supervisor.fence_session())
+            (
+                supervisor.fence_session(),
+                supervisor.fence_session(),
+                supervisor.liveness_probe(),
+            )
         };
+        let peers = RaftRpcClient::new(raft_tls_config.as_ref());
+        let vitals = self.vitals(liveness, &cluster_state, peers);
 
         let rpc_server = RaftRpcServer::new_with_tls(
             self.config.raft_addr,
@@ -617,6 +654,7 @@ impl App {
         };
         let mut components = core.spawn(&shutdown_tx, shutdown_rx.clone());
         components.extend([
+            tokio::spawn(vitals.run(shutdown_rx.clone())),
             spawn_component("gateway", &shutdown_tx, async move { gateway.run().await }),
             spawn_component(
                 "management-api",

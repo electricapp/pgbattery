@@ -17,6 +17,23 @@ pub(crate) const SYNC_STANDBYS_CONFIRMED_GAUGE: &str = "pgbattery_sync_standbys_
 /// same lease tick as [`SYNC_STANDBYS_CONFIRMED_GAUGE`].
 pub(crate) const SYNC_STANDBYS_REQUIRED_GAUGE: &str = "pgbattery_sync_standbys_required";
 
+/// Whether this node's `PostgreSQL` takes a connection and answers on it. This
+/// gauge and the four below are set by `governor::vitals` and read by
+/// `commands::diagnosis`.
+pub(crate) const PG_ANSWERS_GAUGE: &str = "pgbattery_pg_answers";
+
+/// Room left on a disk this node writes to (label: holds).
+pub(crate) const DISK_AVAILABLE_GAUGE: &str = "pgbattery_disk_available_bytes";
+
+/// Size of a disk this node writes to (label: holds).
+pub(crate) const DISK_SIZE_GAUGE: &str = "pgbattery_disk_size_bytes";
+
+/// Whether this node's disks take a write within a second.
+pub(crate) const DISK_TAKES_WRITES_GAUGE: &str = "pgbattery_disk_takes_writes";
+
+/// Whether another member answers this node's Raft calls (label: node).
+pub(crate) const PEER_ANSWERS_GAUGE: &str = "pgbattery_peer_answers";
+
 /// Initialize the metrics system with a Prometheus exporter.
 ///
 /// Safe to call multiple times — subsequent calls are no-ops.
@@ -121,6 +138,28 @@ pub fn init_metrics(addr: SocketAddr) -> Result<()> {
     describe_gauge!(
         "pgbattery_node_id",
         "Node identifier exposed via metrics for discovery"
+    );
+
+    // This node's own condition — governor::vitals
+    describe_gauge!(
+        PG_ANSWERS_GAUGE,
+        "1.0 if local PostgreSQL takes a connection and answers on it, else 0.0"
+    );
+    describe_gauge!(
+        DISK_AVAILABLE_GAUGE,
+        "Bytes left on the disk that holds this node's data, WAL or Raft store (label: holds)"
+    );
+    describe_gauge!(
+        DISK_SIZE_GAUGE,
+        "Size in bytes of the disk that holds this node's data, WAL or Raft store (label: holds)"
+    );
+    describe_gauge!(
+        DISK_TAKES_WRITES_GAUGE,
+        "1.0 if this node's disks take a write within a second, else 0.0"
+    );
+    describe_gauge!(
+        PEER_ANSWERS_GAUGE,
+        "1.0 if another member answers this node's Raft calls, else 0.0 (label: node)"
     );
 
     // Replication manager — per-replica observability
