@@ -24,7 +24,7 @@ from rich.console import Console
 
 import fault_primitives as fp
 import settle
-from topology import PG_CONTAINER_PORT, load
+from topology import PG_CONTAINER_PORT, Node, load
 from waiting import await_until
 
 STATE_TIMEOUT_S: Final[float] = 120.0
@@ -41,13 +41,28 @@ class ClientsHeld(RuntimeError):
 
 
 def node_pids(processes: list[fp.ProcessInfo]) -> list[int]:
-    """The node's own process: neither its init nor its guard."""
-    return [p.pid for p in processes if p.args.split() == ["pgbattery", "run"]]
+    """The node's own process, however it was started: neither its init nor its
+    guard."""
+    named = [(p.pid, p.args.split()) for p in processes]
+    return [pid for pid, args in named if args[:1] == ["pgbattery"] and args[1:] != ["guard"]]
+
+
+def client_through(beside: Node, leader: Node) -> subprocess.Popen[str]:
+    """A client on `beside` with a query under way that never ends, through the
+    gateway of `leader`."""
+    connect = f"PGAPPNAME={SESSION} psql -h {leader.ip} -p {PG_CONTAINER_PORT} -U postgres"
+    return subprocess.Popen(
+        fp.compose_exec(beside.service, f"{connect} -c \"SELECT pg_sleep('infinity')\""),
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
 
 
 @app.command()
 def main() -> None:
-    nodes = load().nodes
+    nodes = load().voters
     settle.await_settled(nodes)
     service = settle.healthy_leader()
     leader = next(node for node in nodes if node.service == service)
@@ -57,13 +72,7 @@ def main() -> None:
     if before is None or len(pids) != 1:
         raise ClientsHeld(f"{service}: expected one pgbattery to stop, found {pids}")
 
-    query = f"PGAPPNAME={SESSION} psql -h {leader.ip} -p {PG_CONTAINER_PORT} -U postgres"
-    client = subprocess.Popen(
-        fp.compose_exec(beside.service, f"{query} -c \"SELECT pg_sleep('infinity')\""),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    client = client_through(beside, leader)
     try:
         asks = f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '{SESSION}'"
         local = f'psql -h 127.0.0.1 -p {fp.PG_INTERNAL_PORT} -U postgres -tAc "{asks}"'

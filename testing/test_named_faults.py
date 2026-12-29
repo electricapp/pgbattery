@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
 import named_faults as nf
 
@@ -25,6 +26,16 @@ class NamesTests(unittest.TestCase):
 
     def test_no_status_has_no_headline(self) -> None:
         self.assertEqual(nf.headline("Error: connection refused"), "")
+
+
+class NodesTests(unittest.TestCase):
+    def test_no_case_waits_for_a_service_that_is_not_started(self) -> None:
+        """The witness has a profile of its own, which no case here turns on."""
+        for script in ("named_faults.py", "stopped_node.py"):
+            with self.subTest(script):
+                source = (Path(__file__).parent / script).read_text()
+                self.assertIn("load().voters", source)
+                self.assertNotIn("load().nodes", source)
 
 
 if __name__ == "__main__":

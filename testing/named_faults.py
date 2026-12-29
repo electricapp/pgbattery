@@ -32,8 +32,9 @@ import settle
 from topology import MGMT_CONTAINER_PORT, Node, load
 from waiting import WaitTimeout, await_until
 
-STATE_TIMEOUT_S: Final[float] = 120.0
-"""Ends a hang. The gauges behind a fault are a few seconds old at most."""
+STATE_TIMEOUT_S: Final[float] = settle.DEFAULT_BUDGET_SEC
+"""Ends a hang. The gauges behind a fault are a few seconds old at most, and a
+node that lost its server restarts and rejoins."""
 
 SERVER: Final[str] = "/usr/lib/postgresql/current/bin/postgres"
 
@@ -121,7 +122,7 @@ def frozen(node: Node) -> Iterator[None]:
 @app.command()
 def main() -> None:
     """Cause each fault at a standby and hold `status` to its name."""
-    nodes = load().nodes
+    nodes = load().voters
     await_status(nodes, healthy, "HEALTHY")
 
     for case in ("postgres", "frozen", "link"):
