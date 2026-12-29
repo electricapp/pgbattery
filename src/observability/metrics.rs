@@ -103,7 +103,7 @@ pub fn init_metrics(addr: SocketAddr) -> Result<()> {
     );
     describe_histogram!(
         "pgbattery_failover_total_seconds",
-        "Time from leader-lost detected to local PostgreSQL promotion complete"
+        "Time from winning the election to local PostgreSQL promotion complete"
     );
     describe_counter!(
         "pgbattery_bytes_client_to_backend",

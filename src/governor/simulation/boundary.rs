@@ -22,7 +22,7 @@ pub(super) enum Boundary {
     CampaignOpens,
     /// It has campaigned: the same lease, and the longest timeout.
     CampaignCloses,
-    /// A new leader may promote: a lease after it saw the term advance.
+    /// A new leader may promote: a lease after it saw that it leads.
     HoldDownEnds,
     /// The primary gives up on a standby that has gone quiet.
     PeerTimeout,

@@ -261,15 +261,12 @@ def phase_three_way_split() -> None:
 def phase_rw1_asymmetric() -> None:
     """RW-1: the deposed leader's lease can outlive the winner's election.
 
-    The lease anchors at the leader's *last quorum ack*, which can be later than
-    the instant the eventual winner locally observed the cluster going
-    leaderless. So winning an election is not proof the old lease has expired,
-    and for a bounded interval both nodes can believe they may write. The
-    promotion hold-down closes the prompt case; when the deposed leader kept a
-    quorum that excluded the winner, safety rests on the quorum-loss self-fence
-    and on synchronous replication refusing un-acked commits.
+    The lease runs from the leader's *last quorum ack*, which a quorum without
+    the winner can give until the last vote is cast. So winning an election is
+    not proof the old lease has expired, and the winner holds down for one lease
+    from its win.
 
-    That window is measured in hundreds of milliseconds, so a control-plane
+    What it holds down for is hundreds of milliseconds long, so a control-plane
     sample cannot see it. The prober races real writes at every node on a 50 ms
     period, from before the partition until the winner has taken the writes, and
     asks PostgreSQL — not the control plane — which one accepted. At five nodes

@@ -76,13 +76,6 @@ pub(super) struct StateResponse {
     pub voters: Vec<u64>,
     pub learners: Vec<u64>,
     pub node_count: usize,
-    /// Age of the lease's promotion hold-down anchor, or `None` when no
-    /// failover is being tracked. The promotion hold-down measures from this anchor, so
-    /// a stale one it should have cleared, or a missing one it should have
-    /// re-stamped, both read as "the lease expired long ago" and let a
-    /// promotion through immediately. Exposed so the lifecycle can be asserted
-    /// rather than inferred from whether a hold-down happened to fire.
-    pub failover_anchor_age_ms: Option<u64>,
     /// Replicated `ClusterState::sync_replication_active`: what a candidate
     /// may be missing and a rewind may discard. `None` means no `SetSyncMode`
     /// has been observed, which allows neither.
@@ -104,12 +97,6 @@ pub(super) async fn get_state(State(state): State<Arc<ManagementApiState>>) -> J
     let membership = membership_config.membership();
     let voters: Vec<u64> = membership.voter_ids().collect();
     let learners: Vec<u64> = membership.non_write_voter_ids().collect();
-    let failover_anchor_age_ms = {
-        let lease = state.lease.read();
-        lease.failover_anchor().map(|at| {
-            u64::try_from(lease.now().saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX)
-        })
-    };
     let (node_count, sync_replication_active) = {
         let cluster = state.cluster_state.read();
         (cluster.nodes.len(), cluster.sync_replication_active)
@@ -122,7 +109,6 @@ pub(super) async fn get_state(State(state): State<Arc<ManagementApiState>>) -> J
         voters,
         learners,
         node_count,
-        failover_anchor_age_ms,
         sync_replication_active,
     })
 }

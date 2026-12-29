@@ -75,7 +75,6 @@ class DebugState(BaseModel):
     voters: list[int] = []
     learners: list[int] = []
     node_count: int = 0
-    failover_anchor_age_ms: int | None = None
     sync_replication_active: bool | None = None
     """Replicated `SetSyncMode` state. `None` is a real value — no transition
     observed, which selects the tight LSN threshold — and it is also what an

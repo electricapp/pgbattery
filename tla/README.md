@@ -58,7 +58,7 @@ does not — a target that silently skipped one would read as coverage.
 
 | Spec                    | Mechanism disabled                                       | Invariant that must then break  |
 | ----------------------- | -------------------------------------------------------- | ------------------------------- |
-| `lease_fencing`         | hold-down anchored at the campaign it wins               | `AtMostOneWriteAuthority`       |
+| `lease_fencing`         | hold-down counted from the win, not from the campaign    | `AtMostOneWriteAuthority`       |
 | `read_lease`            | evidence counted from the asking, not the answer         | `RelaysOnlyUnderTheLease`       |
 | `read_lease`            | the answer runs to the leader's fence, not its lease     | `RelaysOnlyUnderTheLease`       |
 | `read_lease`            | no answer until writes are open again                    | `RelaysOnlyUnderTheLease`       |
@@ -94,17 +94,19 @@ the donor does not hold authority, so it still cannot arm.
 
 ## Properties (checked by each `.cfg`)
 
-**`lease_fencing.tla`** — passes (533,517 distinct states)
+**`lease_fencing.tla`**
 
-- `AtMostOneWriteAuthority` — at most one node has a valid lease **and** writable
-  PG at any instant. **Non-vacuous, and not on the honour system**: leadership
-  transfers in the model, so a deposed and a new leader coexist, and
-  `lease_fencing.inv-anchor-not-restamped.cfg` is a checked config in which TLC
+- `AtMostOneLease` — at most one node has a valid lease at any instant. A leader's
+  is not valid before it has led for `HoldDown`, by when the lease of every leader
+  before it has run out, however long the votes for it took.
+- `AtMostOneWriteAuthority` — so at most one has a valid lease **and** writable PG.
+  **Non-vacuous, and not on the honour system**: leadership transfers in the
+  model, so a deposed and a new leader coexist, and
+  `lease_fencing.inv-hold-down-from-campaign.cfg` is a checked config in which TLC
   produces the two-writer counterexample.
 - `SelfFenceOnQuorumLoss` — a leader that stops getting acks loses write authority
-  within `QuorumTimeout` of its last ack. This is the bound the hold-down is sized
-  against, and the one that actually ends a deposed leader's authority, since
-  `QuorumTimeout < LeaseDuration`.
+  within `QuorumTimeout` of its last ack, before its lease has run out.
+  `read_lease.tla` rests on it.
 - `OneLeaderPerTerm` — Raft's election safety, here **derived** rather than
   assumed: elections and acks both name the majority that took part, and voters
   grant only strictly higher terms.
@@ -115,14 +117,11 @@ the donor does not hold authority, so it still cannot arm.
   not as an absolute clock, so the state space stays small and finite. The tick's
   length is the binary's, not the model's: `lint_matrix.py` derives it from
   `DEFAULT_LEASE_DURATION` and requires `QuorumTimeout` and `HoldDown` to land on
-  the shipped milliseconds, and `VoteDelay` to sit at the boundary they admit
-  (`HoldDown - QuorumTimeout`). Without that, retuning a constant in Rust leaves
-  every model passing about a system nobody runs.
-- Scope: what WAL the winner holds is `clearance.tla`'s, and message
-  loss appears only as a candidacy that did not win in time. `VoteDelay` is the
-  network bound the argument cannot escape — a vote slower than
-  `LeaseDuration - QuorumTimeout` breaks the inequality, and no lease scheme
-  bounds that without assuming it.
+  the shipped milliseconds. Without that, retuning a constant in Rust leaves every
+  model passing about a system nobody runs.
+- Scope: what WAL the winner holds is `clearance.tla`'s, and message loss appears
+  only as a candidacy that is given up. How long a message takes is bounded
+  nowhere: a candidacy may win at any age.
 
 **`read_lease.tla`**
 

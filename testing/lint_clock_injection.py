@@ -17,8 +17,8 @@ HTTP request or stamp a log line and are none of this lint's business. What it
 guards is the set of modules where a clock read decides whether this node may
 accept writes:
 
-    src/governor/lease.rs                     lease expiry
-    src/governor/raft.rs                      the promotion hold-down's anchor
+    src/governor/lease.rs                     lease expiry, hold-down
+    src/governor/raft.rs                      what the lease is renewed from
     src/governor/fence.rs                     the lease fence
     src/governor/reconciler/mod.rs            write gate, async fallback grace
     src/governor/reconciler/follow.rs         promotion hold-down
@@ -60,7 +60,7 @@ CLOCK_READ: Final[re.Pattern[str]] = re.compile(r"\b(?:Instant|SystemTime)::now\
 
 # `Instant::elapsed()` reads the clock too, and reads it from the *wrong* one:
 # it is implicitly `Instant::now() - self`, so it cannot be driven by a
-# ManualClock even when the anchor was stamped from one.
+# ManualClock even when the instant was read from one.
 ELAPSED_READ: Final[re.Pattern[str]] = re.compile(r"\.elapsed\(\)")
 
 ALLOWED_CLOCK_SOURCE: Final[str] = "lease.read().now()"

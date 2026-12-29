@@ -41,8 +41,10 @@ class Run:
     def raft(self, node: int, at: int, term: int, leader: int | None) -> int:
         return self.add(node, at, kind="raft", term=term, leader=leader)
 
-    def anchor(self, node: int, at: int, stamped: bool) -> int:
-        return self.add(node, at, kind="anchor", stamped=stamped)
+    def leads(self, node: int, at: int, term: int) -> int:
+        """`node` learns that it leads `term`."""
+        self.raft(node, at, term=term, leader=node)
+        return self.add(node, at, kind="leads", term=term)
 
     def open(self, node: int, at: int) -> int:
         return self.add(node, at, kind="open")
@@ -95,32 +97,30 @@ class Run:
 
 def bootstrap(run: Run) -> None:
     """node1 bootstraps and opens; node2 and node3 join as standbys."""
-    run.raft(1, 0, term=1, leader=1)
-    run.writes(1, 10, writable=False, lease_valid=True, lease_leader=True)
-    run.open(1, 50)
-    run.writes(1, 100, writable=True, lease_valid=True, lease_leader=True)
+    run.leads(1, 0, term=1)
+    run.writes(1, 10, writable=False, lease_valid=False, lease_leader=True)
+    run.open(1, 2_000)
+    run.writes(1, 2_010, writable=True, lease_valid=True, lease_leader=True)
     for node in (2, 3):
         run.raft(node, 20, term=1, leader=1)
         run.writes(node, 30, writable=False, lease_valid=False, lease_leader=False)
 
 
-def failover(run: Run, open_at: int = 4_100) -> dict[str, int]:
+def failover(run: Run, open_at: int = 6_200) -> dict[str, int]:
     """node1 is cut off; node2 wins term 2 on node3's vote and opens."""
     bootstrap(run)
-    seqs = {"fence": run.writes(1, 2_000, writable=False, lease_valid=False, lease_leader=True)}
-    seqs["campaign"] = run.raft(2, 2_100, term=2, leader=None)
-    run.anchor(2, 2_100, stamped=True)
-    seqs["vote"] = run.vote(3, 2_110, term=2, candidate=2)
-    run.raft(3, 2_111, term=2, leader=None)
-    run.raft(2, 2_150, term=2, leader=2)
-    run.raft(3, 2_200, term=2, leader=2)
-    seqs["settled"] = run.settled(3, 2_210, term=2, timeline=1, lsn=500)
-    run.cleared(2, 2_220, term=2, timeline=1, lsn=500)
+    seqs = {"fence": run.writes(1, 4_000, writable=False, lease_valid=False, lease_leader=True)}
+    run.raft(2, 4_100, term=2, leader=None)
+    seqs["vote"] = run.vote(3, 4_190, term=2, candidate=2)
+    run.raft(3, 4_191, term=2, leader=None)
+    seqs["leads"] = run.leads(2, 4_200, term=2)
+    run.raft(3, 4_210, term=2, leader=2)
+    seqs["settled"] = run.settled(3, 4_220, term=2, timeline=1, lsn=500)
+    run.cleared(2, 4_230, term=2, timeline=1, lsn=500)
     seqs["open"] = run.open(2, open_at)
-    run.anchor(2, open_at + 1, stamped=False)
     run.writes(2, open_at + 50, writable=True, lease_valid=True, lease_leader=True)
-    run.raft(1, 6_000, term=2, leader=2)
-    run.writes(1, 6_001, writable=False, lease_valid=False, lease_leader=False)
+    run.raft(1, 9_000, term=2, leader=2)
+    run.writes(1, 9_001, writable=False, lease_valid=False, lease_leader=False)
     return seqs
 
 
@@ -137,13 +137,13 @@ class CleanRunTest(unittest.TestCase):
         unchecked = [r.name for r in tc.RULES if report.checked[r.name] == 0]
         self.assertEqual(unchecked, [], "a rule the synthetic run never exercised")
 
-    def test_the_bootstrap_open_owes_no_hold_down(self) -> None:
-        # No earlier leader exists to have been deposed.
+    def test_a_founder_nobody_voted_for_is_held_to_its_own_stamp(self) -> None:
         run = Run()
         bootstrap(run)
         report = checked(run)
-        self.assertEqual(report.violated(tc.HOLD_DOWN_FROM_TERM), [])
-        self.assertEqual(report.checked[tc.HOLD_DOWN_FROM_TERM.name], 0)
+        self.assertEqual(report.checked[tc.OPEN_GATED.name], 1)
+        self.assertEqual(report.checked[tc.HOLD_DOWN_FROM_WIN.name], 0)
+        self.assertIn(tc.HOLD_DOWN_FROM_WIN.name, {f.rule for f in report.unverifiable})
 
 
 class DriftTest(unittest.TestCase):
@@ -182,34 +182,48 @@ class DriftTest(unittest.TestCase):
 class HoldDownTest(unittest.TestCase):
     def test_an_open_inside_the_hold_down_is_caught_both_ways(self) -> None:
         run = Run()
-        failover(run, open_at=3_000)
+        failover(run, open_at=5_000)
         report = checked(run)
-        self.assertNotEqual(report.violated(tc.HOLD_DOWN_FROM_TERM), [])
-        self.assertNotEqual(report.violated(tc.OPEN_GATED), [], "the anchor was 900 ms old")
+        self.assertNotEqual(report.violated(tc.OPEN_GATED), [])
+        self.assertNotEqual(report.violated(tc.HOLD_DOWN_FROM_WIN), [])
 
-    def test_an_open_at_the_hold_down_passes(self) -> None:
+    def test_a_hold_down_that_ran_before_the_vote_is_caught_by_the_vote(self) -> None:
+        # The winner's stamp is of its campaign, 90 ms before the vote it needed.
         run = Run()
-        failover(run, open_at=2_100 + 2_000)
-        self.assertEqual(checked(run).violations, [])
+        bootstrap(run)
+        run.add(2, 4_100, kind="leads", term=2)
+        run.vote(3, 4_190, term=2, candidate=2)
+        run.raft(2, 4_200, term=2, leader=2)
+        run.open(2, 6_100)
+        report = checked(run)
+        self.assertEqual(report.violated(tc.OPEN_GATED), [])
+        self.assertNotEqual(report.violated(tc.HOLD_DOWN_FROM_WIN), [])
 
     def test_a_reelected_primary_that_opens_at_once_is_caught(self) -> None:
         # node1 hears term 2, wins term 3 over the primary it never demoted,
         # and opens with no promotion to hold it.
         run = Run()
         bootstrap(run)
-        run.raft(1, 1_000, term=2, leader=None)
-        run.writes(1, 1_050, writable=False, lease_valid=False, lease_leader=False)
-        run.raft(1, 1_500, term=3, leader=1)
-        run.open(1, 1_800)
-        run.writes(1, 1_850, writable=True, lease_valid=True, lease_leader=True)
-        self.assertNotEqual(checked(run).violated(tc.HOLD_DOWN_FROM_TERM), [])
+        run.raft(1, 3_000, term=2, leader=None)
+        run.writes(1, 3_050, writable=False, lease_valid=False, lease_leader=False)
+        run.leads(1, 3_500, term=3)
+        run.open(1, 3_800)
+        run.writes(1, 3_850, writable=True, lease_valid=True, lease_leader=True)
+        self.assertNotEqual(checked(run).violated(tc.OPEN_GATED), [])
 
-    def test_a_hole_where_the_term_began_is_unverifiable_not_violated(self) -> None:
+    def test_an_open_on_the_stamp_of_an_earlier_term_is_caught(self) -> None:
         run = Run()
-        seqs = failover(run, open_at=3_000)
-        report = tc.check(run.trace(evicted=frozenset({(2, seqs["campaign"])})), BOUNDS)
-        self.assertEqual(report.violated(tc.HOLD_DOWN_FROM_TERM), [])
-        self.assertIn(tc.HOLD_DOWN_FROM_TERM.name, {f.rule for f in report.unverifiable})
+        bootstrap(run)
+        run.raft(1, 3_000, term=3, leader=1)
+        run.open(1, 3_800)
+        self.assertNotEqual(checked(run).violated(tc.OPEN_GATED), [])
+
+    def test_a_hole_where_it_was_stamped_is_unverifiable_not_violated(self) -> None:
+        run = Run()
+        seqs = failover(run)
+        report = tc.check(run.trace(evicted=frozenset({(2, seqs["leads"])})), BOUNDS)
+        self.assertEqual(report.violated(tc.OPEN_GATED), [])
+        self.assertIn(tc.OPEN_GATED.name, {f.rule for f in report.unverifiable})
 
     def test_an_open_believing_another_leader_is_caught(self) -> None:
         run = Run()
@@ -269,7 +283,7 @@ class WriteStateTest(unittest.TestCase):
         run = Run()
         failover(run)
         spans = tc.authority_spans(run.trace().nodes[1])
-        self.assertEqual(spans, [tc.Span(1, 100, 2_000, certain=True)])
+        self.assertEqual(spans, [tc.Span(1, 2_010, 4_000, certain=True)])
 
 
 class ClearanceTest(unittest.TestCase):

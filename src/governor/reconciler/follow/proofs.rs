@@ -1,25 +1,12 @@
 //! When a leader may promote, and onto which timeline.
 
 use super::*;
-use pgbattery_core::proof_support::{any_uptime, epoch};
 
 fn any_claim() -> Option<TimelineClaim> {
     kani::any::<bool>().then(|| TimelineClaim {
         term: kani::any(),
         timeline: kani::any(),
     })
-}
-
-/// The hold-down ends exactly one lease after its anchor, reports what has
-/// run of it, and an anchor from the future holds.
-#[kani::proof]
-#[kani::unwind(3)] // The standard library subtracts instants by recursion.
-fn a_hold_down_lasts_one_lease() {
-    let (anchor, now) = (any_uptime(), any_uptime());
-    let lease = crate::governor::DEFAULT_LEASE_DURATION;
-    let held = promotion_lease_holddown(Some(epoch() + anchor), epoch() + now, lease);
-    let ran = now.checked_sub(anchor).unwrap_or_default();
-    assert!(held == (ran < lease).then_some(ran));
 }
 
 /// A claim is a new timeline: past every one the cluster claimed and every

@@ -105,10 +105,11 @@ Two concurrent nodes with valid leases constitute a split-brain violation.
 `correctness-lite-invariants`. Directly, by racing concurrent writes at all
 three internal PG ports: `testing/dual_writability_prober.py`, run standalone
 and again inside `testing/wal_enospc.py`'s full-disk window. That a deposed
-leader's lease ends before its successor may open is proved for every time
-(`no_two_nodes_hold_authority_at_once` in `governor/raft/proofs.rs`; bounds and
-assumptions in `proofs/ledger.tsv`). That no two nodes lead one term, which it
-assumes, the simulation checks at every election.
+leader's lease ends before its successor's begins is proved for every time, also
+for votes that take any time to come in (`no_two_nodes_hold_authority_at_once` in
+`governor/raft/proofs.rs`; bounds and assumptions in `proofs/ledger.tsv`). That
+no two nodes lead one term, which it assumes, the simulation checks at every
+election.
 
 ---
 

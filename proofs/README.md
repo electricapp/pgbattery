@@ -70,15 +70,15 @@ Each row of the ledger names the ones it needs.
 
 - **A1, equal clock rates.** Monotonic clocks on different nodes run at the same
   rate. Their readings are unrelated.
-- **A2, a bounded vote.** The request behind a deposed leader's last quorum ack
-  was sent at most 750 ms after the winner's term began. That is the lease less
-  the quorum timeout and one governor tick, and what is left for a slow vote.
-- **A3, the governor runs.** A leader's governor looks at its quorum every
-  250 ms. Without this the lease alone still ends one lease after the ack.
-- **A4, one leader a term.** openraft's to keep, for the kind of leader id that
-  `TypeConfig` names: its default lets two nodes lead one term. The simulation
-  holds every election to it, and `OneLeaderPerTerm` in `tla/lease_fencing.tla`
-  derives it.
+- **A4, a vote is kept.** A node leads once a majority has voted for it, and a
+  voter then acknowledges no leader before that one, also after a restart. That
+  is openraft's to keep, and the Raft store's (R3 in `docs/CONTRACTS.md`): a voter
+  that comes back without its store votes again only once a majority without it
+  has made it a learner, or is one of two, and the other is in every quorum.
+  `tla/lease_fencing.tla` derives from it that no earlier
+  leader is acknowledged after the win. Nor do two nodes lead one term, for the
+  kind of leader id that `TypeConfig` names: openraft's default lets them. The
+  simulation holds every election to that.
 - **A5, a voter names no less than it confirmed**, be it where its WAL ends or what
   it gave up, or says that it cannot tell. That it confirms nothing afterwards is
   for `process/settle.rs` to ensure, and `tests/settled_wal.rs` holds it to a real

@@ -1722,14 +1722,8 @@ def lease_fencing_tick_problems(
     scale `QuorumTimeout` and `HoldDown` must be the milliseconds the binary
     runs on — `SystemTimings.promotion_holddown_ms` is where the hold-down's
     value comes from, so the model does not get to choose it either.
-
-    `VoteDelay` is held at the boundary those timings admit, `HoldDown -
-    QuorumTimeout`: the longest a candidacy may take to reach a majority before
-    a deposed leader's self-fence trails the winner's promotion. A shorter one
-    explores only the interior of the safe region, which is not where an
-    off-by-one in the argument would show.
     """
-    missing = sorted({"QuorumTimeout", "LeaseDuration", "HoldDown", "VoteDelay"} - constants.keys())
+    missing = sorted({"QuorumTimeout", "LeaseDuration", "HoldDown"} - constants.keys())
     if missing:
         return [f"assigns no {', '.join(missing)}"]
     lease_ticks = constants["LeaseDuration"]
@@ -1737,11 +1731,9 @@ def lease_fencing_tick_problems(
     if lease_ticks <= 0 or lease_ms % lease_ticks:
         return [f"LeaseDuration={lease_ticks} does not divide the {lease_ms} ms lease into ticks"]
     tick_ms = lease_ms // lease_ticks
-    holddown_ms = timings.promotion_holddown_ms
     expected = {
         "QuorumTimeout": timings.quorum_timeout_ms,
-        "HoldDown": holddown_ms,
-        "VoteDelay": holddown_ms - timings.quorum_timeout_ms,
+        "HoldDown": timings.promotion_holddown_ms,
     }
     return [
         f"{name}={constants[name]} ticks is {constants[name] * tick_ms} ms, not {want} ms"

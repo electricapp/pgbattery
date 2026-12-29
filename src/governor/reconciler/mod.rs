@@ -734,12 +734,7 @@ impl NodeReconciler {
         }
         self.closed_for.note(Some(StaysClosed::NotCleared));
         out.again_in = Some(OPENING_INTERVAL);
-        let (anchor, now) = {
-            let mut lease = self.lease.write();
-            (lease.promotion_anchor(), lease.now())
-        };
-        let lease = crate::governor::DEFAULT_LEASE_DURATION;
-        let held = follow::promotion_lease_holddown(Some(anchor), now, lease).is_some();
+        let held = !self.lease.write().hold_down_left(view.term).is_zero();
         if let Some(Judgement::Waiting { ahead, to_hear }) = judgement
             && !(to_hear && held)
             && let Some(target) = self.clearance.hands_to(view.term, &ahead)
@@ -899,13 +894,14 @@ impl NodeReconciler {
         holding.unwrap_or_default() >= required
     }
 
-    /// Open writes on a fenced primary once the lease is valid, the failover
-    /// hold-down has run out, and the sync durability it promises is
+    /// Open writes on a fenced primary once the lease is valid, which its
+    /// hold-down is a part of, and the sync durability it promises is
     /// delivered. Under the supervisor lock by construction, so writes never
     /// open in the middle of an operation.
     ///
-    /// The hold-down gates the open, not only a promotion: a leader re-elected
-    /// over a primary that was never demoted promotes nothing.
+    /// Inside the hold-down the gate is not open either over writes that are: a
+    /// leader re-elected over a primary that was never demoted finds such, and the
+    /// fence closes them.
     ///
     /// Gateways relay to this primary only once the same has been shown since
     /// it last came to show commits no standby holds (`LeaseState::expose`).
@@ -955,30 +951,20 @@ impl NodeReconciler {
         // Re-read immediately before opening.
         let async_ended = self.cluster_state.read().sync_replication_active == Some(true);
         let committed_async = view.committed_sync == Some(false) && !async_ended;
-        let (lease_valid, exposed_since, anchor, held) = {
-            let lease = self.lease.read();
-            let anchor = lease.failover_anchor();
-            let held = follow::promotion_lease_holddown(
-                anchor,
-                lease.now(),
-                crate::governor::DEFAULT_LEASE_DURATION,
-            )
-            .is_some();
-            let exposed_since = lease.exposures() != exposures;
-            (lease.is_valid(), exposed_since, anchor, held)
+        let (lease_valid, exposed_since, held) = {
+            let mut lease = self.lease.write();
+            let held = !lease.hold_down_left(view.term).is_zero();
+            (lease.is_valid(), lease.exposures() != exposures, held)
         };
-        if open && !held {
-            self.lease.write().spend_failover_anchor(anchor);
-        }
-        let stays_closed = if exposed_since {
+        let stays_closed = if held {
+            Some(StaysClosed::HoldDown)
+        } else if exposed_since {
             // What the standbys were asked about is no longer all there is.
             Some(StaysClosed::CommitsUnheld)
         } else if shown {
             None
         } else if !open && !lease_valid {
             Some(StaysClosed::NoLease)
-        } else if !open && held {
-            Some(StaysClosed::HoldDown)
         } else {
             let waits = self.commits_wait.is_some();
             opening::undelivered(state, waits, holders, required, committed_async)
@@ -996,9 +982,7 @@ impl NodeReconciler {
         spec_trace::record(SpecEvent::Open);
         match tokio::time::timeout(TICK_SQL_BUDGET, pg.set_readonly(false)).await {
             Ok(Ok(())) => {
-                let mut lease = self.lease.write();
-                lease.saw_writes_open(exposures);
-                lease.spend_failover_anchor(anchor);
+                self.lease.write().saw_writes_open(exposures);
                 WriteGate::Open
             }
             Ok(Err(e)) => {
@@ -1456,6 +1440,7 @@ async fn stop_postgres<P: PgControl>(postgres: &tokio::sync::Mutex<P>, lease: &S
 )]
 mod tests {
     use super::*;
+    use crate::governor::DEFAULT_LEASE_DURATION;
     use crate::governor::lease::LeaseState;
     use crate::governor::pg_control::{MODEL_WAL_END, ModelOp, ModelPg};
     use crate::governor::settlement::Unsettled;
@@ -1467,8 +1452,9 @@ mod tests {
     /// Where an operator asked for async once no standby has streamed for
     /// `after`.
     fn reconciler(after: Duration) -> NodeReconciler {
-        let mut lease = LeaseState::new();
-        lease.update_from_raft(true, Some(lease.now()));
+        let term = leading().term;
+        let mut lease = LeaseState::new().leading(term);
+        lease.update_from_raft(Some(term), Some(lease.now()));
         NodeReconciler::new(
             1,
             SocketAddr::from(([10, 0, 0, 1], 5_434)),
@@ -1581,7 +1567,7 @@ mod tests {
         let renew = |node: &NodeReconciler| {
             let mut lease = node.lease.write();
             let now = lease.now();
-            lease.update_from_raft(true, Some(now));
+            lease.update_from_raft(Some(leading().term), Some(now));
         };
         let mut pg = ModelPg::default();
         node.pass(&mut pg, &leading()).await;
@@ -1988,8 +1974,8 @@ mod tests {
         let mut node = reconciler(Duration::from_secs(5));
         {
             let mut lease = node.lease.write();
-            let anchor = (lease.now() + left).checked_sub(crate::governor::DEFAULT_LEASE_DURATION);
-            lease.set_failover_anchor(anchor);
+            let since = (lease.now() + left).checked_sub(DEFAULT_LEASE_DURATION);
+            lease.hold_down_from(leading().term, since.unwrap());
         }
         let out = node.pass(&mut pg, &leading()).await;
         assert!(pg.in_recovery, "promoted inside the hold-down");
@@ -2029,40 +2015,43 @@ mod tests {
         assert!(pg.is_readonly());
     }
 
+    /// Elected again over a server that never left the primary role, so nothing
+    /// was promoted that could have held down. A node that led in between may
+    /// still hold a lease, whether the fence closed this one meanwhile or has
+    /// yet to.
     #[tokio::test]
-    async fn a_reelected_primary_holds_writes_until_its_anchor_is_a_lease_old() {
-        // Re-elected over a PostgreSQL that never left the primary role, so
-        // no promotion ran its hold-down: a node deposed in the meantime may
-        // still hold a lease until one has passed since this term began.
-        let mut pg = ModelPg {
-            sync_standbys: 1,
-            ..ModelPg::default().starting_readonly()
-        };
-        let mut node = reconciler(Duration::from_secs(5));
-        {
-            let mut lease = node.lease.write();
-            let now = lease.now();
-            lease.set_failover_anchor(Some(now));
-        }
+    async fn a_reelected_primary_holds_down_whether_it_was_closed_or_not() {
+        for found_open in [false, true] {
+            let open = ModelPg {
+                sync_standbys: 1,
+                ..ModelPg::default()
+            };
+            let mut pg = if found_open {
+                open
+            } else {
+                open.starting_readonly()
+            };
+            let mut node = reconciler(Duration::from_secs(5));
+            let mut view = leading();
+            node.pass(&mut pg, &view).await;
+            assert!(!pg.is_readonly());
+            if !found_open {
+                pg = pg.starting_readonly();
+            }
+            assert!(node.lease.read().relays());
 
-        let out = node.pass(&mut pg, &leading()).await;
-        assert!(pg.is_readonly(), "opened inside the hold-down");
-        assert_eq!(out.again_in, Some(OPENING_INTERVAL));
-
-        {
-            let mut lease = node.lease.write();
-            let spent = lease
-                .now()
-                .checked_sub(crate::governor::DEFAULT_LEASE_DURATION);
-            lease.set_failover_anchor(spent);
+            view.term += 1;
+            view.primary = PrimaryRecord::NotYet;
+            let level = Answer::Settled(Some(MODEL_WAL_END));
+            node.clearance.hear(view.term, 2, level);
+            let out = node.pass(&mut pg, &view).await;
+            assert_eq!(pg.is_readonly(), !found_open, "opened in the hold-down");
+            let told = out.effects.contains(&Effect::PrimaryOpened(view.term));
+            assert!(!told, "sent the gateways to it");
+            assert_eq!(out.again_in, Some(OPENING_INTERVAL));
+            assert!(!node.lease.read().is_valid(), "the fence leaves it open");
+            assert!(!node.lease.read().relays(), "its own gateway relays");
         }
-        node.pass(&mut pg, &leading()).await;
-        assert!(!pg.is_readonly(), "a spent hold-down still held writes");
-        assert_eq!(
-            node.lease.read().failover_anchor(),
-            None,
-            "opening writes consumes the anchor"
-        );
     }
 
     #[tokio::test]
@@ -2089,13 +2078,6 @@ mod tests {
             ..ModelPg::default()
         };
         let mut node = reconciler(Duration::from_secs(5));
-        {
-            let mut lease = node.lease.write();
-            let spent = lease
-                .now()
-                .checked_sub(crate::governor::DEFAULT_LEASE_DURATION);
-            lease.set_failover_anchor(spent);
-        }
         let mut view = leading();
         view.primary = PrimaryRecord::NotYet;
         let asks = |cleared| Effect::AskSettled(AskSettled { term: 3, cleared });
@@ -2196,7 +2178,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_former_leader_settles_at_once_and_follows_once_its_promise_has_run_out() {
         let (lease, promised) = crate::governor::lease::tests::promising_leader();
-        lease.write().update_from_raft(false, None);
+        lease.write().update_from_raft(None, None);
         let mut node = reconciler(Duration::from_secs(5));
         node.lease = lease;
         let mut view = leading();
@@ -2427,11 +2409,6 @@ mod tests {
         let change = SharedVoterChange::default();
         let mut node = reconciler(Duration::from_secs(5));
         node.voter_watch = VoterWatch::new(Arc::clone(&change));
-        let spent = {
-            let now = node.lease.read().now();
-            now.checked_sub(crate::governor::DEFAULT_LEASE_DURATION)
-        };
-        node.lease.write().set_failover_anchor(spent);
         node.clearance.hear(3, 2, Answer::Gone(None));
         change.ask(Asked {
             term: 3,

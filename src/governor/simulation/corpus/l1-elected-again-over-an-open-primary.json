@@ -1,0 +1,5 @@
+{
+  "broke": "L1: the disk of node 1's data hangs, and its Raft store has another. Its PostgreSQL takes no fence for the whole term in which node 3 leads and opens, and then node 1 is elected again. The hold-down kept writes from opening, and these were open: node 1 had a lease over them at once, while node 3 still had its own. The hold-down is a part of the lease (LeaseState::is_valid), so the fence closes what it finds.",
+  "planted": ["HoldDownSparesTheOpen", "L1"],
+  "schedule": {"over_ms":13000,"strikes":[[4000,{"Storage":[1,"StallData"]},5100],[4000,{"Cut":{"node":1,"inbound":true,"outbound":true}},3500],[8200,{"Cut":{"node":3,"inbound":true,"outbound":true}},4000]],"timings":{"election_ms":150,"heartbeat_ms":50}}
+}

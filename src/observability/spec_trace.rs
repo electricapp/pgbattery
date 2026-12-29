@@ -26,10 +26,11 @@ pub const EVENT_TYPE: &str = "spec";
 pub enum SpecEvent {
     /// This node's Raft term or the leader it sees changed (`RaftMetrics`).
     Raft { term: u64, leader: Option<u64> },
-    /// The failover anchor was stamped (or re-stamped) or spent.
-    Anchor { stamped: bool },
+    /// This node first saw itself lead `term` (`WinElection`), which the
+    /// hold-down of its lease runs from.
+    Leads { term: u64 },
     /// The write gate admitted an open (`EnablePgWrites`), recorded before
-    /// the open is applied and before it spends the anchor.
+    /// the open is applied.
     Open,
     /// The write state a fence tick left: `PostgreSQL`'s client writability
     /// (`None` when the probe could not tell) and the lease it acted on.
@@ -139,6 +140,10 @@ mod tests {
         assert_eq!(
             vote,
             serde_json::json!({"kind": "vote", "term": 4, "candidate": 2, "granted": true})
+        );
+        assert_eq!(
+            serde_json::to_value(SpecEvent::Leads { term: 4 }).unwrap(),
+            serde_json::json!({"kind": "leads", "term": 4})
         );
         let wal = WalEnd {
             timeline: 2,

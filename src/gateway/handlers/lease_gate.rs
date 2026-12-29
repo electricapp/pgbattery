@@ -77,6 +77,7 @@ mod tests {
     use super::super::test_support::{client_sends, framed_query, message, proxied, ready};
     use super::*;
     use crate::gateway::connection::{ConnectionState, SharedConnectionState};
+    use crate::governor::DEFAULT_LEASE_DURATION;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
@@ -121,8 +122,10 @@ mod tests {
     async fn the_leaders_own_client_waits_for_its_writes_to_open() {
         let (mut handler, mut backend, _client, _backend_peer) = proxied(session()).await;
         let lease = handler.lease.clone();
-        let acked_at = Some(lease.read().now());
-        lease.write().update_from_raft(true, acked_at);
+        let now = lease.read().now();
+        let led_since = now.checked_sub(DEFAULT_LEASE_DURATION).unwrap();
+        lease.write().hold_down_from(1, led_since);
+        lease.write().update_from_raft(Some(1), Some(now));
         let mut backend_buf = BytesMut::new();
         let mut held = Box::pin(handler.hold_for_lease(&mut backend, &mut backend_buf));
         let early = tokio::time::timeout(LEASE_CHECK_INTERVAL * 3, &mut held).await;
@@ -131,7 +134,7 @@ mod tests {
         {
             let mut lease = lease.write();
             let now = lease.now();
-            lease.update_from_raft(true, Some(now));
+            lease.update_from_raft(Some(1), Some(now));
             let exposures = lease.exposures();
             lease.saw_writes_open(exposures);
         }

@@ -32,6 +32,12 @@ pub(super) enum Fault {
         outbound: bool,
     },
     CutPair(NodeId, NodeId),
+    /// What one sends the other takes this much longer to arrive.
+    Late {
+        from: NodeId,
+        to: NodeId,
+        by_ms: u64,
+    },
     Crash(NodeId),
     /// A crash that is back at once, inside every lease it held or honoured.
     Bounce(NodeId),
@@ -77,6 +83,7 @@ impl Fault {
         match self {
             Self::Cut { node, .. } => ("cut", Reach::Node(node)),
             Self::CutPair(a, b) => ("cut-pair", Reach::Link(a, b)),
+            Self::Late { from, to, .. } => ("late", Reach::Link(from, to)),
             Self::Crash(node) => ("crash", Reach::Node(node)),
             Self::Bounce(node) => ("bounce", Reach::Node(node)),
             Self::Suspend(node) => ("suspend", Reach::Node(node)),
@@ -97,7 +104,13 @@ impl Fault {
     pub(super) fn highest(self) -> NodeId {
         match self {
             Self::Storm => 0,
-            Self::CutPair(one, other) | Self::Reset(one, other) => one.max(other),
+            Self::CutPair(one, other)
+            | Self::Late {
+                from: one,
+                to: other,
+                ..
+            }
+            | Self::Reset(one, other) => one.max(other),
             Self::Cut { node, .. }
             | Self::Crash(node)
             | Self::Bounce(node)
@@ -147,6 +160,17 @@ pub(super) const KINDS: &[Kind] = &[
         weight: 1,
         lasts: None,
         draw: |world, node| Fault::CutPair(node, world.other_than(node)),
+    },
+    // Long enough for a vote to outlast every timer around it.
+    Kind {
+        name: "late",
+        weight: 1,
+        lasts: None,
+        draw: |world, node| Fault::Late {
+            from: world.other_than(node),
+            to: node,
+            by_ms: world.rng.random_range(200..3_000),
+        },
     },
     Kind {
         name: "crash",
@@ -243,6 +267,9 @@ impl World {
                     self.net.cut(from, to);
                 }
             }
+            Fault::Late { from, to, by_ms } => {
+                self.net.delay(from, to, Duration::from_millis(by_ms));
+            }
             Fault::Crash(node) | Fault::Bounce(node) => {
                 if !self.host(node).is_up() {
                     return false;
@@ -320,6 +347,7 @@ impl World {
                     }
                 }
             }
+            Fault::Late { from, to, .. } => self.net.delay(from, to, Duration::ZERO),
             Fault::Crash(node) | Fault::Bounce(node) => {
                 if self.host(node).is_up() || self.host(node).is_refused() {
                     return false;

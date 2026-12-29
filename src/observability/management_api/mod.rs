@@ -90,7 +90,7 @@ pub struct ManagementApiState {
     pub node_id: NodeId,
     pub raft: Arc<Raft>,
     pub cluster_state: Arc<RwLock<ClusterState>>,
-    /// This node's lease, which carries the promotion hold-down anchor.
+    /// This node's lease, which a hand-over gives up.
     pub lease: crate::governor::SharedLeaseState,
     /// Who the members are, and every change to that.
     pub roster: Arc<Roster>,

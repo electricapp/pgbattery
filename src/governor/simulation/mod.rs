@@ -91,6 +91,12 @@ const STEP: Duration = net::Net::MIN_LATENCY;
 enum Sabotage {
     /// A leader renews its lease without hearing from a quorum.
     LeaseIgnoresQuorum,
+    /// A new leader's hold-down runs from when its term began for it, before the
+    /// votes were in.
+    HoldDownFromTheCampaign,
+    /// The hold-down keeps writes from opening, and gives a lease to a leader
+    /// whose primary was never closed.
+    HoldDownSparesTheOpen,
     /// A leader opens over whatever WAL it holds.
     OpensWithoutAsking,
     /// The fence reports writes closed and leaves them open.

@@ -48,9 +48,9 @@ class _Raft(BaseModel):
     leader: int | None
 
 
-class _Anchor(BaseModel):
-    kind: Literal["anchor"]
-    stamped: bool
+class _Leads(BaseModel):
+    kind: Literal["leads"]
+    term: int
 
 
 class _Open(BaseModel):
@@ -129,7 +129,7 @@ class _Unshown(BaseModel):
 
 _SpecData = (
     _Raft
-    | _Anchor
+    | _Leads
     | _Open
     | _Writes
     | _Vote
@@ -160,11 +160,13 @@ class RaftStep:
 
 
 @dataclass(frozen=True)
-class AnchorStep:
+class LeadsStep:
+    """The node saw itself lead `term`, which the hold-down of its lease runs from."""
+
     node: int
     seq: int
     at_ms: int
-    stamped: bool
+    term: int
 
 
 @dataclass(frozen=True)
@@ -291,7 +293,7 @@ class NodeTrace:
     last_seq: int
     missing: tuple[int, ...]
     raft: tuple[RaftStep, ...] = ()
-    anchors: tuple[AnchorStep, ...] = ()
+    leads: tuple[LeadsStep, ...] = ()
     opens: tuple[OpenStep, ...] = ()
     writes: tuple[WriteStep, ...] = ()
     votes: tuple[VoteStep, ...] = ()
@@ -334,7 +336,7 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
     """
     seen: set[int] = set()
     raft: list[RaftStep] = []
-    anchors: list[AnchorStep] = []
+    leads: list[LeadsStep] = []
     opens: list[OpenStep] = []
     writes: list[WriteStep] = []
     votes: list[VoteStep] = []
@@ -357,8 +359,8 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
         match _SPEC_DATA.validate_python(event.data):
             case _Raft(term=term, leader=leader):
                 raft.append(RaftStep(*at, term=term, leader=leader))
-            case _Anchor(stamped=stamped):
-                anchors.append(AnchorStep(*at, stamped=stamped))
+            case _Leads(term=term):
+                leads.append(LeadsStep(*at, term=term))
             case _Open():
                 opens.append(OpenStep(*at))
             case _Writes(writable=writable, lease_valid=valid, lease_leader=leader):
@@ -389,7 +391,7 @@ def node_trace(node: int, events: Iterable[api_models.DebugEvent], current_seq: 
         last_seq=current_seq,
         missing=tuple(s for s in range(1, current_seq + 1) if s not in seen),
         raft=tuple(raft),
-        anchors=tuple(anchors),
+        leads=tuple(leads),
         opens=tuple(opens),
         writes=tuple(writes),
         votes=tuple(votes),
@@ -460,12 +462,12 @@ FENCE_LANDS: Final[Rule] = Rule(
 OPEN_GATED: Final[Rule] = Rule(
     "open-gated",
     ("lease_fencing.EnablePgWrites", "lease_fencing.HoldDownSatisfied"),
-    "writes open only on a believed leader whose anchor, if stamped, is a hold-down old",
+    "writes open only on a believed leader that has seen itself lead for a hold-down",
 )
-HOLD_DOWN_FROM_TERM: Final[Rule] = Rule(
-    "hold-down-from-term",
-    ("lease_fencing.StartCampaign", "lease_fencing.WinElection"),
-    "an open in a term with an earlier leader waits a hold-down after the node first saw the term",
+HOLD_DOWN_FROM_WIN: Final[Rule] = Rule(
+    "hold-down-from-win",
+    ("lease_fencing.WinElection", "lease_fencing.Majorities"),
+    "writes open no sooner than a hold-down after a quorum had granted the leader its term",
 )
 WRITABLE_VIA_OPEN: Final[Rule] = Rule(
     "writable-via-open",
@@ -500,7 +502,7 @@ RULES: Final[tuple[Rule, ...]] = (
     WRITABLE_IMPLIES_LEASE_LEADER,
     FENCE_LANDS,
     OPEN_GATED,
-    HOLD_DOWN_FROM_TERM,
+    HOLD_DOWN_FROM_WIN,
     WRITABLE_VIA_OPEN,
     ONE_WRITE_AUTHORITY,
     CLEARED_BY_A_MAJORITY,
@@ -509,7 +511,7 @@ RULES: Final[tuple[Rule, ...]] = (
 )
 
 
-StepT = TypeVar("StepT", RaftStep, AnchorStep, WriteStep)
+StepT = TypeVar("StepT", RaftStep, LeadsStep)
 
 
 def _latest_before(steps: Sequence[StepT], seq: int) -> StepT | None:
@@ -517,15 +519,16 @@ def _latest_before(steps: Sequence[StepT], seq: int) -> StepT | None:
     return steps[index - 1] if index else None
 
 
-def _first_seen(trace: NodeTrace, term: int) -> RaftStep | None:
-    """The step at which `trace` first recorded `term`, if nothing before it
-    could have recorded it first."""
-    first = next((s for s in trace.raft if s.term >= term), None)
-    if first is None or first.term != term:
-        return None
-    earlier = [s for s in trace.raft if s.seq < first.seq]
-    after = earlier[-1].seq if earlier else 0
-    return first if trace.gap_free(after, first.seq) else None
+def _grants(trace: Trace, leader: int, term: int) -> list[VoteStep]:
+    """The other nodes' votes that made `leader` lead `term`, the first of each."""
+    grants = {
+        vote.node: vote
+        for node in trace.nodes.values()
+        if node.node != leader
+        for vote in reversed(node.votes)
+        if vote.granted and (vote.candidate, vote.term) == (leader, term)
+    }
+    return sorted(grants.values(), key=lambda vote: vote.at_ms)
 
 
 def _check_terms(trace: Trace, report: Report) -> None:
@@ -586,7 +589,6 @@ def _check_write_steps(trace: Trace, report: Report) -> None:
 
 
 def _check_opens(trace: Trace, bounds: Bounds, report: Report) -> None:
-    complete = all(n.known_before(n.last_seq + 1) for n in trace.nodes.values())
     for node in trace.nodes.values():
         for open_ in node.opens:
             raft = _latest_before(node.raft, open_.seq)
@@ -606,73 +608,61 @@ def _check_opens(trace: Trace, bounds: Bounds, report: Report) -> None:
                         )
                     )
                 continue
-            _check_open_anchor(node, open_, bounds, report)
-            _check_open_term(trace, node, open_, raft.term, bounds, complete, report)
+            _check_open_stamp(node, open_, raft.term, bounds, report)
+            _check_open_win(trace, open_, raft.term, bounds, report)
 
 
-def _check_open_anchor(node: NodeTrace, open_: OpenStep, bounds: Bounds, report: Report) -> None:
-    anchor = _latest_before(node.anchors, open_.seq)
-    if anchor is None and not node.known_before(open_.seq):
-        report.unverifiable.append(
-            Finding(OPEN_GATED.name, node.node, f"anchor history unread (seq {open_.seq})")
-        )
-        return
-    report.checked[OPEN_GATED.name] += 1
-    if anchor is None or not anchor.stamped:
-        return
-    held = open_.at_ms - anchor.at_ms
-    if held < bounds.hold_down_ms - CLOCK_SLACK_MS:
-        report.violations.append(
-            Finding(
-                OPEN_GATED.name,
-                node.node,
-                f"opened {held} ms after its anchor, inside the {bounds.hold_down_ms} ms "
-                f"hold-down (seq {open_.seq})",
-            )
-        )
-
-
-def _check_open_term(
-    trace: Trace,
-    node: NodeTrace,
-    open_: OpenStep,
-    term: int,
-    bounds: Bounds,
-    complete: bool,
-    report: Report,
+def _check_held(
+    rule: Rule, open_: OpenStep, since_ms: int, what: str, bounds: Bounds, report: Report
 ) -> None:
-    earlier_leader = any(s.leader is not None and s.term < term for s in trace.all_raft())
-    if not earlier_leader:
-        if not complete:
-            report.unverifiable.append(
-                Finding(
-                    HOLD_DOWN_FROM_TERM.name,
-                    node.node,
-                    f"term {term}: earlier leaders unread (seq {open_.seq})",
-                )
-            )
-        return
-    first = _first_seen(node, term)
-    if first is None:
-        report.unverifiable.append(
-            Finding(
-                HOLD_DOWN_FROM_TERM.name,
-                node.node,
-                f"term {term}: first sighting unread (seq {open_.seq})",
-            )
-        )
-        return
-    report.checked[HOLD_DOWN_FROM_TERM.name] += 1
-    held = open_.at_ms - first.at_ms
+    report.checked[rule.name] += 1
+    held = open_.at_ms - since_ms
     if held < bounds.hold_down_ms - CLOCK_SLACK_MS:
         report.violations.append(
             Finding(
-                HOLD_DOWN_FROM_TERM.name,
-                node.node,
-                f"opened {held} ms into term {term}, inside the {bounds.hold_down_ms} ms "
-                f"hold-down (seq {open_.seq})",
+                rule.name,
+                open_.node,
+                f"opened {held} ms after {what}, inside the {bounds.hold_down_ms} ms hold-down "
+                f"(seq {open_.seq})",
             )
         )
+
+
+def _check_open_stamp(
+    node: NodeTrace, open_: OpenStep, term: int, bounds: Bounds, report: Report
+) -> None:
+    leads = _latest_before(node.leads, open_.seq)
+    if leads is not None and leads.term == term:
+        what = f"it saw itself lead term {term}"
+        _check_held(OPEN_GATED, open_, leads.at_ms, what, bounds, report)
+        return
+    finding = Finding(
+        OPEN_GATED.name, node.node, f"nothing says when it led term {term} (seq {open_.seq})"
+    )
+    if node.gap_free(0 if leads is None else leads.seq, open_.seq):
+        report.checked[OPEN_GATED.name] += 1
+        report.violations.append(finding)
+    else:
+        report.unverifiable.append(finding)
+
+
+def _check_open_win(
+    trace: Trace, open_: OpenStep, term: int, bounds: Bounds, report: Report
+) -> None:
+    """From the votes, which the winner's own clock has no part in."""
+    grants = _grants(trace, open_.node, term)
+    need = bounds.voters // 2  # a quorum less the candidate's own vote
+    if not 0 < need <= len(grants):
+        report.unverifiable.append(
+            Finding(
+                HOLD_DOWN_FROM_WIN.name,
+                open_.node,
+                f"term {term}: {len(grants)} grants read, needing {need} (seq {open_.seq})",
+            )
+        )
+        return
+    what = f"a quorum granted it term {term}"
+    _check_held(HOLD_DOWN_FROM_WIN, open_, grants[need - 1].at_ms, what, bounds, report)
 
 
 def _check_writable_edges(trace: Trace, report: Report) -> None:
@@ -897,28 +887,47 @@ def with_node(trace: Trace, node: NodeTrace) -> Trace:
 
 def _failover_open(trace: Trace) -> tuple[NodeTrace, OpenStep, RaftStep]:
     """The last open in a term some earlier term's leader preceded, with the
-    step at which its node first saw that term."""
+    step at which its node knew that it leads."""
     found: list[tuple[NodeTrace, OpenStep, RaftStep]] = []
     for node in trace.nodes.values():
         for open_ in node.opens:
             raft = _latest_before(node.raft, open_.seq)
             if raft is None or raft.leader != node.node:
                 continue
-            earlier = any(s.leader is not None and s.term < raft.term for s in trace.all_raft())
-            first = _first_seen(node, raft.term)
-            if earlier and first is not None:
-                found.append((node, open_, first))
+            if any(s.leader is not None and s.term < raft.term for s in trace.all_raft()):
+                found.append((node, open_, raft))
     if not found:
         raise DriftNotApplicable("no open after a failover")
     return max(found, key=lambda f: f[1].at_ms)
 
 
 def drift_open_inside_hold_down(trace: Trace, bounds: Bounds) -> Trace:
-    """The winner opens half a hold-down into its term."""
-    node, open_, first = _failover_open(trace)
-    early = replace(open_, at_ms=first.at_ms + bounds.hold_down_ms // 2)
+    """The winner opens half a hold-down after it won."""
+    node, open_, won = _failover_open(trace)
+    early = replace(open_, at_ms=won.at_ms + bounds.hold_down_ms // 2)
     opens = tuple(early if o == open_ else o for o in node.opens)
     return with_node(trace, replace(node, opens=opens))
+
+
+def drift_hold_down_from_campaign(trace: Trace, bounds: Bounds) -> Trace:
+    """The votes took half a hold-down, which ran meanwhile."""
+    winner, _, won = _failover_open(trace)
+    late = {(v.node, v.seq) for v in _grants(trace, winner.node, won.term)}
+    if not late:
+        raise DriftNotApplicable("nobody else voted for the failover's winner")
+    nodes = {
+        node.node: replace(
+            node,
+            votes=tuple(
+                replace(v, at_ms=v.at_ms + bounds.hold_down_ms // 2)
+                if (v.node, v.seq) in late
+                else v
+                for v in node.votes
+            ),
+        )
+        for node in trace.nodes.values()
+    }
+    return Trace(nodes)
 
 
 def drift_deposed_never_fenced(trace: Trace, bounds: Bounds) -> Trace:
@@ -1052,10 +1061,8 @@ def drift_leader_without_quorum(trace: Trace, bounds: Bounds) -> Trace:
 def drift_writes_open_outside_gate(trace: Trace, bounds: Bounds) -> Trace:
     """A primary turns writable with no open recorded: the gate was bypassed."""
     node, open_, _ = _failover_open(trace)
-    spent = AnchorStep(node.node, open_.seq, open_.at_ms, stamped=False)
-    anchors = tuple(sorted((*node.anchors, spent), key=lambda a: a.seq))
     opens = tuple(o for o in node.opens if o != open_)
-    return with_node(trace, replace(node, opens=opens, anchors=anchors))
+    return with_node(trace, replace(node, opens=opens))
 
 
 TraceT = TypeVar("TraceT")
@@ -1072,13 +1079,14 @@ class Drift(Generic[TraceT]):
 
 
 DRIFTS: Final[tuple[Drift[Trace], ...]] = (
-    # The hold-down is measured from the anchor too, which the term stamped.
+    # It is inside the one that the votes began, too.
     Drift(
         "open inside the hold-down",
-        HOLD_DOWN_FROM_TERM,
+        OPEN_GATED,
         drift_open_inside_hold_down,
-        also=(OPEN_GATED,),
+        also=(HOLD_DOWN_FROM_WIN,),
     ),
+    Drift("a hold-down from the campaign", HOLD_DOWN_FROM_WIN, drift_hold_down_from_campaign),
     Drift("deposed leader never fenced", ONE_WRITE_AUTHORITY, drift_deposed_never_fenced),
     Drift("a voter backs two candidates", ONE_VOTE_PER_TERM, drift_double_vote),
     Drift("cleared one byte short", CLEARED_BY_A_MAJORITY, drift_cleared_one_byte_short),

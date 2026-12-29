@@ -197,17 +197,8 @@ struct GovernorRunState {
     prev_is_leader: bool,
     /// When did we last lose the leader? Used to measure election phase duration.
     leader_lost_at: Option<Instant>,
-    /// The Raft term at the previous metrics observation. Seeded from the
-    /// term at subscription, so the first observed advance is a real one.
+    /// The Raft term at the previous metrics observation.
     prev_term: u64,
-}
-
-/// What becomes of the promotion hold-down anchor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnchorChange {
-    Keep,
-    Stamp,
-    Clear,
 }
 
 /// Silence publishes no metrics: a leader losing its quorum, or a follower its
@@ -429,8 +420,6 @@ impl Governor {
             }
         });
 
-        // On the lease's clock, like everything the hold-down measures, and
-        // after the metrics: no term in them began later than this.
         let now = self.lease.read().now();
         if runtime.prev_leader_id.is_some() && leader_id.is_none() {
             runtime.leader_lost_at = Some(now);
@@ -447,25 +436,13 @@ impl Governor {
         }
 
         let is_leader = leader_id == Some(self.node_id);
-
-        match Self::anchor_change(
-            runtime.prev_leader_id,
-            runtime.prev_term,
-            metrics.current_term,
-            leader_id,
-            is_leader,
-        ) {
-            AnchorChange::Keep => {}
-            AnchorChange::Stamp => self.lease.write().set_failover_anchor(Some(now)),
-            AnchorChange::Clear => self.lease.write().set_failover_anchor(None),
-        }
         runtime.prev_term = metrics.current_term;
 
         let has_quorum = Self::has_quorum(metrics, is_leader);
         let voter_count = metrics.membership_config.membership().voter_ids().count();
         // Lease first: the fence follows it.
         self.update_lease_state(
-            is_leader,
+            is_leader.then_some(metrics.current_term),
             Self::quorum_acked_at(observed_at, voter_count, metrics.quorum_ack_age),
         );
         self.update_fencing_state(leader_id, has_quorum, metrics.current_term);
@@ -519,61 +496,6 @@ impl Governor {
             return Some(observed_at);
         }
         observed_at.checked_sub(quorum_ack_age?)
-    }
-
-    /// What one metrics observation does to the promotion hold-down anchor.
-    const fn anchor_change(
-        prev_leader_id: Option<NodeId>,
-        prev_term: u64,
-        current_term: u64,
-        leader_id: Option<NodeId>,
-        is_leader: bool,
-    ) -> AnchorChange {
-        if Self::should_clear_stale_failover_anchor(leader_id, is_leader) {
-            AnchorChange::Clear
-        } else if (prev_leader_id.is_some() && leader_id.is_none())
-            || Self::should_anchor_term_advance(prev_term, current_term, leader_id, is_leader)
-        {
-            AnchorChange::Stamp
-        } else {
-            AnchorChange::Keep
-        }
-    }
-
-    /// Whether this tick's Raft term advance must (re-)stamp the promotion
-    /// hold-down anchor.
-    ///
-    /// A deposed leader can hold quorum until a majority moves past its term,
-    /// so the anchor follows the term, not the first sight of the leader gone:
-    /// a retried election would win with that one already spent (contract L1).
-    ///
-    /// Not while another node leads, whose failover is not this node's, nor
-    /// from term 0, which has no predecessor to wait out.
-    ///
-    /// Modeled as `RestampAnchorOnCampaign` in `tla/lease_fencing.tla`, with
-    /// `lease_fencing.inv-anchor-not-restamped.cfg` as the counterexample.
-    const fn should_anchor_term_advance(
-        prev_term: u64,
-        current_term: u64,
-        leader_id: Option<NodeId>,
-        is_leader: bool,
-    ) -> bool {
-        if leader_id.is_some() && !is_leader {
-            return false;
-        }
-        prev_term > 0 && current_term > prev_term
-    }
-
-    /// Whether a stale promotion-hold-down anchor must be cleared this tick.
-    ///
-    /// True when another node leads: an anchor kept from a failover this node
-    /// lost would read as long expired at its next win. With none, that win
-    /// holds a full lease.
-    const fn should_clear_stale_failover_anchor(
-        leader_id: Option<NodeId>,
-        is_leader: bool,
-    ) -> bool {
-        leader_id.is_some() && !is_leader
     }
 
     fn update_fencing_state(&self, leader_id: Option<NodeId>, has_quorum: bool, current_term: u64) {
@@ -678,10 +600,8 @@ impl Governor {
         runtime.prev_is_leader = is_leader;
     }
 
-    fn update_lease_state(&self, is_leader: bool, quorum_acked_at: Option<Instant>) {
-        self.lease
-            .write()
-            .update_from_raft(is_leader, quorum_acked_at);
+    fn update_lease_state(&self, leads: Option<u64>, quorum_acked_at: Option<Instant>) {
+        self.lease.write().update_from_raft(leads, quorum_acked_at);
         let (lease_valid, remaining_ms) = {
             let lease = self.lease.read();
             let lease_valid = lease.is_valid();
@@ -2285,157 +2205,6 @@ mod tests {
         ));
     }
 
-    // ---- Hold-down anchor lifecycle ----
-
-    #[test]
-    fn stale_anchor_cleared_when_another_node_leads() {
-        // A different node is the stable leader: clear the anchor.
-        assert!(Governor::should_clear_stale_failover_anchor(Some(7), false));
-        // We are the leader: keep the anchor (promote consumes it).
-        assert!(!Governor::should_clear_stale_failover_anchor(Some(3), true));
-        // Leaderless (mid-failover): keep/stamp, don't clear.
-        assert!(!Governor::should_clear_stale_failover_anchor(None, false));
-    }
-
-    // ---- Term-advance hold-down anchor (RW-1) ----
-
-    #[test]
-    fn a_term_advance_while_leaderless_moves_the_anchor() {
-        // Mid-failover: this node is campaigning, or watching somebody else
-        // campaign. Either way a majority is moving past the deposed leader's
-        // term right now, which is the bound the hold-down needs.
-        assert!(Governor::should_anchor_term_advance(4, 5, None, false));
-    }
-
-    #[test]
-    fn a_term_advance_on_the_winning_edge_moves_the_anchor() {
-        // The watch collapsed none → self: the leaderless edge was never
-        // observed, but the term advance across it was.
-        assert!(Governor::should_anchor_term_advance(4, 5, Some(3), true));
-    }
-
-    #[test]
-    fn a_steady_term_leaves_the_anchor_alone() {
-        // Heartbeat ticks must not push the anchor forward forever, or a
-        // leader would never clear its own hold-down.
-        assert!(!Governor::should_anchor_term_advance(5, 5, Some(3), true));
-        assert!(!Governor::should_anchor_term_advance(5, 5, None, false));
-    }
-
-    #[test]
-    fn a_term_advance_under_another_leader_does_not_re_anchor() {
-        // A different node won this term. `should_clear_stale_failover_anchor`
-        // is dropping the anchor on this same tick; re-stamping would put back
-        // exactly the stale value that clear exists to remove.
-        assert!(!Governor::should_anchor_term_advance(4, 5, Some(7), false));
-    }
-
-    #[test]
-    fn bootstrap_does_not_arm_a_holddown_against_nobody() {
-        // Term 0 means this node has never been in a term, so there is no
-        // predecessor whose lease could still be running. `Raft::initialize`
-        // takes term 0 → 1; holding the first promotion for a lease duration
-        // would delay every cluster creation to guard against no one.
-        assert!(!Governor::should_anchor_term_advance(0, 1, Some(3), true));
-        assert!(!Governor::should_anchor_term_advance(0, 1, None, false));
-    }
-
-    #[test]
-    fn a_retried_election_promotes_on_the_winning_term_not_the_first_one() {
-        // The RW-1 shape, in one node's decisions — the same behaviour
-        // `tla/lease_fencing.inv-anchor-not-restamped.cfg` makes TLC produce.
-        // Node 3 sees the leader vanish at term 4 and stamps its anchor, its
-        // term-5 candidacy does not win, and its term-6 attempt does, a full
-        // lease later. The deposed leader's last quorum
-        // ack is bounded by the vote that unseated it, not by node 3's first
-        // observation, so promoting on the term-4 anchor leaves both writable
-        // until the deposed leader's quorum-loss self-fence catches up.
-        const SELF_ID: NodeId = 3;
-        let lease = crate::governor::DEFAULT_LEASE_DURATION;
-        let lost_at = Instant::now();
-
-        // Term 5: this node campaigns and loses. Still leaderless, so the
-        // anchor follows the term.
-        let campaign_at = lost_at + Duration::from_millis(50);
-        assert!(Governor::should_anchor_term_advance(4, 5, None, false));
-
-        // A full lease passes with no leader, then the retry wins. An anchor
-        // left at the first observation is spent by now — this assertion is
-        // the defect, stated as the arithmetic that produces it.
-        let retry_at = campaign_at + lease + Duration::from_millis(10);
-        assert_eq!(
-            crate::governor::reconciler::follow::promotion_lease_holddown(
-                Some(lost_at),
-                retry_at,
-                lease
-            ),
-            None,
-            "the first observation has counted out; promoting on it is the split-brain"
-        );
-
-        // Term 6 arrives coalesced with the win, so the leaderless edge is
-        // never seen — the term advance is the only signal left, and it is
-        // enough.
-        assert!(Governor::should_anchor_term_advance(
-            5,
-            6,
-            Some(SELF_ID),
-            true
-        ));
-
-        // The gate now measures the winning candidacy and holds through it.
-        assert_eq!(
-            crate::governor::reconciler::follow::promotion_lease_holddown(
-                Some(retry_at),
-                retry_at,
-                lease
-            ),
-            Some(Duration::ZERO)
-        );
-        assert!(
-            crate::governor::reconciler::follow::promotion_lease_holddown(
-                Some(retry_at),
-                retry_at + lease.saturating_sub(Duration::from_millis(1)),
-                lease
-            )
-            .is_some(),
-            "the hold-down must still be running one millisecond short of a lease"
-        );
-        assert_eq!(
-            crate::governor::reconciler::follow::promotion_lease_holddown(
-                Some(retry_at),
-                retry_at + lease,
-                lease
-            ),
-            None,
-            "and must release at exactly one lease duration, not later"
-        );
-    }
-
-    #[test]
-    fn witnessed_but_unwon_failover_does_not_skip_holddown_on_next_win() {
-        // Regression for the stale-anchor split-brain. Node 3 witnesses two
-        // failovers: it loses the first (node 7 wins) and wins the second via
-        // a coalesced 7→none→3 transition that stamps nothing.
-        use crate::governor::reconciler::follow::promotion_lease_holddown;
-        let lease_duration = crate::governor::DEFAULT_LEASE_DURATION;
-
-        // Failover #1: node 3 stamped an anchor on A→none, then node 7 won,
-        // and the stable other leader clears it.
-        let mut lease = crate::governor::lease::LeaseState::new();
-        lease.set_failover_anchor(lease.now().checked_sub(lease_duration * 10));
-        assert!(Governor::should_clear_stale_failover_anchor(
-            Some(7),
-            /* is_leader */ false
-        ));
-        lease.set_failover_anchor(None);
-
-        // Failover #2: the promotion finds no anchor and stamps its own, so
-        // it holds a full lease instead of reading an ancient one as spent.
-        let anchor = lease.promotion_anchor();
-        assert!(promotion_lease_holddown(Some(anchor), lease.now(), lease_duration).is_some());
-    }
-
     // ---- Snapshot membership fidelity ----
 
     #[test]
@@ -2773,8 +2542,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let governor = lone_governor(dir.path(), shutdown_rx).await;
+        *governor.lease.write() = crate::governor::lease::LeaseState::new().leading(1);
         let acked_at = Some(governor.lease.read().now());
-        governor.update_lease_state(true, acked_at);
+        governor.update_lease_state(Some(1), acked_at);
         let exposures = governor.lease.read().exposures();
         governor.lease.write().saw_writes_open(exposures);
         governor.update_fencing_state(Some(1), true, 1);
@@ -2783,7 +2553,7 @@ mod tests {
         let _handing_over =
             super::super::lease::HandOver::begin(&governor.lease, &governor.fence_tx).await;
         assert!(governor.fence_tx.borrow().fenced);
-        governor.update_lease_state(true, acked_at);
+        governor.update_lease_state(Some(1), acked_at);
         governor.update_fencing_state(Some(1), true, 1);
         assert!(
             governor.fence_tx.borrow().fenced,

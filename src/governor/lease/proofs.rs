@@ -28,11 +28,17 @@ fn any_lease(now: Duration) -> LeaseState {
         handing_over,
         ended: kani::any(),
         promised_until: epoch() + any_uptime(),
-        failover_anchor: None,
+        // Led since the clock began, if at all: a lease is valid at no moment at
+        // which this one is not. What is about the hold-down sets its own.
+        led: kani::any::<bool>().then(|| (0, epoch())),
         leader_lease: None,
         exposures: kani::any(),
         opened: kani::any(),
     }
+}
+
+fn any_led() -> Option<(u64, Instant)> {
+    kani::any::<bool>().then(|| (kani::any(), epoch() + any_uptime()))
 }
 
 fn at(now: Duration) -> Arc<dyn Clock> {
@@ -52,29 +58,43 @@ pub(in crate::governor) fn renewed_is_valid(
     lease.is_valid()
 }
 
+/// Whether a lease, whatever else is true of it, is valid at `read` for a node
+/// that has led its term since `since`.
+pub(in crate::governor) fn led_since_is_valid(since: Duration, read: Duration) -> bool {
+    let mut lease = any_lease(read);
+    lease.led = Some((kani::any(), epoch() + since));
+    lease.is_valid()
+}
+
 /// Whatever the lease was, and however late the renewal runs, it is valid
-/// only for a leader, on a quorum ack, for one lease from that ack.
+/// only for a leader, on a quorum ack, for one lease from that ack, and once the
+/// node has led for one.
 #[kani::proof]
 #[kani::unwind(3)] // The standard library subtracts instants by recursion.
 fn a_lease_ends_one_lease_after_its_quorum_ack() {
     let (acked, renewed, read) = (any_uptime(), any_uptime(), any_uptime());
     kani::assume(acked <= renewed && renewed <= read);
     let mut lease = any_lease(renewed);
+    lease.led = any_led();
     let (leads, quorum): (bool, bool) = (kani::any(), kani::any());
     lease.renew(leads, quorum.then(|| epoch() + acked));
     lease.clock = at(read);
 
     let running = read - acked < DEFAULT_LEASE_DURATION;
     let given_up = lease.ended || lease.handing_over == HandingOver::Begun;
+    let held_down = lease
+        .led
+        .is_some_and(|(_, since)| epoch() + read >= since + DEFAULT_LEASE_DURATION);
     let valid = lease.is_valid();
-    assert!(valid == (leads && quorum && running && !given_up));
+    assert!(valid == (leads && quorum && running && !given_up && held_down));
     assert!(lease.remaining() <= DEFAULT_LEASE_DURATION);
-    assert!(!leads || valid != lease.remaining().is_zero());
+    assert!(!(leads && held_down) || valid != lease.remaining().is_zero());
     kani::cover!(valid, "some lease is valid");
 }
 
 /// Control: a lease measured from its renewal outlives its ack.
 #[kani::proof]
+#[kani::unwind(3)]
 #[kani::should_panic]
 fn must_fail_a_lease_runs_from_its_renewal() {
     let (acked, renewed, read) = (any_uptime(), any_uptime(), any_uptime());
@@ -142,27 +162,53 @@ fn must_fail_an_answer_counts_from_its_arrival() {
 /// The trace decides nothing, and what it hands on to cannot be compiled here.
 fn untraced(_: SpecEvent) {}
 
-/// A promotion always measures from an anchor: the one stamped, or now, which
-/// holds it a whole lease.
-#[kani::proof]
-#[kani::stub(spec_trace::record, untraced)]
-fn a_promotion_without_an_anchor_starts_one_now() {
-    let now = any_uptime();
-    let mut lease = any_lease(now);
-    let stamped = kani::any::<bool>().then(|| epoch() + any_uptime());
-    lease.failover_anchor = stamped;
-    assert!(lease.promotion_anchor() == stamped.unwrap_or(epoch() + now));
-    assert!(lease.failover_anchor().is_some());
+/// Whether no answer for `term` can be earlier than `asked`, when that was first
+/// asked for, if it was: what is on record of the term is no earlier.
+fn is_sound(lease: &LeaseState, term: u64, asked: Option<Duration>) -> bool {
+    lease.led.is_none_or(|(led, since)| {
+        led != term || asked.is_some_and(|asked| since >= epoch() + asked)
+    })
 }
 
-/// Only the anchor that was measured is spent: one stamped since belongs to a
-/// later term.
+/// However often it was asked before, and for whatever terms, a node has led a
+/// term since no earlier than that was first asked for, and the lease holds down
+/// for the newest. The step of an induction: any state that is sound stays so.
 #[kani::proof]
 #[kani::stub(spec_trace::record, untraced)]
-fn a_later_anchor_survives_an_earlier_ones_spending() {
-    let mut lease = any_lease(Duration::ZERO);
-    let (seen, stamped) = (any_uptime(), any_uptime());
-    lease.failover_anchor = Some(epoch() + stamped);
-    lease.spend_failover_anchor(Some(epoch() + seen));
-    assert!(lease.failover_anchor().is_none() == (seen == stamped));
+fn a_term_is_led_from_when_that_was_first_seen() {
+    let now = any_uptime();
+    let mut lease = any_lease(now);
+    lease.led = any_led();
+    let (term, asks_for): (u64, u64) = (kani::any(), kani::any());
+    let mut asked = kani::any::<bool>().then(any_uptime);
+    kani::assume(asked.is_none_or(|asked| asked <= now) && is_sound(&lease, term, asked));
+    let before = lease.led;
+
+    let since = lease.leads_since(asks_for);
+    if asks_for == term {
+        let first = *asked.get_or_insert(now);
+        assert!(since >= epoch() + first, "it began before it was seen");
+    }
+    assert!(is_sound(&lease, term, asked));
+    let newest = before.map_or(asks_for, |(led, _)| led.max(asks_for));
+    assert!(lease.led.is_some_and(|(led, _)| led == newest));
+    // Asked again, it says the same, unless a later term was led since.
+    lease.clock = at(any_uptime());
+    assert!(newest != asks_for || lease.leads_since(asks_for) == since);
+}
+
+/// A hold-down is over exactly one lease after the node first led the term.
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(spec_trace::record, untraced)]
+fn a_hold_down_lasts_one_lease() {
+    let (seen, read) = (any_uptime(), any_uptime());
+    kani::assume(seen <= read);
+    let (mut lease, term) = (any_lease(seen), kani::any());
+    lease.led = any_led();
+    kani::assume(lease.led.is_none_or(|(led, _)| led < term));
+    assert!(lease.hold_down_left(term) == DEFAULT_LEASE_DURATION);
+    lease.clock = at(read);
+    let ran = read - seen;
+    assert!(lease.hold_down_left(term) == DEFAULT_LEASE_DURATION.saturating_sub(ran));
 }

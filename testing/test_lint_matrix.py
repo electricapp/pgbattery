@@ -323,21 +323,20 @@ class LeaseFencingTimingTest(unittest.TestCase):
     def test_the_models_as_committed_state_the_shipped_timings(self) -> None:
         lm.check_lease_fencing_model_matches_the_shipped_timings()
 
-    def test_a_vote_delay_inside_the_safe_region_is_caught(self) -> None:
-        timings = fp.read_system_timings()
+    def test_a_hold_down_longer_than_the_shipped_one_is_caught(self) -> None:
         problems = lm.lease_fencing_tick_problems(
-            {"QuorumTimeout": 2, "LeaseDuration": 4, "HoldDown": 4, "VoteDelay": 1}, timings
+            {"QuorumTimeout": 2, "LeaseDuration": 4, "HoldDown": 5}, fp.read_system_timings()
         )
         self.assertEqual(len(problems), 1, problems)
-        self.assertIn("VoteDelay", problems[0])
+        self.assertIn("HoldDown", problems[0])
 
     def test_a_retuned_quorum_timeout_is_caught(self) -> None:
         timings = dataclasses.replace(fp.read_system_timings(), quorum_timeout_ms=1_500)
         problems = lm.lease_fencing_tick_problems(
-            {"QuorumTimeout": 2, "LeaseDuration": 4, "HoldDown": 4, "VoteDelay": 2}, timings
+            {"QuorumTimeout": 2, "LeaseDuration": 4, "HoldDown": 4}, timings
         )
-        self.assertEqual(len(problems), 2, problems)
-        self.assertIn("QuorumTimeout", " ".join(problems))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("QuorumTimeout", problems[0])
 
     def test_a_config_that_assigns_nothing_is_caught(self) -> None:
         problems = lm.lease_fencing_tick_problems({}, fp.read_system_timings())

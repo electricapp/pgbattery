@@ -130,7 +130,7 @@
         "pg-upgrade-hold-chaos-mid-unfreeze",
         "wal-hole-resync",
         "wal-hole-resync-across-timeline",
-        "failover-anchor-lifecycle",
+        "stranded-follower-keeps-its-term",
         "rogue-pg-promote",
         "correctness-lite-invariants",
         "linearizability-register",
@@ -4348,7 +4348,7 @@
         "W1",
         "V1"
       ],
-      "description": "Compound skew + leadership loss aimed at ONE state machine. Node2 is given a steady +5 minute clock offset and then the LEADER (node1) is restarted, so the skewed node is a live promotion candidate at the moment the promotion path runs: hold-down, lease, and LSN-staleness decisions are all evaluated on node2's shifted wall clock while it campaigns. Skewing a follower and restarting a different follower would leave the two stressors touching nothing in common. The offset here is steady rather than stepped: it is already in place when node2 stamps its leader-loss anchor AND when it later checks the hold-down, so both reads see the same offset and the difference stays honest \u2014 this case therefore exercises cross-node skew (node2's stamps vs node1's and node3's), while promotion-holddown-clock-step is the case that separates the stamp from the check. The prober covers the whole restart window as the L1 oracle, and the chaos oracle requires the pre-fault acked rows to survive and the healed cluster to commit.",
+      "description": "Compound skew + leadership loss aimed at ONE state machine. Node2 is given a steady +5 minute clock offset and then the LEADER (node1) is restarted, so the skewed node is a live promotion candidate at the moment the promotion path runs: hold-down, lease, and LSN-staleness decisions are all evaluated on node2's shifted wall clock while it campaigns. Skewing a follower and restarting a different follower would leave the two stressors touching nothing in common. The offset here is steady rather than stepped: it is already in place when node2 stamps its win AND when it later checks the hold-down, so both reads see the same offset and the difference stays honest \u2014 this case therefore exercises cross-node skew (node2's stamps vs node1's and node3's), while promotion-holddown-clock-step is the case that separates the stamp from the check. The prober covers the whole restart window as the L1 oracle, and the chaos oracle requires the pre-fault acked rows to survive and the healed cluster to commit.",
       "actions": [
         {
           "type": "transfer_leadership",
@@ -4707,7 +4707,7 @@
     {
       "id": "trace-validation",
       "contracts": ["L1", "L3", "L4"],
-      "description": "A real failover's trace held to tla/lease_fencing.tla, tla/clearance.tla, tla/timeline_verification.tla and tla/read_lease.tla. Every node records the transitions the specs model (term and leader, anchor stamps and spends, write-gate opens, the write state each fence tick leaves, each vote answered, where each node's WAL ends as it settles under a leader and where a cleared leader's does, the timelines each promotion left and landed on, those each move onto a leader compared, and when a follower's evidence of its leader's lease ran out) and the case reads them from /debug/events for the whole run while the leader's Raft port is cut both ways. The checkers (testing/trace_check.py, testing/trace_timeline.py, testing/trace_lease.py) hold the merged trace to: at most one write authority at a time, opens only on a believed leader past the hold-down from its term's first sighting, writability only through the gate, fences that land, one leader per term with a quorum of grants, at most one grant per voter and term, every leader cleared by a majority that settled in its term on WAL it has, every promotion onto a later timeline than any its node was on, no move onto a leader on an earlier one, and no node's WAL ending on an earlier timeline than before. Fails on any violation, on any rule that decided no instance, and on any drift that, written into a copy of this run's trace, does not trip the rule it targets or trips one it does not name. Evicted events make an instance unverifiable, never violated.",
+      "description": "A real failover's trace held to tla/lease_fencing.tla, tla/clearance.tla, tla/timeline_verification.tla and tla/read_lease.tla. Every node records the transitions the specs model (term and leader, when each leader first saw itself lead its term, write-gate opens, the write state each fence tick leaves, each vote answered, where each node's WAL ends as it settles under a leader and where a cleared leader's does, the timelines each promotion left and landed on, those each move onto a leader compared, and when a follower's evidence of its leader's lease ran out) and the case reads them from /debug/events for the whole run while the leader's Raft port is cut both ways. The checkers (testing/trace_check.py, testing/trace_timeline.py, testing/trace_lease.py) hold the merged trace to: at most one write authority at a time, opens only on a believed leader, a hold-down after it saw itself lead and after a quorum had voted for it, writability only through the gate, fences that land, one leader per term with a quorum of grants, at most one grant per voter and term, every leader cleared by a majority that settled in its term on WAL it has, every promotion onto a later timeline than any its node was on, no move onto a leader on an earlier one, and no node's WAL ending on an earlier timeline than before. Fails on any violation, on any rule that decided no instance, and on any drift that, written into a copy of this run's trace, does not trip the rule it targets or trips one it does not name. Evicted events make an instance unverifiable, never violated.",
       "actions": [
         {
           "type": "wait_cluster",
@@ -4724,9 +4724,9 @@
       ]
     },
     {
-      "id": "failover-anchor-lifecycle",
-      "contracts": ["L1"],
-      "description": "RW-8: the promotion hold-down measures from the lease's failover anchor, so a missed clear reads as an ancient anchor and lets a promotion through while the deposed leader may still hold write authority. Kills the leader with no quorum left to replace it, so that both survivors stay anchored until /debug/state has shown it, with an anchor younger than that failover; then lets them elect, and no anchor may survive the settled cluster. Then strands a follower and requires it to keep its term and to depose nobody on its return.",
+      "id": "stranded-follower-keeps-its-term",
+      "contracts": ["V1"],
+      "description": "A follower that is cut off and comes back must cost the cluster no failover. Drops one follower's Raft port past several of its election timeouts, waits until it knows no leader, and requires it to keep its term (pre-vote) and to depose nobody on its return.",
       "actions": [
         {
           "type": "wait_cluster",
@@ -4737,19 +4737,7 @@
         },
         {
           "type": "cmd",
-          "cmd": "testing/failover_anchor.py run",
-          "timeout_sec": 900
-        },
-        {
-          "type": "wait_cluster",
-          "nodes": 3,
-          "leaders": 1,
-          "timeout_sec": 180,
-          "min_healthy_replicas": 2
-        },
-        {
-          "type": "cmd",
-          "cmd": "testing/failover_anchor.py isolated",
+          "cmd": "testing/stranded_follower.py",
           "timeout_sec": 600
         }
       ],
@@ -5051,7 +5039,7 @@
         "L1",
         "W1"
       ],
-      "description": "Targets the one combination the other four skew cases cannot reach: a forward WALL-CLOCK step applied to the node that is about to win an election, landing between that node observing leader-loss and its promote check. A hold-down measured on the wall clock is over at once then; one measured on the monotonic clock is not. No single write from outside can be aimed between the two, so the clocks of both candidates RAMP until one of them has taken the writes: 3 s more every second, so wherever the anchor lands, the next write puts more than a whole lease (2 s, src/governor/lease.rs) behind it. Only node1's Raft is cut, so its PostgreSQL stays up and a second writable primary could be seen. A green run is weak evidence all the same: node1 gives its lease up one quorum timeout after its last ack, so a promotion that comes too early can still come after that. That the hold-down reads the monotonic clock is held by the simulation and testing/lint_clock_injection.py. faketime-shift-active is the precondition guard: it proves the same write moves CLOCK_REALTIME and leaves CLOCK_MONOTONIC alone, which is what makes this a wall-clock-only step rather than a step of both clocks.",
+      "description": "Targets the one combination the other four skew cases cannot reach: a forward WALL-CLOCK step applied to the node that is about to win an election, landing between that node seeing itself lead and its promote check. A hold-down measured on the wall clock is over at once then; one measured on the monotonic clock is not. No single write from outside can be aimed between the two, so the clocks of both candidates RAMP until one of them has taken the writes: 3 s more every second, so whenever the election is won, the next write puts more than a whole lease (2 s, src/governor/lease.rs) behind it. Only node1's Raft is cut, so its PostgreSQL stays up and a second writable primary could be seen. A green run is weak evidence all the same: node1 gives its lease up one quorum timeout after its last ack, so a promotion that comes too early can still come after that. That the hold-down reads the monotonic clock is held by the simulation and testing/lint_clock_injection.py. faketime-shift-active is the precondition guard: it proves the same write moves CLOCK_REALTIME and leaves CLOCK_MONOTONIC alone, which is what makes this a wall-clock-only step rather than a step of both clocks.",
       "actions": [
         {
           "type": "transfer_leadership",

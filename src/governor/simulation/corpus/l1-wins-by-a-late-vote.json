@@ -1,0 +1,5 @@
+{
+  "broke": "L1: node 3 campaigns, and its request for node 2's vote is over a second on its way. Meanwhile node 1 leads on, acknowledged by node 2, until the vote is cast. A hold-down that ran from the campaign is over by then, so node 3 opened within the lease of node 1. It runs from when a node first sees itself lead (LeaseState::leads_since). A voter's own Raft lease for its leader hides this unless the election timeout is short.",
+  "planted": ["HoldDownFromTheCampaign", "L1"],
+  "schedule": {"clients":1,"pause_ms":1000,"over_ms":12640,"strikes":[[4000,{"CutPair":[1,3]},10640],[4000,{"Reset":[1,2]},0],[4000,{"Late":{"by_ms":1100,"from":3,"to":2}},5040],[6440,{"CutPair":[1,2]},680],[7121,{"Reset":[1,2]},0],[8640,{"CutPair":[1,2]},4000]],"timings":{"election_ms":120,"heartbeat_ms":40}}
+}

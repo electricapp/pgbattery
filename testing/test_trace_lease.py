@@ -17,7 +17,7 @@ from trace_run import drift_problems
 
 
 def cut_off_at(ran_out: int) -> Run:
-    """The failover, whose leader fences itself at 2,000, with node3's evidence
+    """The failover, whose leader fences itself at 4,000, with node3's evidence
     of its lease running out at `ran_out` and noticed 200 ms later."""
     run = Run()
     failover(run)
@@ -33,12 +33,12 @@ def check(trace: tc.Trace, bounds: tc.Bounds) -> tc.Report:
 
 class EvidenceTest(unittest.TestCase):
     def test_evidence_that_ran_out_before_the_fence_is_decided_and_clean(self) -> None:
-        report = check(cut_off_at(1_950).trace(), BOUNDS)
+        report = check(cut_off_at(3_950).trace(), BOUNDS)
         self.assertEqual(report.violations, [])
         self.assertEqual(report.checked[tl.EVIDENCE_ENDS_FIRST.name], 1)
 
     def test_evidence_that_outlived_the_fence_is_caught(self) -> None:
-        report = check(cut_off_at(2_300).trace(), BOUNDS)
+        report = check(cut_off_at(4_300).trace(), BOUNDS)
         self.assertEqual(len(report.violated(tl.EVIDENCE_ENDS_FIRST)), 1)
 
     def test_a_follower_cut_off_alone_decides_nothing(self) -> None:
@@ -48,7 +48,7 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(report.checked[tl.EVIDENCE_ENDS_FIRST.name], 0)
 
     def test_every_drift_trips_its_rule_alone(self) -> None:
-        trace = cut_off_at(1_950).trace()
+        trace = cut_off_at(3_950).trace()
         self.assertEqual(drift_problems(trace, BOUNDS, check, tl.DRIFTS), [])
 
 

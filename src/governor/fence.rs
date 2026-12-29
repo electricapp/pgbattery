@@ -343,7 +343,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn sessions_outlast_the_lease_until_every_promise_has_run_out() {
         let (lease, promised) = promising_leader();
-        lease.write().update_from_raft(false, None);
+        lease.write().update_from_raft(None, None);
         let pg = Arc::new(tokio::sync::Mutex::new(ModelPg::default()));
         let ended = |calls: Vec<String>| calls.iter().any(|c| c == "terminate_client_backends");
 
@@ -499,11 +499,26 @@ mod tests {
         );
     }
 
+    /// Its node was deposed and elected again before a tick saw its lease gone,
+    /// and whoever led in between may still take writes.
+    #[tokio::test]
+    async fn a_primary_left_open_is_closed_in_the_hold_down_of_a_later_term() {
+        let mut lease = LeaseState::new().leading(3);
+        for (term, closes) in [(3, false), (5, true)] {
+            lease.update_from_raft(Some(term), Some(lease.now()));
+            let shared = Arc::new(parking_lot::RwLock::new(lease));
+            let pg = Arc::new(tokio::sync::Mutex::new(ModelPg::default()));
+            tick(&pg, &shared, &mut 0, &mut None).await;
+            assert_eq!(pg.lock().await.is_readonly(), closes, "term {term}");
+            lease = Arc::into_inner(shared).unwrap().into_inner();
+        }
+    }
+
     #[tokio::test]
     async fn a_valid_lease_never_opens_writes() {
         // Opening is the reconciler's, under the supervisor lock.
-        let mut lease = LeaseState::new();
-        lease.update_from_raft(true, Some(lease.now()));
+        let mut lease = LeaseState::new().leading(1);
+        lease.update_from_raft(Some(1), Some(lease.now()));
         let lease = Arc::new(parking_lot::RwLock::new(lease));
         let pg = Arc::new(tokio::sync::Mutex::new(
             ModelPg::default().starting_readonly(),

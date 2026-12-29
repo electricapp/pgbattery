@@ -175,7 +175,7 @@ mod tests {
     async fn is_shut_down(writes: u32, leads: bool) -> bool {
         let (lease, _) = promising_leader();
         if !leads {
-            lease.write().update_from_raft(false, None);
+            lease.write().update_from_raft(None, None);
         }
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let watched = run(HangsAfter(AtomicU32::new(writes)), lease, shutdown_rx);

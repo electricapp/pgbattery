@@ -5,7 +5,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::RwLock;
 use tracing::{error, info, warn};
@@ -99,21 +99,6 @@ async fn observe_pg_primary<P: PgControl>(pg: &P) -> Option<bool> {
     }
 }
 
-/// How long the deposed leader's lease may still be valid, or `None` once it
-/// has provably expired. The anchor is the term advance on the lease clock; an
-/// anchor in the future reads as zero elapsed, so it defers rather than
-/// releases.
-pub(crate) fn promotion_lease_holddown(
-    failover_started_at: Option<Instant>,
-    now: Instant,
-    lease: Duration,
-) -> Option<Duration> {
-    let elapsed = now
-        .checked_duration_since(failover_started_at?)
-        .unwrap_or(Duration::ZERO);
-    (elapsed < lease).then_some(elapsed)
-}
-
 /// Promote, if every gate allows, onto the timeline this term claimed.
 ///
 /// Only for a cleared leader (`settlement::judge`): it holds all the WAL of
@@ -152,24 +137,18 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
         }
     };
     info!(timeline_id = from, "Timeline check passed");
-    // Winning the election does not prove the deposed leader's lease expired:
-    // the election timeout is shorter than the lease. Hold until one lease
-    // after the term advance; the next pass re-checks. The claim waits too:
-    // the deposed primary writes on its timeline until then.
-    let (anchor, now) = {
-        let mut lease = lease.write();
-        (lease.promotion_anchor(), lease.now())
-    };
-    let lease_duration = crate::governor::DEFAULT_LEASE_DURATION;
-    if let Some(elapsed) = promotion_lease_holddown(Some(anchor), now, lease_duration) {
+    // Winning the election does not prove the deposed leader's lease expired.
+    // The claim waits too: the deposed primary writes on its timeline until
+    // then. The next pass re-checks.
+    let left = lease.write().hold_down_left(term);
+    if !left.is_zero() {
         info!(
-            elapsed_ms = elapsed.as_millis(),
-            lease_ms = lease_duration.as_millis(),
+            left_ms = left.as_millis(),
             "Holding promotion until the deposed leader's lease has expired"
         );
         metrics::counter!("pgbattery_promotion_lease_holddowns").increment(1);
         return Promotion {
-            pending: Some(Pending::HoldDown(lease_duration.saturating_sub(elapsed))),
+            pending: Some(Pending::HoldDown(left)),
             ..stay
         };
     }
@@ -213,10 +192,12 @@ pub(super) async fn promote_local_postgres<P: PgControl>(
     };
     match pg.promote(&sync_standby_names).await {
         Ok(()) => {
-            let total_secs = now.duration_since(anchor).as_secs_f64();
+            let mut lease = lease.write();
+            let led_since = lease.leads_since(term);
+            let total_secs = lease.now().duration_since(led_since).as_secs_f64();
+            drop(lease);
             metrics::histogram!("pgbattery_failover_total_seconds").record(total_secs);
             info!(total_secs, timeline = ?claimed, "Failover total duration recorded");
-            // The anchor stays for the open, which re-checks it and spends it.
             Promotion {
                 primary: Some(true),
                 from: Some(from),
@@ -345,19 +326,12 @@ mod tests {
     use crate::governor::lease::LeaseState;
     use crate::governor::pg_control::{ModelOp, ModelPg};
 
-    const LEASE: Duration = Duration::from_secs(2);
-
     /// A deposed leader's lease long since expired.
     fn fixtures(model: ModelPg) -> (ModelPg, Arc<RwLock<ClusterState>>, SharedLeaseState) {
-        let mut lease = LeaseState::new();
-        let spent = lease
-            .now()
-            .checked_sub(crate::governor::DEFAULT_LEASE_DURATION * 2);
-        lease.set_failover_anchor(spent);
         (
             model,
             Arc::new(RwLock::new(ClusterState::default())),
-            Arc::new(RwLock::new(lease)),
+            Arc::new(RwLock::new(LeaseState::new().leading(TERM))),
         )
     }
 
@@ -470,16 +444,18 @@ mod tests {
         );
     }
 
-    /// M1: an anchor nobody stamped (a snapshot install wiped it, or a path
-    /// that never anchored) must hold for a lease, not read as long expired.
+    /// Nothing but this promotion has seen the new term yet, and the last one
+    /// this node led was over long ago.
     #[tokio::test]
-    async fn a_promotion_with_no_anchor_holds_for_a_lease() {
-        let (mut pg, cluster, lease) = fixtures(standby());
-        lease.write().set_failover_anchor(None);
-        assert_eq!(unclaimed(&mut pg, &cluster, &lease).await, Some(false));
+    async fn a_promotion_in_a_term_nobody_else_saw_holds_for_a_lease() {
+        let (mut pg, cluster, _) = fixtures(standby());
+        for before in [LeaseState::new(), LeaseState::new().leading(TERM - 1)] {
+            let lease = Arc::new(RwLock::new(before));
+            assert_eq!(unclaimed(&mut pg, &cluster, &lease).await, Some(false));
+        }
         assert!(
             !pg.calls().iter().any(|c| c.starts_with("promote(")),
-            "promoted on an unknown anchor: {:?}",
+            "promoted inside the hold-down: {:?}",
             pg.calls()
         );
     }
@@ -557,34 +533,6 @@ mod tests {
             ..standby()
         });
         assert_eq!(unclaimed(&mut pg, &cluster, &lease).await, None);
-    }
-
-    #[test]
-    fn the_holddown_releases_exactly_at_one_lease() {
-        let started = Instant::now();
-        assert_eq!(promotion_lease_holddown(None, started, LEASE), None);
-        assert_eq!(
-            promotion_lease_holddown(Some(started), started, LEASE),
-            Some(Duration::ZERO)
-        );
-        let just_short = LEASE.saturating_sub(Duration::from_millis(1));
-        assert_eq!(
-            promotion_lease_holddown(Some(started), started + just_short, LEASE),
-            Some(just_short)
-        );
-        assert_eq!(
-            promotion_lease_holddown(Some(started), started + LEASE, LEASE),
-            None
-        );
-    }
-
-    #[test]
-    fn a_future_anchor_defers_rather_than_releases() {
-        let now = Instant::now();
-        assert_eq!(
-            promotion_lease_holddown(Some(now + Duration::from_secs(40)), now, LEASE),
-            Some(Duration::ZERO)
-        );
     }
 
     #[test]

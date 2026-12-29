@@ -112,6 +112,8 @@ struct Links {
     weather: Weather,
     /// `(from, to)`: what one sends the other does not arrive.
     cut: BTreeSet<(NodeId, NodeId)>,
+    /// `(from, to)`: how much later than usual it arrives.
+    late: BTreeMap<(NodeId, NodeId), Duration>,
     ports: BTreeMap<SocketAddr, Port>,
     pipes: BTreeMap<u64, Pipe>,
     next_pipe: u64,
@@ -140,6 +142,7 @@ impl Net {
             rng: SmallRng::seed_from_u64(seed),
             weather: Weather::CALM,
             cut: BTreeSet::new(),
+            late: BTreeMap::new(),
             ports: BTreeMap::new(),
             pipes: BTreeMap::new(),
             next_pipe: 0,
@@ -170,6 +173,11 @@ impl Net {
             }
         }
         released
+    }
+
+    /// Have what `from` sends `to` from now on arrive this much later.
+    pub(super) fn delay(&self, from: NodeId, to: NodeId, by: Duration) {
+        self.0.lock().late.insert((from, to), by);
     }
 
     /// Break every connection between two hosts. Returns how many there were.
@@ -237,7 +245,8 @@ impl Net {
         loop {
             let round_trip = {
                 let mut links = self.0.lock();
-                (!links.is_cut(from, peer)).then(|| links.latency() + links.latency())
+                (!links.is_cut(from, peer))
+                    .then(|| links.latency(from, peer) + links.latency(peer, from))
             };
             if let Some(round_trip) = round_trip {
                 tokio::time::sleep(round_trip).await;
@@ -268,7 +277,7 @@ impl Links {
         self.cut.contains(&(a, b)) || self.cut.contains(&(b, a))
     }
 
-    fn latency(&mut self) -> Duration {
+    fn latency(&mut self, from: NodeId, to: NodeId) -> Duration {
         let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap();
         let mut latency = self
             .rng
@@ -276,7 +285,8 @@ impl Links {
         if self.rng.random_range(0..1_000) < self.weather.loss_per_mille {
             latency += millis(Net::RETRANSMIT) * self.rng.random_range(1..=3);
         }
-        Duration::from_millis(latency)
+        let late = self.late.get(&(from, to)).copied().unwrap_or_default();
+        Duration::from_millis(latency) + late
     }
 
     fn open(&mut self, from: NodeId, to: SocketAddr, now: Duration) -> io::Result<Half> {
@@ -332,10 +342,11 @@ impl Links {
 
     /// Put `data` on a pipe. A reader that has gone never sees it.
     fn send(&mut self, id: u64, data: Bytes, now: Duration) {
-        if self.pipes.get(&id).is_none_or(|pipe| pipe.closed) {
+        let open = self.pipes.get(&id).filter(|pipe| !pipe.closed);
+        let Some((from, to)) = open.map(|pipe| (pipe.from, pipe.to)) else {
             return;
-        }
-        let latency = self.latency();
+        };
+        let latency = self.latency(from, to);
         let Some(pipe) = self.pipes.get_mut(&id) else {
             return;
         };
@@ -352,7 +363,10 @@ impl Links {
 
     fn release_held(&mut self, id: u64, now: Duration) -> usize {
         let backoff = Duration::from_millis(self.rng.random_range(0..400));
-        let resent = now + self.latency() + backoff;
+        let Some((from, to)) = self.pipes.get(&id).map(|pipe| (pipe.from, pipe.to)) else {
+            return 0;
+        };
+        let resent = now + self.latency(from, to) + backoff;
         let Some(pipe) = self.pipes.get_mut(&id) else {
             return 0;
         };

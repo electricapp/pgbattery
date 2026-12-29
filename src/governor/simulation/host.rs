@@ -89,6 +89,8 @@ pub(super) struct Host {
     suspended: Option<Duration>,
     /// When it was last elected.
     led_since: Cell<Duration>,
+    /// The term its Raft was last seen in, and since when.
+    term_since: Cell<(u64, Duration)>,
     start: Start,
 }
 
@@ -133,6 +135,7 @@ impl Host {
             running: None,
             suspended: None,
             led_since: Cell::default(),
+            term_since: Cell::default(),
             start: Start::Up,
             seat,
         }
@@ -354,7 +357,8 @@ impl Host {
             let mut lease = parts.lease.write();
             if lease.is_leader() {
                 let now = lease.now();
-                lease.update_from_raft(true, Some(now));
+                let term = parts.raft.metrics().borrow_watched().current_term;
+                lease.update_from_raft(Some(term), Some(now));
             }
         }
         if self.seat.sabotage == Some(Sabotage::ReturnedLeaseServes) {
@@ -365,11 +369,27 @@ impl Host {
             }
         }
         let committed_mode = parts.cluster_state.read().sync_replication_active;
-        let led_term = {
+        let (term, leads) = {
             let metrics = parts.raft.metrics();
             let metrics = metrics.borrow_watched();
-            (metrics.current_leader == Some(metrics.id)).then_some(metrics.current_term)
+            let leads = metrics.current_leader == Some(metrics.id);
+            (metrics.current_term, leads)
         };
+        let led_term = leads.then_some(term);
+        if self.term_since.get().0 != term {
+            self.term_since.set((term, until));
+        }
+        let held_down_from = match self.seat.sabotage {
+            Some(Sabotage::HoldDownFromTheCampaign) => Some(self.term_since.get().1),
+            Some(Sabotage::HoldDownSparesTheOpen) if self.data.client_writable() => {
+                Some(until.saturating_sub(DEFAULT_LEASE_DURATION))
+            }
+            _ => None,
+        };
+        if let Some(from) = held_down_from.filter(|_| leads) {
+            let since = up.clock.instant(from).into_std();
+            parts.lease.write().hold_down_from(term, since);
+        }
         let lease_valid = parts.lease.read().is_valid();
         let history = &self.seat.history;
         if was_told && lease_valid {
@@ -412,12 +432,13 @@ impl Host {
         let up = self.running.as_ref().filter(|_| self.is_running())?;
         let parts = self.parts()?;
         let _reads_its_clock = up.runtime.enter();
-        let (leads, acked, heard) = {
+        let (term, leads, acked, heard) = {
             let metrics = parts.raft.metrics();
             let metrics = metrics.borrow_watched();
             let leads = metrics.current_leader == Some(metrics.id);
             let acked = metrics.last_quorum_acked.map(|at| at.elapsed());
             (
+                metrics.current_term,
                 leads,
                 acked,
                 metrics.last_leader_contact.map(|at| at.elapsed()),
@@ -435,9 +456,8 @@ impl Host {
             Boundary::CampaignOpens => ago(heard?) + election * 3,
             Boundary::CampaignCloses => ago(heard?) + election * 4,
             Boundary::HoldDownEnds => {
-                let lease = parts.lease.read();
-                let anchor = lease.failover_anchor().filter(|_| leads)?;
-                ago(lease.now().saturating_duration_since(anchor)) + DEFAULT_LEASE_DURATION
+                leads.then_some(())?;
+                now + parts.lease.write().hold_down_left(term)
             }
             Boundary::PeerTimeout => counted(boundary)? + PEER_TIMEOUT,
             Boundary::AsyncFallback => {

@@ -9,18 +9,15 @@ pgbattery	governor::settlement::proofs::more_wal_takes_no_clearance_back	holds	p
 pgbattery	governor::settlement::proofs::a_hand_over_goes_up_and_there_is_one	holds	push
 pgbattery	governor::settlement::proofs::an_answer_is_for_the_term_that_asks	holds	push
 pgbattery	governor::raft::proofs::no_two_nodes_hold_authority_at_once	holds	push
-pgbattery	governor::raft::proofs::a_stalled_governor_extends_no_lease	holds	push
 pgbattery	governor::raft::proofs::no_promise_outlives_the_hold_down	holds	push
-pgbattery	governor::raft::proofs::must_fail_the_anchor_is_from_before_the_term	fails: two nodes hold authority	push
-pgbattery	governor::raft::proofs::a_leader_opens_no_sooner_than_a_lease_after_its_term_began	holds	push
+pgbattery	governor::raft::proofs::must_fail_the_hold_down_runs_from_the_campaign	fails: two nodes hold authority	push
 pgbattery	governor::raft::proofs::a_quorum_is_a_fresh_ack_or_a_sole_voter	holds	push
 pgbattery	governor::lease::proofs::a_lease_ends_one_lease_after_its_quorum_ack	holds	push
 pgbattery	governor::lease::proofs::must_fail_a_lease_runs_from_its_renewal	fails: the lease outlived its ack	push
 pgbattery	governor::lease::proofs::a_follower_relays_only_on_a_promise_that_is_kept	holds	push
 pgbattery	governor::lease::proofs::must_fail_an_answer_counts_from_its_arrival	fails: a follower relayed past the promise	push
-pgbattery	governor::lease::proofs::a_promotion_without_an_anchor_starts_one_now	holds	push
-pgbattery	governor::lease::proofs::a_later_anchor_survives_an_earlier_ones_spending	holds	push
-pgbattery	governor::reconciler::follow::proofs::a_hold_down_lasts_one_lease	holds	push
+pgbattery	governor::lease::proofs::a_term_is_led_from_when_that_was_first_seen	holds	push
+pgbattery	governor::lease::proofs::a_hold_down_lasts_one_lease	holds	push
 pgbattery	governor::fence::proofs::a_lapsed_lease_leaves_no_primary_alone	holds	push
 pgbattery	governor::fence::proofs::an_unread_server_is_closed	holds	push
 pgbattery-supervisor	process::rewind::proofs::a_rewind_reports_exactly_what_it_discards	holds	push

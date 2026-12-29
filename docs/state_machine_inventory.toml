@@ -52,7 +52,7 @@ enums.Unsettled = ["Unseen", "Attached", "Replaying", "NoServer"]
 # Modeled transitions recorded for trace validation (§8).
 enums.SpecEvent = [
   "Raft",
-  "Anchor",
+  "Leads",
   "Open",
   "Writes",
   "Vote",
@@ -154,7 +154,7 @@ ExplainStmt = "the same"
 PostgreSQL = "the database, written as a name rather than a type"
 Database = "from the Database system identifier field of pg_controldata"
 Fence = "from the Fence not applied log line"
-RestampAnchorOnCampaign = "an action in tla/lease_fencing.tla, not Rust"
+AtMostOneLease = "an invariant of tla/lease_fencing.tla, not Rust"
 Stopped = "section 3 PG role model, not a Rust enum"
 Starting = "the same"
 Primary = "the same"
