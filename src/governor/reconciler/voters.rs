@@ -33,8 +33,10 @@ impl SyncQuorum {
     fn of(leader: NodeId, voters: &BTreeSet<NodeId>) -> Self {
         let others = voters.iter().copied().filter(|id| *id != leader);
         let standbys: BTreeSet<NodeId> = others.collect();
+        // One that does not vote takes the place of no voter's copy.
+        let voteless = usize::from(!voters.contains(&leader));
         Self {
-            required: required_sync_standbys(standbys.len()),
+            required: required_sync_standbys(standbys.len() + voteless),
             standbys,
         }
     }
@@ -304,6 +306,18 @@ mod tests {
                     prop_assert!(lacking < majority(voters.len()), "{holders:?} of {voters:?}");
                 }
             }
+        }
+
+        /// A commit is on a majority of the voters. A leader that is none of them,
+        /// elected while its own removal was under way, holds a copy besides.
+        #[test]
+        fn prop_a_commit_is_on_a_majority_of_the_voters(
+            others in prop::collection::btree_set(2u64..=9, 1..8),
+            votes: bool,
+        ) {
+            let voters = if votes { with_leader(others) } else { others };
+            let required = SyncQuorum::of(1, &voters).required;
+            prop_assert_eq!(required + usize::from(votes), majority(voters.len()));
         }
 
         /// Taking a voter out of an even number needs no other list and no
