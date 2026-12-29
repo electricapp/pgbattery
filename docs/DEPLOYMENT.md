@@ -3,9 +3,14 @@
 ## Prerequisites
 
 - Three or more nodes (odd count keeps elections simple).
-- PostgreSQL 13 or newer binaries installed locally; [UPGRADING.md](UPGRADING.md#postgresql-majors)
-  says which majors are tested. The bundled image ships PostgreSQL 18
-  (`ARG PG_MAJOR` in the Dockerfile).
+- pgbattery, either way:
+  - The image `ghcr.io/electricapp/pgbattery:<version>-pg18`, PostgreSQL's own
+    with pgbattery in it, also as `-pg17` and `-pg19`
+    ([In a container](#in-a-container)).
+  - The `pgbattery` binary from the
+    [releases](https://github.com/electricapp/pgbattery/releases), and the
+    programs of PostgreSQL 13 or newer.
+    [UPGRADING.md](UPGRADING.md#postgresql-majors) says which majors are tested.
 - On PostgreSQL 19, some sessions reconnect after a failover that would stay
   open on 18. The gateway's SQL parser (`pg_query` in `Cargo.toml`) knows the
   grammar of 18. A statement that may leave something behind in the session,
@@ -96,6 +101,23 @@ logs who it has not heard from.
 `pgbattery run --bootstrap` founds a cluster of one node without asking anybody.
 Use it once, for a cluster that is to have no other node yet, and never in a
 service's configuration.
+
+### In a container
+
+The image reads `/etc/pgbattery/pgbattery.toml` and keeps everything in
+`/var/lib/postgresql`. Both the configuration and the password file have to be
+readable for its user, `postgres` (uid 999), and the password file for nobody
+else:
+
+```bash
+docker run --detach --name pgbattery --network host --restart unless-stopped \
+  --volume /etc/pgbattery:/etc/pgbattery \
+  --volume pgbattery:/var/lib/postgresql \
+  --env PGPASSFILE=/etc/pgbattery/pgpass \
+  ghcr.io/electricapp/pgbattery:<version>-pg18
+```
+
+It is the same command on every node, as above.
 
 ## Add More Nodes
 

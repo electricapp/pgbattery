@@ -1,0 +1,23 @@
+# The image a release publishes: PostgreSQL's own, with pgbattery in it.
+# scripts/release-image.sh builds and tries it.
+#
+# It is configured in /etc/pgbattery/pgbattery.toml, and keeps everything under
+# /var/lib/postgresql, the home of the user it runs as.
+ARG PG_MAJOR
+FROM postgres:${PG_MAJOR}
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -o postgres -g postgres /etc/pgbattery
+
+COPY --chmod=755 pgbattery /usr/local/bin/pgbattery
+
+USER postgres
+WORKDIR /etc/pgbattery
+
+# Clients, Raft, PostgreSQL for the other nodes, metrics, management.
+EXPOSE 5432 5433 5434 9090 9091
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["pgbattery", "run"]

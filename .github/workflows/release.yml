@@ -7,7 +7,8 @@ name: Release
 # Rekor transparency-log inclusion proof; `pgbattery upgrade` verifies it against
 # the expected OIDC issuer + release-workflow identity, confirming Rekor
 # inclusion (the .sig/.pem remain as a no-Rekor fallback). See
-# src/commands/upgrade/cosign.rs and docs/RELEASING.md.
+# src/commands/upgrade/cosign.rs and docs/RELEASING.md. The Linux binaries also
+# go into images at ghcr.io, one for each PostgreSQL major.
 
 on:
   push:
@@ -84,6 +85,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
             os_name: linux
             arch: x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            os_name: linux
+            arch: aarch64
           # GitHub's last Intel image, supported until August 2027.
           - runner: macos-15-intel
             target: x86_64-apple-darwin
@@ -93,7 +98,6 @@ jobs:
             target: aarch64-apple-darwin
             os_name: macos
             arch: aarch64
-          # TODO: aarch64-unknown-linux-gnu needs a cross toolchain (cross/zig).
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,19 +109,24 @@ jobs:
           toolchain: "1.100.0"
           targets: ${{ matrix.target }}
 
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.os_name == 'linux'
+
+      - name: Build
+        if: matrix.os_name == 'linux'
+        run: scripts/release-binary.sh ${{ matrix.arch }} dist/pgbattery-linux-${{ matrix.arch }}
+
       # remap-path-prefix strips runner paths from the shipped binary: panic
       # locations, tracing callsite metadata, and file!() strings embed
       # absolute paths as data, which `strip` cannot remove.
       - name: Build
+        if: matrix.os_name == 'macos'
         run: |
           RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME/.cargo=/cargo" \
             cargo build --release --locked --bin pgbattery --target ${{ matrix.target }}
-
-      - name: Stage artifact
-        run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/pgbattery" \
-             "dist/pgbattery-${{ matrix.os_name }}-${{ matrix.arch }}"
+             "dist/pgbattery-macos-${{ matrix.arch }}"
 
       # Install cosign by direct download (SHA-pinned + checksum-verified), not
       # an action, so the toolchain is reproducible and audit-pinned. Pinned to
@@ -128,6 +137,7 @@ jobs:
           COSIGN_VERSION="2.4.1"
           case "${{ runner.os }}-${{ runner.arch }}" in
             Linux-X64)   ASSET="cosign-linux-amd64";  SHA="8b24b946dd5809c6bd93de08033bcf6bc0ed7d336b7785787c080f574b89249b" ;;
+            Linux-ARM64) ASSET="cosign-linux-arm64";  SHA="3b2e2e3854d0356c45fe6607047526ccd04742d20bd44afb5be91fa2a6e7cb4a" ;;
             macOS-X64)   ASSET="cosign-darwin-amd64"; SHA="666032ca283da92b6f7953965688fd51200fdc891a86c19e05c98b898ea0af4e" ;;
             macOS-ARM64) ASSET="cosign-darwin-arm64"; SHA="13343856b69f70388c4fe0b986a31dde5958e444b41be22d785d3dc5e1a9cc62" ;;
             *) echo "::error::unsupported runner ${{ runner.os }}-${{ runner.arch }} for cosign"; exit 1 ;;
@@ -190,3 +200,56 @@ jobs:
             "dist/$ASSET.bundle" \
             "dist/$ASSET.sig" \
             "dist/$ASSET.pem" --clobber
+
+  image:
+    name: Image (PostgreSQL ${{ matrix.postgres }}, ${{ matrix.arch }})
+    needs: build
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # push the image to ghcr.io
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [17, 18, 19]
+        arch: [x86_64, aarch64]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      POSTGRES: ${{ matrix.postgres }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build it around the signed binary, run it, push it
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}-pg$POSTGRES-$ARCH"
+          binary="pgbattery-linux-$ARCH"
+          gh release download "$GITHUB_REF_NAME" --pattern "$binary" --dir dist
+          chmod +x "dist/$binary"
+          scripts/release-image.sh "dist/$binary" "$POSTGRES" "$image"
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          docker push "$image"
+
+  image-index:
+    name: Image (PostgreSQL ${{ matrix.postgres }})
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write # name both architectures by one tag
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [17, 18, 19]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      POSTGRES: ${{ matrix.postgres }}
+    steps:
+      - name: Name both architectures by one tag
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}-pg$POSTGRES"
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          docker buildx imagetools create --tag "$image" "$image-x86_64" "$image-aarch64"

@@ -300,13 +300,25 @@ jobs:
       - name: Check benchmarks compile
         run: cargo bench --workspace --no-run --locked
 
+  # What release.yml would publish, short of publishing it.
   build:
-    name: Build
-    runs-on: ubuntu-latest
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     needs: [fmt, clippy, test]
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    env:
+      BINARY: dist/pgbattery-linux-${{ matrix.arch }}
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -324,16 +336,24 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-release-${{ matrix.arch }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Build release
-        run: cargo build --release --verbose --locked
+        run: scripts/release-binary.sh "$ARCH" "$BINARY"
+
+      - name: Start it on an old system
+        run: docker run --rm --volume "$PWD/dist:/dist:ro" debian:10 "/$BINARY" --version
+
+      - name: Build the image and run it
+        run: scripts/release-image.sh "$BINARY" 18 pgbattery:release
 
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pgbattery
-          path: target/release/pgbattery
+          name: pgbattery-linux-${{ matrix.arch }}
+          path: ${{ env.BINARY }}
 
   # The classifier is a deny-list over ~200 statement types, so its correctness
   # cannot be argued from its own arms. This runs candidate SQL in a real

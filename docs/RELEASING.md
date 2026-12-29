@@ -84,7 +84,15 @@ fetches `.sig`/`.pem` when the `.bundle` is absent (HTTP 404).
 3. immediately runs `cosign verify-blob` (both the detached pair and the
    `--bundle`) against this repo's issuer + workflow identity (a broken signature
    or Rekor proof fails the release here, not at upgrade time),
-4. uploads the binary + `.sha256` + `.bundle` + `.sig` + `.pem` to the release.
+4. uploads the binary + `.sha256` + `.bundle` + `.sig` + `.pem` to the release,
+5. puts each Linux binary into an image on PostgreSQL 17, 18 and 19
+   (`Dockerfile.release`), has that image take a write, and pushes it to
+   `ghcr.io/electricapp/pgbattery:<version>-pg<major>`.
+
+`ci.yml` builds the Linux binaries the same way on every push
+(`scripts/release-binary.sh`), starts them on an old Debian, and builds and runs
+the image (`scripts/release-image.sh`). GitHub keeps a new package private: after
+the first release, make it public once, under the package's settings.
 
 There is **no `MINISIGN_SECRET_KEY` (or any signing secret) to configure** — the
 only requirement is the `id-token: write` permission, already granted to the
