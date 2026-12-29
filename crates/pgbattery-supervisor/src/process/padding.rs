@@ -83,6 +83,10 @@ impl Supervisor {
 }
 
 #[cfg(test)]
+#[path = "../../tests/ports/mod.rs"]
+mod ports;
+
+#[cfg(test)]
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -205,11 +209,10 @@ mod tests {
     };
 
     fn real_node(dir: &Path, node_id: u64) -> Supervisor {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let config = SupervisorConfig {
             pg_bin_dir: std::env::var_os("PGBATTERY_PG_BIN_DIR").unwrap().into(),
             pg_data_dir: dir.join(format!("node{node_id}")),
-            pg_port: free.local_addr().unwrap().port(),
+            pg_port: ports::for_a_server(),
             pg_user: "postgres".to_string(),
             wal_level: WalLevel::Replica,
             node_id,

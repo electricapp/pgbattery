@@ -9,7 +9,9 @@
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 
-use std::net::{SocketAddr, TcpListener};
+mod ports;
+
+use std::net::SocketAddr;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,8 +34,7 @@ const NEXT_LIST: &str = "FIRST 1 (pgbattery_node_2)";
 /// A node without a database, and where its server will listen.
 fn node(dir: &tempfile::TempDir, node_id: u64) -> (Supervisor, SocketAddr) {
     let bin = std::env::var("PGBATTERY_PG_BIN_DIR").expect("PGBATTERY_PG_BIN_DIR is not set");
-    let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let address = free.local_addr().unwrap();
+    let address = SocketAddr::from(([127, 0, 0, 1], ports::for_a_server()));
     let config = SupervisorConfig {
         pg_bin_dir: bin.into(),
         pg_data_dir: dir.path().join(format!("node{node_id}")),

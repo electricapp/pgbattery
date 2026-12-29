@@ -11,7 +11,9 @@
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 
-use std::net::{SocketAddr, TcpListener};
+mod ports;
+
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
@@ -55,10 +57,7 @@ struct Pair {
 
 fn config(dir: &Path, node_id: u64) -> SupervisorConfig {
     let bin = std::env::var("PGBATTERY_PG_BIN_DIR").expect("PGBATTERY_PG_BIN_DIR is not set");
-    let port = TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|free| free.local_addr())
-        .unwrap()
-        .port();
+    let port = ports::for_a_server();
     let pg_data_dir = dir.join(format!("node{node_id}"));
     std::fs::create_dir(&pg_data_dir).unwrap();
     SupervisorConfig {

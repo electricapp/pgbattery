@@ -8,7 +8,8 @@
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 
-use std::net::TcpListener;
+mod ports;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,18 +19,16 @@ use pgbattery_supervisor::{BackupManager, InMemory, Supervisor, SupervisorConfig
 /// An empty server that takes writes, and the backups in `dir` as it sees them.
 async fn server(dir: &Path, node_id: u64, compress: bool) -> (Supervisor, BackupManager) {
     let bin = std::env::var("PGBATTERY_PG_BIN_DIR").expect("PGBATTERY_PG_BIN_DIR is not set");
-    let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let config = SupervisorConfig {
         pg_bin_dir: bin.into(),
         pg_data_dir: dir.join(format!("node{node_id}")),
-        pg_port: free.local_addr().unwrap().port(),
+        pg_port: ports::for_a_server(),
         pg_user: "postgres".to_string(),
         wal_level: WalLevel::Replica,
         node_id,
         pg_auth_mode: PgAuthMode::Trust,
         wal_archive_dir: None,
     };
-    drop(free);
     let backups = BackupManager::new(
         BackupConfig {
             enabled: true,
