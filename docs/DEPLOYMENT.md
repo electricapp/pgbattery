@@ -77,6 +77,35 @@ For mutating commands (`cluster promote/remove`, `backup restore`, etc.), set:
 export PGBATTERY_MANAGEMENT_API_TOKEN=<long-random-secret>
 ```
 
+## Restart Policy
+
+A node ends its own process when that is the safe thing to do: its PostgreSQL
+died, its disk hangs, or it was stopped (`SIGSTOP`) for five seconds. Have your
+service manager start it again: `Restart=always` under systemd, or
+`restart: unless-stopped` in Compose. In a container, run it under an init
+(`docker run --init`, `init: true`), since process 1 cannot be killed from
+inside.
+
+## Connecting Applications
+
+Each node's gateway leads to the current leader, so an application may connect
+to any of them. Name all of them, the nearest first, and give each a time limit:
+
+```
+host=node1,node2,node3 port=5432 dbname=app connect_timeout=2 tcp_user_timeout=5000
+```
+
+| Setting                 | What it is for                                                                                                                                    |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `host=a,b,c`            | A node that is down is skipped.                                                                                                                   |
+| `connect_timeout=2`     | libpq applies it to each host in turn, so one that takes the connection and says nothing is skipped too.                                          |
+| `tcp_user_timeout=5000` | Ends an open connection to a machine that no longer answers at all. Without it that can take many minutes.                                        |
+| A time limit per query  | The only thing that helps while a machine or container is frozen and its kernel still answers. Set it in the driver, longer than any query takes. |
+
+A driver may apply its connection timeout to all hosts together, as asyncpg does.
+Then a first host that says nothing uses it up: after a timeout, connect to the
+next host by itself.
+
 ## TLS (Optional)
 
 Set the following keys in the config:

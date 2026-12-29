@@ -20,6 +20,7 @@ pub mod config;
 pub mod error;
 pub mod gateway;
 pub mod governor;
+pub mod guard;
 pub mod observability;
 pub(crate) mod startup;
 pub mod supervisor;

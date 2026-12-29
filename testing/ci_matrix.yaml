@@ -65,6 +65,7 @@
         "standby-elected-after-leader-dies-mid-load",
         "follower-gateway-deposed-primary",
         "status-names-the-fault",
+        "stopped-pgbattery-frees-its-clients",
         "trace-validation",
         "rewind-refused-on-data-loss-risk",
         "rewind-past-recycled-wal"
@@ -285,7 +286,7 @@
         "W1",
         "V1"
       ],
-      "description": "SIGSTOP the leader's pgbattery to simulate a hang, wait for the others to elect past it, SIGCONT it, and verify the cluster reconverges to exactly one leader with no data damage: the 100 rows acknowledged before the freeze are all still present exactly once, and the healed cluster commits a fresh batch. Reconvergence alone would also be reported by a cluster that promoted a replica missing the pre-freeze writes.",
+      "description": "SIGSTOP the leader's pgbattery, and by the same name its guard, which would kill it, to simulate a hang, wait for the others to elect past it, SIGCONT it, and verify the cluster reconverges to exactly one leader with no data damage: the 100 rows acknowledged before the freeze are all still present exactly once, and the healed cluster commits a fresh batch. Reconvergence alone would also be reported by a cluster that promoted a replica missing the pre-freeze writes.",
       "actions": [
         {
           "type": "record_leader",
@@ -4681,6 +4682,25 @@
           "type": "cmd",
           "cmd": "testing/named_faults.py",
           "timeout_sec": 900
+        }
+      ]
+    },
+    {
+      "id": "stopped-pgbattery-frees-its-clients",
+      "contracts": ["V1"],
+      "description": "The kernel keeps the sockets of a stopped process open, so a client connected through the leader would wait for as long as its pgbattery is stopped, though another node has long taken over. Only the leader's pgbattery is stopped here, under a client in the middle of a query, and nobody resumes it: its guard has to kill it, the client has to see its connection end, and the node has to come back into a whole cluster.",
+      "actions": [
+        {
+          "type": "wait_cluster",
+          "nodes": 3,
+          "leaders": 1,
+          "timeout_sec": 90,
+          "min_healthy_replicas": 2
+        },
+        {
+          "type": "cmd",
+          "cmd": "testing/stopped_node.py",
+          "timeout_sec": 600
         }
       ]
     },

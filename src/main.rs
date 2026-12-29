@@ -13,6 +13,15 @@ use pgbattery::commands::{
 /// Default config path searched when `--config` is not given (see `Config::load`).
 const DEFAULT_CONFIG_PATH: &str = "pgbattery.toml";
 
+/// Have a guard watch over this process while it is a node. Without one it
+/// serves all the same.
+fn guard_this_node() {
+    let guarded = std::env::current_exe().and_then(pgbattery::guard::watch_over_this_process);
+    if let Err(e) = guarded {
+        eprintln!("Nothing will end this node should it be stopped: {e}");
+    }
+}
+
 /// Load config with errors framed for humans.
 ///
 /// A missing file is reported as "no config file" without leaking the
@@ -47,6 +56,10 @@ fn load_config(path: Option<&str>) -> Result<Config> {
 }
 
 fn main() -> Result<()> {
+    if pgbattery::guard::is_this_process() {
+        pgbattery::guard::run();
+        return Ok(());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -113,6 +126,9 @@ async fn run() -> Result<()> {
                 one_of_two,
                 accept_write_loss,
             };
+            if write_config.is_none() {
+                guard_this_node();
+            }
             run_join(told, node_id, write_config, cli.config).await
         }
         Commands::Init {
@@ -299,6 +315,7 @@ async fn run() -> Result<()> {
             // rewrite its pg_bin_dir / pg_data_dir keys.
             let config_path =
                 std::path::PathBuf::from(cli.config.as_deref().unwrap_or(DEFAULT_CONFIG_PATH));
+            guard_this_node();
             App::new(config)
                 .with_config_path(Some(config_path))
                 .run(bootstrap)

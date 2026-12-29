@@ -25,6 +25,6 @@ pub use process::{
     CommitsWait, Deposal, FollowTerms, Followed, GivenUpStore, InMemory, LineageTerm, NO_STANDBY,
     PostmasterState, ReplicationStat, ReplicationState, ServerGuard, SettledWal, Supervisor,
     SupervisorConfig, SyncState, TimelineInfo, Timelines, WalHistory, data_dir,
-    read_system_identifier,
+    kill_with_all_it_started, read_system_identifier,
 };
 pub use session::{FenceSession, LivenessProbe, PgWriteState, ReadOnlyGuc, one_statement};

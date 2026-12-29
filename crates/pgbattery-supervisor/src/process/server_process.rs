@@ -78,6 +78,27 @@ impl Drop for ServerGuard {
     }
 }
 
+/// Kill `top` and all that descends from it, but this process.
+///
+/// Each is stopped before its children are read, so it starts no more of them.
+/// The last found die first: a server's backends before its postmaster, which
+/// could still answer a commit, and `top` after all of them, or whoever starts
+/// it again would meet its old server.
+pub fn kill_with_all_it_started(top: Pid) {
+    let this = rustix::process::getpid();
+    let mut found = vec![top];
+    let mut read = 0;
+    while let Some(parent) = found.get(read).copied() {
+        signal(parent, Signal::STOP);
+        let children = children_of(Path::new("/proc"), parent).into_iter();
+        found.extend(children.filter(|child| *child != this));
+        read += 1;
+    }
+    for process in found.into_iter().rev() {
+        signal(process, Signal::KILL);
+    }
+}
+
 /// Whether `pid` is a child of this process that has not exited. One that was
 /// reaped is none, whoever has its pid now. macOS names a stopped one unasked.
 fn still_runs(pid: Pid) -> bool {
@@ -158,6 +179,30 @@ mod tests {
 
     fn state_of(server: &ServerProcess) -> Pid {
         server.0.lock().unwrap().postmaster.unwrap()
+    }
+
+    /// A node, the server it runs and one of its backends. Without `/proc`
+    /// only the first is found.
+    #[tokio::test]
+    async fn all_that_a_process_started_dies_with_it() {
+        let mut node = Command::new("sh")
+            .args(["-c", "sh -c 'tail -f /dev/null & echo $!; wait' & wait"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut said = BufReader::new(node.stdout.take().unwrap()).lines();
+        said.next_line().await.unwrap().unwrap();
+        let pid = Pid::from_raw(i32::try_from(node.id().unwrap()).unwrap()).unwrap();
+
+        kill_with_all_it_started(pid);
+        assert!(!node.wait().await.unwrap().success());
+        if cfg!(target_os = "linux") {
+            // Both others hold the pipe for as long as they live.
+            assert_eq!(said.next_line().await.unwrap(), None);
+        } else {
+            rustix::process::kill_process_group(pid, Signal::KILL).unwrap();
+        }
     }
 
     /// Whoever has the pid of a postmaster that was reaped is left alone.

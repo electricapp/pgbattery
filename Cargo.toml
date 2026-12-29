@@ -96,8 +96,8 @@ pg_query = "18"
 openraft = { version = "0.10", default-features = false, features = ["serde", "type-alias"] }
 openraft-rt-tokio = "0.10"
 
-# Free disk space, without unsafe code
-rustix = { version = "1", features = ["fs"] }
+# Free disk space, and the guard's signals, without unsafe code
+rustix = { version = "1", features = ["fs", "process"] }
 
 # Storage (Pure Rust, ACID)
 redb = "5"

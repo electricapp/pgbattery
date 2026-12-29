@@ -50,8 +50,8 @@ pub use list_in_force::CommitsWait;
 pub(crate) use locks::{LockOwner, lock_owner, lock_pid};
 pub use postmaster::PostmasterState;
 pub use replication::{ReplicationStat, ReplicationState, SyncState};
-pub use server_process::ServerGuard;
 pub(crate) use server_process::ServerProcess;
+pub use server_process::{ServerGuard, kill_with_all_it_started};
 pub use settle::{NO_STANDBY, SettledWal};
 pub use standing::WalHistory;
 
