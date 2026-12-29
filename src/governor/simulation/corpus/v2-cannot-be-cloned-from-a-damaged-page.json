@@ -1,0 +1,5 @@
+{
+  "broke": "V2: node 1 loses the end of its WAL and has to be cloned, and node 2, which leads then, has a damaged page. pg_basebackup checks every page and fails at that one, each time, so node 1 stayed out for as long as node 2 led. A leader that has met a damaged page hands over to a standby that has none, and is cloned itself.",
+  "planted": ["DamageIsKept", "V2"],
+  "schedule": {"over_ms":2600,"quorum":[2,3],"strikes":[[400,{"Storage":[2,{"SpoiltPage":{"back":2}}]},0],[2600,{"Storage":[1,{"SpoiltWal":{"lost":21}}]},1]]}
+}

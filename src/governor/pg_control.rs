@@ -126,6 +126,12 @@ pub trait PgControl: Send + Sync {
     /// How many `sync` standbys have flushed this primary's WAL up to `end`.
     fn sync_standbys_holding(&self, end: u64) -> impl Future<Output = Result<usize>> + Send;
 
+    /// Whether a page of this server's fails its checksum, as far as is known.
+    fn is_damaged(&self) -> impl Future<Output = Result<bool>> + Send;
+
+    /// The same of the server at `peer`; `None` if it did not say.
+    fn is_peer_damaged(&self, peer: SocketAddr) -> impl Future<Output = Option<bool>> + Send;
+
     /// `pg_stat_replication`, one row per connected standby.
     ///
     /// Feeds the healthy-voter count and therefore the async-fallback decision,
@@ -347,6 +353,14 @@ impl PgControl for crate::supervisor::Supervisor {
         Self::sync_standbys_holding(self, end).await
     }
 
+    async fn is_damaged(&self) -> Result<bool> {
+        Self::is_damaged(self).await
+    }
+
+    async fn is_peer_damaged(&self, peer: SocketAddr) -> Option<bool> {
+        Self::is_peer_damaged(self, peer).await
+    }
+
     async fn get_replication_stats(&self) -> Result<Vec<crate::supervisor::ReplicationStat>> {
         Self::get_replication_stats(self).await
     }
@@ -469,6 +483,8 @@ pub struct ModelPg {
     pub given_up: Option<WalEnd>,
     /// It is between two databases, with nothing on record.
     pub no_database: bool,
+    /// The servers that have a damaged page, this one by the unspecified address.
+    pub damaged: Vec<SocketAddr>,
     // Behind a `Mutex` because the commands that change them take `&self`,
     // like their real counterparts. `pub(crate)` only so `..Default::default()`
     // works at the call sites; construct them through the builders below.
@@ -508,6 +524,7 @@ impl Default for ModelPg {
             leader_not_ready: false,
             given_up: None,
             no_database: false,
+            damaged: Vec::new(),
             readonly: std::sync::Mutex::new(false),
             sync_names: std::sync::Mutex::new(None),
             slots: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -834,6 +851,14 @@ impl PgControl for ModelPg {
         } else {
             self.sync_standbys
         })
+    }
+
+    async fn is_damaged(&self) -> Result<bool> {
+        Ok(self.damaged.iter().any(|at| at.ip().is_unspecified()))
+    }
+
+    async fn is_peer_damaged(&self, peer: SocketAddr) -> Option<bool> {
+        Some(self.damaged.contains(&peer))
     }
 
     async fn get_replication_stats(&self) -> Result<Vec<crate::supervisor::ReplicationStat>> {

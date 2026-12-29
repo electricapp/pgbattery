@@ -76,8 +76,11 @@ pub(super) enum Ask {
     },
     /// Where the primary's WAL ends, and the way it came there.
     History,
-    /// The primary's directory, for a rewind.
-    Directory,
+    /// The primary's directory, for a rewind, or for a clone, whose every page is
+    /// `checked`.
+    Directory { checked: bool },
+    /// Whether the server, whatever its role, knows of a damaged page.
+    Damage,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -95,6 +98,8 @@ enum Answer {
         wal: Wal,
         newest_history: u32,
     },
+    /// Whether a page fails its checksum, as a clone finds or was found before.
+    Damaged(bool),
     /// Not a primary, or not on its history.
     Refused,
 }
@@ -125,6 +130,8 @@ pub(super) struct Postgres {
     pub(super) redo: u64,
     /// The rows on damaged pages.
     pub(super) bad_pages: BTreeSet<Key>,
+    /// Whether this directory is marked for one.
+    marked_damaged: bool,
     pub(super) server: Option<Server>,
     /// Whether its last server shut down. A primary that did not comes up as a
     /// standby of nobody.
@@ -157,6 +164,8 @@ pub(super) struct Server {
     waiting: Vec<Commit>,
     /// Whether they do: the checkpointer has read that there is a sync list.
     commits_wait: bool,
+    /// Whether it has met a damaged page, in a query or a clone.
+    met_damage: bool,
     started: Duration,
     wal_moved: Arc<Notify>,
     /// The timeline this standby's receiver is streaming, if it is.
@@ -210,6 +219,11 @@ impl Server {
 impl Postgres {
     fn is_primary(&self) -> bool {
         self.server.is_some() && !self.standby
+    }
+
+    fn knows_of_damage(&self) -> bool {
+        let met = |server: &Server| server.met_damage;
+        self.marked_damaged || self.server.as_ref().is_some_and(met)
     }
 
     /// Whether its next start is that of a primary that crashed.
@@ -320,6 +334,7 @@ impl DataDirectory {
             slots: HashSet::new(),
             redo: 0,
             bad_pages: BTreeSet::new(),
+            marked_damaged: false,
             server: None,
             shut_down: true,
             exited: false,
@@ -349,6 +364,7 @@ impl DataDirectory {
         pg.shut_down = true;
         pg.said = None;
         pg.bad_pages.clear();
+        pg.marked_damaged = false;
         pg.wal_end() < held
     }
 
@@ -608,6 +624,7 @@ impl Pg {
             clients: Clients::new(self.sabotage),
             waiting: Vec::new(),
             commits_wait: !pg.sync_names.is_empty(),
+            met_damage: false,
             started: self.clock.elapsed(),
             wal_moved: Arc::new(Notify::new()),
             streaming: None,
@@ -675,10 +692,15 @@ impl Pg {
             return self.serve_client(connection, stream).await;
         }
         let answer = {
-            let pg = self.data.0.lock();
+            let mut pg = self.data.0.lock();
             match ask {
+                Ask::Damage => Answer::Damaged(pg.knows_of_damage()),
                 _ if !pg.is_primary() => Answer::Refused,
-                Ask::Directory => Answer::Directory {
+                Ask::Directory { checked: true } if !pg.bad_pages.is_empty() => {
+                    pg.server.as_mut().unwrap().met_damage = true;
+                    Answer::Damaged(true)
+                }
+                Ask::Directory { .. } => Answer::Directory {
                     wal: pg.wal.clone(),
                     newest_history: pg.newest_history,
                 },
@@ -1015,13 +1037,20 @@ impl Pg {
         diverged: bool,
         mut deposed: Deposal,
     ) -> Result<Followed> {
-        {
+        let (diverged, streams) = {
             let mut pg = self.data.0.lock();
-            if pg.standby {
+            // A copy of its own would keep the damaged page.
+            let diverged = diverged && !pg.marked_damaged;
+            let server = pg.server.as_ref();
+            let streams = pg.standby
+                && pg.upstream == Some(leader)
+                && server.is_some_and(|server| server.streaming.is_some());
+            if pg.standby && !streams {
                 // What it confirms from here on the clone might not have.
                 self.follow(&mut pg, None);
             }
-        }
+            (diverged, streams)
+        };
         let takes_ms = if diverged && self.shares_blocks {
             self.copy_ms / 100..self.copy_ms / 10
         } else {
@@ -1034,10 +1063,12 @@ impl Pg {
             deposed = Deposal::never();
         }
         self.history.begins(self.node, Situation::CloneCutShort);
-        self.history.clones(self.node, Some(node_at(leader)));
+        if !streams {
+            self.history.clones(self.node, Some(node_at(leader)));
+        }
         let copied = tokio::select! {
             biased;
-            copied = self.copy_whole(leader, takes_ms) => Some(copied),
+            copied = self.copy_whole(leader, diverged, takes_ms) => Some(copied),
             () = deposed.comes() => None,
         };
         self.history.clones(self.node, None);
@@ -1061,7 +1092,10 @@ impl Pg {
             pg.wal = wal;
             pg.newest_history = newest_history;
             pg.redo = pg.wal.end().lsn;
-            pg.bad_pages.clear();
+            if !diverged {
+                pg.bad_pages.clear();
+                pg.marked_damaged = false;
+            }
             pg.given_up = None;
             pg.crashed = false;
             pg.recovered_from = None;
@@ -1077,8 +1111,18 @@ impl Pg {
     }
 
     /// The leader's directory once it is copied, with all the WAL that came
-    /// meanwhile. Refused if it is short of where that ended before.
-    async fn copy_whole(&self, leader: SocketAddr, takes_ms: Range<u64>) -> Result<(Wal, u32)> {
+    /// meanwhile. Refused if it is short of where that ended before, and if a
+    /// page of it is damaged: `pg_basebackup` checks each and fails as it ends.
+    /// A node that `diverged` takes only what differs, unchecked.
+    ///
+    /// A node that streams confirms commits until the copy is made. What came
+    /// meanwhile is fetched after that.
+    async fn copy_whole(
+        &self,
+        leader: SocketAddr,
+        diverged: bool,
+        takes_ms: Range<u64>,
+    ) -> Result<(Wal, u32)> {
         let gone = || Error::Postgres("model: clone source gone".to_string());
         let had = self.ask(leader, Ask::History, LEADER_PROBE).await;
         let Some(Answer::History { end: had, .. }) = had else {
@@ -1086,7 +1130,24 @@ impl Pg {
         };
         self.copy_from(leader, takes_ms).await?;
         self.disk.takes_writes().await?;
-        match self.ask(leader, Ask::Directory, PEER_TIMEOUT).await {
+        {
+            let mut pg = self.data.0.lock();
+            if pg.standby && !diverged {
+                self.follow(&mut pg, None);
+            }
+        }
+        let checked = !diverged;
+        let directory = Ask::Directory { checked };
+        match self.ask(leader, directory, PEER_TIMEOUT).await {
+            Some(Answer::Damaged(_)) => {
+                self.log(format_args!(
+                    "cannot clone node{}: a page of it is damaged",
+                    node_at(leader)
+                ));
+                Err(Error::Postgres(
+                    "model: checksum error occurred".to_string(),
+                ))
+            }
             Some(Answer::Directory {
                 wal,
                 newest_history,
@@ -1148,7 +1209,9 @@ impl Pg {
         let Some(Answer::Directory {
             wal,
             newest_history,
-        }) = self.ask(leader, Ask::Directory, PEER_TIMEOUT).await
+        }) = self
+            .ask(leader, Ask::Directory { checked: false }, PEER_TIMEOUT)
+            .await
         else {
             {
                 let mut pg = self.data.0.lock();
@@ -1354,6 +1417,9 @@ impl PgControl for Pg {
             .await?;
         let streams = |on| streaming.is_some_and(|streaming| !by_timeline || streaming == on);
         if standby && following.is_some_and(streams) {
+            if self.is_damaged().await? && self.is_peer_damaged(leader).await == Some(false) {
+                return self.clone_beside(leader, false, deposed).await;
+            }
             return Ok(Followed::Settled);
         }
         let Some(Answer::History { left, end }) =
@@ -1548,6 +1614,24 @@ impl PgControl for Pg {
             (!committing).then(|| pg.wal.end().lsn)
         })
         .await
+    }
+
+    async fn is_damaged(&self) -> Result<bool> {
+        if self.sabotage == Some(Sabotage::DamageIsKept) {
+            return Ok(false);
+        }
+        self.query(|pg| {
+            pg.marked_damaged = pg.knows_of_damage();
+            pg.marked_damaged
+        })
+        .await
+    }
+
+    async fn is_peer_damaged(&self, peer: SocketAddr) -> Option<bool> {
+        match self.ask(peer, Ask::Damage, LEADER_PROBE).await? {
+            Answer::Damaged(damaged) => Some(damaged),
+            _ => None,
+        }
     }
 
     async fn sync_standbys_holding(&self, end: u64) -> Result<usize> {

@@ -55,13 +55,19 @@ pub(super) struct Succession {
     /// Whether this leader keeps its lease. The link that is too slow for that
     /// is as slow for what it would confirm to a successor.
     pub(super) steady: bool,
+    /// Who has a damaged page or may have, if this leader hands over for its own.
+    /// They confirm commits as any other. For want of standbys one may lead.
+    pub(super) damaged: BTreeSet<NodeId>,
+    /// Whether this leader lacks the standbys its commits wait for.
+    pub(super) waits: bool,
 }
 
 impl Succession {
     /// Who may take over. Of a primary only a standby has all it wrote.
     pub(super) fn candidates(&self) -> Vec<NodeId> {
         let others = self.others.keys().copied();
-        others.filter(|id| self.does_its_part(*id)).collect()
+        let may = |id: &NodeId| self.does_its_part(*id) && !self.damaged.contains(id);
+        others.filter(may).collect()
     }
 
     /// Whether `voter` streams from this leader, if anybody can.
@@ -77,6 +83,9 @@ impl Succession {
     /// This leader counts if it is steady: it has all the candidate has, or is
     /// cloned from it. One that could confirm and does not stream here is busy,
     /// with a clone or with WAL it has yet to replay, and would be there too.
+    ///
+    /// From a leader that has a damaged page and lacks standbys itself any good
+    /// one does better: a node that has to be cloned can be, from there alone.
     fn does_better(
         &self,
         candidate: NodeId,
@@ -90,7 +99,8 @@ impl Succession {
             _ => there.contains(voter) && !busy(voter),
         };
         let majority = |set: &BTreeSet<NodeId>| 2 * set.iter().filter(counts).count() > set.len();
-        self.voter_sets.iter().all(majority)
+        let nobody_is_cloned_here = self.waits && !self.damaged.is_empty();
+        nobody_is_cloned_here || self.voter_sets.iter().all(majority)
     }
 }
 
@@ -121,7 +131,9 @@ pub(super) async fn look_for_one<F: Future<Output = bool>>(
             ?here,
             ?there,
             primary = succession.streaming.is_some(),
-            "This leader can acknowledge nothing, and a voter could; yielding leadership"
+            damaged = ?succession.damaged,
+            "This leader can acknowledge nothing or has a damaged page, and a voter does better; \
+             yielding leadership"
         );
         metrics::counter!("pgbattery_leadership_yields_attempted").increment(1);
         tried = true;
@@ -149,6 +161,8 @@ mod tests {
             others: (2..=voters).map(|id| (id, addr)).collect(),
             streaming: streaming.map(|ids| ids.iter().copied().collect()),
             steady: true,
+            damaged: BTreeSet::new(),
+            waits: false,
         }
     }
 
@@ -200,6 +214,29 @@ mod tests {
         three.steady = false;
         assert!(!does_better(&three, 3, &[3], &[]));
         assert!(does_better(&three, 3, &[3], &[2]));
+    }
+
+    /// Node 2 has a damaged page as well. It does not lead for it, and confirms
+    /// what node 3 writes.
+    #[test]
+    fn who_has_a_damaged_page_confirms_and_does_not_lead_for_one() {
+        let mut three = led_by_1(3, Some(&[2, 3]));
+        three.damaged = BTreeSet::from([1, 2]);
+        assert_eq!(three.candidates(), [3]);
+        three.steady = false;
+        assert!(does_better(&three, 3, &[2, 3], &[2]));
+    }
+
+    /// Nodes 4 and 5 are dead, and node 3 has to be cloned: from node 1, which has
+    /// a damaged page, it never can be.
+    #[test]
+    fn a_damaged_leader_without_its_standbys_makes_way_for_any_good_one() {
+        let mut five = led_by_1(5, Some(&[2]));
+        assert!(!does_better(&five, 2, &[2, 3], &[3]));
+        five.damaged = BTreeSet::from([1]);
+        assert!(!does_better(&five, 2, &[2, 3], &[3]), "it serves as it is");
+        five.waits = true;
+        assert!(does_better(&five, 2, &[2, 3], &[3]));
     }
 
     /// A joint membership elects by a majority of each set.

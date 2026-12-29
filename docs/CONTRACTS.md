@@ -234,7 +234,12 @@ long, and the leader's log names the voter and what it answered (`Replaying`).
 
 Nor does the time count in which a node that the majority needs is copying its
 database. That takes as long as the database is large, and until it is done the
-node can acknowledge nothing.
+node can acknowledge nothing. One that streams from the leader, and is rebuilt
+for a damaged page, goes on acknowledging meanwhile.
+
+And if every running node that has all acknowledged writes has a damaged page, a
+node that has to be copied cannot be. Which of them to give up is an operator's
+to say (`docs/RUNBOOK.md` §11).
 
 A leader can also be cut off from the standbys its commits wait for, and keep its
 lease by a voter that streams nothing. It hands over after 10 seconds, to a
@@ -254,6 +259,11 @@ A node that falls behind or whose data directory is corrupted must
 automatically resync from the leader (via pg_basebackup) and rejoin the cluster
 without operator intervention. It needs room for a second copy: its own stays
 until the new one is whole (W1).
+
+A page that fails its checksum is such corruption. A standby that has met one is
+rebuilt. A leader hands over to a standby that has none, and is rebuilt then. A
+page that nobody has read is not known to be damaged. If nobody has a good copy
+of everything, V1 says what follows.
 
 **Violation**: node never rejoins after corruption or extended partition.
 

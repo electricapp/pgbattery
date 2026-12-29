@@ -12,6 +12,7 @@
 //! waits on this lock.
 
 mod clearance;
+mod damaged;
 pub(crate) mod follow;
 mod management;
 mod opening;
@@ -570,7 +571,8 @@ impl NodeReconciler {
         let without = !opens && (out.start_failed || held_for >= WITHOUT_PRIMARY);
         if view.is_leader() && (without || unsteady_for >= UNSTEADY) {
             let streaming = opens.then(|| self.replicas.streamed_within(WITHOUT_STANDBYS, now));
-            out.propose(view, self.look_for_successor(view, streaming));
+            let from = self.succession_from(view, streaming);
+            out.propose(view, Effect::LookForSuccessor(from));
         }
 
         let required = required_sync_standbys(peer_voter_names(&view.voters, self.node_id).len());
@@ -751,19 +753,21 @@ impl NodeReconciler {
         false
     }
 
-    /// Look for a voter that does better than this leader, from which
+    /// What this leader knows, to look for a voter that does better. From it
     /// `streaming` stream: `None` if it has no primary.
-    fn look_for_successor(&self, view: &View, streaming: Option<BTreeSet<NodeId>>) -> Effect {
+    fn succession_from(&self, view: &View, streaming: Option<BTreeSet<NodeId>>) -> Succession {
         let state = self.cluster_state.read();
         let others = view.raft_voters.iter().filter(|id| **id != self.node_id);
         let others = others.filter_map(|id| Some((*id, state.nodes.get(id)?.raft_addr)));
-        Effect::LookForSuccessor(Succession {
+        Succession {
             leader: self.node_id,
             voter_sets: view.voter_sets.clone(),
             others: others.collect(),
             streaming,
             steady: self.lease.read().unsteady_for() < UNSTEADY,
-        })
+            damaged: BTreeSet::new(),
+            waits: false,
+        }
     }
 
     /// The leader's duties over its primary: slots, the sync list, and
@@ -855,10 +859,15 @@ impl NodeReconciler {
         #[allow(clippy::cast_precision_loss, reason = "small voter count")]
         metrics::gauge!("pgbattery_sync_standbys").set(if listed { streaming as f64 } else { 0.0 });
         // A new leader's followers have yet to re-point.
-        if plan == SyncPlan::FullList && !committed_async && held_for >= WITHOUT_STANDBYS {
+        if held_for >= WITHOUT_STANDBYS {
             let streaming = self.replicas.streamed_within(WITHOUT_STANDBYS, now);
-            if streaming.iter().filter(|id| counted.contains(id)).count() < required {
-                out.propose(view, self.look_for_successor(view, Some(streaming)));
+            let confirm = streaming.iter().filter(|id| counted.contains(id)).count();
+            let waits = plan == SyncPlan::FullList && confirm < required;
+            let for_damage = self.hand_over_for_damage(pg, view, &streaming, waits).await;
+            let looks = waits && !committed_async;
+            let for_standbys = || looks.then(|| self.succession_from(view, Some(streaming)));
+            if let Some(from) = for_damage.or_else(for_standbys) {
+                out.propose(view, Effect::LookForSuccessor(from));
             }
         }
         let fell_back = committed_async && plan == SyncPlan::AsyncFallback;
@@ -1468,7 +1477,7 @@ mod tests {
     use crate::governor::lease::LeaseState;
     use crate::governor::pg_control::{MODEL_WAL_END, ModelOp, ModelPg};
     use crate::governor::settlement::Unsettled;
-    use crate::governor::state_machine::FEATURE_LEVEL;
+    use crate::governor::state_machine::{FEATURE_LEVEL, NodeInfo, NodeRole};
     use crate::governor::voter_change::Asked;
     use crate::supervisor::{ReplicationStat, ReplicationState, SyncState};
     use pgbattery_core::WalEnd;
@@ -2835,9 +2844,63 @@ mod tests {
             ..ModelPg::default()
         };
         let out = node.pass(&mut pg, &leading()).await;
-        let looks = node.look_for_successor(&leading(), None);
+        let looks = Effect::LookForSuccessor(node.succession_from(&leading(), None));
         assert!(out.effects.contains(&looks), "{:?}", out.effects);
         assert!(!node.clearance.following.read().serves);
+    }
+
+    /// Only a standby that says it has none may lead for a damaged page. Without
+    /// one the leader stays: clients read what they can.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_with_a_damaged_page_looks_for_a_standby_without_one() {
+        let pg_addr = |id: u8| SocketAddr::from(([10, 0, 0, id], 5_434));
+        let myself = SocketAddr::from(([0, 0, 0, 0], 0));
+        let stat = |id: NodeId| ReplicationStat {
+            application_name: format!("pgbattery_node_{id}"),
+            ..node_2_has_it_all()
+        };
+        for (damaged, others) in [
+            (vec![], None),
+            (vec![pg_addr(2)], None),
+            (vec![myself], Some(vec![1])),
+            (vec![myself, pg_addr(2)], Some(vec![1, 2])),
+            (vec![myself, pg_addr(2), pg_addr(3)], None),
+        ] {
+            let mut node = reconciler(Duration::from_secs(5));
+            (node.lease, _) = crate::governor::lease::tests::promising_leader();
+            for id in 2..=3 {
+                node.cluster_state
+                    .write()
+                    .apply(ClusterCommand::AddNode(NodeInfo {
+                        id: id.into(),
+                        pg_addr: pg_addr(id),
+                        raft_addr: pg_addr(id),
+                        mgmt_addr: pg_addr(id),
+                        metrics_addr: pg_addr(id),
+                        role: NodeRole::Follower,
+                        last_seen: 0,
+                    }));
+            }
+            let mut pg = ModelPg {
+                replication_stats: vec![stat(2), stat(3)],
+                sync_standbys: 1,
+                damaged: damaged.clone(),
+                ..ModelPg::default()
+            };
+            node.pass(&mut pg, &leading()).await;
+            for _ in 0..WITHOUT_STANDBYS.as_millis() / 500 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut lease = node.lease.write();
+                let now = lease.now();
+                lease.update_from_raft(Some(leading().term), Some(now));
+            }
+            let out = node.pass(&mut pg, &leading()).await;
+            let looks = out.effects.iter().find_map(|effect| match effect {
+                Effect::LookForSuccessor(from) => Some(from.damaged.iter().copied().collect()),
+                _ => None,
+            });
+            assert_eq!(looks, others, "{damaged:?}: {:?}", out.effects);
+        }
     }
 
     #[tokio::test]

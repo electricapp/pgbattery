@@ -16,7 +16,7 @@ use super::ports;
 /// Ends a hang. Nothing here is judged by how long it takes.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-const TERMS: FollowTerms = FollowTerms {
+pub(super) const TERMS: FollowTerms = FollowTerms {
     async_through: 0,
     lineage: LineageTerm::Unenforced,
 };
@@ -60,7 +60,7 @@ impl Node {
         Self { server, config }
     }
 
-    fn address(&self) -> SocketAddr {
+    pub(super) fn address(&self) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], self.config.pg_port))
     }
 

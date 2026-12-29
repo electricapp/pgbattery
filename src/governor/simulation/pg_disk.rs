@@ -120,6 +120,11 @@ impl DataDirectory {
     pub(super) fn spoil_page(&self, row: Key) {
         self.0.lock().bad_pages.insert(row);
     }
+
+    /// Whether it has a damaged page, known or not.
+    pub(super) fn is_damaged(&self) -> bool {
+        !self.0.lock().bad_pages.is_empty()
+    }
 }
 
 impl Pg {

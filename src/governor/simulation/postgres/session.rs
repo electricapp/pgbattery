@@ -244,9 +244,10 @@ impl Pg {
         let from_a_bad_page = self.on_server(backend, |pg| {
             let reply = self.on_a_bad_page(pg, statement)?;
             if matches!(reply, Reply::Refused(_)) {
-                let clients = &mut pg.server.as_mut().unwrap().clients;
-                clients.database.abort(backend.session);
-                clients.ended.notify_waiters();
+                let server = pg.server.as_mut().unwrap();
+                server.met_damage = true;
+                server.clients.database.abort(backend.session);
+                server.clients.ended.notify_waiters();
             }
             Some(reply)
         })?;

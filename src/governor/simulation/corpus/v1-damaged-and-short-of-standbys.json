@@ -1,0 +1,5 @@
+{
+  "broke": "V1: two of five are dead, node 1 has to be cloned, and node 3, which leads, has a damaged page. Node 4 has everything on good pages, and with it nobody has a majority before node 1 is cloned. So node 3 stayed, for want of one that could confirm more commits, and node 1 could not be cloned from it. A damaged leader that lacks standbys itself makes way for any good one.",
+  "planted": ["DamageIsKept", "V1"],
+  "schedule": {"nodes":5,"over_ms":7300,"quorum":[1,3,4],"strikes":[[1770,{"Storage":[1,{"SpoiltWal":{"lost":14}}]},1],[7000,{"Storage":[3,{"SpoiltPage":{"back":16}}]},0],[7000,{"Crash":4},1],[7300,{"Crash":5},1],[7300,{"Crash":2},1]],"timings":{"copy_ms":30000,"disconnect_ms":2000,"election_ms":1000,"heartbeat_ms":250}}
+}

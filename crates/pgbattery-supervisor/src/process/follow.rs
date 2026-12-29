@@ -569,6 +569,12 @@ impl Supervisor {
         // timeline it is named for: that is the leader's, or was until just now.
         let receives = self.timeline_received_from(new_leader_addr).await;
         if receives == Some(named_on) {
+            // The leader's own damage would fail every copy of it.
+            if matches!(self.is_damaged().await, Ok(true))
+                && self.is_peer_damaged(new_leader_addr).await == Some(false)
+            {
+                return Ok((StandbyAction::Reprovision, Followed::Settled));
+            }
             tracing::trace!(
                 new_leader = %new_leader_addr,
                 "Already streaming from this leader; demote is a no-op"

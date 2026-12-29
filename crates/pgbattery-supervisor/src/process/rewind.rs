@@ -11,7 +11,7 @@
 //! and the node clones the leader's directory instead.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -188,9 +188,14 @@ impl Supervisor {
         rewind.arg("--source-server");
         rewind.arg(bounded_peer_conninfo(source, &self.config.pg_user));
         run_for_a_copy(source, &mut rewind, deposed).await?;
+        let since = format!(
+            "pg_walfile_name('{:X}/{:X}')",
+            had.lsn >> 32,
+            had.lsn & 0xFFFF_FFFF
+        );
         tokio::select! {
             biased;
-            fetched = self.fetch_wal_since(had, source, &copy) => fetched?,
+            fetched = self.fetch_wal_since(&since, source, &copy) => fetched?,
             () = deposed.comes() => return Err(Error::Deposed(source)),
         }
 
@@ -214,27 +219,36 @@ impl Supervisor {
         Ok(copy)
     }
 
-    /// Put the WAL in `copy` that `source` has written since it was at `had`.
-    /// `pg_rewind` copies the files of the WAL once, and the copy is consistent
-    /// only past what the source had inserted by the end.
-    async fn fetch_wal_since(&self, had: WalEnd, source: SocketAddr, copy: &Path) -> Result<()> {
+    /// Put the WAL in `copy` that `source` has from the segment `since` on, SQL for
+    /// its name, synced. `pg_rewind` copies the files of the WAL once, and the
+    /// copy is consistent only past what the source had inserted by the end.
+    pub(super) async fn fetch_wal_since(
+        &self,
+        since: &str,
+        source: SocketAddr,
+        copy: &Path,
+    ) -> Result<()> {
         let unread = |what: &str| Error::Postgres(format!("{source} did not {what}"));
         let ended = self.query_peer(source, FLUSH_WAL_SQL).await;
         ended.ok_or_else(|| unread("write a last record"))?;
-        let since = format!("'{:X}/{:X}'", had.lsn >> 32, had.lsn & 0xFFFF_FFFF);
         let named = format!(
             "SELECT name FROM pg_ls_waldir() WHERE length(name) = 24 AND name BETWEEN \
-             pg_walfile_name({since}) AND pg_walfile_name(pg_current_wal_flush_lsn());"
+             {since} AND pg_walfile_name(pg_current_wal_flush_lsn());"
         );
         let files = self.query_peer(source, &named).await;
+        let files = files.filter(|files| !files.trim().is_empty());
         let files = files.ok_or_else(|| unread("name its WAL"))?;
+        let pg_wal = copy.join("pg_wal");
         for file in files.lines() {
             let read = format!("SELECT encode(pg_read_binary_file('pg_wal/{file}'), 'hex');");
             let hex = self.query_peer_within(source, &read, SEGMENT_BUDGET).await;
             let segment = hex.as_deref().and_then(from_hex);
             let segment = segment.ok_or_else(|| unread(&format!("send {file}")))?;
-            fs::write(copy.join("pg_wal").join(file), segment)?;
+            let mut here = fs::File::create(pg_wal.join(file))?;
+            here.write_all(&segment)?;
+            here.sync_all()?;
         }
+        fs::File::open(&pg_wal)?.sync_all()?;
         Ok(())
     }
 

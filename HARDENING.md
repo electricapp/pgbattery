@@ -347,16 +347,8 @@ Rules that apply to every task, so they are not repeated per line:
   where the account of the work goes.
 
 Tasks carry no size estimate: every one of them is in scope now. The first
-twelve are contracts that can be broken today or are not shown to hold, and go
+eleven are contracts that can be broken today or are not shown to hold, and go
 before all others.
-
-- [ ] **Rebuild a member though a page of its leader is damaged** (V2, R3).
-      `pg_basebackup` checks every page and fails at a bad one. So a node that has
-      to be cloned stays out for as long as such a leader leads, and the bad page
-      stays where every client reads it. The model's clone succeeds.
-      **Done when** a leader whose copy fails for its own page hands over to a
-      node that has a good one, and is rebuilt itself; the simulation refuses the
-      copy as PostgreSQL does, and a planted bug that leaves it at that is caught.
 
 - [ ] **Let no query on a standby hold up a new leader** (V1). A query can hold a
       standby's replay for `max_standby_streaming_delay`, and until it ends that

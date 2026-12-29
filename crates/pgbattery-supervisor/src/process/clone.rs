@@ -6,7 +6,8 @@
 //! history (`rewind`). Only the primary of a cleared leader is cloned, and
 //! that one has every acknowledged write: a clone that begins no earlier than
 //! where its WAL ended when it was asked has all that this node gave its word
-//! for, whatever becomes of the leader meanwhile.
+//! for until then, whatever becomes of the leader meanwhile. For what a node
+//! confirms while it is cloned, the clone is given the leader's WAL.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -23,11 +24,27 @@ use super::controldata::read_last_checkpoint;
 use super::data_dir::Incoming;
 use super::follow::{LineageTerm, serves_cluster_lineage};
 use super::spaces::{self, Space};
-use super::{Supervisor, bounded_peer_conninfo, data_dir};
+use super::{Supervisor, bounded_peer_conninfo, damage, data_dir};
 use crate::program::Running;
 
 /// How long a clone that is given up may take to be gone.
 const REAP_BUDGET: Duration = Duration::from_secs(5);
+
+/// How often the last WAL is asked for before the copy is given up. Nothing
+/// confirms commits here meanwhile.
+const FETCHES: u32 = 3;
+
+/// The name of the newest WAL segment in `pg_wal`.
+fn newest_segment(pg_wal: &Path) -> std::io::Result<Option<String>> {
+    let names = std::fs::read_dir(pg_wal)?.map(|entry| Ok(entry?.file_name()));
+    let names: Vec<OsString> = names.collect::<std::io::Result<_>>()?;
+    let segments = names.into_iter().filter_map(|name| {
+        let name = name.into_string().ok()?;
+        let is_one = name.len() == 24 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+        is_one.then_some(name)
+    });
+    Ok(segments.max())
+}
 
 /// Comes once this node sees that the leader it follows leads no longer, or
 /// another term.
@@ -87,7 +104,7 @@ impl Supervisor {
 
     /// Replace the directory of a node past the history of `source`, the primary
     /// of a cleared leader, and follow that: with a copy of its own that is
-    /// rewound, or if that fails with a clone.
+    /// rewound, or with a clone if that fails, or would keep a damaged page.
     ///
     /// # Errors
     /// As of [`Self::reprovision_from`].
@@ -97,6 +114,9 @@ impl Supervisor {
         lineage: LineageTerm,
         deposed: &mut Deposal,
     ) -> Result<()> {
+        if self.is_marked_damaged() {
+            return self.reprovision_from(source, lineage, deposed).await;
+        }
         match self.rewind_beside(source, lineage, deposed).await {
             Ok(rewound) => {
                 metrics::counter!("pgbattery_data_dir_rewound").increment(1);
@@ -129,9 +149,13 @@ impl Supervisor {
 
     /// Clone `source` into an empty directory within this node's, with the
     /// `programs` of its major version, and name it once it is whole, synced, and
-    /// known to lack nothing. [`Self::replace_with`] takes it from there. This
-    /// node confirms nothing from the moment the clone begins, and its server may
-    /// run on.
+    /// known to lack nothing. [`Self::replace_with`] takes it from there. Its
+    /// server may run on.
+    ///
+    /// This node confirms nothing that the clone might not have. One that streams
+    /// from `source` goes on until the copy is made, since commits may wait for
+    /// it alone, and the clone gets what came meanwhile. Any other confirms
+    /// nothing from the moment the clone begins.
     ///
     /// # Errors
     /// Nothing is left of the clone. There is no room for one, `source` serves no
@@ -156,8 +180,11 @@ impl Supervisor {
             spaces = self.spaces_with_room(source) => spaces?,
             () = deposed.comes() => return Err(Error::Deposed(source)),
         };
-        self.confirm_no_more().await?;
-        let whole = self.copy(programs, source, spaces, deposed).await;
+        let streams = self.timeline_received_from(source).await.is_some();
+        if !streams {
+            self.confirm_no_more().await?;
+        }
+        let whole = self.copy(programs, source, spaces, streams, deposed).await;
         if whole.is_err() {
             // It has the room that the database here may need.
             data_dir::abandon(data).await?;
@@ -201,6 +228,7 @@ impl Supervisor {
         programs: &Path,
         source: SocketAddr,
         spaces: Vec<Space>,
+        streams: bool,
         deposed: &mut Deposal,
     ) -> Result<PathBuf> {
         let had = self.history_of(source).await.ok_or_else(|| {
@@ -209,9 +237,12 @@ impl Supervisor {
             ))
         })?;
         let incoming = data_dir::begin(&self.config.pg_data_dir, spaces).await?;
-        let copying = self.run_pg_basebackup(programs, source, &incoming, deposed);
+        // A slot serves one connection, and this node's own may have it.
+        let slot = (!streams).then(|| ReplicationSlot::for_node(self.config.node_id));
+        let copying = self.run_pg_basebackup(programs, source, &incoming, slot, deposed);
         copying.await?;
         spaces::all_beside(&incoming.dir)?;
+        damage::unmark(&incoming.dir).await?;
         let last = read_last_checkpoint(programs, &incoming.dir).await?;
         let begins = last.and_then(|last| {
             Some(WalEnd {
@@ -226,7 +257,34 @@ impl Supervisor {
                 had.end
             )));
         }
+        if streams {
+            self.confirm_no_more().await?;
+            tokio::select! {
+                biased;
+                got = self.give_what_came_since(source, &incoming.dir) => got?,
+                () = deposed.comes() => return Err(Error::Deposed(source)),
+            }
+        }
         Ok(incoming.dir)
+    }
+
+    /// Give `clone` the WAL that `source` wrote since it was made, which has all
+    /// that this node confirmed until now. The copy is dear, so a question that
+    /// is not answered is asked again.
+    async fn give_what_came_since(&self, source: SocketAddr, clone: &Path) -> Result<()> {
+        let newest = newest_segment(&clone.join("pg_wal"))?;
+        let newest = newest.ok_or_else(|| {
+            Error::Postgres(format!("the clone of {source} came without any WAL"))
+        })?;
+        let since = format!("'{newest}'");
+        for _ in 1..FETCHES {
+            match self.fetch_wal_since(&since, source, clone).await {
+                Ok(()) => return Ok(()),
+                Err(e) => tracing::warn!(error = %e, "Could not fetch the last WAL; asking again"),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        self.fetch_wal_since(&since, source, clone).await
     }
 
     /// Put the whole database in `incoming`, which [`Self::clone_beside`] named,
@@ -257,8 +315,8 @@ impl Supervisor {
 
     /// Clone `source`'s database into `incoming`.
     ///
-    /// Streams WAL (`-Xs`) against this node's own replication slot, so the
-    /// source cannot recycle WAL the copy still needs. The copy is a standby
+    /// Streams WAL (`-Xs`) against `slot`, or one of its own that ends with it, so
+    /// the source cannot recycle WAL the copy still needs. The copy is a standby
     /// (`-R` writes `standby.signal`) from the moment it is in place, or a
     /// crash right then would start it as a second primary.
     async fn run_pg_basebackup(
@@ -266,9 +324,9 @@ impl Supervisor {
         programs: &Path,
         source: SocketAddr,
         incoming: &Incoming,
+        slot: Option<ReplicationSlot>,
         deposed: &mut Deposal,
     ) -> Result<()> {
-        let slot = ReplicationSlot::for_node(self.config.node_id).to_string();
         let mut clone = Command::new(programs.join("pg_basebackup"));
         for (at, here) in &incoming.spaces {
             let mut both = escaped(at);
@@ -286,9 +344,10 @@ impl Supervisor {
             // At once, not over the leader's next checkpoint interval.
             .arg("--checkpoint=fast")
             .arg("-Xs")
-            .arg("-R")
-            .arg("-S")
-            .arg(&slot);
+            .arg("-R");
+        if let Some(slot) = slot {
+            clone.arg("-S").arg(slot.to_string());
+        }
         run_for_a_copy(source, &mut clone, deposed).await
     }
 }

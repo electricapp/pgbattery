@@ -205,7 +205,8 @@ impl World {
         let mut owed = self.kept_a_quorums_stores();
         let bound = RESYNC_BOUND + Duration::from_millis(self.schedule.timings.copy_ms);
         if owed && !self.runs_until(bound, Self::serves_everyone) {
-            owed = !self.waits_for_a_refused();
+            let all: Vec<NodeId> = self.members().collect();
+            owed = !self.waits_for_a_refused() && !self.has_no_good_copy(&all);
             if owed {
                 let bound = bound.as_secs();
                 self.verdict(
@@ -266,7 +267,8 @@ impl World {
     ///
     /// Unless one of it holds less than it gave up, on a backup: that may be the
     /// last copy of a write but for one outside, which the others wait for. Nor
-    /// is it owed by a quorum one of whose Raft stores is bad.
+    /// is it owed by a quorum one of whose Raft stores is bad, or without a good
+    /// copy ([`Self::has_no_good_copy`]).
     fn quorum_serves(&mut self) {
         let bad = self.spoilt();
         // A deposed leader acknowledges nothing past its lease.
@@ -300,7 +302,7 @@ impl World {
             return;
         }
         let held: Vec<_> = quorum.iter().map(|id| self.host(*id).holds()).collect();
-        if !gave_up(self) {
+        if !gave_up(self) && !self.has_no_good_copy(&quorum) {
             let bound = (bound + waived).as_secs();
             self.verdict(
                 "V1",
@@ -313,6 +315,22 @@ impl World {
             self.history
                 .fault(self.now, format_args!("stalemate: {held:?}"));
         }
+    }
+
+    /// Whether each of `nodes` that has every acknowledged write has a damaged
+    /// page, but for one that no restart brings back. Nobody can be cloned from
+    /// them, and who has fewer writes may have the last good copy of that page:
+    /// what to give up is an operator's to say.
+    fn has_no_good_copy(&self, nodes: &[NodeId]) -> bool {
+        let owed = self.history.owed();
+        let members = self.hosts.iter().zip(self.members());
+        let members = members.filter(|(host, id)| nodes.contains(id) && !host.is_refused());
+        let complete = members.filter(|(host, _)| {
+            let has: BTreeSet<u64> = host.data().writes().into_iter().collect();
+            owed.is_subset(&has)
+        });
+        let damaged: Vec<bool> = complete.map(|(host, _)| host.data().is_damaged()).collect();
+        !damaged.is_empty() && damaged.into_iter().all(|damaged| damaged)
     }
 
     /// Whether the newest leader, of the quorum or not, has too few standbys in

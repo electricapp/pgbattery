@@ -19,6 +19,7 @@ mod clone;
 mod config_files;
 mod controldata;
 mod cut_short;
+mod damage;
 pub mod data_dir;
 mod disk;
 #[cfg(test)]

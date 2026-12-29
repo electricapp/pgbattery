@@ -168,6 +168,8 @@ enum Sabotage {
     RecoversInPlace,
     /// `PostgreSQL` has no page checksums.
     PagesUnchecked,
+    /// Nobody asks a server whether it has met a damaged page.
+    DamageIsKept,
     /// A leader whose disk takes no writes leads on.
     HungDiskIsKept,
     /// The fence ends with the shutdown signal, before the server it fences.

@@ -281,3 +281,31 @@ Common modules for debugging:
 - `pgbattery::governor` – Leader election, state machine updates
 - `pgbattery::gateway` – Client connection routing
 - `pgbattery::supervisor` – PostgreSQL process management
+
+## 11. A Damaged Page
+
+Symptoms: a node logs `A page of this node fails its checksum`,
+`pgbattery_damaged_pages_found` is not 0, clients get `invalid page in block ..`,
+or a node that has to be copied logs that `pg_basebackup` failed, again and again.
+
+Usually nothing is to be done. A standby is rebuilt from the leader. A leader
+hands over to a standby without a damaged page, and is rebuilt then.
+
+It stays only if every running node that has all acknowledged writes has a
+damaged page. Then:
+
+1. Bring back any other node whose disk is intact. It may have good copies.
+2. Find what is damaged on each: the log names the file, and
+   `SELECT oid::regclass FROM pg_class WHERE pg_relation_filepath(oid) = '<file>';`
+   the table or index. An index is mended by `REINDEX INDEX <name>;` on the
+   leader. If a table is damaged on the leader and not on a standby, hand
+   leadership to that one (§4), whatever else is damaged there.
+3. What nobody has a good copy of is lost, but for a backup.
+4. Once the leader has no damaged page, tell it so, in this order. The others are
+   rebuilt from it then.
+   - Clear PostgreSQL's count: `SELECT pg_stat_reset();` in the database the page
+     was in. If the file was under `global/`, only a crash clears it: end the
+     postmaster with SIGKILL, and pgbattery starts it again.
+   - Remove `pgbattery.damaged` from its data directory.
+   - `SELECT datname, checksum_failures FROM pg_stat_database;` has to show no
+     failures. The row without a name is for `global/`.
