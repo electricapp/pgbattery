@@ -30,6 +30,7 @@ pub(crate) mod fakes;
 mod follow;
 mod former_primary;
 mod given_up;
+mod half_a_record;
 mod list_in_force;
 mod locks;
 mod padding;

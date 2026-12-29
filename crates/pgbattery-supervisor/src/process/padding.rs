@@ -14,13 +14,13 @@ use super::controldata::parse_controldata_fields;
 
 /// How a directory lays out its WAL files, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Layout {
-    segment: u64,
-    page: u64,
+pub(super) struct Layout {
+    pub(super) segment: u64,
+    pub(super) page: u64,
 }
 
 impl Layout {
-    fn parse(controldata: &str) -> Option<Self> {
+    pub(super) fn parse(controldata: &str) -> Option<Self> {
         let fields = parse_controldata_fields(controldata);
         let bytes = |field: &str| fields.get(field)?.parse().ok().filter(|bytes| *bytes > 0);
         Some(Self {
@@ -29,7 +29,7 @@ impl Layout {
         })
     }
 
-    fn file_name(self, timeline: u32, number: u64) -> String {
+    pub(super) fn file_name(self, timeline: u32, number: u64) -> String {
         let per_file_id = (1 << 32) / self.segment;
         let (id, segment) = (number / per_file_id, number % per_file_id);
         format!("{timeline:08X}{id:08X}{segment:08X}")

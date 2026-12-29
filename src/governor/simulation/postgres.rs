@@ -1389,14 +1389,6 @@ impl PgControl for Pg {
         match action {
             StandbyAction::NoOp => Ok(Followed::Settled),
             StandbyAction::Defer => Ok(Followed::Deferred),
-            StandbyAction::Attach => {
-                self.query(|pg| {
-                    pg.named_on = None;
-                    self.follow(pg, Some(leader));
-                })
-                .await?;
-                Ok(Followed::Deferred)
-            }
             StandbyAction::Repoint(timeline) => {
                 self.log(format_args!("re-points to node{}", node_at(leader)));
                 self.query(|pg| {

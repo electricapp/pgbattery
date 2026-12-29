@@ -48,9 +48,14 @@ fn a_standby_follows_by_name_only_on_the_leaders_history() {
         StandbyAction::Repoint(timeline) => assert!(standing == WalStanding::On(timeline)),
         StandbyAction::Rewind(divergence) => assert!(standing == WalStanding::Past(divergence)),
         StandbyAction::Reprovision => assert!(standing == WalStanding::Short),
-        StandbyAction::Attach => assert!(standing == WalStanding::Unplaced),
         StandbyAction::TurnBack => assert!(standing == WalStanding::Unreplayed),
-        action => assert!(action == StandbyAction::Defer && standing == WalStanding::Unknown),
+        action => {
+            assert!(action == StandbyAction::Defer);
+            assert!(matches!(
+                standing,
+                WalStanding::Unplaced | WalStanding::Unknown
+            ));
+        }
     }
 }
 

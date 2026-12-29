@@ -610,9 +610,37 @@ async fn a_crashed_primary_that_lost_wal_is_rebuilt() {
     }
 }
 
+fn signal(signal: &str, pid: u32) {
+    let sent = Command::new("sh")
+        .args(["-c", &format!("kill -{signal} {pid}")])
+        .status();
+    assert!(sent.unwrap().success());
+}
+
 /// Has `server` begin a record of which `standby` gets the first segments, and
-/// stops it there, for good.
-async fn stops_in_a_record(server: &Supervisor, config: &SupervisorConfig, standby: &Supervisor) {
+/// stops it there, for good. Without its WAL writer a server flushes a long
+/// record segment by segment, and sends no more than it has flushed.
+async fn stops_in_a_record(
+    server: &Supervisor,
+    config: &SupervisorConfig,
+    standby: &Supervisor,
+    with_a_segment: bool,
+) {
+    if with_a_segment {
+        let writer = "SELECT pid FROM pg_stat_activity WHERE backend_type = 'walwriter'";
+        let writer = count(server, writer).await;
+        // At work it may hold the lock that every flush needs.
+        let idles = format!(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE pid = {writer} AND wait_event = 'WalWriterMain'"
+        );
+        signal("STOP", writer);
+        while count(server, &idles).await != 1 {
+            signal("CONT", writer);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            signal("STOP", writer);
+        }
+    }
     let begun = "SELECT count(*) WHERE pg_last_wal_receive_lsn() - pg_last_wal_replay_lsn() \
                  >= 16 * 1024 * 1024";
     let writing = "SELECT coalesce(max(pid), 0) FROM pg_stat_activity \
@@ -625,21 +653,24 @@ async fn stops_in_a_record(server: &Supervisor, config: &SupervisorConfig, stand
         let written = tokio::spawn(async move { drop(writer.execute_sql(long).await) });
         until_one(standby, begun).await;
         let pid = count(server, writing).await;
-        let signal = |signal: &str| {
-            let sent = Command::new("sh")
-                .args(["-c", &format!("kill -{signal} {pid}")])
-                .status();
-            assert!(sent.unwrap().success());
-        };
         // One that was too fast is written again.
         if pid != 0 {
-            signal("STOP");
+            signal("STOP", pid);
             if count(server, unfinished).await == 1 {
-                return;
+                break;
             }
-            signal("CONT");
+            signal("CONT", pid);
         }
         written.await.unwrap();
+    }
+    if with_a_segment {
+        let has_all = "SELECT count(*) FROM pg_stat_replication \
+                       WHERE application_name LIKE 'pgbattery_node_3%' \
+                       AND flush_lsn = pg_current_wal_flush_lsn()";
+        until_one(server, has_all).await;
+        let ends = "SELECT count(*) WHERE pg_wal_lsn_diff(pg_last_wal_receive_lsn(), '0/0') \
+                    % (16 * 1024 * 1024) = 0";
+        assert_eq!(count(standby, ends).await, 1, "it ends within a segment");
     }
 }
 
@@ -649,6 +680,19 @@ async fn stops_in_a_record(server: &Supervisor, config: &SupervisorConfig, stand
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server; see the top of this file"]
 async fn a_standby_with_half_a_record_follows_where_it_stands() {
+    goes_on_from_half_a_record(false).await;
+}
+
+/// What it has of the record ends with a segment. `PostgreSQL` reads all that as
+/// it starts, and then asks for the next segment and for nothing else. The new
+/// leader has yet to write that far.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn so_does_one_whose_half_ends_with_a_segment() {
+    goes_on_from_half_a_record(true).await;
+}
+
+async fn goes_on_from_half_a_record(with_a_segment: bool) {
     let dir = tempfile::tempdir().unwrap();
     let [first, second, mut third] = [1, 2, 3].map(|id| config(dir.path(), id));
     let programs = dir.path().join("programs");
@@ -669,7 +713,7 @@ async fn a_standby_with_half_a_record_follows_where_it_stands() {
     // or as it reads the next record. So no commit is to be the last.
     let no_commit = "SELECT pg_logical_emit_message(false, '', 'x')";
     server.execute_sql(no_commit).await.unwrap();
-    stops_in_a_record(&server, &first, &standby).await;
+    stops_in_a_record(&server, &first, &standby, with_a_segment).await;
     crash(server, &first);
 
     successor.promote("").await.unwrap();

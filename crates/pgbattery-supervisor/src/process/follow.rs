@@ -15,6 +15,7 @@ use super::config_files::{
     conninfo_address, counting_nobody, with_auto_conf_setting, without_upstream,
 };
 use super::data_dir;
+use super::half_a_record::HalfARecord;
 use super::standing::{Divergence, WalStanding};
 use super::{PostmasterState, Supervisor, SupervisorConfig, sync_name};
 use crate::program;
@@ -174,9 +175,6 @@ pub enum StandbyAction {
     /// streaming gap, or another cluster's data at its address). Caller
     /// returns Ok(()) and lets the reconcile loop retry.
     Defer,
-    /// The leader's history cannot be held against this standby's WAL before
-    /// that is replayed. Stream from it without the sync name, then retry.
-    Attach,
     /// All of this standby's WAL is on the history of the leader, which is on
     /// this timeline — rewrite the conninfo, with the sync name for it, and
     /// reload; the walreceiver reconnects to the new leader with no restart and
@@ -186,9 +184,10 @@ pub enum StandbyAction {
     /// a copy of it, or follow nobody if that may cost more than the RPO allows.
     Rewind(Divergence),
     /// This standby is headed where the leader did not go — restart it, which
-    /// drops the beginning of a record ([`WalStanding::Unreplayed`]), without the
+    /// shows what of its WAL is whole ([`WalStanding::Unreplayed`]), without the
     /// history of any promotion that came to nothing
-    /// (`Supervisor::dead_branches`).
+    /// (`Supervisor::dead_branches`) and without the beginning of a record at
+    /// its end (`Supervisor::half_a_record`).
     TurnBack,
     /// The leader no longer holds WAL this standby still needs, or this node
     /// lost WAL as a primary — discard the directory and clone the leader's.
@@ -198,6 +197,9 @@ pub enum StandbyAction {
 
 /// How a standby follows a leader it is not configured for, by where its WAL
 /// stands against that leader's history.
+///
+/// Until it has replayed what is on its disk that is not known, and it needs
+/// nothing from anyone: startup asks for WAL only after that.
 #[must_use]
 pub const fn action_to_follow(standing: WalStanding) -> StandbyAction {
     match standing {
@@ -205,8 +207,7 @@ pub const fn action_to_follow(standing: WalStanding) -> StandbyAction {
         WalStanding::Past(divergence) => StandbyAction::Rewind(divergence),
         WalStanding::Unreplayed => StandbyAction::TurnBack,
         WalStanding::Short => StandbyAction::Reprovision,
-        WalStanding::Unplaced => StandbyAction::Attach,
-        WalStanding::Unknown => StandbyAction::Defer,
+        WalStanding::Unplaced | WalStanding::Unknown => StandbyAction::Defer,
     }
 }
 
@@ -219,7 +220,6 @@ pub const fn action_to_follow(standing: WalStanding) -> StandbyAction {
 pub const fn action_to_go_on(standing: WalStanding, named_on: u32) -> StandbyAction {
     match standing {
         WalStanding::On(timeline) if timeline == named_on => StandbyAction::Defer,
-        WalStanding::Unplaced => StandbyAction::Defer,
         standing => action_to_follow(standing),
     }
 }
@@ -551,7 +551,14 @@ impl Supervisor {
                 // that has not reached the leader's new one yet adopts it by
                 // streaming, and one past the fork must not stream at all.
                 TimelineCheck::Match(_) | TimelineCheck::Mismatch(_) => {
-                    action_to_follow(self.standing_against(new_leader_addr).await)
+                    match action_to_follow(self.standing_against(new_leader_addr).await) {
+                        StandbyAction::Repoint(_)
+                            if self.half_a_record(new_leader_addr).await?.is_some() =>
+                        {
+                            StandbyAction::TurnBack
+                        }
+                        action => action,
+                    }
                 }
                 TimelineCheck::Unknown | TimelineCheck::Foreign => StandbyAction::Defer,
             };
@@ -701,7 +708,8 @@ impl Supervisor {
     ///
     /// ```text
     ///                  On                      Past       Short  Unplaced  Unknown
-    /// config changes   repoint                 pg_rewind  clone  attach    defer
+    /// config changes   repoint, or turned back pg_rewind  clone  defer     defer
+    ///                  from half a record
     /// it is the same   PG retries, or it is    pg_rewind  clone  defer     defer
     ///                  turned back or cloned;
     ///                  repoint if the leader is
@@ -729,10 +737,6 @@ impl Supervisor {
         match action {
             StandbyAction::NoOp => return Ok(followed),
             StandbyAction::Defer => return Ok(Followed::Deferred),
-            StandbyAction::Attach => {
-                self.attach_without_sync_name(new_leader_addr).await?;
-                return Ok(Followed::Deferred);
-            }
             StandbyAction::Reprovision => {
                 self.reprovision_from(new_leader_addr, terms.lineage, deposed)
                     .await?;
@@ -740,7 +744,8 @@ impl Supervisor {
             }
             StandbyAction::TurnBack => {
                 let dead = self.dead_branches(new_leader_addr).await;
-                self.turn_back(new_leader_addr, dead).await?;
+                let half = self.half_a_record(new_leader_addr).await?;
+                self.turn_back(new_leader_addr, dead, half).await?;
                 return Ok(Followed::Deferred);
             }
             StandbyAction::Repoint(timeline) => {
@@ -884,7 +889,7 @@ impl Supervisor {
             WalStanding::On(_) => {
                 let dead = self.dead_after(pages.end.timeline, &leaders).await;
                 if !dead.is_empty() && self.lacks_wal(&pages).await != Some(false) {
-                    self.turn_back(leader, dead).await?;
+                    self.turn_back(leader, dead, None).await?;
                 }
                 self.attach_without_sync_name(leader).await?;
                 Ok(Followed::Deferred)
@@ -897,10 +902,19 @@ impl Supervisor {
     }
 
     /// Restart this standby without the histories of `dead` timelines, one of
-    /// which it is headed for.
-    async fn turn_back(&mut self, leader: SocketAddr, dead: Vec<u32>) -> Result<()> {
-        tracing::warn!(new_leader = %leader, ?dead, "Restarting to turn back");
+    /// which it is headed for, and without the `half` of a record it would read
+    /// into.
+    async fn turn_back(
+        &mut self,
+        leader: SocketAddr,
+        dead: Vec<u32>,
+        half: Option<HalfARecord>,
+    ) -> Result<()> {
+        tracing::warn!(new_leader = %leader, ?dead, ?half, "Restarting to turn back");
         self.stop().await?;
+        if let Some(half) = half {
+            half.remove().await?;
+        }
         for timeline in dead {
             self.forget_history_of(timeline).await?;
         }
@@ -1476,7 +1490,7 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
         );
         assert_eq!(
             action_to_follow(WalStanding::Unplaced),
-            StandbyAction::Attach
+            StandbyAction::Defer
         );
         assert_eq!(action_to_follow(WalStanding::Unknown), StandbyAction::Defer);
     }

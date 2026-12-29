@@ -19,7 +19,7 @@ use super::standing::WalHistory;
 use super::timelines::history_file_name;
 
 /// `XLOG_BLCKSZ` as every package builds it.
-const PAGE: u64 = 8_192;
+pub(super) const PAGE: u64 = 8_192;
 
 fn unread(path: &Path) -> impl FnOnce(io::Error) -> Error {
     let path = path.display().to_string();
@@ -28,7 +28,7 @@ fn unread(path: &Path) -> impl FnOnce(io::Error) -> Error {
 
 /// Whether a WAL segment was written as far as `lsn`: a page names its own
 /// address, eight bytes in. One that is not there or ends before was not.
-async fn reaches(segment: &Path, lsn: u64) -> Result<bool> {
+pub(super) async fn reaches(segment: &Path, lsn: u64) -> Result<bool> {
     let page = lsn - lsn % PAGE;
     let header = async {
         let mut segment = File::open(segment).await?;
