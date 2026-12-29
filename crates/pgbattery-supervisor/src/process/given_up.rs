@@ -46,24 +46,28 @@ impl GivenUpStore for InMemory {
     }
 }
 
-impl Supervisor {
-    /// Off the runtime's threads: a write waits for the disk.
-    async fn in_store<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&dyn GivenUpStore) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let store = Arc::clone(&self.given_up);
-        tokio::task::spawn_blocking(move || work(store.as_ref()))
-            .await
-            .map_err(|e| Error::Postgres(format!("record of what was given up: {e}")))?
-    }
+/// Off the runtime's threads: a write waits for the disk.
+async fn in_store<T: Send + 'static>(
+    store: &Arc<dyn GivenUpStore>,
+    work: impl FnOnce(&dyn GivenUpStore) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || work(store.as_ref()))
+        .await
+        .map_err(|e| Error::Postgres(format!("record of what was given up: {e}")))?
+}
 
+pub(super) async fn load(store: &Arc<dyn GivenUpStore>) -> Result<Option<GivenUp>> {
+    in_store(store, |store| store.load()).await
+}
+
+impl Supervisor {
     pub(super) async fn record(&self) -> Result<Option<GivenUp>> {
-        self.in_store(|store| store.load()).await
+        load(&self.given_up).await
     }
 
     pub(super) async fn set_record(&self, record: Option<GivenUp>) -> Result<()> {
-        self.in_store(move |store| store.save(record)).await
+        in_store(&self.given_up, move |store| store.save(record)).await
     }
 
     /// What this node gave up. One that recovered in place gave nothing up.

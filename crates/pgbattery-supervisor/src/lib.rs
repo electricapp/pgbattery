@@ -24,10 +24,10 @@ static ALLOC: pgbattery_core::alloc_meter::CountingAllocator =
 pub use backup::{BackupManager, Backups, ServerAt};
 pub use process::{
     CommitsWait, Deposal, Divergence, FollowTerms, Followed, FormerPrimaryAction, GivenUpStore,
-    Home, InMemory, LineageTerm, NO_STANDBY, PostmasterState, ReplicationStat, ReplicationState,
-    RewindDecision, ServerGuard, SettledWal, StandbyAction, Supervisor, SupervisorConfig,
-    SyncState, TimelineInfo, Timelines, WalHistory, WalStanding, Whereabouts, action_to_follow,
-    action_to_go_on, action_to_step_down, data_dir, kill_with_all_it_started,
+    Holdings, Holds, Home, InMemory, LineageTerm, NO_STANDBY, PostmasterState, ReplicationStat,
+    ReplicationState, RewindDecision, ServerGuard, SettledWal, StandbyAction, Supervisor,
+    SupervisorConfig, SyncState, TimelineInfo, Timelines, WalHistory, WalStanding, Whereabouts,
+    action_to_follow, action_to_go_on, action_to_step_down, data_dir, kill_with_all_it_started,
     read_system_identifier, rewind_divergence_decision,
 };
 pub use session::{FenceSession, LivenessProbe, PgWriteState, ReadOnlyGuc, one_statement};

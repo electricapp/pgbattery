@@ -806,7 +806,9 @@ mod tests {
 
         let leader = "10.0.0.1:5434".parse().unwrap();
         let lineage = super::super::LineageTerm::Unenforced;
-        supervisor.start_on(leader, lineage).await.unwrap_err();
+        let mut stays = super::super::Deposal::never();
+        let started = supervisor.start_on(leader, lineage, &mut stays);
+        started.await.unwrap_err();
         let nobody = format!("synchronous_standby_names = '{}'", super::super::NO_STANDBY);
         assert!(began().contains(&nobody));
     }

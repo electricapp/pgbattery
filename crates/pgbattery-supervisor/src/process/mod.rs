@@ -32,6 +32,7 @@ mod follow;
 mod former_primary;
 mod given_up;
 mod half_a_record;
+mod holds;
 mod list_in_force;
 mod locks;
 mod padding;
@@ -55,6 +56,7 @@ pub use follow::{
     action_to_follow, action_to_go_on, action_to_step_down,
 };
 pub use given_up::{GivenUpStore, InMemory};
+pub use holds::{Holdings, Holds};
 pub use list_in_force::CommitsWait;
 pub(crate) use locks::{LockOwner, lock_owner, lock_pid};
 pub use postmaster::PostmasterState;
@@ -220,7 +222,7 @@ impl Supervisor {
     #[must_use]
     pub fn new(config: SupervisorConfig, given_up: Arc<dyn GivenUpStore>) -> Self {
         let session = SqlSession::new(Arc::new(SessionTarget::new(&config)));
-        let home = Home::new(config.pg_data_dir.clone());
+        let home = Home::new(config.pg_bin_dir.clone(), config.pg_data_dir.clone());
         Self {
             home,
             config,
@@ -240,7 +242,7 @@ impl Supervisor {
     ///
     /// Must be called while the postmaster is stopped.
     pub fn retarget_paths(&mut self, bin_dir: PathBuf, data_dir: PathBuf) {
-        self.home.moves_to(data_dir.clone());
+        self.home.moves_to(bin_dir.clone(), data_dir.clone());
         self.config.pg_bin_dir = bin_dir;
         self.config.pg_data_dir = data_dir;
     }

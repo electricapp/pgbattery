@@ -12,7 +12,6 @@
 //! waits on this lock.
 
 mod clearance;
-mod damaged;
 pub(crate) mod follow;
 mod management;
 mod opening;
@@ -40,7 +39,7 @@ use self::opening::{ClosedFor, Released, StaysClosed, within_budget};
 use self::replication::{
     Replicas, SyncPlan, peer_voter_names, plan_sync_replication, required_sync_standbys,
 };
-use self::succession::{Succession, UNSTEADY, WITHOUT_PRIMARY, WITHOUT_STANDBYS};
+use self::succession::{Attempt, Succession, UNSTEADY, Voter, WITHOUT_PRIMARY, WITHOUT_STANDBYS};
 use self::voters::VoterWatch;
 use super::SharedLeaseState;
 use super::fence::{TICK_SQL_BUDGET, budget_ms};
@@ -53,6 +52,7 @@ use super::state_machine::{
     ClusterCommand, ClusterState, CutoverPhase, NodeId, PgUpgradeState, TimelineTerms,
 };
 use super::storage::RedbLogStorage;
+use super::transfer::Drain;
 use super::voter_change::SharedVoterChange;
 use super::wal_positions::SharedWalPositions;
 use crate::config::constants::REPLICA_LOST_AFTER;
@@ -521,7 +521,6 @@ impl NodeReconciler {
             Ok(PostmasterState::NotRunning) => {}
             Err(e) => error!(error = %e, "Failed to check PostgreSQL health"),
         }
-        self.clearance.following.write().serves = out.running;
 
         if view.naming == Naming::Misnamed {
             error!(
@@ -571,8 +570,8 @@ impl NodeReconciler {
         let without = !opens && (out.start_failed || held_for >= WITHOUT_PRIMARY);
         if view.is_leader() && (without || unsteady_for >= UNSTEADY) {
             let streaming = opens.then(|| self.replicas.streamed_within(WITHOUT_STANDBYS, now));
-            let from = self.succession_from(view, streaming);
-            out.propose(view, Effect::LookForSuccessor(from));
+            let from = self.succession_from(pg, view, streaming).await;
+            out.effects.push(Effect::LookForSuccessor(from));
         }
 
         let required = required_sync_standbys(peer_voter_names(&view.voters, self.node_id).len());
@@ -716,7 +715,8 @@ impl NodeReconciler {
 
     /// Whether this leader's primary may open: a majority of voters take WAL
     /// from no older leader, and this node has all of theirs. While one holds
-    /// more, leadership goes there, first to the one that holds the most.
+    /// more, leadership goes there: of several to the one that brings the best
+    /// service, and of equals to the one that holds the most.
     ///
     /// Only once nobody is left to hear from, or the hold-down is over: before
     /// that a deposed primary's own tail, which no other voter has, would take
@@ -744,29 +744,51 @@ impl NodeReconciler {
         let held = !self.lease.write().hold_down_left(view.term).is_zero();
         if let Some(Judgement::Waiting { ahead, to_hear }) = judgement
             && !(to_hear && held)
-            && let Some(target) = self.clearance.hands_to(view.term, &ahead)
         {
-            warn!(target, "Voter holds WAL this leader lacks; handing over");
-            metrics::counter!("pgbattery_leadership_handed_to_more_wal").increment(1);
-            out.effects.push(Effect::HandOver(target));
+            match *ahead {
+                [] => {}
+                [target] => {
+                    warn!(target, "Voter holds WAL this leader lacks; handing over");
+                    metrics::counter!("pgbattery_leadership_handed_to_more_wal").increment(1);
+                    out.effects.push(Effect::HandOver(target));
+                }
+                // Not each of them could win, or be followed.
+                _ => out.effects.push(Effect::LookForSuccessor(Succession {
+                    others: ahead,
+                    ..self.succession_from(pg, view, None).await
+                })),
+            }
         }
         false
     }
 
     /// What this leader knows, to look for a voter that does better. From it
     /// `streaming` stream: `None` if it has no primary.
-    fn succession_from(&self, view: &View, streaming: Option<BTreeSet<NodeId>>) -> Succession {
+    async fn succession_from<P: PgControl>(
+        &self,
+        pg: &P,
+        view: &View,
+        streaming: Option<BTreeSet<NodeId>>,
+    ) -> Succession {
+        let holds = tokio::time::timeout(EFFECT_DEADLINE, pg.holds()).await;
         let state = self.cluster_state.read();
-        let others = view.raft_voters.iter().filter(|id| **id != self.node_id);
-        let others = others.filter_map(|id| Some((*id, state.nodes.get(id)?.raft_addr)));
+        let voters = view.raft_voters.iter().filter_map(|id| {
+            let node = state.nodes.get(id)?;
+            let voter = Voter {
+                raft: node.raft_addr,
+                postgres: node.pg_addr,
+            };
+            Some((*id, voter))
+        });
+        let others = view.raft_voters.iter().copied();
         Succession {
             leader: self.node_id,
             voter_sets: view.voter_sets.clone(),
-            others: others.collect(),
+            voters: voters.collect(),
+            others: others.filter(|id| *id != self.node_id).collect(),
             streaming,
+            holds: holds.ok().flatten(),
             steady: self.lease.read().unsteady_for() < UNSTEADY,
-            damaged: BTreeSet::new(),
-            waits: false,
         }
     }
 
@@ -862,12 +884,13 @@ impl NodeReconciler {
         if held_for >= WITHOUT_STANDBYS {
             let streaming = self.replicas.streamed_within(WITHOUT_STANDBYS, now);
             let confirm = streaming.iter().filter(|id| counted.contains(id)).count();
-            let waits = plan == SyncPlan::FullList && confirm < required;
-            let for_damage = self.hand_over_for_damage(pg, view, &streaming, waits).await;
-            let looks = waits && !committed_async;
-            let for_standbys = || looks.then(|| self.succession_from(view, Some(streaming)));
-            if let Some(from) = for_damage.or_else(for_standbys) {
-                out.propose(view, Effect::LookForSuccessor(from));
+            let waits = plan == SyncPlan::FullList && !committed_async && confirm < required;
+            // Clients are refused what is on a damaged page, and only a copy of a
+            // good one mends it: another has to lead for that.
+            let damaged = within_budget("Asking for damaged pages", pg.is_damaged()).await;
+            if waits || damaged == Some(true) {
+                let from = self.succession_from(pg, view, Some(streaming)).await;
+                out.effects.push(Effect::LookForSuccessor(from));
             }
         }
         let fell_back = committed_async && plan == SyncPlan::AsyncFallback;
@@ -1203,9 +1226,17 @@ impl<P: PgControl, M: Management> Driver<P, M> {
                 }
             }
             wait = outcome.again_in.unwrap_or(PASS_INTERVAL);
+            // They concern who led. That one may never answer, and the next
+            // leader waits for this node to settle.
+            let mut leader = self.leader_rx.clone();
             for effect in outcome.effects {
-                // The log moved past what the pass decided on: decide again.
-                if self.execute(effect).await {
+                let changed_the_log = tokio::select! {
+                    biased;
+                    _ = leader.changed() => break,
+                    changed_the_log = self.execute(effect) => changed_the_log,
+                };
+                // Past what the pass decided on: decide again.
+                if changed_the_log {
                     wait = wait.min(OPENING_INTERVAL);
                 }
             }
@@ -1346,8 +1377,11 @@ impl<P: PgControl, M: Management> Driver<P, M> {
             Effect::LookForSuccessor(succession) => {
                 let looking = &mut self.reconciler.succession;
                 if looking.as_ref().is_none_or(JoinHandle::is_finished) {
-                    let candidates = succession.candidates().into_iter();
-                    let attempts = candidates.map(|id| (id, self.management.yield_to(id)));
+                    let attempts = succession.others.iter().map(|&to| Attempt {
+                        to,
+                        drained: self.management.yield_to(to, Drain::ToTarget),
+                        as_it_is: self.management.yield_to(to, Drain::Nothing),
+                    });
                     let attempts = attempts.collect();
                     let look = succession::look_for_one(self.peers.clone(), succession, attempts);
                     *looking = Some(tokio::spawn(look));
@@ -1477,7 +1511,7 @@ mod tests {
     use crate::governor::lease::LeaseState;
     use crate::governor::pg_control::{MODEL_WAL_END, ModelOp, ModelPg};
     use crate::governor::settlement::Unsettled;
-    use crate::governor::state_machine::{FEATURE_LEVEL, NodeInfo, NodeRole};
+    use crate::governor::state_machine::FEATURE_LEVEL;
     use crate::governor::voter_change::Asked;
     use crate::supervisor::{ReplicationStat, ReplicationState, SyncState};
     use pgbattery_core::WalEnd;
@@ -2414,10 +2448,10 @@ mod tests {
         }
     }
 
-    /// Whoever holds the most may be cut off from the others, and never wins.
-    /// This leader is elected again each time, and tries the next one.
+    /// Whoever holds the most may be cut off from the others, and never win. So
+    /// it is asked whom each of them could count on, the one with the most first.
     #[tokio::test]
-    async fn a_voter_that_cannot_win_is_not_handed_the_lead_again_and_again() {
+    async fn of_several_with_more_wal_one_that_can_serve_is_looked_for() {
         let mut pg = ModelPg {
             in_recovery: true,
             ..ModelPg::default()
@@ -2438,34 +2472,17 @@ mod tests {
                 ..MODEL_WAL_END
             }))
         };
-        for (term, target) in [(4, 5), (4, 5), (6, 3), (8, 4), (10, 5), (12, 3)] {
-            if view.term != term {
-                view.term = term;
-                for (voter, more) in [(3, 2), (4, 1), (5, 3)] {
-                    node.clearance.hear(term, voter, holds(more));
-                }
-                node.clearance.hear(term, 2, Answer::Silent);
-            }
-            let out = node.pass(&mut pg, &view).await;
-            assert!(
-                out.effects.contains(&Effect::HandOver(target)),
-                "term {term}: {:?}",
-                out.effects
-            );
-        }
-        // Another leader was cleared meanwhile: who can win is open again.
-        let ask = |term| AskSettled {
-            term,
-            cleared: true,
-        };
-        node.clearance.following.write().answer(ask(13));
-        view.term = 14;
+        view.term = 4;
         for (voter, more) in [(3, 2), (4, 1), (5, 3)] {
-            node.clearance.hear(14, voter, holds(more));
+            node.clearance.hear(4, voter, holds(more));
         }
-        node.clearance.hear(14, 2, Answer::Silent);
+        node.clearance.hear(4, 2, Answer::Silent);
         let out = node.pass(&mut pg, &view).await;
-        assert!(out.effects.contains(&Effect::HandOver(5)));
+        let looks = out.effects.iter().find_map(|effect| match effect {
+            Effect::LookForSuccessor(from) => Some((from.others.clone(), from.streaming.clone())),
+            _ => None,
+        });
+        assert_eq!(looks, Some((vec![5, 3, 4], None)), "{:?}", out.effects);
     }
 
     /// Leads term 3 over a standby, and is asked to take node 3 out. Node 2 was
@@ -2844,47 +2861,43 @@ mod tests {
             ..ModelPg::default()
         };
         let out = node.pass(&mut pg, &leading()).await;
-        let looks = Effect::LookForSuccessor(node.succession_from(&leading(), None));
+        let looks = Effect::LookForSuccessor(node.succession_from(&pg, &leading(), None).await);
         assert!(out.effects.contains(&looks), "{:?}", out.effects);
-        assert!(!node.clearance.following.read().serves);
     }
 
-    /// Only a standby that says it has none may lead for a damaged page. Without
-    /// one the leader stays: clients read what they can.
+    /// It is answered too late for its lease most of the time, and has no quorum
+    /// when a pass looks.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_that_does_not_keep_its_lease_looks_for_another_without_a_quorum() {
+        let mut node = reconciler(Duration::from_secs(5));
+        (node.lease, _) = crate::governor::lease::tests::promising_leader();
+        let mut pg = ModelPg::default();
+        let view = View {
+            has_quorum: false,
+            ..leading()
+        };
+        for looks in [false, true] {
+            let out = node.pass(&mut pg, &view).await;
+            let is_one = |effect: &Effect| matches!(effect, Effect::LookForSuccessor(_));
+            assert_eq!(out.effects.iter().any(is_one), looks, "{:?}", out.effects);
+            tokio::time::sleep(UNSTEADY).await;
+        }
+    }
+
+    /// It has all the standbys it needs. Who could lead in its place, they say.
     #[tokio::test(start_paused = true)]
     async fn a_leader_with_a_damaged_page_looks_for_a_standby_without_one() {
-        let pg_addr = |id: u8| SocketAddr::from(([10, 0, 0, id], 5_434));
-        let myself = SocketAddr::from(([0, 0, 0, 0], 0));
         let stat = |id: NodeId| ReplicationStat {
             application_name: format!("pgbattery_node_{id}"),
             ..node_2_has_it_all()
         };
-        for (damaged, others) in [
-            (vec![], None),
-            (vec![pg_addr(2)], None),
-            (vec![myself], Some(vec![1])),
-            (vec![myself, pg_addr(2)], Some(vec![1, 2])),
-            (vec![myself, pg_addr(2), pg_addr(3)], None),
-        ] {
+        for damaged in [false, true] {
             let mut node = reconciler(Duration::from_secs(5));
             (node.lease, _) = crate::governor::lease::tests::promising_leader();
-            for id in 2..=3 {
-                node.cluster_state
-                    .write()
-                    .apply(ClusterCommand::AddNode(NodeInfo {
-                        id: id.into(),
-                        pg_addr: pg_addr(id),
-                        raft_addr: pg_addr(id),
-                        mgmt_addr: pg_addr(id),
-                        metrics_addr: pg_addr(id),
-                        role: NodeRole::Follower,
-                        last_seen: 0,
-                    }));
-            }
             let mut pg = ModelPg {
                 replication_stats: vec![stat(2), stat(3)],
                 sync_standbys: 1,
-                damaged: damaged.clone(),
+                damaged,
                 ..ModelPg::default()
             };
             node.pass(&mut pg, &leading()).await;
@@ -2895,11 +2908,9 @@ mod tests {
                 lease.update_from_raft(Some(leading().term), Some(now));
             }
             let out = node.pass(&mut pg, &leading()).await;
-            let looks = out.effects.iter().find_map(|effect| match effect {
-                Effect::LookForSuccessor(from) => Some(from.damaged.iter().copied().collect()),
-                _ => None,
-            });
-            assert_eq!(looks, others, "{damaged:?}: {:?}", out.effects);
+            let is_one = |effect: &Effect| matches!(effect, Effect::LookForSuccessor(_));
+            let looks = out.effects.iter().any(is_one);
+            assert_eq!(looks, damaged, "{:?}", out.effects);
         }
     }
 

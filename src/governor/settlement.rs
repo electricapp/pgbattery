@@ -65,8 +65,6 @@ pub struct Following {
     pub unsettled: Unsettled,
     /// The newest term whose leader said it is cleared.
     pub cleared: u64,
-    /// Its server runs, and holds all that this node gave its word for.
-    pub serves: bool,
 }
 
 pub type SharedFollowing = Arc<RwLock<Following>>;

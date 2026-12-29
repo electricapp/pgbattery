@@ -20,6 +20,7 @@ use tokio::time::timeout;
 use super::disk_watch::{NodeDisks, TakesAWrite};
 use super::network::{RaftRpcClient, RpcType};
 use super::state_machine::{ClusterState, NodeId};
+use super::support::Support;
 use crate::observability::metrics::{
     DISK_AVAILABLE_GAUGE, DISK_SIZE_GAUGE, DISK_TAKES_WRITES_GAUGE, PEER_ANSWERS_GAUGE,
     PG_ANSWERS_GAUGE,
@@ -86,14 +87,14 @@ impl Vitals {
         }
     }
 
-    /// Every other member, and where its Raft answers.
-    fn others(&self) -> Vec<(NodeId, SocketAddr)> {
+    /// Every other member, and where its Raft and its `PostgreSQL` answer.
+    fn others(&self) -> Vec<(NodeId, SocketAddr, SocketAddr)> {
         let state = self.members.read();
         let others = state
             .nodes
             .values()
             .filter(|member| member.id != self.node_id)
-            .map(|member| (member.id, member.raft_addr))
+            .map(|member| (member.id, member.raft_addr, member.pg_addr))
             .collect();
         drop(state);
         others
@@ -102,11 +103,12 @@ impl Vitals {
     /// Ask every other member. What it answers does not matter here, only
     /// that it does: a broken disk or server has a gauge of its own there.
     async fn peers(&self) {
-        join_all(self.others().into_iter().map(async |(id, addr)| {
+        join_all(self.others().into_iter().map(async |(id, raft, postgres)| {
             let mut conn = None;
+            let ask = RpcType::AskSupport;
             let answer = self
                 .peers
-                .call::<_, bool>(&mut conn, addr, RpcType::CouldConfirm, &());
+                .call::<_, Support>(&mut conn, raft, ask, &postgres);
             let answers = matches!(timeout(BUDGET, answer).await, Ok(Ok(_)));
             metrics::gauge!(PEER_ANSWERS_GAUGE, "node" => id.to_string())
                 .set(f64::from(u8::from(answers)));

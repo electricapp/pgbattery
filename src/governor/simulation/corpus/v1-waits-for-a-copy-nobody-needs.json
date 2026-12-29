@@ -1,0 +1,5 @@
+{
+  "broke": "V1: node 1 hands over to node 2, writes past the fork, and has to be rewound, which takes a minute. Node 2 does not reach node 3, so its commits wait for that copy. But node 3 streamed from node 1 and could go on with it at once. Leadership goes to whom a majority follows as it is before anybody waits for a copy.",
+  "planted": ["OnlyStandbysTakeOver", "V1"],
+  "schedule": {"over_ms":4000,"quorum":[1,3],"strikes":[[400,{"HintBits":1},8000],[450,{"CutPair":[2,3]},100000],[500,{"Transfer":{"to":2}},0]],"timings":{"copy_ms":60000}}
+}

@@ -51,11 +51,17 @@ fn newest_segment(pg_wal: &Path) -> std::io::Result<Option<String>> {
 ///
 /// A deposed leader's server goes on serving a clone to the end, which can take
 /// hours. The next leader waits for this node to say what it holds meanwhile.
-pub struct Deposal(Pin<Box<dyn Future<Output = ()> + Send>>);
+pub struct Deposal {
+    seen: Pin<Box<dyn Future<Output = ()> + Send>>,
+    came: bool,
+}
 
 impl Deposal {
     pub fn new(seen: impl Future<Output = ()> + Send + 'static) -> Self {
-        Self(Box::pin(seen))
+        Self {
+            seen: Box::pin(seen),
+            came: false,
+        }
     }
 
     /// Of a leader that nobody deposes.
@@ -66,7 +72,21 @@ impl Deposal {
 
     /// Wait for it. Once it came, whatever was under way for that leader ends.
     pub async fn comes(&mut self) {
-        (&mut self.0).await;
+        if !self.came {
+            (&mut self.seen).await;
+            self.came = true;
+        }
+    }
+
+    /// The answer to a question about that leader, or `None` once this comes: a
+    /// server that is gone may take long not to answer, and the next leader
+    /// waits for this node to settle.
+    pub async fn or<T>(&mut self, answer: impl Future<Output = T> + Send) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.comes() => None,
+            answer = answer => Some(answer),
+        }
     }
 }
 
@@ -99,7 +119,7 @@ impl Supervisor {
         let programs = &self.config.pg_bin_dir;
         let clone = self.clone_beside(programs, source, lineage, deposed);
         let clone = clone.await?;
-        self.go_on_with(&clone, source, lineage).await
+        self.go_on_with(&clone, source, lineage, deposed).await
     }
 
     /// Replace the directory of a node past the history of `source`, the primary
@@ -120,7 +140,7 @@ impl Supervisor {
         match self.rewind_beside(source, lineage, deposed).await {
             Ok(rewound) => {
                 metrics::counter!("pgbattery_data_dir_rewound").increment(1);
-                self.go_on_with(&rewound, source, lineage).await
+                self.go_on_with(&rewound, source, lineage, deposed).await
             }
             Err(Error::Deposed(source)) => Err(Error::Deposed(source)),
             Err(e) => {
@@ -138,11 +158,12 @@ impl Supervisor {
         incoming: &Path,
         source: SocketAddr,
         lineage: LineageTerm,
+        deposed: &mut Deposal,
     ) -> Result<()> {
         self.stop().await?;
         self.replace_with(incoming).await?;
         metrics::counter!("pgbattery_data_dir_replaced").increment(1);
-        self.start_on(source, lineage).await?;
+        self.start_on(source, lineage, deposed).await?;
         tracing::info!(%source, "Replaced the data directory and restarted as a standby");
         Ok(())
     }

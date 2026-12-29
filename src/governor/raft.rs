@@ -1922,7 +1922,7 @@ mod tests {
         drop(probe);
         NetworkConnection {
             target_addr: Some(addr),
-            rpc_client: RaftRpcClient::new(None),
+            rpc_client: RaftRpcClient::new(None, 1_000),
             conn: None,
             heartbeat: Duration::from_millis(250),
         }
@@ -1973,7 +1973,7 @@ mod tests {
     async fn a_peer_with_no_address_is_unreachable_rather_than_retried_at_once() {
         let mut conn = NetworkConnection {
             target_addr: None,
-            rpc_client: RaftRpcClient::new(None),
+            rpc_client: RaftRpcClient::new(None, 1_000),
             conn: None,
             heartbeat: Duration::from_millis(250),
         };
@@ -2629,7 +2629,7 @@ mod tests {
             1_000,
             250,
             Arc::new(RwLock::new(crate::governor::lease::LeaseState::new())),
-            RaftRpcClient::new(None),
+            RaftRpcClient::new(None, 1_000),
             "blue",
             None,
         )

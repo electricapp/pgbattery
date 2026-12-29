@@ -172,6 +172,8 @@ enum Sabotage {
     DamageIsKept,
     /// A standby replays nothing for as long as a query is in the way.
     QueriesHoldReplay,
+    /// A leader without standbys hands over to nobody but a standby of its own.
+    OnlyStandbysTakeOver,
     /// A leader whose disk takes no writes leads on.
     HungDiskIsKept,
     /// The fence ends with the shutdown signal, before the server it fences.

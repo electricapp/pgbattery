@@ -260,7 +260,7 @@ mod tests {
         let data = |name: &str| dir.path().join(name);
         std::fs::create_dir_all(data("old/pg_wal")).unwrap();
         std::fs::create_dir_all(data("new/pg_wal")).unwrap();
-        let mut home = pgbattery_supervisor::Home::new(data("old"));
+        let mut home = pgbattery_supervisor::Home::new(data("bin"), data("old"));
         let disks = NodeDisks {
             database: home.whereabouts(),
             raft: dir.path().to_path_buf(),
@@ -273,7 +273,7 @@ mod tests {
         let in_use = takes_a_write(DisksInUse(disks));
         assert!(in_use().await, "a directory that is away is no broken disk");
 
-        home.moves_to(data("new"));
+        home.moves_to(data("bin"), data("new"));
         assert!(take_a_write().await, "it looks where the database is");
         assert!(in_use().await);
     }

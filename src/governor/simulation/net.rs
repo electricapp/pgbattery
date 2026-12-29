@@ -217,6 +217,12 @@ impl Net {
         !self.0.lock().is_cut(a, b, Traffic::Agents)
     }
 
+    /// Whether each hears the other's node and its `PostgreSQL`.
+    pub(super) fn connects_all(&self, a: NodeId, b: NodeId) -> bool {
+        let links = self.0.lock();
+        Traffic::ALL.iter().all(|of| !links.is_cut(a, b, *of))
+    }
+
     /// Have what `from` sends `to` from now on arrive this much later.
     pub(super) fn delay(&self, from: NodeId, to: NodeId, by: Duration) {
         self.0.lock().late.insert((from, to), by);

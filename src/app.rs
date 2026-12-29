@@ -20,13 +20,14 @@ use crate::gateway::Gateway;
 use crate::governor::Governor;
 use crate::governor::core::{Core, spawn_component};
 use crate::governor::disk_watch::{self, DataDisks, DisksInUse, NodeDisks, takes_a_write};
-use crate::governor::network::{RaftRpcClient, RaftRpcServer};
+use crate::governor::network::{RaftRpcClient, RaftRpcServer, RpcService};
 use crate::governor::raft::{FenceState, Raft};
 use crate::governor::reconciler::{self, Found};
 use crate::governor::roster::Roster;
 use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::NodeId;
 use crate::governor::storage::RedbLogStorage;
+use crate::governor::support::NodeMeans;
 use crate::governor::tls::RaftTlsConfig;
 use crate::governor::vitals::Vitals;
 use crate::governor::voter_change::SharedVoterChange;
@@ -455,6 +456,11 @@ impl App {
         }
     }
 
+    /// Asks the Raft port of any other node.
+    fn peers(&self, tls: Option<&RaftTlsConfig>) -> RaftRpcClient {
+        RaftRpcClient::new(tls, self.config.election_timeout_ms)
+    }
+
     /// What tells operators how this node is.
     fn vitals(
         &self,
@@ -538,7 +544,7 @@ impl App {
             self.config.election_timeout_ms,
             self.config.heartbeat_interval_ms,
             lease_state,
-            RaftRpcClient::new(raft_tls_config),
+            self.peers(raft_tls_config),
             &self.config.cluster_id,
             self.config.awaits_write_authority_from.as_deref(),
         )
@@ -600,31 +606,31 @@ impl App {
             (&shutdown_tx, &shutdown_rx),
             (Arc::clone(&wal_positions), Arc::clone(&voter_change)),
             Arc::clone(&following),
-            RaftRpcClient::new(raft_tls_config.as_ref()),
+            self.peers(raft_tls_config.as_ref()),
             found,
         )?;
-        let (fence_session, drain, liveness, disks) = {
+        let (fence_session, drain, liveness, disks, holdings) = {
             let supervisor = postgres_manager.lock().await;
             (
                 supervisor.fence_session(),
                 supervisor.fence_session(),
                 supervisor.liveness_probe(),
                 self.disks(supervisor.whereabouts()),
+                supervisor.holdings(),
             )
         };
-        let peers = RaftRpcClient::new(raft_tls_config.as_ref());
-        let vitals = self.vitals(liveness, disks.clone(), &cluster_state, peers);
+        let peers = self.peers(raft_tls_config.as_ref());
+        let vitals = self.vitals(liveness, disks.clone(), &cluster_state, peers.clone());
 
-        let rpc_server = RaftRpcServer::new_with_tls(
-            self.config.raft_addr,
-            raft.clone(),
+        let service = RpcService {
+            raft: raft.clone(),
             following,
-            Arc::clone(&lease_state),
-            takes_a_write(disks.clone()),
-            raft_tls_config,
-            shutdown_rx.clone(),
-        )
-        .await?;
+            lease: Arc::clone(&lease_state),
+            peers,
+            means: Box::new(NodeMeans::new(disks.clone(), holdings)),
+        };
+        let (addr, ends) = (self.config.raft_addr, shutdown_rx.clone());
+        let rpc_server = RaftRpcServer::new_with_tls(addr, service, raft_tls_config, ends).await?;
         let gateway = self.build_gateway(&leader_rx, fence_rx, &lease_state, &shutdown_rx)?;
         let management_shutdown_rx = shutdown_rx.clone();
         // Held separately from `mgmt_state` so the transition observer below can

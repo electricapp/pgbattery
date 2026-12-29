@@ -1,0 +1,5 @@
+{
+  "broke": "V1: the port of the leader's PostgreSQL is cut off, and its Raft is not. It keeps its lease, and its commits wait for ever, though the two others could serve. It handed over only to a standby that streams from it, and none did. Every voter is asked now whether it could follow the leader, whom the others could follow, and what it holds.",
+  "planted": ["OnlyStandbysTakeOver", "V1"],
+  "schedule": {"over_ms":2000,"quorum":[2,3],"strikes":[[2000,{"CutPostgres":1},100000]]}
+}

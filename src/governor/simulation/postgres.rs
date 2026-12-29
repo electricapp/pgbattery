@@ -40,10 +40,10 @@ use super::wal::{Place, RECORD, Record, Wal};
 use crate::governor::pg_control::{DrainSession, MODEL_LINEAGE, PgControl, PgFence};
 use crate::governor::state_machine::{ClusterState, NodeId};
 use crate::supervisor::{
-    CommitsWait, Deposal, Divergence, FollowTerms, Followed, FormerPrimaryAction, NO_STANDBY,
-    PgWriteState, PostmasterState, ReadOnlyGuc, ReplicationStat, ReplicationState, RewindDecision,
-    SettledWal, StandbyAction, SyncState, TimelineInfo, WalHistory, WalStanding, action_to_follow,
-    action_to_go_on, action_to_step_down, rewind_divergence_decision,
+    CommitsWait, Deposal, Divergence, FollowTerms, Followed, FormerPrimaryAction, Holds,
+    NO_STANDBY, PgWriteState, PostmasterState, ReadOnlyGuc, ReplicationStat, ReplicationState,
+    RewindDecision, SettledWal, StandbyAction, SyncState, TimelineInfo, WalHistory, WalStanding,
+    action_to_follow, action_to_go_on, action_to_step_down, rewind_divergence_decision,
 };
 use session::Clients;
 pub(super) use session::{Reply, Statement};
@@ -59,8 +59,8 @@ const PROMOTE_TIMEOUT: Duration = Duration::from_mins(1);
 pub(super) const RECEIVER_RETRY: Duration = Duration::from_secs(5);
 /// `archive_timeout`, as pgbattery configures it.
 const ARCHIVE_TIMEOUT: Duration = Duration::from_mins(1);
-/// How long the leader probe of a demotion waits.
-const LEADER_PROBE: Duration = Duration::from_millis(1_500);
+/// How long a question to another server waits.
+const LEADER_PROBE: Duration = Duration::from_secs(6);
 const KEEPALIVE: Duration = Duration::from_secs(3);
 
 /// What one server asks another over a fresh connection.
@@ -437,6 +437,20 @@ impl DataDirectory {
         let counted = standbys.filter(|standby| standby.counts_on(written));
         let nodes: HashSet<NodeId> = counted.map(|standby| standby.node).collect();
         nodes.len()
+    }
+
+    /// What it says that it holds, as `Holdings` does: a server that crashed says
+    /// so only once it runs again. No WAL is recycled here.
+    pub(super) fn holds(&self) -> Option<Holds> {
+        let pg = self.0.lock();
+        let says = pg.given_up.is_none() && (pg.server.is_some() || pg.shut_down);
+        says.then(|| Holds {
+            history: pg.wal.history(),
+            crashed: pg.crashed,
+            recovered_from: pg.recovered_from,
+            since: 0,
+            damaged: pg.knows_of_damage(),
+        })
     }
 
     /// Have queries in the way of replay on this standby from now on. False if it
@@ -938,6 +952,15 @@ impl Pg {
         }
     }
 
+    /// Whether the server at `peer` knows of a damaged page; `None` if it did not
+    /// say.
+    async fn is_peer_damaged(&self, peer: SocketAddr) -> Option<bool> {
+        match self.ask(peer, Ask::Damage, LEADER_PROBE).await? {
+            Answer::Damaged(damaged) => Some(damaged),
+            _ => None,
+        }
+    }
+
     /// Fast shutdown: sever the clients, then let every standby take the last
     /// record before the server goes.
     async fn shut_down(&self) {
@@ -1400,7 +1423,7 @@ impl PgControl for Pg {
         &mut self,
         leader: SocketAddr,
         terms: FollowTerms,
-        deposed: Deposal,
+        mut deposed: Deposal,
     ) -> Result<Followed> {
         if !self.has_postmaster() {
             {
@@ -1441,9 +1464,8 @@ impl PgControl for Pg {
             }
             return Ok(Followed::Settled);
         }
-        let Some(Answer::History { left, end }) =
-            self.ask(leader, Ask::History, LEADER_PROBE).await
-        else {
+        let history = deposed.or(self.ask(leader, Ask::History, LEADER_PROBE));
+        let Some(Answer::History { left, end }) = history.await.flatten() else {
             return Ok(Followed::Deferred);
         };
         let theirs = WalHistory { left, end };
@@ -1635,6 +1657,10 @@ impl PgControl for Pg {
         .await
     }
 
+    async fn holds(&self) -> Option<Holds> {
+        self.data.holds()
+    }
+
     async fn is_damaged(&self) -> Result<bool> {
         if self.sabotage == Some(Sabotage::DamageIsKept) {
             return Ok(false);
@@ -1644,13 +1670,6 @@ impl PgControl for Pg {
             pg.marked_damaged
         })
         .await
-    }
-
-    async fn is_peer_damaged(&self, peer: SocketAddr) -> Option<bool> {
-        match self.ask(peer, Ask::Damage, LEADER_PROBE).await? {
-            Answer::Damaged(damaged) => Some(damaged),
-            _ => None,
-        }
     }
 
     async fn sync_standbys_holding(&self, end: u64) -> Result<usize> {

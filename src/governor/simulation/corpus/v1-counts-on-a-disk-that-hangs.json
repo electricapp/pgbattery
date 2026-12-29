@@ -1,6 +1,5 @@
 {
-  "broke": "V1: of five nodes, node 5 leads with slow links to nodes 3 and 4, and node 2 streams from it on a disk that hangs. Nodes 1, 3 and 4 could serve. Node 5 counts node 2 for as long as its connection lasts, then waits 10 s for standbys before it hands over to node 1, and that one opens no writes in the 5 s after three standbys stream from it.",
-  "open": "A standby on a disk that hangs counts until wal_sender_timeout (HARDENING.md, \"Count on no standby whose disk hangs\").",
+  "broke": "V1: of five nodes, node 5 leads with slow links to nodes 3 and 4, and node 2 streams from it on a disk that hangs. Nodes 1, 3 and 4 could serve. Node 5 counted node 2 for as long as its connection lasted, then waited 10 s for standbys before it handed over to node 1, and that one opened no writes in the 5 s after three standbys streamed from it. It looks for a successor after 3 s now, and asks over links that slow.",
   "commit": "15db4b4e",
   "seed": 7000669,
   "schedule": {"nodes":5,"over_ms":380,"quorum":[1,3,4],"strikes":[[380,{"Storage":[1,{"SpoiltWal":{"lost":1}}]},1],[380,{"Late":{"by_ms":1962,"from":4,"to":5}},1],[380,{"Late":{"by_ms":930,"from":5,"to":3}},1],[380,{"Storage":[2,"StallData"]},1]]}

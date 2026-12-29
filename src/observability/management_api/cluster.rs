@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
 use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::config::constants::{
@@ -20,12 +20,23 @@ use crate::config::constants::{
     LEADERSHIP_TRANSFER_DRAIN_MS,
 };
 use crate::governor::state_machine::NodeId;
-use crate::governor::transfer::{StillLeading, hand_leadership_to};
+use crate::governor::transfer::{Drain, StillLeading, hand_leadership_to};
 
 use super::ManagementApiState;
 
+/// Query parameters for leadership transfer
+#[derive(Debug, Deserialize)]
+pub(super) struct TransferQuery {
+    #[serde(default = "drains")]
+    drain: bool,
+}
+
+const fn drains() -> bool {
+    true
+}
+
 /// Response for leadership transfer
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TransferResponse {
     pub success: bool,
     pub message: String,
@@ -159,12 +170,18 @@ fn transfer_refused(
 /// target flush all of its WAL, then have openraft hand over.
 ///
 /// A target that still trails a writing primary could not be cleared, and would
-/// hand the leadership straight back.
+/// hand the leadership straight back. Without a `drain` nobody waits for it: a
+/// leader asks for that once it has found that a majority goes on with the
+/// target as it is.
 pub(super) async fn transfer_leadership(
     State(state): State<Arc<ManagementApiState>>,
     Path(target_node_id): Path<u64>,
+    Query(TransferQuery { drain }): Query<TransferQuery>,
 ) -> impl IntoResponse {
-    info!(target_node_id, "Processing leadership transfer request");
+    info!(
+        target_node_id,
+        drain, "Processing leadership transfer request"
+    );
 
     let Ok(_transfer_guard) = state.transfer_lock.try_lock() else {
         return (
@@ -193,8 +210,11 @@ pub(super) async fn transfer_leadership(
         Err(response) => return response,
     };
 
-    if let Err(e) =
-        confirm_target_ready(target_mgmt_addr, state.management_api_token.as_deref()).await
+    // A target whose database is being copied is not ready, and goes on with
+    // what it has once it leads.
+    if drain
+        && let Err(e) =
+            confirm_target_ready(target_mgmt_addr, state.management_api_token.as_deref()).await
     {
         return transfer_refused(
             &state,
@@ -205,6 +225,11 @@ pub(super) async fn transfer_leadership(
 
     let handed_over = hand_leadership_to(
         target_node_id,
+        if drain {
+            Drain::ToTarget
+        } else {
+            Drain::Nothing
+        },
         term,
         &state.raft,
         &state.lease,

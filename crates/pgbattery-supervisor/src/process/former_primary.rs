@@ -160,11 +160,14 @@ impl Supervisor {
     /// since. Ends with the promotion, rewind, clone or re-point that comes
     /// next, all of which replace or remove the file.
     pub(super) async fn crashed_as_primary(&self) -> bool {
-        let signal = self.config.pg_data_dir.join("standby.signal");
-        fs::read(signal)
-            .await
-            .is_ok_and(|text| text == CRASHED_AS_PRIMARY)
+        is_marked_crashed(&self.config.pg_data_dir).await
     }
+}
+
+/// [`Supervisor::crashed_as_primary`] of the directory `data`.
+pub(super) async fn is_marked_crashed(data: &Path) -> bool {
+    let signal = fs::read(data.join("standby.signal")).await;
+    signal.is_ok_and(|text| text == CRASHED_AS_PRIMARY)
 }
 
 /// Whether a standby started on this directory would take sessions once it has

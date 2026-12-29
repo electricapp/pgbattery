@@ -247,9 +247,12 @@ And if every running node that has all acknowledged writes has a damaged page, a
 node that has to be copied cannot be. Which of them to give up is an operator's
 to say (`docs/RUNBOOK.md` §11).
 
-A leader can also be cut off from the standbys its commits wait for, and keep its
-lease by a voter that streams nothing. It hands over after 10 seconds, to a
-standby that has a majority without that voter (`reconciler/succession.rs`).
+A leader can also be cut off from the standbys its commits wait for, or from the
+port of every other PostgreSQL, and keep its lease by a voter that streams
+nothing. A connection that died, or whose standby has a disk that hangs, is given
+up after 10 seconds. Three seconds later the leader looks for a voter that a
+majority could follow as it is, and hands over to it. Only where there is none
+does anybody wait for a copy (`reconciler/succession.rs`).
 
 **Violation**: cluster stuck with no leader for > 30 seconds after a supported
 fault.

@@ -28,6 +28,11 @@ mod proofs;
 const PLACE_BUDGET: Duration = Duration::from_secs(1);
 const PLACE_POLL: Duration = Duration::from_millis(20);
 
+/// How long a peer's server may take to answer a query on a connection of its
+/// own. That is up to six round trips, for TCP, no TLS, a password and the
+/// query, and a leader keeps its lease over any of up to a second.
+const PEER_ANSWERS_WITHIN: Duration = Duration::from_secs(6);
+
 /// Outcome of a timeline comparison against the leader.
 ///
 /// Used by `demote()` to decide whether a `pg_rewind` is needed (see
@@ -707,7 +712,7 @@ impl Supervisor {
     ///   3. `timeline_received_from`      — local SQL: does our walreceiver
     ///      stream the timeline we are named for?
     ///   4. `check_timeline_state`        — remote psql to leader,
-    ///      <=1.5s wall-clock, `Unknown` on unreachable.
+    ///      `Unknown` on unreachable, which ends with that leader's lead.
     ///   5. `standing_against`            — a second one, for its history.
     ///
     /// Truth table, by what the last says of this node's WAL:
@@ -731,9 +736,11 @@ impl Supervisor {
         deposed: &mut Deposal,
     ) -> Result<Followed> {
         self.take_wal_only_from(Some(new_leader_addr)).await?;
-        let (action, followed) = self
-            .decide_standby_action(new_leader_addr, terms.lineage)
-            .await?;
+        let decided = self.decide_standby_action(new_leader_addr, terms.lineage);
+        let Some(decided) = deposed.or(decided).await else {
+            return Ok(Followed::Deferred);
+        };
+        let (action, followed) = decided?;
         let action = match action {
             StandbyAction::Repoint(_) if self.given_up().await?.is_some() => {
                 self.catch_up(new_leader_addr).await?
@@ -814,6 +821,7 @@ impl Supervisor {
         &mut self,
         leader: SocketAddr,
         lineage: LineageTerm,
+        deposed: &mut Deposal,
     ) -> Result<()> {
         self.rewrite_auto_conf(counting_nobody).await?;
         self.start().await?;
@@ -822,10 +830,12 @@ impl Supervisor {
                 tokio::time::sleep(PLACE_POLL).await;
             }
         };
-        if tokio::time::timeout(PLACE_BUDGET, placed).await.is_ok()
-            && let (StandbyAction::Repoint(timeline), _) =
-                self.decide_standby_action(leader, lineage).await?
-        {
+        if tokio::time::timeout(PLACE_BUDGET, placed).await.is_err() {
+            return Ok(());
+        }
+        let decided = self.decide_standby_action(leader, lineage);
+        let decided = deposed.or(decided).await.transpose()?;
+        if let Some((StandbyAction::Repoint(timeline), _)) = decided {
             self.follow_by_name(leader, timeline).await?;
         }
         Ok(())
@@ -851,12 +861,13 @@ impl Supervisor {
         // A crashed primary follows nobody before it has shown that it lost
         // nothing.
         let crashed = self.crashed_as_primary().await && self.on_record().await?.is_none();
-        if crashed || !serves_cluster_lineage(lineage, self.peer_lineage(leader).await) {
+        let serves = deposed.or(self.peer_lineage(leader)).await.flatten();
+        if crashed || !serves_cluster_lineage(lineage, serves) {
             return Ok(Followed::Deferred);
         }
-        let (Some(pages), Some(leaders)) =
-            (self.pages_history().await, self.history_of(leader).await)
-        else {
+        let histories =
+            async { Some((self.pages_history().await?, self.history_of(leader).await?)) };
+        let Some((pages, leaders)) = deposed.or(histories).await.flatten() else {
             return Ok(Followed::Deferred);
         };
         match WalStanding::of(&pages, &leaders) {
@@ -969,10 +980,17 @@ impl Supervisor {
                 .reprovision_from(new_leader_addr, lineage, deposed)
                 .await;
         }
-        let check = self.check_timeline_state(new_leader_addr, lineage).await;
-        if former_primary_action(check) == FormerPrimaryAction::Stop
-            && let WalStanding::Past(divergence) = self.standing_against(new_leader_addr).await
-        {
+        let standing = async {
+            let check = self.check_timeline_state(new_leader_addr, lineage).await;
+            match former_primary_action(check) {
+                FormerPrimaryAction::Stop => self.standing_against(new_leader_addr).await,
+                _ => WalStanding::Unknown,
+            }
+        };
+        // Started on a later pass, for whoever leads then.
+        let standing = deposed.or(standing).await;
+        let standing = standing.ok_or(Error::Deposed(new_leader_addr))?;
+        if let WalStanding::Past(divergence) = standing {
             return self
                 .leave_own_history(new_leader_addr, divergence, terms, deposed)
                 .await;
@@ -980,7 +998,7 @@ impl Supervisor {
         // A clean stop says where a standby's replay ended and not what it had
         // received, and a crash not even that. `start` withholds the sync name
         // until the running server can say.
-        match self.start_on(new_leader_addr, lineage).await {
+        match self.start_on(new_leader_addr, lineage, deposed).await {
             Ok(()) => return Ok(()),
             // A start that did not finish is not a directory that will not
             // open: a postmaster killed from outside, or a recovery slower
@@ -1084,9 +1102,10 @@ impl Supervisor {
         );
 
         // Reach the leader before stopping for it — see `former_primary_action`.
-        let check = self
-            .check_timeline_state(new_leader_addr, terms.lineage)
-            .await;
+        let check = self.check_timeline_state(new_leader_addr, terms.lineage);
+        let Some(check) = deposed.or(check).await else {
+            return Ok(Followed::Deferred);
+        };
         if former_primary_action(check) == FormerPrimaryAction::Defer {
             metrics::counter!("pgbattery_demote_deferred_unreachable_leader").increment(1);
             tracing::warn!(
@@ -1096,7 +1115,11 @@ impl Supervisor {
             );
             return Ok(Followed::Deferred);
         }
-        match action_to_step_down(self.standing_against(new_leader_addr).await) {
+        let standing = self.standing_against(new_leader_addr);
+        let Some(standing) = deposed.or(standing).await else {
+            return Ok(Followed::Deferred);
+        };
+        match action_to_step_down(standing) {
             FormerPrimaryAction::Defer => return Ok(Followed::Deferred),
             FormerPrimaryAction::Rewind(divergence) => {
                 self.leave_own_history(new_leader_addr, divergence, terms, deposed)
@@ -1233,11 +1256,10 @@ impl Supervisor {
     }
 
     /// One query against a peer's server, its trimmed output; `None` on an
-    /// unreachable peer, a failed query, or the 1.5 s budget running out.
-    /// Every caller is on a follower's reconciler pass.
+    /// unreachable peer, a failed query, or [`PEER_ANSWERS_WITHIN`] running out.
+    /// On a follower's pass a [`Deposal`] ends it sooner.
     pub(super) async fn query_peer(&self, addr: SocketAddr, sql: &str) -> Option<String> {
-        self.query_peer_within(addr, sql, Duration::from_millis(1_500))
-            .await
+        self.query_peer_within(addr, sql, PEER_ANSWERS_WITHIN).await
     }
 
     /// [`Self::query_peer`] for a statement that takes longer.
@@ -1249,10 +1271,11 @@ impl Supervisor {
     ) -> Option<String> {
         let psql = self.config.pg_bin_dir.join("psql");
         let conninfo = format!(
-            "host={} port={} user={} dbname=postgres connect_timeout=1",
+            "host={} port={} user={} dbname=postgres connect_timeout={}",
             addr.ip(),
             addr.port(),
-            self.config.pg_user
+            self.config.pg_user,
+            PEER_ANSWERS_WITHIN.as_secs()
         );
         let mut psql = Command::new(&psql);
         psql.args(["-w", "-tAXq", "-c", sql]).arg(&conninfo);

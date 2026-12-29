@@ -23,6 +23,7 @@ pub mod roster;
 pub mod settlement;
 pub mod state_machine;
 pub mod storage;
+pub mod support;
 pub mod tls;
 pub(crate) mod transfer;
 pub(crate) mod vitals;

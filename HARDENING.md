@@ -347,40 +347,8 @@ Rules that apply to every task, so they are not repeated per line:
   where the account of the work goes.
 
 Tasks carry no size estimate: every one of them is in scope now. The first
-ten are contracts that can be broken today or are not shown to hold, and go
+seven are contracts that can be broken today or are not shown to hold, and go
 before all others.
-
-- [ ] **Wait for no copy where a majority could serve without one** (V1). A leader
-      cut off from node 2 hears node 1 alone, which wrote past the fork and has to
-      be rewound or cloned. Commits wait for that copy, hours for a large database,
-      though node 1 has every acknowledged write and node 2 could stream from it
-      as it is. The simulation excuses it (`waits_for_a_clone` in `schedule.rs`):
-      6 of 150 runs of two cuts broke V1 once it asked whether anybody could do
-      better.
-      **Done when** leadership goes to a member that serves without a copy, the
-      excuse is granted only where nobody could, and a planted bug that waits all
-      the same is caught.
-
-- [ ] **Hand over though nobody streams** (V1). A leader that reaches no other
-      node's PostgreSQL, and hears one voter's Raft, keeps its lease by that
-      voter. Its commits wait for ever, though the two others could serve. It
-      hands over only to a standby that streams from it, since only that one has
-      all it wrote, and none does. In a simulated run, three nodes took no write
-      for the 35 s that it lasted.
-      **Done when** such a leader hands over to a voter that a cleared majority
-      follows, the simulation can cut PostgreSQL's port alone, and a planted bug
-      that asks only the streaming ones is caught.
-
-- [ ] **Count on no standby whose disk hangs** (V1). It answers Raft and keeps its
-      connection, and confirms nothing. A leader counts it until
-      `wal_sender_timeout` ends that, and waits 10 s more for standbys before it
-      hands over. With slow links and a leader that lost WAL besides, three
-      healthy nodes of five took no write for 35 s
-      (`corpus/v1-counts-on-a-disk-that-hangs.json`): in 43 of 60 runs, and in
-      none without the hung disk. Why the next leader opens no writes in the 5 s
-      after three standbys stream from it is not known.
-      **Done when** no commit waits for a voter that says its disk takes no write
-      (`RpcType::CouldConfirm`), and that schedule is kept as one that stays fixed.
 
 - [ ] **Tell where a node's WAL ends whenever a decision rests on it** (L3, V2).
       `pg_waldump` says it from PostgreSQL 15 on, and 13 is supported. It does not

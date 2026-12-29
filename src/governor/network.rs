@@ -7,7 +7,7 @@
 //! per-connection buffers survive that (`FramedIo`): a torn frame is finished
 //! before the next request, and a late response is skipped by its `corr_id`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,11 +28,11 @@ use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 
 use super::SharedLeaseState;
-use super::disk_watch::TakesAWrite;
 use super::leader_lease::LeaseLeft;
 use super::raft::{Raft, TypeConfig};
 use super::settlement::{Answer, AskSettled, SharedFollowing};
 use super::state_machine::NodeId;
+use super::support::{self, Backing, Means, Support, WouldBe, support_for};
 use super::tls::RaftTlsConfig;
 use crate::error::{Error, Result};
 use crate::observability::spec_trace::{self, SpecEvent};
@@ -297,13 +297,12 @@ pub enum RpcType {
     /// A leader asks where this node's WAL ends in its term.
     AskSettled = 14,
     AskSettledResponse = 15,
-    /// Whether this node could confirm a commit now; see
-    /// `reconciler::succession`.
-    CouldConfirm = 16,
-    CouldConfirmResponse = 17,
-    /// A leader asks which of some voters could, as this node reaches them.
-    WhoCouldConfirm = 18,
-    WhoCouldConfirmResponse = 19,
+    /// What this node could do for the primary at an address; see `support`.
+    AskSupport = 16,
+    AskSupportResponse = 17,
+    /// A leader asks what this node could count on if it led.
+    AskBacking = 18,
+    AskBackingResponse = 19,
 }
 
 impl RpcType {
@@ -317,8 +316,8 @@ impl RpcType {
             Self::TransferLeader => Ok(Self::TransferLeaderResponse),
             Self::LeaseQuery => Ok(Self::LeaseQueryResponse),
             Self::AskSettled => Ok(Self::AskSettledResponse),
-            Self::CouldConfirm => Ok(Self::CouldConfirmResponse),
-            Self::WhoCouldConfirm => Ok(Self::WhoCouldConfirmResponse),
+            Self::AskSupport => Ok(Self::AskSupportResponse),
+            Self::AskBacking => Ok(Self::AskBackingResponse),
             Self::AppendEntriesResponse
             | Self::VoteResponse
             | Self::InstallSnapshotResponse
@@ -327,8 +326,8 @@ impl RpcType {
             | Self::TransferLeaderResponse
             | Self::LeaseQueryResponse
             | Self::AskSettledResponse
-            | Self::CouldConfirmResponse
-            | Self::WhoCouldConfirmResponse => {
+            | Self::AskSupportResponse
+            | Self::AskBackingResponse => {
                 Err(Error::Protocol(format!("not a request RPC type: {self:?}")))
             }
         }
@@ -355,24 +354,24 @@ impl TryFrom<u8> for RpcType {
             13 => Ok(Self::LeaseQueryResponse),
             14 => Ok(Self::AskSettled),
             15 => Ok(Self::AskSettledResponse),
-            16 => Ok(Self::CouldConfirm),
-            17 => Ok(Self::CouldConfirmResponse),
-            18 => Ok(Self::WhoCouldConfirm),
-            19 => Ok(Self::WhoCouldConfirmResponse),
+            16 => Ok(Self::AskSupport),
+            17 => Ok(Self::AskSupportResponse),
+            18 => Ok(Self::AskBacking),
+            19 => Ok(Self::AskBackingResponse),
             _ => Err(Error::Protocol(format!("Invalid RPC type: {value}"))),
         }
     }
 }
 
 /// What answering a peer reads.
-pub(super) struct RpcService {
-    pub(super) raft: Arc<Raft>,
-    pub(super) following: SharedFollowing,
+pub(crate) struct RpcService {
+    pub raft: Arc<Raft>,
+    pub following: SharedFollowing,
     /// This node's own lease, for the followers that ask after it.
-    pub(super) lease: SharedLeaseState,
+    pub lease: SharedLeaseState,
     /// For a leader that asks whom this node reaches.
-    pub(super) peers: RaftRpcClient,
-    pub(super) disks: TakesAWrite,
+    pub peers: RaftRpcClient,
+    pub means: Box<dyn Means>,
 }
 
 /// Raft RPC server that listens for incoming requests.
@@ -400,10 +399,7 @@ impl RaftRpcServer {
     /// Returns an error if the listener cannot bind to `addr`.
     pub(crate) async fn new_with_tls(
         addr: SocketAddr,
-        raft: Arc<Raft>,
-        following: SharedFollowing,
-        lease: SharedLeaseState,
-        disks: TakesAWrite,
+        service: RpcService,
         tls_config: Option<RaftTlsConfig>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Result<Self> {
@@ -426,13 +422,7 @@ impl RaftRpcServer {
 
         Ok(Self {
             listener,
-            service: Arc::new(RpcService {
-                raft,
-                following,
-                lease,
-                peers: RaftRpcClient::new(tls_config.as_ref()),
-                disks,
-            }),
+            service: Arc::new(service),
             tls_config,
             shutdown_rx,
         })
@@ -700,28 +690,26 @@ impl RpcService {
                 let settled = self.following.write().answer(decode_body(body)?);
                 append_frame_serialize(out, reply, corr_id, &settled)
             }
-            RpcType::CouldConfirm => {
-                let answer = self.could_confirm().await;
+            RpcType::AskSupport => {
+                let postgres = decode_body(body)?;
+                let answer = support_for(&*self.means, postgres, self.peers.round_trip).await;
                 append_frame_serialize(out, reply, corr_id, &answer)
             }
-            RpcType::WhoCouldConfirm => {
-                let voters: BTreeMap<NodeId, SocketAddr> = decode_body(body)?;
-                let answer = if self.could_confirm().await {
-                    Some(self.peers.who_could_confirm(&voters).await)
-                } else {
-                    None
+            RpcType::AskBacking => {
+                let WouldBe { postgres, others } = decode_body(body)?;
+                let (own, voters) = tokio::join!(
+                    support_for(&*self.means, postgres, self.peers.round_trip),
+                    self.peers.supporters_of(postgres, &others)
+                );
+                let holds = match own {
+                    Support::None => None,
+                    Support::Follows(holds) => holds,
                 };
-                append_frame_serialize(out, reply, corr_id, &answer)
+                let backing = Backing { holds, voters };
+                append_frame_serialize(out, reply, corr_id, &backing)
             }
             _ => Err(Error::Protocol(format!("Unexpected request type: {rpc:?}"))),
         }
-    }
-
-    /// Whether this node could confirm a commit now: its server runs with all
-    /// it gave its word for, and its disks take a write.
-    async fn could_confirm(&self) -> bool {
-        let serves = self.following.read().serves;
-        serves && (self.disks)().await
     }
 
     /// Answer a vote or a pre-vote. No WAL is weighed: a leader that lacks
@@ -779,6 +767,15 @@ pub(super) trait Dial: std::fmt::Debug + Send + Sync {
 }
 
 impl PeerConnection {
+    fn over(stream: Box<dyn PeerStream>, addr: SocketAddr) -> Self {
+        Self {
+            stream,
+            addr,
+            next_corr_id: 0,
+            io: FramedIo::default(),
+        }
+    }
+
     /// Run one framed request/response cycle in place.
     ///
     /// Cancellation-safe by design: if this future is dropped at any await
@@ -946,20 +943,28 @@ impl FramedIo {
 #[derive(Debug, Clone)]
 pub struct RaftRpcClient {
     dial: Arc<dyn Dial>,
+    /// The longest one over which Raft lets a leader lead.
+    round_trip: Duration,
 }
 
 impl RaftRpcClient {
     /// A client over TCP, and TLS when `tls_config` is given.
     #[must_use]
-    pub fn new(tls_config: Option<&RaftTlsConfig>) -> Self {
-        Self::over(TcpDial {
+    pub fn new(tls_config: Option<&RaftTlsConfig>, election_timeout_ms: u64) -> Self {
+        let dial = TcpDial {
             tls_connector: tls_config.map(|tls| tls.connector.clone()),
-        })
+        };
+        Self::over(dial, election_timeout_ms)
     }
 
-    pub(super) fn over(dial: impl Dial + 'static) -> Self {
+    pub(super) fn over(dial: impl Dial + 'static, election_timeout_ms: u64) -> Self {
+        /// A link this slow for a while is no reason to hear nobody.
+        const LEAST: Duration = Duration::from_secs(2);
+        // It waits up to twice the timeout (`election_timeout_max`).
+        let round_trip = Duration::from_millis(election_timeout_ms.saturating_mul(2));
         Self {
             dial: Arc::new(dial),
+            round_trip: round_trip.max(LEAST),
         }
     }
 
@@ -982,48 +987,58 @@ impl RaftRpcClient {
         decode_body(&response)
     }
 
-    /// Ask the member at `addr` where its WAL ends in the asking leader's term.
-    pub(super) async fn ask_settled(&self, addr: SocketAddr, ask: AskSettled) -> Answer {
-        /// How long a leader waits on one member before it asks again.
-        const BUDGET: Duration = Duration::from_millis(500);
-        let mut conn = None;
-        let answer = self.call(&mut conn, addr, RpcType::AskSettled, &ask);
-        match tokio::time::timeout(BUDGET, answer).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) | Err(_) => Answer::Silent,
-        }
+    /// Ask the peer at `addr` something, on a connection of its own. It takes at
+    /// most `finds_out` before it answers. `None` if it does not.
+    ///
+    /// Raft lets a leader lead over any link with that `round_trip`, so nothing
+    /// asked here may take a faster one for granted. A peer that is gone fails
+    /// the first of the two limits.
+    async fn ask<Q, R>(
+        &self,
+        addr: SocketAddr,
+        rpc_type: RpcType,
+        req: &Q,
+        finds_out: Duration,
+    ) -> Option<R>
+    where
+        Q: Serialize + Sync,
+        R: serde::de::DeserializeOwned,
+    {
+        // One for TCP, and one for TLS.
+        let dial = tokio::time::timeout(self.round_trip * 2, self.dial.dial(addr));
+        let mut conn = Some(PeerConnection::over(dial.await.ok()?.ok()?, addr));
+        let answer = self.call(&mut conn, addr, rpc_type, req);
+        let answer = tokio::time::timeout(self.round_trip + finds_out, answer);
+        answer.await.ok()?.ok()
     }
 
-    /// Which of `voters` say that they could confirm a commit now. One that
-    /// this node does not reach says nothing.
-    pub(super) async fn who_could_confirm(
+    /// Ask the member at `addr` where its WAL ends in the asking leader's term.
+    pub(super) async fn ask_settled(&self, addr: SocketAddr, ask: AskSettled) -> Answer {
+        let answer = self.ask(addr, RpcType::AskSettled, &ask, Duration::ZERO);
+        answer.await.unwrap_or(Answer::Silent)
+    }
+
+    /// What each of `voters` could do for the primary at `postgres`. One that
+    /// this node does not reach is not in it.
+    pub(super) async fn supporters_of(
         &self,
+        postgres: SocketAddr,
         voters: &BTreeMap<NodeId, SocketAddr>,
-    ) -> BTreeSet<NodeId> {
-        /// A voter gives its disks a second.
-        const BUDGET: Duration = Duration::from_millis(1_500);
+    ) -> BTreeMap<NodeId, Support> {
+        let finds_out = support::BUDGET.max(self.round_trip);
         let answers = voters.iter().map(async |(voter, addr)| {
-            let mut conn = None;
-            let answer = self.call(&mut conn, *addr, RpcType::CouldConfirm, &());
-            let could = matches!(tokio::time::timeout(BUDGET, answer).await, Ok(Ok(true)));
-            could.then_some(*voter)
+            let answer = self.ask(*addr, RpcType::AskSupport, &postgres, finds_out);
+            Some((*voter, answer.await?))
         });
         join_all(answers).await.into_iter().flatten().collect()
     }
 
-    /// The same of the `voters` that the one at `addr` reaches. `None` if that
-    /// one could not confirm a commit itself.
-    pub(super) async fn who_could_confirm_to(
-        &self,
-        addr: SocketAddr,
-        voters: &BTreeMap<NodeId, SocketAddr>,
-    ) -> Option<BTreeSet<NodeId>> {
-        /// It tries its own disks, and then asks the others all at once.
-        const BUDGET: Duration = Duration::from_secs(3);
-        let mut conn = None;
-        let answer = self.call(&mut conn, addr, RpcType::WhoCouldConfirm, voters);
-        let answer = tokio::time::timeout(BUDGET, answer).await.ok()?;
-        answer.ok().flatten()
+    /// What the voter at `addr` could count on if it led. `None` if this node
+    /// does not reach it.
+    pub(super) async fn backing_of(&self, addr: SocketAddr, it: &WouldBe) -> Option<Backing> {
+        // It asks the others all at once, as `supporters_of` does.
+        let finds_out = self.round_trip * 3 + support::BUDGET.max(self.round_trip);
+        self.ask(addr, RpcType::AskBacking, it, finds_out).await
     }
 
     /// One exchange on the connection in `conn`, reconnecting once if it has
@@ -1050,12 +1065,7 @@ impl RaftRpcClient {
 
         // Slot-first so a cancellation mid-exchange keeps the fresh
         // connection too.
-        *conn = Some(PeerConnection {
-            stream: self.dial.dial(addr).await?,
-            addr,
-            next_corr_id: 0,
-            io: FramedIo::default(),
-        });
+        *conn = Some(PeerConnection::over(self.dial.dial(addr).await?, addr));
         let Some(fresh) = conn.as_mut() else {
             return Err(Error::Protocol(
                 "connection slot unexpectedly empty".to_string(),

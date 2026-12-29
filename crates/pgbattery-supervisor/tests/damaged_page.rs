@@ -170,7 +170,7 @@ async fn a_standby_is_rebuilt_for_a_damaged_page_and_confirms_meanwhile() {
         }
     };
     let both = async { tokio::join!(whole, meanwhile) };
-    let done = tokio::time::timeout(Duration::from_secs(60), both).await;
+    let done = tokio::time::timeout(Duration::from_secs(60), Box::pin(both)).await;
     done.expect("the commit waits for the copy, or the node is not rebuilt");
     standby.follows(&primary).await;
     assert_eq!(standby.run("SELECT count(*) FROM t").await, "1001");

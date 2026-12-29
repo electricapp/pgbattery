@@ -2783,6 +2783,7 @@ dependencies = [
  "pgbattery-core",
  "postgres-protocol",
  "rustix 1.1.6",
+ "serde",
  "tar",
  "tempfile",
  "tokio",

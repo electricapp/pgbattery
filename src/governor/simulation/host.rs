@@ -7,11 +7,14 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::future::ready;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use openraft::async_runtime::WatchReceiver as _;
 use openraft::{BasicNode, Instant as _};
 use parking_lot::{Mutex, RwLock};
@@ -39,7 +42,7 @@ use super::transcript::Transcript;
 use crate::config::PeerConfig;
 use crate::config::constants::{QUORUM_TIMEOUT_MS, REPLICA_CHECK_INTERVAL_MS};
 use crate::governor::core::Core;
-use crate::governor::disk_watch::{self, takes_a_write};
+use crate::governor::disk_watch::{self, TakesAWrite, takes_a_write};
 use crate::governor::lease::LeaseState;
 use crate::governor::membership;
 use crate::governor::network::{RaftRpcClient, RpcService, serve_peer};
@@ -50,10 +53,12 @@ use crate::governor::reconciler::{ClientFenceConfig, Driver, Found, Management, 
 use crate::governor::settlement::SharedFollowing;
 use crate::governor::state_machine::{ClusterState, FEATURE_LEVEL, NodeId};
 use crate::governor::storage::{RedbLogStorage, Vote};
-use crate::governor::transfer::hand_leadership_to;
+use crate::governor::support::Means;
+use crate::governor::transfer::{Drain, hand_leadership_to};
 use crate::governor::voter_change::SharedVoterChange;
 use crate::governor::wal_positions::{SharedWalPositions, WalPositions};
 use crate::governor::{DEFAULT_LEASE_DURATION, Governor, SharedLeaseState};
+use crate::supervisor::Holds;
 
 /// What a host is built from, and builds itself from again after a crash.
 #[derive(Clone)]
@@ -558,6 +563,7 @@ impl Host {
             up.runtime.spawn(transfer(
                 self.seat.history.clone(),
                 target,
+                Drain::ToTarget,
                 Arc::clone(&parts.raft),
                 Arc::clone(&parts.lease),
                 parts.fence_tx.clone(),
@@ -638,6 +644,8 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
         };
         drop(tokio::spawn(client.run()));
     }
+    let dialer = seat.net.dialer(node, clock);
+    let peers = RaftRpcClient::over(dialer, seat.timings.election_ms);
     let governor = Governor::new(
         node,
         raft_addr(node),
@@ -656,7 +664,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
         seat.timings.election_ms,
         seat.timings.heartbeat_ms,
         Arc::clone(&lease),
-        RaftRpcClient::over(seat.net.dialer(node, clock)),
+        peers.clone(),
         "blue",
         None,
     )
@@ -686,6 +694,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
         fence_tx: fence_tx.clone(),
         drain: pg.clone(),
         wal_positions: Arc::clone(&wal_positions),
+        only_to_standbys: seat.sabotage == Some(Sabotage::OnlyStandbysTakeOver),
     };
     drop(tokio::spawn(management.clone().serve()));
     let following: SharedFollowing = Arc::default();
@@ -717,7 +726,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
             shutdown_rx: shutdown_rx.clone(),
             shutdown_tx: shutdown_tx.clone(),
             management,
-            peers: RaftRpcClient::over(seat.net.dialer(node, clock)),
+            peers: peers.clone(),
             found: (!forgets).then_some(found),
         },
         fence_session: FenceSession {
@@ -731,8 +740,15 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
                 raft: Arc::clone(&raft),
                 following,
                 lease: Arc::clone(&lease),
-                peers: RaftRpcClient::over(seat.net.dialer(node, clock)),
-                disks: takes_a_write(disks.clone()),
+                peers: peers.clone(),
+                means: Box::new(SimMeans {
+                    net: seat.net.clone(),
+                    clock,
+                    node,
+                    disks: takes_a_write(disks.clone()),
+                    data: pg.data.clone(),
+                    damage_is_kept: seat.sabotage == Some(Sabotage::DamageIsKept),
+                }),
             },
             shutdown_rx.clone(),
         ),
@@ -851,10 +867,11 @@ async fn watch_raft(seat: Seat, clock: HostClock, raft: Arc<Raft>) {
 async fn transfer(
     history: History,
     target: NodeId,
+    drain: Drain,
     raft: Arc<Raft>,
     lease: SharedLeaseState,
     fence_tx: watch::Sender<FenceState>,
-    drain: Pg,
+    pg: Pg,
 ) -> bool {
     let (term, leader) = {
         let metrics = raft.metrics();
@@ -865,13 +882,15 @@ async fn transfer(
         return false;
     };
     history.begins(leader, Situation::HandOverCutShort);
-    let now_leads = hand_leadership_to(target, term, &raft, &lease, &fence_tx, &drain).await;
+    let now_leads = hand_leadership_to(target, drain, term, &raft, &lease, &fence_tx, &pg).await;
     history.ends(leader, Situation::HandOverCutShort);
-    history.reached(match now_leads {
-        Ok(Some(leader)) if leader == target => Situation::HandOver,
-        _ => Situation::HandOverMissed,
+    let took_over = matches!(now_leads, Ok(Some(leader)) if leader == target);
+    history.reached(if took_over {
+        Situation::HandOver
+    } else {
+        Situation::HandOverMissed
     });
-    now_leads.is_ok()
+    took_over
 }
 
 /// The two management calls the reconciler makes, over the simulated network.
@@ -886,6 +905,7 @@ struct SimManagement {
     fence_tx: watch::Sender<FenceState>,
     drain: Pg,
     wal_positions: SharedWalPositions,
+    only_to_standbys: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -930,14 +950,56 @@ impl Management for SimManagement {
         matches!(timeout(Duration::from_secs(2), report).await, Ok(Ok(true)))
     }
 
-    fn yield_to(&self, target: NodeId) -> impl Future<Output = bool> + Send + 'static {
-        transfer(
+    fn yield_to(
+        &self,
+        target: NodeId,
+        drain: Drain,
+    ) -> impl Future<Output = bool> + Send + 'static {
+        let refuses = drain == Drain::Nothing && self.only_to_standbys;
+        let yields = transfer(
             self.history.clone(),
             target,
+            drain,
             Arc::clone(&self.raft),
             Arc::clone(&self.lease),
             self.fence_tx.clone(),
             self.drain.clone(),
-        )
+        );
+        async move { !refuses && yields.await }
+    }
+}
+
+/// What a voter here finds out of itself.
+struct SimMeans {
+    net: Net,
+    clock: HostClock,
+    node: NodeId,
+    disks: TakesAWrite,
+    data: DataDirectory,
+    damage_is_kept: bool,
+}
+
+impl Means for SimMeans {
+    fn takes_a_write(&self) -> BoxFuture<'_, bool> {
+        (self.disks)()
+    }
+
+    fn reaches(&self, postgres: SocketAddr) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            if node_at(postgres) == self.node {
+                return true;
+            }
+            let connection = self.net.connect(self.clock, self.node, postgres).await;
+            let refused = |e: &io::Error| e.kind() == io::ErrorKind::ConnectionRefused;
+            connection.as_ref().err().is_none_or(refused)
+        })
+    }
+
+    fn holds(&self) -> BoxFuture<'_, Option<Holds>> {
+        let says = self.data.holds().map(|holds| Holds {
+            damaged: holds.damaged && !self.damage_is_kept,
+            ..holds
+        });
+        Box::pin(ready(says))
     }
 }

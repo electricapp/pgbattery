@@ -34,6 +34,9 @@ pub(super) enum Fault {
     CutPair(NodeId, NodeId),
     /// The node hears nobody and is not heard, and its `PostgreSQL` is.
     CutRaft(NodeId),
+    /// The other way round: nobody reaches the node's `PostgreSQL`, nor does it
+    /// reach another.
+    CutPostgres(NodeId),
     /// What one sends the other takes this much longer to arrive.
     Late {
         from: NodeId,
@@ -89,6 +92,7 @@ impl Fault {
             Self::Cut { node, .. } => ("cut", Reach::Node(node)),
             Self::CutPair(a, b) => ("cut-pair", Reach::Link(a, b)),
             Self::CutRaft(node) => ("cut-raft", Reach::Node(node)),
+            Self::CutPostgres(node) => ("cut-postgres", Reach::Node(node)),
             Self::Late { from, to, .. } => ("late", Reach::Link(from, to)),
             Self::Crash(node) => ("crash", Reach::Node(node)),
             Self::Bounce(node) => ("bounce", Reach::Node(node)),
@@ -120,6 +124,7 @@ impl Fault {
             | Self::Reset(one, other) => one.max(other),
             Self::Cut { node, .. }
             | Self::CutRaft(node)
+            | Self::CutPostgres(node)
             | Self::Crash(node)
             | Self::Bounce(node)
             | Self::Suspend(node)
@@ -175,6 +180,12 @@ pub(super) const KINDS: &[Kind] = &[
         weight: 1,
         lasts: None,
         draw: |world, node| Fault::CutRaft([node, world.other_than(node)][world.pick(&[1, 1])]),
+    },
+    Kind {
+        name: "cut-postgres",
+        weight: 1,
+        lasts: None,
+        draw: |_, node| Fault::CutPostgres(node),
     },
     // Long enough for a vote to outlast every timer around it.
     Kind {
@@ -283,7 +294,7 @@ impl World {
             return false;
         }
         match fault {
-            Fault::Cut { .. } | Fault::CutPair(..) | Fault::CutRaft(_) => {
+            Fault::Cut { .. } | Fault::CutPair(..) | Fault::CutRaft(_) | Fault::CutPostgres(_) => {
                 for link in self.links(fault) {
                     self.net.cut(link);
                 }
@@ -364,7 +375,7 @@ impl World {
     pub(super) fn end(&mut self, fault: Fault) -> bool {
         let now = self.now;
         match fault {
-            Fault::Cut { .. } | Fault::CutPair(..) | Fault::CutRaft(_) => {
+            Fault::Cut { .. } | Fault::CutPair(..) | Fault::CutRaft(_) | Fault::CutPostgres(_) => {
                 for link in self.links(fault) {
                     if self.net.heal(link, now) > 0 {
                         self.history.reached(Situation::SegmentsHeld);
@@ -409,6 +420,7 @@ impl World {
             } => (around(node, inbound, outbound), &Traffic::ALL),
             Fault::CutPair(a, b) => (vec![(a, b), (b, a)], &Traffic::ALL),
             Fault::CutRaft(node) => (around(node, true, true), &[Traffic::Agents]),
+            Fault::CutPostgres(node) => (around(node, true, true), &[Traffic::Postgres]),
             _ => (Vec::new(), &[]),
         };
         let links = ends.into_iter();

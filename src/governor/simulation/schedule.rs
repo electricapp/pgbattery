@@ -27,6 +27,7 @@ use super::{STEP, Sabotage, switched_on};
 use crate::governor::DEFAULT_LEASE_DURATION;
 use crate::governor::reconciler::replication::required_sync_standbys;
 use crate::governor::state_machine::NodeId;
+use crate::supervisor::Holds;
 
 /// Longer than the model takes to start a server.
 pub(super) const FOUNDER_LEADS_BY: Duration = Duration::from_millis(700);
@@ -333,10 +334,29 @@ impl World {
         !damaged.is_empty() && damaged.into_iter().all(|damaged| damaged)
     }
 
+    /// Whether a majority could serve under one of `quorum` as it is: each hears
+    /// that one, and has WAL that is on its history.
+    fn could_serve_without_a_copy(&self, quorum: &[NodeId]) -> bool {
+        let members = self.members().zip(&self.hosts);
+        let there = members.filter(|(id, host)| quorum.contains(id) && host.is_running());
+        let holds = there.filter_map(|(id, host)| Some((id, host.data().holds()?)));
+        let holds: BTreeMap<NodeId, Holds> = holds.collect();
+        holds.iter().any(|(leader, its)| {
+            let follows = |(id, holds): &(&NodeId, &Holds)| {
+                let hears = *id == leader || self.net.connects_all(*leader, **id);
+                hears && holds.follows(its)
+            };
+            2 * holds.iter().filter(follows).count() > self.hosts.len()
+        })
+    }
+
     /// Whether the newest leader, of the quorum or not, has too few standbys in
-    /// it that it hears and that are not cloning it. One that clones anybody
-    /// else is only held up.
+    /// it that it hears and that are not cloning it, and nobody could do without
+    /// the copy. One that clones anybody else is only held up.
     fn waits_for_a_clone(&self, quorum: &[NodeId]) -> bool {
+        if self.could_serve_without_a_copy(quorum) {
+            return false;
+        }
         let needed = required_sync_standbys(self.hosts.len() - 1);
         let members = self.members().zip(&self.hosts);
         let led = members.filter_map(|(id, host)| Some((host.leads_in()?, id)));

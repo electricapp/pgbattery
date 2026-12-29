@@ -17,6 +17,8 @@ tokio-postgres = { version = "0.7", default-features = false, features = ["runti
 # cannot open: see `identify.rs`.
 postgres-protocol = "0.6"
 bytes = "1"
+# What a node holds is told to its peers.
+serde = { version = "1", features = ["derive"] }
 # Signals to the server's processes, and how much room a disk has, without
 # `unsafe`.
 rustix = { version = "1", features = ["fs", "process"] }

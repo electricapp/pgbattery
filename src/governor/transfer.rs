@@ -89,26 +89,40 @@ pub(crate) enum StillLeading {
     Raft(String),
 }
 
-/// Stop the writes of the leader of `term`, wait until `target` holds all of
-/// them, and only then tell it to campaign. Returns who leads a later term,
-/// `None` when nobody does yet.
+/// What is drained before a hand-over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drain {
+    /// All this node wrote, to the target, which streams it.
+    ToTarget,
+    /// Nothing: this leader acknowledges nothing for want of standbys, and a
+    /// majority goes on with the target from what it has.
+    Nothing,
+}
+
+/// Stop the writes of the leader of `term`, wait until `target` holds all that
+/// is to `drain`, and only then tell it to campaign. Returns who leads a later
+/// term, `None` when nobody does yet.
 ///
 /// # Errors
 /// Nothing was handed over; the next quorum ack renews this node's lease.
 pub(crate) async fn hand_leadership_to(
     target: NodeId,
+    drain: Drain,
     term: u64,
     raft: &Raft,
     lease: &SharedLeaseState,
     fence_tx: &watch::Sender<FenceState>,
     session: &dyn DrainSession,
 ) -> Result<Option<NodeId>, StillLeading> {
-    let near = worth_a_drain(target, session).await;
-    near.map_err(StillLeading::Behind)?;
+    if drain == Drain::ToTarget {
+        let near = worth_a_drain(target, session).await;
+        near.map_err(StillLeading::Behind)?;
+    }
     let _handing_over = HandOver::begin(lease, fence_tx).await;
-    if tokio::time::timeout(DRAIN, drained_to(target, session))
-        .await
-        .is_err()
+    if drain == Drain::ToTarget
+        && tokio::time::timeout(DRAIN, drained_to(target, session))
+            .await
+            .is_err()
     {
         return Err(StillLeading::NotDrained);
     }

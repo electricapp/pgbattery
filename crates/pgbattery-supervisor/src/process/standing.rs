@@ -8,8 +8,10 @@
 //! the leader's history, and only for that leader's timeline (`sync_name`).
 
 use std::net::SocketAddr;
+use std::path::Path;
 
 use pgbattery_core::{WalEnd, parse_hex32, parse_lsn};
+use serde::{Deserialize, Serialize};
 use tokio::fs;
 
 use super::Supervisor;
@@ -21,7 +23,7 @@ mod proofs;
 
 /// The way a server's WAL came: where it left each earlier timeline, oldest
 /// first, and where it ends now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalHistory {
     pub left: Vec<WalEnd>,
     pub end: WalEnd,
@@ -44,6 +46,18 @@ impl WalHistory {
             lsn: parse_lsn(lsn)?,
         };
         Self::ending_at(end, file)
+    }
+
+    /// The history that leads to `end` in the directory `data`.
+    pub(super) async fn to(end: WalEnd, data: &Path) -> Option<Self> {
+        let file = if end.timeline == 1 {
+            String::new()
+        } else {
+            let name = history_file_name(end.timeline);
+            let path = data.join("pg_wal").join(name);
+            fs::read_to_string(path).await.ok()?
+        };
+        Self::ending_at(end, &file)
     }
 
     /// The history that the history file of `end`'s timeline leads to it.
@@ -270,25 +284,14 @@ impl Supervisor {
             let stopped = read_stopped_wal_end(&self.config.pg_bin_dir, &self.config.pg_data_dir);
             stopped.await.ok()??
         };
-        self.history_to(end).await
+        WalHistory::to(end, &self.config.pg_data_dir).await
     }
 
     /// The way to where the pages of this directory go. A standby that has yet
     /// to be consistent holds WAL up to there, or has lost it.
     pub(super) async fn pages_history(&self) -> Option<WalHistory> {
         let end = read_pages_end(&self.config.pg_bin_dir, &self.config.pg_data_dir);
-        self.history_to(end.await.ok()??).await
-    }
-
-    async fn history_to(&self, end: WalEnd) -> Option<WalHistory> {
-        let file = if end.timeline == 1 {
-            String::new()
-        } else {
-            let name = history_file_name(end.timeline);
-            let path = self.config.pg_data_dir.join("pg_wal").join(name);
-            fs::read_to_string(path).await.ok()?
-        };
-        WalHistory::ending_at(end, &file)
+        WalHistory::to(end.await.ok()??, &self.config.pg_data_dir).await
     }
 }
 

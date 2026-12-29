@@ -7,6 +7,8 @@ use tracing::{debug, info, warn};
 
 use super::EFFECT_DEADLINE;
 use crate::governor::state_machine::NodeId;
+use crate::governor::transfer::Drain;
+use crate::observability::management_api::TransferResponse;
 
 pub(crate) trait Management: Send + Sync + 'static {
     /// Report `node_id`'s WAL position to `leader`; whether it was taken.
@@ -17,9 +19,10 @@ pub(crate) trait Management: Send + Sync + 'static {
         lsn_bytes: u64,
     ) -> impl Future<Output = bool> + Send;
 
-    /// Hand leadership to `target`, waiting for the handover; whether this node
-    /// gave it away.
-    fn yield_to(&self, target: NodeId) -> impl Future<Output = bool> + Send + 'static;
+    /// Hand leadership to `target` after that `drain`, waiting for the handover;
+    /// whether this node gave it away.
+    fn yield_to(&self, target: NodeId, drain: Drain)
+    -> impl Future<Output = bool> + Send + 'static;
 }
 
 /// Over HTTP, as every other client of the API.
@@ -53,21 +56,27 @@ impl Management for HttpManagement {
         }
     }
 
-    fn yield_to(&self, target: NodeId) -> impl Future<Output = bool> + Send + 'static {
+    fn yield_to(
+        &self,
+        target: NodeId,
+        drain: Drain,
+    ) -> impl Future<Output = bool> + Send + 'static {
         let client = self.yield_client.clone();
         let url = format!(
-            "http://127.0.0.1:{}/api/v1/cluster/transfer-leadership/{target}",
-            self.mgmt_port
+            "http://127.0.0.1:{}/api/v1/cluster/transfer-leadership/{target}?drain={}",
+            self.mgmt_port,
+            drain == Drain::ToTarget
         );
         async move {
-            match client.post(&url).send().await {
-                Ok(r) if r.status().is_success() => {
-                    info!(target, "Leadership yield accepted");
+            let answer = async { client.post(&url).send().await?.json().await };
+            match answer.await {
+                Ok(TransferResponse { success: true, .. }) => {
+                    info!(target, "Leadership yielded");
                     metrics::counter!("pgbattery_leadership_yields_accepted").increment(1);
                     true
                 }
-                Ok(r) => {
-                    warn!(target, status = %r.status(), "Leadership yield refused");
+                Ok(TransferResponse { message, .. }) => {
+                    warn!(target, %message, "Leadership not yielded");
                     false
                 }
                 Err(e) => {
@@ -76,5 +85,41 @@ impl Management for HttpManagement {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "test code asserts on known-good values and panics are the failure signal"
+)]
+mod tests {
+    use axum::Json;
+    use axum::routing::post;
+
+    use super::*;
+
+    /// The endpoint answers 200 as well if this node was elected again.
+    #[tokio::test]
+    async fn a_yield_succeeds_only_if_its_target_leads() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mgmt_port = listener.local_addr().unwrap().port();
+        let transfer = async |target: axum::extract::Path<u64>| {
+            Json(TransferResponse {
+                success: *target == 2,
+                message: "Node 2 leads".to_string(),
+                new_leader_id: Some(2),
+            })
+        };
+        let path = "/api/v1/cluster/transfer-leadership/{target}";
+        let api = axum::Router::new().route(path, post(transfer));
+        tokio::spawn(async move { axum::serve(listener, api).await });
+        let management = HttpManagement {
+            report_client: reqwest::Client::new(),
+            yield_client: reqwest::Client::new(),
+            mgmt_port,
+        };
+        assert!(management.yield_to(2, Drain::Nothing).await);
+        assert!(!management.yield_to(3, Drain::ToTarget).await);
     }
 }

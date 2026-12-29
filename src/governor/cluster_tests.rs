@@ -11,13 +11,13 @@ use parking_lot::RwLock;
 use tokio::sync::watch;
 
 use super::SharedLeaseState;
-use super::disk_watch::{DataDisks, takes_a_write};
 use super::lease::LeaseState;
 use super::membership::{admit, promote, remove};
-use super::network::{RaftRpcClient, RaftRpcServer};
+use super::network::{RaftRpcClient, RaftRpcServer, RpcService};
 use super::raft::{FenceState, Governor, Raft, age, answering, known_leader};
 use super::state_machine::NodeId;
 use super::storage::RedbLogStorage;
+use super::support::tests::Fake;
 use super::voter_change::{Held, VoterChange};
 
 const ELECTION_TIMEOUT_MS: u64 = 300;
@@ -41,6 +41,7 @@ impl Node {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let lease = Arc::new(RwLock::new(LeaseState::new()));
         let (fence_tx, fence) = watch::channel(FenceState::unfenced());
+        let peers = RaftRpcClient::new(None, ELECTION_TIMEOUT_MS);
         let mut governor = Governor::new(
             id,
             addr,
@@ -55,25 +56,26 @@ impl Node {
             ELECTION_TIMEOUT_MS,
             HEARTBEAT_MS,
             Arc::clone(&lease),
-            RaftRpcClient::new(None),
+            peers.clone(),
             "blue",
             None,
         )
         .await
         .unwrap();
         let raft = Arc::new(governor.raft().clone());
-        let server = RaftRpcServer::new_with_tls(
-            addr,
-            Arc::clone(&raft),
-            Arc::default(),
-            Arc::clone(&lease),
-            takes_a_write(DataDisks(Vec::new())),
-            None,
-            shutdown_rx,
-        )
-        .await
-        .unwrap();
-        tokio::spawn(server.run());
+        let service = RpcService {
+            raft: Arc::clone(&raft),
+            following: Arc::default(),
+            lease: Arc::clone(&lease),
+            peers,
+            means: Box::new(Fake {
+                writes: true,
+                reaches: Some(true),
+                hangs: false,
+            }),
+        };
+        let server = RaftRpcServer::new_with_tls(addr, service, None, shutdown_rx);
+        tokio::spawn(server.await.unwrap().run());
         tokio::spawn(async move { governor.run().await });
         Self {
             id,

@@ -16,8 +16,13 @@ use super::Supervisor;
 
 const MARK: &str = "pgbattery.damaged";
 
+/// Whether the directory `data` is marked, its server running or not.
+pub(super) fn is_marked(data: &Path) -> bool {
+    data.join(MARK).exists()
+}
+
 /// Asked of a server: has it met a damaged page, or had its directory one?
-fn has_met_one() -> String {
+pub(super) fn has_met_one() -> String {
     format!(
         "SELECT coalesce(sum(checksum_failures), 0) > 0 \
          OR (pg_stat_file('{MARK}', true)).size IS NOT NULL FROM pg_stat_database"
@@ -34,9 +39,9 @@ pub(super) async fn unmark(copy: &Path) -> Result<()> {
 }
 
 impl Supervisor {
-    /// Whether this directory is marked, its server running or not.
+    /// Whether this directory is marked.
     pub(super) fn is_marked_damaged(&self) -> bool {
-        self.config.pg_data_dir.join(MARK).exists()
+        is_marked(&self.config.pg_data_dir)
     }
 
     /// Whether a page here is known to be damaged. The directory is marked then.
