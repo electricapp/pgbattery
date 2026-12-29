@@ -170,6 +170,8 @@ enum Sabotage {
     PagesUnchecked,
     /// Nobody asks a server whether it has met a damaged page.
     DamageIsKept,
+    /// A standby replays nothing for as long as a query is in the way.
+    QueriesHoldReplay,
     /// A leader whose disk takes no writes leads on.
     HungDiskIsKept,
     /// The fence ends with the shutdown signal, before the server it fences.

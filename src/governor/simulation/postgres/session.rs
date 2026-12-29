@@ -9,13 +9,18 @@ use std::time::Duration;
 use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, oneshot};
+use tokio::time::sleep;
 
 use super::transactions::{Change, Key, Mvcc, Refusal, Row, Updated};
 use super::{Commit, DataDirectory, Pg, Postgres, Server};
 use crate::governor::simulation::Sabotage;
+use crate::governor::simulation::coverage::Situation;
 use crate::governor::simulation::net::Stream;
 use crate::governor::simulation::transcript::Snapshot;
 use crate::governor::simulation::wal::{RECORD, Wal};
+
+/// How often whoever waits for a standby's replay looks.
+const REPLAY_LOOK: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum Statement {
@@ -154,6 +159,9 @@ impl Pg {
 
     /// Show what a standby has replayed by now.
     fn replay_due(&self, pg: &mut Postgres) {
+        if pg.queried && self.sabotage == Some(Sabotage::QueriesHoldReplay) {
+            return;
+        }
         let now = self.clock.elapsed();
         while let Some(server) = pg.server.as_mut()
             && let Some((_, lsn)) = server
@@ -161,7 +169,26 @@ impl Pg {
                 .unreplayed
                 .pop_front_if(|(due, _)| *due <= now)
         {
+            if pg.queried {
+                self.history.reached(Situation::QueryCancelled);
+            }
             self.replay_to(pg, lsn);
+        }
+    }
+
+    /// Returns once this standby has replayed all it holds, or its server is
+    /// gone. A promotion ends then, and a new walreceiver starts (A12, A14).
+    pub(super) async fn replays_the_rest(&self) {
+        loop {
+            {
+                let mut pg = self.data.0.lock();
+                self.replay_due(&mut pg);
+                let server = pg.server.as_ref();
+                if server.is_none_or(|server| server.clients.unreplayed.is_empty()) {
+                    return;
+                }
+            }
+            sleep(REPLAY_LOOK).await;
         }
     }
 

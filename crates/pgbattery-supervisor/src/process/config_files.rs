@@ -274,6 +274,10 @@ wal_receiver_status_interval = '1s'
 max_replication_slots = 10
 hot_standby = on
 hot_standby_feedback = on
+# A standby can neither lead nor follow a new leader before it has replayed what
+# it received. A query in the way of that is cancelled at once, not after 30 s.
+max_standby_streaming_delay = 0
+max_standby_archive_delay = 0
 wal_keep_size = '1GB'
 # Backstop against a stuck/orphaned replication slot pinning WAL until the
 # disk fills: past this bound PG invalidates the slot (its consumer must

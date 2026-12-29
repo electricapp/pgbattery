@@ -48,8 +48,7 @@ impl Supervisor {
     /// What a former primary still writes may be past the point the new leader
     /// forks at, and what a standby confirms to it may be nowhere else. Startup
     /// ends the receiver by itself, but only once it has replayed all that was
-    /// received: a query on this standby can hold that back for
-    /// `max_standby_streaming_delay`.
+    /// received, while more comes in.
     ///
     /// # Errors
     /// The configuration could not be changed, or the receiver not ended.

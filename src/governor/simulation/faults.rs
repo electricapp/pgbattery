@@ -59,6 +59,9 @@ pub(super) enum Fault {
     /// Queries read a table for the first time since it was written, for as
     /// long as this lasts: that is WAL, on a fenced primary too.
     HintBits(NodeId),
+    /// Queries on a standby lock what its WAL changes, one after the other, from
+    /// now on. That is nothing to mend: a quorum serves all the same.
+    Queries(NodeId),
     /// A crash that nothing ends.
     Lose(NodeId),
     /// An operator removes a lost node, and accepts to lose what only it holds.
@@ -96,6 +99,7 @@ impl Fault {
             Self::SlowDisk(node) => ("slow-disk", Reach::Node(node)),
             Self::Transfer { .. } => ("transfer", Reach::Moment),
             Self::HintBits(node) => ("hint-bits", Reach::Node(node)),
+            Self::Queries(_) => ("queries", Reach::Moment),
             Self::Lose(_) => ("lose", Reach::Moment),
             Self::Remove(_) => ("remove", Reach::Moment),
             Self::Restore(_) => ("restore", Reach::Moment),
@@ -123,6 +127,7 @@ impl Fault {
             | Self::SlowDisk(node)
             | Self::Transfer { to: node }
             | Self::HintBits(node)
+            | Self::Queries(node)
             | Self::Lose(node)
             | Self::Remove(node)
             | Self::Restore(node)
@@ -236,6 +241,12 @@ pub(super) const KINDS: &[Kind] = &[
             to: world.other_than(node),
         },
     },
+    Kind {
+        name: "queries",
+        weight: 1,
+        lasts: None,
+        draw: |world, node| Fault::Queries(world.other_than(node)),
+    },
     storage_faults::SPOILT_STORE,
     storage_faults::DRIVE_GLITCH,
     storage_faults::SPOILT_WAL,
@@ -313,6 +324,9 @@ impl World {
             Fault::HintBits(node) => {
                 self.queried.insert(node);
             }
+            Fault::Queries(node) => {
+                return self.members().contains(&node) && self.host(node).data().begin_queries();
+            }
             Fault::Lose(node) => {
                 self.host(node).crash(now);
                 self.lost.insert(node);
@@ -372,6 +386,7 @@ impl World {
             Fault::Reset(..)
             | Fault::Shutdown { .. }
             | Fault::Transfer { .. }
+            | Fault::Queries(_)
             | Fault::Lose(_)
             | Fault::Remove(_)
             | Fault::Restore(_) => return false,

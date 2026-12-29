@@ -94,6 +94,8 @@ situations! {
     ConfirmedWalLost,
     /// XX001: a client's row was on a damaged page.
     PageRefused,
+    /// A standby's replay ended a query that was in its way.
+    QueryCancelled,
     /// A write waited for a disk that had stalled.
     WriteStalled,
     /// A write failed for want of room.

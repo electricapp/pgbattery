@@ -134,6 +134,9 @@ Create backup:
 pgbattery backup create --node <leader>
 ```
 
+A logical backup of a standby fails if a table it reads is altered or truncated
+meanwhile, as does any query on a standby that is in the way of its replay.
+
 Restore (stops the target node):
 
 ```bash

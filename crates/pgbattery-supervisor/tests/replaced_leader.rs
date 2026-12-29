@@ -53,6 +53,50 @@ async fn a_standby_placed_on_the_new_timeline_counts() {
     assert!(trails.unwrap().is_some(), "no hand-over could go to it");
 }
 
+/// Each standby has a transaction open that has read `t`, and has received that it
+/// was emptied. One of them is to lead, and the other to follow it: neither can
+/// before it has replayed that. An operator has let queries hold it for ever.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_query_on_a_standby_holds_up_no_new_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let all = cluster(dir.path(), 3).await;
+    let [mut first, mut second, mut third] = <[Node; 3]>::try_from(all).ok().unwrap();
+    first.run("INSERT INTO t VALUES (1)").await;
+    let mut readers = Vec::new();
+    for standby in [&second, &third] {
+        let conf = standby.config.pg_data_dir.join("postgresql.conf");
+        let managed = std::fs::read_to_string(&conf).unwrap();
+        let by_hand = "max_standby_streaming_delay = -1\nmax_standby_archive_delay = -1\n";
+        std::fs::write(&conf, format!("{by_hand}{managed}")).unwrap();
+        standby.run("SELECT pg_reload_conf()").await;
+
+        first.until(&has_all(standby.config.node_id)).await;
+        let reader = supervisor(&standby.config);
+        reader.execute_sql("BEGIN").await.unwrap();
+        let read = reader.execute_sql("SELECT count(*) FROM t").await;
+        assert_eq!(read.unwrap().trim(), "1");
+        readers.push(reader);
+    }
+    first.run("TRUNCATE t").await;
+    let received = "SELECT count(*) = 2 FROM pg_stat_replication \
+                    WHERE flush_lsn >= pg_current_wal_lsn()";
+    first.until(received).await;
+    first.dies();
+
+    second.server.promote("").await.unwrap();
+    second.server.set_readonly(false).await.unwrap();
+    second.server.create_replication_slot(3).await.unwrap();
+    third.follows(&second).await;
+    for node in [&second, &third] {
+        assert_eq!(node.run("SELECT count(*) FROM t").await, "0");
+        let ended = "SELECT confl_lock = 1 FROM pg_stat_database_conflicts \
+                     WHERE datname = 'postgres'";
+        node.until(ended).await;
+    }
+    drop(readers);
+}
+
 /// Node 1 is deposed, and its directory replaced by node 2's, which forked before
 /// the last write that node 3 has of it. Then node 1 leads again. Node 3 heard of
 /// none of that: its walreceiver asks at the old address, under the name that

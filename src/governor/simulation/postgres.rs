@@ -53,6 +53,8 @@ pub(super) use transactions::{Key, Refusal, Row};
 pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(10);
 /// `wal_receiver_timeout`, left at its default.
 const RECEIVER_TIMEOUT: Duration = Duration::from_mins(1);
+/// How long `pg_ctl promote -w` waits.
+const PROMOTE_TIMEOUT: Duration = Duration::from_mins(1);
 /// `wal_retrieve_retry_interval`, left at its default.
 pub(super) const RECEIVER_RETRY: Duration = Duration::from_secs(5);
 /// `archive_timeout`, as pgbattery configures it.
@@ -132,6 +134,9 @@ pub(super) struct Postgres {
     pub(super) bad_pages: BTreeSet<Key>,
     /// Whether this directory is marked for one.
     marked_damaged: bool,
+    /// Whether queries here lock what a standby is about to replay, one after
+    /// the other.
+    queried: bool,
     pub(super) server: Option<Server>,
     /// Whether its last server shut down. A primary that did not comes up as a
     /// standby of nobody.
@@ -335,6 +340,7 @@ impl DataDirectory {
             redo: 0,
             bad_pages: BTreeSet::new(),
             marked_damaged: false,
+            queried: false,
             server: None,
             shut_down: true,
             exited: false,
@@ -431,6 +437,15 @@ impl DataDirectory {
         let counted = standbys.filter(|standby| standby.counts_on(written));
         let nodes: HashSet<NodeId> = counted.map(|standby| standby.node).collect();
         nodes.len()
+    }
+
+    /// Have queries in the way of replay on this standby from now on. False if it
+    /// is none that runs, or has them.
+    pub(super) fn begin_queries(&self) -> bool {
+        let mut pg = self.0.lock();
+        let begins = pg.standby && pg.server.is_some() && !pg.queried;
+        pg.queried |= begins;
+        begins
     }
 
     /// A query sets hint bits on 32 pages, whose images are WAL.
@@ -811,6 +826,7 @@ impl Pg {
     /// The walreceiver, which retries for as long as its server runs.
     async fn receive(self, upstream: SocketAddr) {
         loop {
+            self.replays_the_rest().await;
             drop(self.stream_from(upstream).await);
             if let Some(server) = self.data.0.lock().server.as_mut() {
                 server.streaming = None;
@@ -1341,14 +1357,17 @@ impl PgControl for Pg {
         }
         self.history.begins(self.node, Situation::PromotionCutShort);
         self.takes(50..300).await;
+        // Recovery ends once all of the WAL is replayed, and with a checkpoint.
+        let replayed = timeout(PROMOTE_TIMEOUT, self.replays_the_rest()).await;
         self.disk.writes().await;
         self.history.ends(self.node, Situation::PromotionCutShort);
         let mut pg = self.data.0.lock();
         if pg.server.is_none() {
             return Err(not_running());
         }
-        // Recovery ends once all of the WAL is replayed, and with a checkpoint.
-        self.replay_all(&mut pg);
+        if replayed.is_err() {
+            return Err(Error::Promotion("pg_ctl promote timed out".to_string()));
+        }
         pg.redo = pg.wal.end().lsn;
         pg.newest_history += 1;
         let timeline = pg.newest_history;

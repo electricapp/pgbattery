@@ -347,14 +347,8 @@ Rules that apply to every task, so they are not repeated per line:
   where the account of the work goes.
 
 Tasks carry no size estimate: every one of them is in scope now. The first
-eleven are contracts that can be broken today or are not shown to hold, and go
+ten are contracts that can be broken today or are not shown to hold, and go
 before all others.
-
-- [ ] **Let no query on a standby hold up a new leader** (V1). A query can hold a
-      standby's replay for `max_standby_streaming_delay`, and until it ends that
-      standby follows nobody over a fork: a commit that needs it waits as long.
-      **Done when** following a cleared leader ends what holds the replay, and the
-      simulation has such queries.
 
 - [ ] **Wait for no copy where a majority could serve without one** (V1). A leader
       cut off from node 2 hears node 1 alone, which wrote past the fork and has to

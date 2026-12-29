@@ -228,9 +228,15 @@ One case is outside the 30 seconds. With one node down, the leader opens only
 once the other has said where its WAL ends (L3), and a PostgreSQL that has
 restarted cannot say so before it has replayed all the WAL it holds. That is the
 WAL since its last restartpoint, about 5 minutes (`checkpoint_timeout`) or 1 GB
-(`max_wal_size`) of writes, and whatever it had received and not replayed. With
-`recovery_min_apply_delay` set there is no bound. Writes stay closed for that
-long, and the leader's log names the voter and what it answered (`Replaying`).
+(`max_wal_size`) of writes, and whatever it had received and not replayed. Writes
+stay closed for that long, and the leader's log names the voter and what it
+answered (`Replaying`).
+
+A standby can neither lead nor follow a new leader before it has replayed what it
+received. So a query on a standby that is in the way of that is cancelled at once
+(`max_standby_streaming_delay` and `max_standby_archive_delay` are 0). If an
+operator raises these with `ALTER SYSTEM`, or sets `recovery_min_apply_delay`,
+there is no bound.
 
 Nor does the time count in which a node that the majority needs is copying its
 database. That takes as long as the database is large, and until it is done the

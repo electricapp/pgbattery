@@ -41,6 +41,10 @@
 //!   replays the rest of its WAL first. Docs 26.4.
 //! - **A13** A standby that starts lets sessions in once it is consistent, which
 //!   may be before the end of the WAL it holds. Docs 26.4.1, 26.4.3.
+//! - **A14** A standby starts a walreceiver only once it has replayed all it
+//!   holds. A query in the way of that is cancelled at once, as the managed
+//!   `max_standby_streaming_delay` and `max_standby_archive_delay` say.
+//!   `xlogrecovery.c`, `WaitForWALToBecomeAvailable`; docs 26.4.2.
 
 use std::collections::{BTreeMap, BTreeSet};
 

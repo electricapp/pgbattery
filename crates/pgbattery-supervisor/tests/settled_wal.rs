@@ -221,7 +221,11 @@ async fn a_standby_confirms_nothing_once_it_has_said_where_its_wal_ends() {
     for replay in ["idle", "held back by a query", "paused"] {
         let pair = Pair::start().await;
         match replay {
+            // An operator lets it: the managed configuration does not.
             "held back by a query" => {
+                let lets = "ALTER SYSTEM SET max_standby_streaming_delay = -1";
+                pair.standby.execute_sql(lets).await.unwrap();
+                pair.standby.reload_config().await.unwrap();
                 pair.primary
                     .execute_sql("INSERT INTO held VALUES (1)")
                     .await

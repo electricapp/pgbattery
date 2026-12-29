@@ -1,0 +1,5 @@
+{
+  "broke": "V1: queries on both standbys lock what the leader's last writes change, and the leader dies. PostgreSQL ends no recovery and starts no walreceiver before a standby has replayed all it holds, and a query may be in the way of that for 30 s by default, or for ever if an operator says so. So neither standby could lead or follow. The managed configuration has such a query cancelled at once.",
+  "planted": ["QueriesHoldReplay", "V1"],
+  "schedule": {"over_ms":3000,"quorum":[2,3],"strikes":[[500,{"Queries":2},0],[500,{"Queries":3},0],[3000,{"Crash":1},100000]]}
+}
