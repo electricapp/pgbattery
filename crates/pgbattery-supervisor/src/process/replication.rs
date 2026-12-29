@@ -187,14 +187,23 @@ impl Supervisor {
     /// (`duplicate_object`) counts as success, because the post-condition we
     /// actually want (slot exists with the expected name) holds either way.
     ///
+    /// Only a primary makes one: a leader that has yet to be promoted may hold
+    /// WAL that its standbys must not take (`turn_standbys_away`).
+    ///
     /// # Errors
-    /// Returns an error if the slot name is invalid or the `CREATE` query
-    /// fails for a reason other than the slot already existing.
+    /// Returns an error if the slot name is invalid, this server is a standby,
+    /// or the `CREATE` query fails for a reason other than the slot already
+    /// existing.
     pub async fn create_replication_slot(&self, node_id: NodeId) -> Result<()> {
         let slot_name = ReplicationSlot::for_node(node_id).to_string();
 
         // Defense-in-depth: validate identifier even though node_id is a u64
         validate_pg_identifier(&slot_name)?;
+        if self.is_in_recovery().await? {
+            return Err(Error::Postgres(format!(
+                "a standby makes no slot: {slot_name} has to wait for the promotion"
+            )));
+        }
 
         // PostgreSQL never revives a slot it invalidated, and refuses every
         // connection that names it, the clone that would repair its standby

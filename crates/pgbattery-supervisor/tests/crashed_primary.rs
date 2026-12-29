@@ -12,10 +12,11 @@
 
 mod ports;
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -107,21 +108,23 @@ fn crash(server: Supervisor, config: &SupervisorConfig) {
     drop(server);
 }
 
+/// Where the commits are that can be read in a segment.
+fn commits(config: &SupervisorConfig, segment: &str) -> Vec<String> {
+    let dump = Command::new(config.pg_bin_dir.join("pg_waldump"))
+        .args(["-r", "Transaction"])
+        .arg(config.pg_data_dir.join("pg_wal").join(segment))
+        .output()
+        .unwrap();
+    let commits = String::from_utf8(dump.stdout).unwrap();
+    let at = |line: &str| Some(line.split("lsn: ").nth(1)?.split(',').next()?.to_owned());
+    commits.lines().filter_map(at).collect()
+}
+
 /// Changes a byte of the commit record that `later` others follow, and checks
 /// that nothing from there on can be read.
 fn damage_commit(config: &SupervisorConfig, segment: &str, later: usize) {
     let path = config.pg_data_dir.join("pg_wal").join(segment);
-    let commits = || {
-        let dump = Command::new(config.pg_bin_dir.join("pg_waldump"))
-            .args(["-r", "Transaction"])
-            .arg(&path)
-            .output()
-            .unwrap();
-        let commits = String::from_utf8(dump.stdout).unwrap();
-        let at = |line: &str| Some(line.split("lsn: ").nth(1)?.split(',').next()?.to_owned());
-        commits.lines().filter_map(at).collect::<Vec<_>>()
-    };
-    let before = commits();
+    let before = commits(config, segment);
     let kept = before.len() - 1 - later;
     let low = before[kept].split_once('/').unwrap().1;
     let low = u64::from_str_radix(low, 16).unwrap();
@@ -134,7 +137,7 @@ fn damage_commit(config: &SupervisorConfig, segment: &str, later: usize) {
     file.read_exact_at(&mut byte, at).unwrap();
     file.write_all_at(&[!byte[0]], at).unwrap();
     file.sync_all().unwrap();
-    assert_eq!(commits().len(), kept);
+    assert_eq!(commits(config, segment).len(), kept);
 }
 
 async fn segment(server: &Supervisor) -> String {
@@ -255,6 +258,108 @@ async fn a_primary_that_recovers_in_place_claims_what_it_held() {
         assert!(promoted.timeline == 2 && promoted.lsn > confirmed.lsn);
         server.stop().await.unwrap();
     }
+}
+
+/// Whether the log that this server collects says `what`.
+fn logged(config: &SupervisorConfig, what: &str) -> bool {
+    let files = std::fs::read_dir(config.pg_data_dir.join("log")).unwrap();
+    let mut texts = files.map(|file| std::fs::read(file.unwrap().path()).unwrap());
+    texts.any(|text| String::from_utf8_lossy(&text).contains(what))
+}
+
+/// The rows of `t` that a stopped standby has once it has replayed its WAL, on a
+/// server that takes no connection: one that stands by waits for a primary.
+fn rows_replayed(config: &SupervisorConfig) -> u32 {
+    std::fs::remove_file(config.pg_data_dir.join("standby.signal")).unwrap();
+    let mut server = Command::new(config.pg_bin_dir.join("postgres"))
+        .args(["--single", "-D"])
+        .arg(&config.pg_data_dir)
+        .args(["-c", "logging_collector=off", "postgres"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut asks = server.stdin.take().unwrap();
+    asks.write_all(b"SELECT count(*) FROM t\n").unwrap();
+    drop(asks);
+    let said = server.wait_with_output().unwrap();
+    let said = String::from_utf8(said.stdout).unwrap();
+    let rows = said.split("count = \"").nth(1).expect(&said);
+    rows.split('"').next().unwrap().parse().unwrap()
+}
+
+/// A standby asks again by itself, from the start of the segment it is in. What
+/// recovery wrote there is in the place of commits that this node lost and the
+/// standby has, whether it ends past the standby or behind it.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_standby_keeps_what_a_primary_that_recovers_in_place_lost() {
+    for lost in [1, 20] {
+        let (holds, held) = reconnects_to_one_that_lost(lost).await;
+        assert_eq!(holds, held, "it lost {lost}");
+    }
+}
+
+/// What a standby holds.
+#[derive(Debug, PartialEq, Eq)]
+struct Holds {
+    end: WalEnd,
+    /// Where the commits are that can be read in its last segment.
+    commits: Vec<String>,
+    /// How many rows it has after a crash.
+    rows: u32,
+}
+
+/// What a standby holds after its primary `lost` as many commits, recovered in
+/// place, and was asked for more by the standby; and what it held before.
+async fn reconnects_to_one_that_lost(lost: usize) -> (Holds, Holds) {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, second] = [config(dir.path(), 1), config(dir.path(), 2)];
+    let server = primary(&first).await;
+    server.create_replication_slot(2).await.unwrap();
+    let mut standby = supervisor(second.clone());
+    let clone = standby.demote(address(&first), TERMS, Deposal::never());
+    clone.await.unwrap();
+    let collect = "ALTER SYSTEM SET logging_collector = on";
+    standby.execute_sql(collect).await.unwrap();
+    standby.stop().await.unwrap();
+    standby.start().await.unwrap();
+    opens_many_subtransactions(&server, &first).await;
+    insert(&server, 0..25).await;
+    while count(&server, STREAMS).await != 1 {
+        let follows = standby.demote(address(&first), TERMS, Deposal::never());
+        follows.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let segment = segment(&server).await;
+    let held = Holds {
+        end: wal_end(&standby).await,
+        commits: commits(&second, &segment),
+        rows: 25,
+    };
+    crash(server, &first);
+    damage_commit(&first, &segment, lost - 1);
+
+    let mut server = supervisor(first);
+    server.start().await.unwrap();
+    let (high, low) = (held.end.lsn >> 32, held.end.lsn & 0xFFFF_FFFF);
+    let past = format!(
+        "SELECT count(*) FROM pg_last_wal_replay_lsn() AS end_of_wal \
+         WHERE end_of_wal > '{high:X}/{low:X}'"
+    );
+    assert_eq!(count(&server, &past).await, u32::from(lost == 1));
+    let started = Instant::now();
+    let turned_away = "replication slot \"replica_2\" does not exist";
+    while commits(&second, &segment) == held.commits && !logged(&second, turned_away) {
+        assert!(started.elapsed() < Duration::from_secs(60), "never asks");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let end = wal_end(&standby).await;
+    crash(standby, &second);
+    let commits = commits(&second, &segment);
+    let rows = rows_replayed(&second);
+    server.stop().await.unwrap();
+    (Holds { end, commits, rows }, held)
 }
 
 /// How a primary goes.

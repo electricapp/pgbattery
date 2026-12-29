@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use pgbattery_core::{Error, GaveWayTo, GivenUp, Result, WalEnd, parse_lsn};
+use pgbattery_core::{Error, GaveWayTo, GivenUp, ReplicationSlot, Result, WalEnd, parse_lsn};
 use tokio::fs;
 use tokio::process::Command;
 
@@ -78,6 +78,7 @@ impl Supervisor {
                 let to = GaveWayTo::Recovery;
                 self.set_record(Some(GivenUp { end, to })).await?;
             }
+            self.turn_standbys_away().await?;
             self.recover_in_place().await?;
         }
         tracing::warn!("This primary did not stop cleanly: starting it as a standby");
@@ -104,6 +105,26 @@ impl Supervisor {
         let dumped = waldump_from(bin, data, (timeline, start), &["--stats"]);
         let dumped = tokio::time::timeout(RECOVERY_BUDGET, dumped).await;
         dumped.ok()??.lines().find_map(end_of_stats)
+    }
+
+    /// Drop the slots of this node's standbys. Each reconnects by itself, asks
+    /// for the segment it is in, and would write what recovery put there over a
+    /// commit that this node lost. Without its slot it is turned away until this
+    /// node leads again, on a timeline of its own.
+    async fn turn_standbys_away(&self) -> Result<()> {
+        let slots = self.config.pg_data_dir.join("pg_replslot");
+        if !fs::try_exists(&slots).await? {
+            return Ok(());
+        }
+        let mut entries = fs::read_dir(&slots).await?;
+        while let Some(slot) = entries.next_entry().await? {
+            let name = slot.file_name();
+            if name.to_string_lossy().parse::<ReplicationSlot>().is_ok() {
+                fs::remove_dir_all(slot.path()).await?;
+            }
+        }
+        fs::File::open(&slots).await?.sync_all().await?;
+        Ok(())
     }
 
     /// Run crash recovery and shut down, on a server that takes no connection.
@@ -319,6 +340,27 @@ mod tests {
             assert_eq!(recoveries(dir.path()), usize::from(in_place));
             let on_record = supervisor.recovered_from().await.unwrap();
             assert_eq!(on_record, in_place.then_some(END));
+        }
+    }
+
+    /// The recovery fails, so what is gone went before it. An operator's slot
+    /// is not this node's to drop.
+    #[tokio::test]
+    async fn no_standby_has_a_slot_once_a_recovery_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (left, stays) in [("in production", false), ("shut down", true)] {
+            let dir = dir.path().join(left);
+            std::fs::create_dir(&dir).unwrap();
+            let supervisor = left_in(&dir, left, &[OVERFLOWED]);
+            std::fs::write(dir.join("fails"), "").unwrap();
+            let slots = supervisor.config.pg_data_dir.join("pg_replslot");
+            for slot in ["replica_2", "operator_keepme"] {
+                std::fs::create_dir_all(slots.join(slot)).unwrap();
+            }
+            let held = supervisor.hold_crashed_primary_in_recovery().await;
+            assert_eq!(held.is_ok(), stays);
+            assert_eq!(slots.join("replica_2").exists(), stays);
+            assert!(slots.join("operator_keepme").exists());
         }
     }
 
