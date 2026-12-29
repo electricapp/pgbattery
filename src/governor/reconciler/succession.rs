@@ -2,7 +2,9 @@
 //!
 //! It lacks a primary, or the standbys its commits wait for. A voter can answer
 //! Raft and confirm no commit: it is being cloned, its server is down, its disk
-//! hangs. The leader keeps its lease by it for as long as that lasts.
+//! hangs. The leader keeps its lease by it for as long as that lasts. Or it is
+//! answered too late for its lease and soon enough for Raft, and writes close
+//! as soon as they open.
 //!
 //! One rule, whatever the reason: it hands over to a voter that would have the
 //! standbys a commit needs, and stays if none would. A hand-over that brings
@@ -32,6 +34,10 @@ pub(super) const WITHOUT_STANDBYS: Duration = Duration::from_secs(10);
 /// whose server does not start promotes nothing, and does not wait.
 pub(super) const WITHOUT_PRIMARY: Duration = Duration::from_mins(1);
 
+/// How long it goes without a steady lease (`LeaseState::unsteady_for`): longer
+/// than one lapse takes to be made up for.
+pub(super) const UNSTEADY: Duration = Duration::from_secs(15);
+
 /// How long after an attempt the next one is made. A voter that could not take
 /// over a moment ago usually still cannot.
 const PAUSE: Duration = Duration::from_secs(15);
@@ -46,6 +52,9 @@ pub(super) struct Succession {
     pub(super) others: BTreeMap<NodeId, SocketAddr>,
     /// Who streams from this leader. `None` if nobody can: it has no primary.
     pub(super) streaming: Option<BTreeSet<NodeId>>,
+    /// Whether this leader keeps its lease. The link that is too slow for that
+    /// is as slow for what it would confirm to a successor.
+    pub(super) steady: bool,
 }
 
 impl Succession {
@@ -65,9 +74,9 @@ impl Succession {
     /// `here` could confirm one now as this leader reaches them, and `there` as
     /// the candidate does.
     ///
-    /// This leader counts: it has all the candidate has, or is cloned from it.
-    /// One that could confirm and does not stream here is busy, with a clone or
-    /// with WAL it has yet to replay, and would be there too.
+    /// This leader counts if it is steady: it has all the candidate has, or is
+    /// cloned from it. One that could confirm and does not stream here is busy,
+    /// with a clone or with WAL it has yet to replay, and would be there too.
     fn does_better(
         &self,
         candidate: NodeId,
@@ -75,8 +84,10 @@ impl Succession {
         there: &BTreeSet<NodeId>,
     ) -> bool {
         let busy = |voter: &NodeId| here.contains(voter) && !self.does_its_part(*voter);
-        let counts = |voter: &&NodeId| {
-            [candidate, self.leader].contains(voter) || there.contains(voter) && !busy(voter)
+        let counts = |voter: &&NodeId| match **voter {
+            id if id == candidate => true,
+            id if id == self.leader => self.steady,
+            _ => there.contains(voter) && !busy(voter),
         };
         let majority = |set: &BTreeSet<NodeId>| 2 * set.iter().filter(counts).count() > set.len();
         self.voter_sets.iter().all(majority)
@@ -137,6 +148,7 @@ mod tests {
             voter_sets: vec![(1..=voters).collect()],
             others: (2..=voters).map(|id| (id, addr)).collect(),
             streaming: streaming.map(|ids| ids.iter().copied().collect()),
+            steady: true,
         }
     }
 
@@ -177,6 +189,17 @@ mod tests {
         let five = led_by_1(5, None);
         assert!(does_better(&five, 2, &[2, 3], &[3]));
         assert!(!does_better(&five, 2, &[2, 3], &[]));
+    }
+
+    /// Node 3 streams from it over a slow link, and node 2 is out of its reach.
+    /// With this leader alone node 3 would be as slow.
+    #[test]
+    fn a_leader_that_does_not_keep_its_lease_counts_for_nobody() {
+        let mut three = led_by_1(3, Some(&[3]));
+        assert!(does_better(&three, 3, &[3], &[]));
+        three.steady = false;
+        assert!(!does_better(&three, 3, &[3], &[]));
+        assert!(does_better(&three, 3, &[3], &[2]));
     }
 
     /// A joint membership elects by a majority of each set.

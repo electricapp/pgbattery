@@ -39,7 +39,7 @@ use self::opening::{ClosedFor, Released, StaysClosed, within_budget};
 use self::replication::{
     Replicas, SyncPlan, peer_voter_names, plan_sync_replication, required_sync_standbys,
 };
-use self::succession::{Succession, WITHOUT_PRIMARY, WITHOUT_STANDBYS};
+use self::succession::{Succession, UNSTEADY, WITHOUT_PRIMARY, WITHOUT_STANDBYS};
 use self::voters::VoterWatch;
 use super::SharedLeaseState;
 use super::fence::{TICK_SQL_BUDGET, budget_ms};
@@ -560,11 +560,15 @@ impl NodeReconciler {
                 None
             }
         };
-        if view.is_leader()
-            && primary != Some(true)
-            && (out.start_failed || self.lease.read().held_for() >= WITHOUT_PRIMARY)
-        {
-            out.propose(view, self.look_for_successor(view, None));
+        let (held_for, unsteady_for) = {
+            let lease = self.lease.read();
+            (lease.held_for(), lease.unsteady_for())
+        };
+        let opens = primary == Some(true);
+        let without = !opens && (out.start_failed || held_for >= WITHOUT_PRIMARY);
+        if view.is_leader() && (without || unsteady_for >= UNSTEADY) {
+            let streaming = opens.then(|| self.replicas.streamed_within(WITHOUT_STANDBYS, now));
+            out.propose(view, self.look_for_successor(view, streaming));
         }
 
         let required = required_sync_standbys(peer_voter_names(&view.voters, self.node_id).len());
@@ -757,6 +761,7 @@ impl NodeReconciler {
             voter_sets: view.voter_sets.clone(),
             others: others.collect(),
             streaming,
+            steady: self.lease.read().unsteady_for() < UNSTEADY,
         })
     }
 

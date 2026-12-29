@@ -4,7 +4,7 @@
 //! renewed with every successful Raft heartbeat/quorum acknowledgment.
 //! If the lease expires, the node must stop accepting writes immediately.
 //! It begins only once no leader before this one can have a lease
-//! ([`LeaseState::leads_since`]), so that no two nodes ever hold one.
+//! (`LeaseState::leads_since`), so that no two nodes ever hold one.
 //!
 //! # Clock injection
 //!
@@ -36,6 +36,9 @@ pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(2);
 pub const LONGEST_PROMISE: Duration =
     Duration::from_millis(crate::config::constants::QUORUM_TIMEOUT_MS);
 
+/// How long a leader has its lease in one go, for it to be steady.
+const STEADY: Duration = Duration::from_secs(10);
+
 /// How often to check lease validity in background tasks
 pub const LEASE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -62,6 +65,10 @@ pub struct LeaseState {
     /// When the lease was last granted to a node that held none
     /// ([`Self::held_for`]).
     held_since: Instant,
+
+    /// When it was last seen to have been held for [`STEADY`], or this node to
+    /// begin to lead ([`Self::unsteady_for`]).
+    steady_at: Instant,
 
     /// Is this node currently the Raft leader?
     /// Updated by Governor, used for metrics/logging
@@ -108,6 +115,7 @@ impl std::fmt::Debug for LeaseState {
             .field("expires_at", &self.expires_at)
             .field("duration", &self.duration)
             .field("held_since", &self.held_since)
+            .field("steady_at", &self.steady_at)
             .field("is_leader", &self.is_leader)
             .field("handing_over", &self.handing_over)
             .field("ended", &self.ended)
@@ -144,6 +152,7 @@ impl LeaseState {
             expires_at,
             duration: DEFAULT_LEASE_DURATION,
             held_since: now,
+            steady_at: now,
             is_leader: false,
             handing_over: HandingOver::No,
             ended: false,
@@ -205,6 +214,7 @@ impl LeaseState {
             _ => {
                 spec_trace::record(SpecEvent::Leads { term });
                 self.led = Some((term, now));
+                self.steady_at = now;
                 now
             }
         }
@@ -229,6 +239,20 @@ impl LeaseState {
             self.clock.now().saturating_duration_since(self.held_since)
         } else {
             Duration::ZERO
+        }
+    }
+
+    /// For how long this leader has not had its lease for 10 s in one go.
+    ///
+    /// Raft deposes a leader that no quorum answers for an election timeout. One
+    /// that is answered just within that, and too late for its lease, it lets
+    /// lead on, with writes that close as soon as they open.
+    #[must_use]
+    pub fn unsteady_for(&self) -> Duration {
+        if self.held_for() >= STEADY {
+            Duration::ZERO
+        } else {
+            self.clock.now().saturating_duration_since(self.steady_at)
         }
     }
 
@@ -279,6 +303,9 @@ impl LeaseState {
     pub fn update_from_raft(&mut self, leads: Option<u64>, quorum_acked_at: Option<Instant>) {
         if let Some(term) = leads {
             self.leads_since(term);
+        }
+        if self.held_for() >= STEADY {
+            self.steady_at = self.clock.now();
         }
         let is_leader = leads.is_some();
         let was_held = self.is_held();
@@ -653,6 +680,31 @@ pub(super) mod tests {
         let stale = lease.hold_down_left(3);
         assert_eq!(stale, DEFAULT_LEASE_DURATION, "acted for a term gone by");
         assert!(leads(&mut lease, 5), "and that took the lease along");
+    }
+
+    /// One lapse is made up for by the time that it takes to be steady again.
+    /// Lapse after lapse adds up, and so does a term that began that way.
+    #[test]
+    fn a_lease_that_lapses_again_and_again_is_unsteady() {
+        let clock = Arc::new(ManualClock::new());
+        let mut lease = LeaseState::with_clock(clock.clone());
+        let second = Duration::from_secs(1);
+        let answered = |lease: &mut LeaseState, seconds| {
+            for _ in 0..seconds {
+                lease.update_from_raft(Some(3), Some(lease.now()));
+                clock.advance(second);
+            }
+            lease.unsteady_for()
+        };
+        assert_eq!(answered(&mut lease, 9), second * 9);
+        assert_eq!(answered(&mut lease, 1), Duration::ZERO);
+        for lapses in 1..=3 {
+            lease.update_from_raft(Some(3), None);
+            assert_eq!(answered(&mut lease, 5), second * 5 * lapses);
+        }
+        assert_eq!(answered(&mut lease, 5), Duration::ZERO);
+        lease.update_from_raft(Some(4), None);
+        assert_eq!(lease.unsteady_for(), Duration::ZERO, "a new term, as new");
     }
 
     #[test]

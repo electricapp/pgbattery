@@ -1,0 +1,5 @@
+{
+  "broke": "V1: the leader is cut off from node 2, and what it sends node 3 takes 0.7 s. Node 3 answers soon enough for Raft, which lets it lead on, and too late too often for its lease: writes close as soon as they open. Nodes 2 and 3 could serve. A leader that has not had its lease for 10 s in one go within 15 s looks for a successor, and counts for none itself (LeaseState::unsteady_for).",
+  "seed": 4000092,
+  "schedule": {"quorum":[2,3],"strikes":[[0,{"Late":{"by_ms":669,"from":1,"to":3}},1],[0,{"CutPair":[1,2]},1]]}
+}

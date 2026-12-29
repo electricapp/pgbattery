@@ -24,6 +24,7 @@ fn any_lease(now: Duration) -> LeaseState {
         expires_at: epoch() + any_uptime(),
         duration: DEFAULT_LEASE_DURATION,
         held_since: epoch() + any_uptime(),
+        steady_at: epoch() + any_uptime(),
         is_leader: kani::any(),
         handing_over,
         ended: kani::any(),
