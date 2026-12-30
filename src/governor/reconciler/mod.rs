@@ -573,6 +573,9 @@ impl NodeReconciler {
             out.effects.push(Effect::LookForSuccessor(from));
         }
 
+        if !view.is_leader() || view.pg_upgrade.frozen {
+            self.look_no_further();
+        }
         let required = required_sync_standbys(peer_voter_names(&view.voters, self.node_id).len());
         if view.is_leader() && primary == Some(true) {
             let gate = self.lead(pg, view, now, &mut out).await;
@@ -727,9 +730,13 @@ impl NodeReconciler {
         out: &mut Outcome,
     ) -> bool {
         let (node, addr) = (self.node_id, self.self_pg_addr);
+        let before = self.clearance.is_cleared(view.term);
         let judgement = self.clearance.judge(pg, node, addr, view).await;
         self.voter_watch.only_accept(&self.clearance.let_go());
         if judgement == Some(Judgement::Cleared) {
+            if !before {
+                self.look_no_further();
+            }
             return true;
         }
         if let Some((change, asked)) = self.voter_watch.asked_in(view.term) {
@@ -754,6 +761,15 @@ impl NodeReconciler {
             }
         }
         false
+    }
+
+    /// End a search for a successor whose reason is gone. By what it has heard, it
+    /// would still hand over. Not for a pass that cannot tell how this node
+    /// stands: a server that answers now and then would end every search.
+    fn look_no_further(&mut self) {
+        if let Some(search) = self.succession.take() {
+            search.abort();
+        }
     }
 
     /// What this leader knows, to look for a voter that does better. From it
@@ -887,6 +903,8 @@ impl NodeReconciler {
             if waits || damaged == Some(true) {
                 let from = self.succession_from(pg, view, Some(streaming)).await;
                 out.effects.push(Effect::LookForSuccessor(from));
+            } else if damaged.is_some() && self.lease.read().unsteady_for() < UNSTEADY {
+                self.look_no_further();
             }
         }
         let fell_back = committed_async && plan == SyncPlan::AsyncFallback;
@@ -2176,6 +2194,30 @@ mod tests {
         assert!(!out.effects.contains(&asks(true)), "{:?}", out.effects);
     }
 
+    /// It looks for one that holds more, and is cleared without it meanwhile. What
+    /// it looks for after that has another reason.
+    #[tokio::test]
+    async fn a_leader_that_is_cleared_looks_no_further_for_one_ahead() {
+        let mut pg = ModelPg {
+            in_recovery: true,
+            ..ModelPg::default()
+        };
+        let mut node = reconciler(Duration::from_secs(5));
+        let mut view = leading();
+        view.primary = PrimaryRecord::NotYet;
+        node.succession = Some(tokio::spawn(std::future::pending()));
+        node.pass(&mut pg, &view).await;
+        assert!(node.succession.is_some(), "it is not cleared yet");
+        node.clearance
+            .hear(3, 3, Answer::Settled(Some(MODEL_WAL_END)));
+        node.pass(&mut pg, &view).await;
+        assert!(node.succession.is_none());
+
+        node.succession = Some(tokio::spawn(std::future::pending()));
+        node.pass(&mut pg, &view).await;
+        assert!(node.succession.is_some());
+    }
+
     /// Attached to one that is not, it could confirm its writes over a
     /// position the leader of the next term counts on.
     #[tokio::test]
@@ -2911,10 +2953,35 @@ mod tests {
                 let now = lease.now();
                 lease.update_from_raft(Some(leading().term), Some(now));
             }
+            // One still under way ends unless it is needed.
+            node.succession = Some(tokio::spawn(std::future::pending()));
             let out = node.pass(&mut pg, &leading()).await;
             let is_one = |effect: &Effect| matches!(effect, Effect::LookForSuccessor(_));
             let looks = out.effects.iter().any(is_one);
             assert_eq!(looks, damaged, "{:?}", out.effects);
+            assert_eq!(node.succession.is_none(), !damaged);
+        }
+    }
+
+    /// Its standby is back while the voters are still asked, or another leads by
+    /// then. One that cannot tell how it stands asks on.
+    #[tokio::test]
+    async fn a_search_is_over_once_nobody_is_needed() {
+        let mut frozen = leading();
+        frozen.pg_upgrade.frozen = true;
+        let follower = View {
+            role: Role::Follower {
+                leader: 2,
+                pg_addr: None,
+                mgmt_addr: None,
+            },
+            ..leading()
+        };
+        for (view, over) in [(leading(), false), (frozen, true), (follower, true)] {
+            let mut node = reconciler(Duration::from_hours(1));
+            node.succession = Some(tokio::spawn(std::future::pending()));
+            node.pass(&mut ModelPg::default(), &view).await;
+            assert_eq!(node.succession.is_none(), over, "{:?}", view.role);
         }
     }
 

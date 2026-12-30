@@ -1,0 +1,6 @@
+{
+  "broke": "V1: a new leader looks for a voter that holds more, and is cleared by a majority without it meanwhile. It was promoted, and then handed over by what the search had heard before. A search ends with its reason (look_no_further in governor/reconciler).",
+  "commit": "6557d02",
+  "seed": 60068596,
+  "schedule": {"nodes":5,"over_ms":11708,"pause_ms":30,"quorum":[1,2,4],"strikes":[[1190,{"Storage":[1,{"LostBackend":{"lost":22}}]},0],[1190,{"Storage":[1,"StallData"]},4000],[3000,{"Late":{"by_ms":1040,"from":2,"to":4}},8000],[8000,{"Suspend":2},6000],[8590,{"Suspend":5},5000],[11700,{"Late":{"by_ms":1383,"from":3,"to":1}},16],[11708,{"Late":{"by_ms":2279,"from":2,"to":5}},1]],"timings":{"copy_ms":30000,"disconnect_ms":null,"election_ms":1000,"heartbeat_ms":250}}
+}

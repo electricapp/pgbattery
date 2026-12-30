@@ -162,6 +162,12 @@ impl Clearance {
         self.heard.lock().let_go.clone()
     }
 
+    /// Whether this node was cleared as the leader of `term`.
+    pub(super) fn is_cleared(&self, term: u64) -> bool {
+        let heard = self.heard.lock();
+        heard.term == term && heard.cleared
+    }
+
     /// Whether the leader of `term` told this node it is cleared.
     pub(super) fn may_attach(&self, term: u64) -> bool {
         self.following.read().cleared == term

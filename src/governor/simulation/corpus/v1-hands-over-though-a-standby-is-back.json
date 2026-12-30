@@ -1,0 +1,6 @@
+{
+  "broke": "V1: node 3 streams from the leader again after 8 s over a slow link, while the leader still waits for what others say to its search for a successor. It could have opened, and handed over to a node with less WAL, which handed back: 10 s more. A search ends with its reason (look_no_further in governor/reconciler).",
+  "commit": "88e807d",
+  "seed": 327000652,
+  "schedule": {"clients":1,"over_ms":12900,"pause_ms":30,"quorum":[1,3],"strikes":[[1500,{"Late":{"by_ms":989,"from":3,"to":1}},900],[9287,{"Storage":[1,{"SpoiltPage":{"back":5}}]},0],[12900,{"Late":{"by_ms":2233,"from":3,"to":2}},1]],"timings":{"copy_ms":30000,"disconnect_ms":null,"election_ms":640,"heartbeat_ms":160}}
+}
