@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::fmt::Display;
+use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -68,6 +69,31 @@ where
             ),
         ]
     }
+}
+
+/// How long a node that shuts down waits for its components. A call that one of
+/// them made may hang on its disk.
+const COMPONENTS_END_WITHIN: Duration = Duration::from_secs(30);
+
+/// Wait for the components of a node that shuts down, and then end the server
+/// that they may have left.
+pub(crate) async fn until_ended(components: Vec<JoinHandle<()>>, end_server: impl FnOnce()) {
+    let all = async {
+        for component in components {
+            // Each logs its own failure as it ends.
+            drop(component.await);
+        }
+    };
+    if tokio::time::timeout(COMPONENTS_END_WITHIN, all)
+        .await
+        .is_err()
+    {
+        error!(
+            waited = ?COMPONENTS_END_WITHIN,
+            "A component of this node hangs, and the shutdown goes on without it"
+        );
+    }
+    end_server();
 }
 
 /// Spawn a component this node cannot run without: however it ends, by

@@ -41,12 +41,12 @@ use super::swarm::Timings;
 use super::transcript::Transcript;
 use crate::config::PeerConfig;
 use crate::config::constants::{QUORUM_TIMEOUT_MS, REPLICA_CHECK_INTERVAL_MS};
-use crate::governor::core::Core;
+use crate::governor::core::{Core, until_ended};
 use crate::governor::disk_watch::{self, TakesAWrite, takes_a_write};
 use crate::governor::lease::LeaseState;
 use crate::governor::membership;
 use crate::governor::network::{RaftRpcClient, RpcService, serve_peer};
-use crate::governor::pg_control::PgControl as _;
+use crate::governor::pg_control::{PgControl as _, PgFence as _};
 use crate::governor::propose::finalize_feature_level;
 use crate::governor::raft::{FenceState, Raft, known_leader};
 use crate::governor::reconciler::{ClientFenceConfig, Driver, Found, Management, NodeReconciler};
@@ -700,6 +700,10 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
     let following: SharedFollowing = Arc::default();
     let voter_change = SharedVoterChange::default();
     let postgres = Arc::new(tokio::sync::Mutex::new(pg.clone()));
+    let fence_session = FenceSession {
+        pg: pg.clone(),
+        ending: shutdown_rx.clone(),
+    };
     let core = Core {
         governor,
         reconciler: Driver {
@@ -729,10 +733,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
             peers: peers.clone(),
             found: (!forgets).then_some(found),
         },
-        fence_session: FenceSession {
-            pg: pg.clone(),
-            ending: shutdown_rx.clone(),
-        },
+        fence_session: fence_session.clone(),
         lease: Arc::clone(&lease),
         rpc_server: answer_peers(
             seat.net.listen(raft_addr(node), clock),
@@ -759,6 +760,7 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
     drop(tokio::spawn(leave(
         shutdown_rx,
         components,
+        fence_session,
         Arc::clone(&ended),
     )));
     drop(tokio::spawn(raise_feature_level(
@@ -781,20 +783,21 @@ async fn run(seat: Seat, pg: Pg, store: RedbLogStorage) -> crate::error::Result<
     })
 }
 
-/// The process is gone once its components are, as `App::shutdown_data_node`
-/// has it.
+/// The process is gone once its components are, and takes its server along as
+/// the `ServerGuard` does.
 async fn leave(
     mut shutdown_rx: watch::Receiver<bool>,
     components: Vec<JoinHandle<()>>,
+    server: FenceSession,
     ended: Arc<AtomicBool>,
 ) {
     drop(shutdown_rx.wait_for(|ending| *ending).await);
-    let all = async {
-        for component in components {
-            drop(component.await);
+    let end_server = || {
+        if server.pg.sabotage != Some(Sabotage::ServerOutlivesItsNode) {
+            server.end_server_for_good();
         }
     };
-    drop(timeout(Duration::from_secs(30), all).await);
+    until_ended(components, end_server).await;
     ended.store(true, Ordering::Relaxed);
 }
 

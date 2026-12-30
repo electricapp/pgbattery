@@ -1802,7 +1802,7 @@ impl PgControl for Pg {
 }
 
 /// The fence's own session with the same server.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct FenceSession {
     pub pg: Pg,
     /// Whether the process shuts down.

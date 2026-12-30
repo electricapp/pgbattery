@@ -178,6 +178,8 @@ enum Sabotage {
     HungDiskIsKept,
     /// The fence ends with the shutdown signal, before the server it fences.
     FenceEndsFirst,
+    /// A node that exits kills no server that it could not stop.
+    ServerOutlivesItsNode,
 }
 
 /// Those that drawn schedules catch. A kept failure names each of the others.

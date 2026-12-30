@@ -1,0 +1,7 @@
+{
+  "broke": "L2: a node shuts down while an operation has the supervisor's lock, and is suspended before its server is stopped. As it wakes, little is left of the 30 s it waits for its components, so it exits while the stop still waits for that lock. The simulation left the server running there: it had its own copy of the end of a shutdown, without the ServerGuard. Both run governor::core::until_ended.",
+  "planted": ["ServerOutlivesItsNode", "L2"],
+  "commit": "ca63beb",
+  "seed": 319000914,
+  "schedule": {"clients":1,"over_ms":23808,"pause_ms":1000,"strikes":[[0,{"Crash":2},1],[17100,{"Crash":1},8000],[22000,{"Shutdown":{"held":true,"node":3}},0],[23808,{"Suspend":3},1]],"timings":{"copy_ms":30000,"disconnect_ms":null,"election_ms":704,"heartbeat_ms":176}}
+}

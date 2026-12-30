@@ -19,7 +19,7 @@ use crate::config::constants;
 use crate::config::{Config, PgAuthMode};
 use crate::gateway::Gateway;
 use crate::governor::Governor;
-use crate::governor::core::{Core, spawn_component};
+use crate::governor::core::{Core, spawn_component, until_ended};
 use crate::governor::disk_watch::{self, DataDisks, DisksInUse, NodeDisks, takes_a_write};
 use crate::governor::network::{RaftRpcClient, RaftRpcServer, RpcService};
 use crate::governor::raft::{FenceState, Raft};
@@ -782,8 +782,7 @@ impl App {
     /// - The lease ends at once, so the gateway rejects new writes and the fence closes them
     /// - Each component handles its own cleanup (drain connections, stop PG, etc.)
     /// - The fence ends last, and leaves no PostgreSQL behind
-    /// - The 30s timeout prevents hung components from blocking indefinitely,
-    ///   and `server` ends what they did not
+    /// - A component that hangs is not waited for, and `server` ends what it did not
     async fn shutdown_data_node(
         shutdown_tx: watch::Sender<bool>,
         components: Vec<JoinHandle<()>>,
@@ -791,22 +790,7 @@ impl App {
     ) -> Result<()> {
         info!("Shutting down data node...");
         shutdown_tx.send(true)?;
-
-        let shutdown_result = tokio::time::timeout(Duration::from_secs(30), async {
-            for component in components {
-                // Each logs its own failure as it ends.
-                drop(component.await);
-            }
-        })
-        .await;
-
-        if shutdown_result.is_ok() {
-            info!("Data node components shut down cleanly");
-        } else {
-            error!("Data node shutdown timeout after 30s");
-            error!("Some components may still be running - check for hung tasks");
-        }
-        drop(server);
+        until_ended(components, || drop(server)).await;
         info!("Data node shutdown complete");
         Ok(())
     }
