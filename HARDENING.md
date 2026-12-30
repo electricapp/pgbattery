@@ -409,16 +409,3 @@ before all others.
       both and compare what the simulation relies on.
       **Done when** each behaviour the model claims is compared, and changing the
       model in any of them fails the test.
-
-- [ ] **See the proofs hold in CI** (Tier 7). They have run on a Mac alone, and
-      `proofs.yml` has yet to run.
-      **Done when** a push and a nightly run of `proofs.yml` are green.
-
-- [ ] **Prove the red-nightly issue live.** `red-nightly.yml` keeps one issue
-      per scheduled workflow whose newest scheduled run is not green, and only
-      its unit tests have exercised it: it runs from `main` alone. Take a
-      workflow whose newest scheduled run is green. `gh run rerun <id>`, then
-      `gh run cancel <id>`, must open its issue; `gh run rerun <id>`, left to
-      finish, must close it.
-      **Done when** a deliberately failed scheduled run opens the issue and
-      the following green run closes it.
