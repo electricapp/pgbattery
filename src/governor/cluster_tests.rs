@@ -14,8 +14,9 @@ use super::SharedLeaseState;
 use super::lease::LeaseState;
 use super::membership::{admit, promote, remove};
 use super::network::{RaftRpcClient, RaftRpcServer, RpcService};
+use super::propose::commit_genesis_level;
 use super::raft::{FenceState, Governor, Raft, age, answering, known_leader};
-use super::state_machine::NodeId;
+use super::state_machine::{ClusterState, FEATURE_LEVEL, NodeId};
 use super::storage::RedbLogStorage;
 use super::support::tests::Fake;
 use super::voter_change::{Held, VoterChange};
@@ -28,6 +29,7 @@ struct Node {
     id: NodeId,
     addr: SocketAddr,
     raft: Arc<Raft>,
+    state: Arc<RwLock<ClusterState>>,
     lease: SharedLeaseState,
     fence: watch::Receiver<FenceState>,
     shutdown: watch::Sender<bool>,
@@ -37,12 +39,19 @@ struct Node {
 impl Node {
     /// A node with an empty Raft store.
     async fn start(id: NodeId, addr: SocketAddr) -> Self {
+        let (node, mut governor) = Self::before_it_governs(id, addr).await;
+        tokio::spawn(async move { governor.run().await });
+        node
+    }
+
+    /// Its Raft runs, and its governor has yet to.
+    async fn before_it_governs(id: NodeId, addr: SocketAddr) -> (Self, Governor) {
         let dir = tempfile::tempdir().unwrap();
         let (shutdown, shutdown_rx) = watch::channel(false);
         let lease = Arc::new(RwLock::new(LeaseState::new()));
         let (fence_tx, fence) = watch::channel(FenceState::unfenced());
         let peers = RaftRpcClient::new(None, ELECTION_TIMEOUT_MS);
-        let mut governor = Governor::new(
+        let governor = Governor::new(
             id,
             addr,
             addr,
@@ -63,6 +72,7 @@ impl Node {
         .await
         .unwrap();
         let raft = Arc::new(governor.raft().clone());
+        let state = governor.cluster_state_ref();
         let service = RpcService {
             raft: Arc::clone(&raft),
             following: Arc::default(),
@@ -76,16 +86,17 @@ impl Node {
         };
         let server = RaftRpcServer::new_with_tls(addr, service, None, shutdown_rx);
         tokio::spawn(server.await.unwrap().run());
-        tokio::spawn(async move { governor.run().await });
-        Self {
+        let node = Self {
             id,
             addr,
             raft,
+            state,
             lease,
             fence,
             shutdown,
             _dir: dir,
-        }
+        };
+        (node, governor)
     }
 
     /// Wait until this node has applied everything `leader` has in its log.
@@ -187,6 +198,35 @@ async fn led(nodes: Vec<Node>) -> (Node, Vec<Node>) {
     let (mut leaders, followers): (Vec<_>, Vec<_>) =
         nodes.into_iter().partition(|node| node.id == leader);
     (leaders.pop().unwrap(), followers)
+}
+
+/// Its founder may look before the cluster is there to see, and does so before
+/// it governs. At level 0 it would refuse everybody who joins, for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_cluster_can_take_others_in() {
+    let (node, _governor) = Node::before_it_governs(1, free_addr().await).await;
+    let alone = BTreeMap::from([(1, BasicNode::new(node.addr))]);
+    // Polled in this order, so it looks first.
+    let founded = async {
+        tokio::join!(
+            commit_genesis_level(&node.raft, &node.state, 1),
+            node.raft.initialize(alone)
+        )
+    };
+    let (set, founded) = tokio::time::timeout(PATIENCE, founded).await.unwrap();
+    founded.unwrap();
+    set.unwrap();
+    assert_eq!(node.state.read().feature_level, FEATURE_LEVEL);
+}
+
+/// What the others support, one member does not know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_of_several_members_raises_no_level() {
+    let (leader, _followers) = led(cluster(3).await).await;
+    let looks = commit_genesis_level(&leader.raft, &leader.state, leader.id);
+    let looked = tokio::time::timeout(PATIENCE, looks).await;
+    looked.unwrap().unwrap();
+    assert_eq!(leader.state.read().feature_level, 0);
 }
 
 /// A transfer needs no silence: the target leads before any lease runs out.

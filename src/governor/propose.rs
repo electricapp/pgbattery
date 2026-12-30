@@ -4,11 +4,13 @@
 //! proposed, so no member is ever sent an entry its binary cannot decode.
 //! `testing/lint_propose.py` keeps `client_write` out of every other module.
 
+use openraft::RaftMetrics;
 use openraft::errors::{ClientWriteError, RaftError};
 use parking_lot::RwLock;
+use tracing::info;
 
 use super::raft::{ClusterRequest, ClusterResponse, Raft, TypeConfig};
-use super::state_machine::{ClusterCommand, ClusterState, CommandOutcome, NodeId};
+use super::state_machine::{ClusterCommand, ClusterState, CommandOutcome, FEATURE_LEVEL, NodeId};
 
 /// Why a proposal did not commit.
 #[derive(Debug)]
@@ -151,6 +153,42 @@ pub async fn finalize_feature_level(
     })
 }
 
+/// Have a cluster of this node alone start at the level of this binary: below
+/// that it can take nobody in. Only here is what every member supports known
+/// without asking.
+///
+/// It is for every start, or a crash before the commit would leave the cluster
+/// alone for good. Who the members are shows in the metrics a moment after the
+/// cluster is founded or its log is read, so it waits for that.
+///
+/// # Errors
+/// The commit failed. The next start makes up for it.
+pub async fn commit_genesis_level(
+    raft: &Raft,
+    state: &RwLock<ClusterState>,
+    node_id: NodeId,
+) -> Result<(), ProposeError> {
+    let members = |metrics: &RaftMetrics<TypeConfig>| -> Vec<NodeId> {
+        let membership = metrics.membership_config.membership();
+        membership.nodes().map(|(id, _)| *id).collect()
+    };
+    let leads_alone_or_has_others = |metrics: &RaftMetrics<TypeConfig>| {
+        let members = members(metrics);
+        !members.is_empty() && (members != [node_id] || metrics.current_leader == Some(node_id))
+    };
+    let shown = raft.wait(None);
+    let shown = shown
+        .metrics(leads_alone_or_has_others, "its members")
+        .await;
+    if shown.is_ok_and(|metrics| members(&metrics) == [node_id]) {
+        let support = [(node_id, Some(FEATURE_LEVEL))];
+        if let Finalized::Raised(level) = finalize_feature_level(raft, state, &support).await? {
+            info!(level, "Set the new cluster's feature level");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -158,7 +196,6 @@ pub async fn finalize_feature_level(
 )]
 mod tests {
     use super::*;
-    use crate::governor::state_machine::FEATURE_LEVEL;
 
     fn arm() -> ClusterCommand {
         ClusterCommand::CutoverArmed {
