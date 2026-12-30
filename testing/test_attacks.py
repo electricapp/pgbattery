@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import subprocess
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from threading import Thread
 from typing import Final
@@ -32,6 +33,7 @@ from linreg.attacks import (
     attack_named,
     drive,
     kill_leader,
+    pg_only_kill,
     storm_plan,
     transfer_leader,
 )
@@ -40,6 +42,19 @@ from linreg.records import History, Op
 
 LEADER: Final[tuple[str, CommandResult]] = ("/metrics", ok(f"{LEASE_METRIC} 1"))
 REFUSED: Final[tuple[str, CommandResult]] = ("", fail("refused"))
+
+
+class Postmasters(ScriptedRunner):
+    """The leader's postmaster at each look, the last of them from then on."""
+
+    def __init__(self, seen: Sequence[str], rules: Sequence[tuple[str, CommandResult]]) -> None:
+        super().__init__(rules)
+        self.seen = list(seen)
+
+    def __call__(self, cmd: str, timeout_s: float) -> CommandResult:
+        if "pgrep" not in cmd:
+            return super().__call__(cmd, timeout_s)
+        return ok(self.seen.pop(0) if len(self.seen) > 1 else self.seen[0])
 
 
 class AttacksThatHitNothing(HarnessFixture):
@@ -67,6 +82,20 @@ class AttacksThatHitNothing(HarnessFixture):
         self.install(ScriptedRunner([LEADER, container, runs]))
         with self.assertRaises(FaultEffectNotObserved):
             kill_leader()
+
+    def test_a_server_is_killed_once_it_is_gone_whatever_pkill_says(self) -> None:
+        """It finds none left to signal if they die while it looks."""
+        for pkill, servers, dies in [
+            (fail("", 1), ["47 1001", "47 9009"], True),
+            (ok(), ["47 1001", "47 1001"], False),
+        ]:
+            self.install(Postmasters(servers, [LEADER, ("pkill", pkill)]))
+            with self.subTest(dies=dies):
+                if dies:
+                    pg_only_kill()
+                else:
+                    with self.assertRaises(FaultEffectNotObserved):
+                        pg_only_kill()
 
 
 class MatrixCoverage(unittest.TestCase):

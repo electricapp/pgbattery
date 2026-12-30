@@ -229,8 +229,19 @@ def pg_only_kill() -> None:
     here, pgbattery sees PG die and must restart it without losing
     leadership unnecessarily, or step down cleanly if restart fails.
     """
-    # pkill fails when it finds none to kill.
-    _must(fp.compose_exec(current_leader(), "pkill -KILL postgres"))
+    leader = current_leader()
+
+    def server() -> fp.CommandResult:
+        """The postmaster, and when it began: a container that restarts counts
+        its processes anew."""
+        began = 'p=$(pgrep -o -x postgres) && echo "$p $(cut -d" " -f22 /proc/$p/stat)"'
+        return fp.exec_in(leader, began)
+
+    before = server()
+    if not before.ok:
+        raise fp.FaultPreconditionError(f"{leader} runs no PostgreSQL to kill")
+    fp.exec_in(leader, "pkill -KILL postgres")
+    await_effect(lambda: server().output != before.output or None, f"end of {leader}'s PostgreSQL")
 
 
 def fsync_stall() -> None:
