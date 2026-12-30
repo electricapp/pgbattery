@@ -2384,13 +2384,19 @@ class CIRunner:
         # not yet being honoured refuses writes, so a case's first SQL step
         # fails on a cluster that is merely up. The between-cases barrier has
         # always required this; a freshly started one is no different.
-        self._wait_for_cluster(
-            expected_nodes=self.matrix.cluster.expected_nodes,
-            expected_leaders=1,
-            timeout_sec=180,
-            require_replication_health=True,
-        )
-        self._refuse_restarts_while_forming(label)
+        try:
+            self._wait_for_cluster(
+                expected_nodes=self.matrix.cluster.expected_nodes,
+                expected_leaders=1,
+                timeout_sec=180,
+                require_replication_health=True,
+            )
+            self._refuse_restarts_while_forming(label)
+        except RunnerError:
+            # No case has run, so nothing else keeps the nodes' logs.
+            self._collect_snapshot(f"{label}-not-formed")
+            self._collect_failure_logs(label)
+            raise
         self._collect_snapshot(f"{label}-cluster-started")
 
     def _refuse_restarts_while_forming(self, label: str) -> None:

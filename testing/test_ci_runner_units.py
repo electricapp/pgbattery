@@ -164,7 +164,10 @@ class ClusterStartRunner(StubRunner):
                 "require_replication_health": require_replication_health,
             }
         )
+        if self.never_forms:
+            raise ci_runner.RunnerError("Timed out waiting: observed nodes=3, leaders=0")
 
+    never_forms = False
     restart_counts = "/pgbattery-node1-1 0\n/pgbattery-node2-1 0\n"
 
     def _run_shell(self, *_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -2146,6 +2149,21 @@ def test_a_cluster_that_needed_a_restart_to_form_is_refused() -> None:
             assert reason in str(exc)
         else:
             raise AssertionError(f"accepted a cluster with restart counts {counts!r}")
+        assert runner.failure_logs == ["unit"], "no logs kept of the restarted node"
+
+
+def test_a_cluster_that_never_forms_leaves_its_logs() -> None:
+    """No case has run by then, so no case's failure keeps them."""
+    runner = ClusterStartRunner(Path(tempfile.mkdtemp(prefix="ci-runner-unformed-")))
+    runner.never_forms = True
+    try:
+        runner._start_cluster("unit")
+    except ci_runner.RunnerError as exc:
+        assert "leaders=0" in str(exc)
+    else:
+        raise AssertionError("accepted a cluster that never formed")
+    assert runner.failure_logs == ["unit"]
+    assert "unit-not-formed" in runner.snapshots
 
 
 def test_a_writable_probe_that_hangs_is_retried_not_propagated() -> None:
