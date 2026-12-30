@@ -266,10 +266,6 @@ pub fn init_metrics(addr: SocketAddr) -> Result<()> {
         "Local PostgreSQL LSN in bytes (advances monotonically per write)"
     );
     describe_counter!(
-        "pgbattery_leadership_handed_to_more_wal",
-        "Times this leader handed over before its primary opened, because a voter held WAL it lacked"
-    );
-    describe_counter!(
         "pgbattery_write_loss_accepted",
         "Lost nodes whose writes an operator let this leader open without (cluster remove --accept-write-loss)"
     );

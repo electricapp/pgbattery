@@ -1,0 +1,6 @@
+{
+  "broke": "V1, as the judge had it: node 2 is gone, node 1 lost the end of its WAL, and node 3 has that and a damaged page. The write in it was not acknowledged. The judge knows that and no node can, so nobody may open without it, and node 1 cannot be cloned from a damaged page: an operator has to say what to give up (has_no_good_copy in simulation/schedule.rs).",
+  "commit": "39b83f3",
+  "seed": 557337187605,
+  "schedule": {"clients":1,"over_ms":3267,"quorum":[1,3],"strikes":[[1133,{"Storage":[1,"Stall"]},1400],[3267,{"Storage":[1,{"LostBackend":{"lost":1}}]},0],[3267,{"Storage":[3,{"SpoiltPage":{"back":4}}]},0],[3267,{"Crash":2},1]],"timings":{"copy_ms":1500,"disconnect_ms":null,"election_ms":316,"heartbeat_ms":79}}
+}

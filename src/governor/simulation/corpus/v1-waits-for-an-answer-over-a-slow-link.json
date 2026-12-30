@@ -1,0 +1,6 @@
+{
+  "broke": "V1: nobody reaches the PostgreSQL of node 2, which leads, and what node 3 says to it comes 3 s late. The search for a successor waited 12 s for that, though node 1 had answered at once. The first answer that nobody can better is acted on (look_for_one in reconciler/succession.rs).",
+  "commit": "39b83f3",
+  "seed": 592141253567,
+  "schedule": {"over_ms":7000,"quorum":[1,3],"strikes":[[0,{"Storage":[1,"Full"]},3000],[7000,{"CutPostgres":2},1],[7000,{"Late":{"by_ms":2907,"from":3,"to":2}},1]]}
+}

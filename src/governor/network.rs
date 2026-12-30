@@ -968,6 +968,10 @@ impl RaftRpcClient {
         }
     }
 
+    pub(super) const fn round_trip(&self) -> Duration {
+        self.round_trip
+    }
+
     /// Send `req` and decode the reply.
     ///
     /// # Errors

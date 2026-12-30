@@ -390,14 +390,18 @@ impl DataDirectory {
         self.0.lock().server.is_some()
     }
 
+    pub(super) fn knows_damage(&self) -> bool {
+        self.0.lock().knows_of_damage()
+    }
+
     /// Whether it has no `standby.signal`.
     pub(super) fn is_a_primarys(&self) -> bool {
         !self.0.lock().standby
     }
 
-    /// Where its WAL ends, as `(timeline, lsn)`.
+    /// Where the WAL ends that counts, as `(timeline, lsn)`.
     pub(super) fn wal_end(&self) -> (u32, u64) {
-        let end = self.0.lock().wal.end();
+        let end = self.0.lock().wal_end();
         (end.timeline, end.lsn)
     }
 
@@ -1460,7 +1464,9 @@ impl PgControl for Pg {
             .await?;
         let streams = |on| streaming.is_some_and(|streaming| !by_timeline || streaming == on);
         if standby && following.is_some_and(streams) {
-            if self.is_damaged().await? && self.is_peer_damaged(leader).await == Some(false) {
+            if self.is_damaged().await?
+                && deposed.or(self.is_peer_damaged(leader)).await == Some(Some(false))
+            {
                 return self.clone_beside(leader, false, deposed).await;
             }
             return Ok(Followed::Settled);

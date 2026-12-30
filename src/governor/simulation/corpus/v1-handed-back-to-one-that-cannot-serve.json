@@ -1,0 +1,6 @@
+{
+  "broke": "V1: nobody reaches the PostgreSQL of node 2, which leads, could confirm nothing and hands over to node 1. It had written on, so it held more, and node 1 handed the lead straight back once node 3 took more than 2 s to answer: for ever. A leader hands over to a voter with more WAL by the same measure as to any other (cleared_to_open in governor/reconciler).",
+  "commit": "39b83f3",
+  "seed": 747038856639,
+  "schedule": {"over_ms":24000,"quorum":[1,3],"strikes":[[0,{"CutRaft":1},310],[1950,{"Suspend":2},13000],[9150,{"Storage":[3,{"SpoiltPage":{"back":6}}]},0],[13603,{"Suspend":1},2104],[24000,{"CutPostgres":2},1]],"timings":{"copy_ms":1500,"disconnect_ms":null,"election_ms":300,"heartbeat_ms":100}}
+}

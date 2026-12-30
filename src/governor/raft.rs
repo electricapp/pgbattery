@@ -1553,6 +1553,7 @@ impl RaftNetworkV2<TypeConfig> for NetworkConnection {
             data: snapshot.snapshot.into_inner(),
         };
         tokio::select! {
+            biased;
             closed = cancel => Err(closed.into()),
             reply = self.call(RpcType::InstallSnapshot, &frame) => Ok(reply?),
         }

@@ -192,7 +192,7 @@ pgbattery_connections_severed
 pgbattery_emergency_fence
 pgbattery_queries_rejected_lease_expired
 pgbattery_local_lsn_bytes
-pgbattery_leadership_handed_to_more_wal
+pgbattery_leadership_yields_attempted
 ```
 
 - Default flush interval is 250 ms to limit CPU overhead; crank it down for chaos runs if you need millisecond-level insight.

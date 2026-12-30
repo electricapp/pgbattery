@@ -282,19 +282,28 @@ impl World {
             members.any(|(host, id)| quorum.contains(&id) && host.data().gave_up())
         };
         // A clone takes the time it takes, but no more than nobody can spare.
-        let mut waived = Duration::ZERO;
+        let mut copying = Duration::ZERO;
         let longest = Duration::from_millis(self.schedule.timings.copy_ms);
+        // Another has to lead for a page that is found to be damaged only now.
+        let mut changes = Duration::ZERO;
+        let mut known = self.damaged_in(&quorum);
         while self.history.last_acked() <= from && self.history.violation().is_none() {
             let at = self.now;
-            if at >= began + bound + waived {
+            if at >= began + bound + copying + changes {
                 break;
             }
             let waits = self.waits_for_a_clone(&quorum);
             self.step();
-            if waits && waived < longest {
-                waived += self.now.saturating_sub(at);
+            if waits && copying < longest {
+                copying += self.now.saturating_sub(at);
+            }
+            for node in self.damaged_in(&quorum) {
+                if known.insert(node) {
+                    changes += leader_change(self.schedule.timings);
+                }
             }
         }
+        let waived = copying + changes;
         if self.history.last_acked() > from {
             self.history.served_after(self.now.saturating_sub(began));
             return;
@@ -318,20 +327,26 @@ impl World {
         }
     }
 
-    /// Whether each of `nodes` that has every acknowledged write has a damaged
-    /// page, but for one that no restart brings back. Nobody can be cloned from
-    /// them, and who has fewer writes may have the last good copy of that page:
-    /// what to give up is an operator's to say.
+    /// Which of `nodes` know that they have a damaged page.
+    fn damaged_in(&self, nodes: &[NodeId]) -> BTreeSet<NodeId> {
+        let members = self.members().zip(&self.hosts);
+        let members = members.filter(|(id, host)| nodes.contains(id) && host.data().knows_damage());
+        members.map(|(id, _)| id).collect()
+    }
+
+    /// Whether each of `nodes` that has the most WAL has a damaged page, but for
+    /// one that no restart brings back. Nobody can be cloned from them, and who
+    /// has less may have the last good copy of that page: what to give up is an
+    /// operator's to say. No node can know that nothing of the rest was
+    /// acknowledged.
     fn has_no_good_copy(&self, nodes: &[NodeId]) -> bool {
-        let owed = self.history.owed();
         let members = self.hosts.iter().zip(self.members());
         let members = members.filter(|(host, id)| nodes.contains(id) && !host.is_refused());
-        let complete = members.filter(|(host, _)| {
-            let has: BTreeSet<u64> = host.data().writes().into_iter().collect();
-            owed.is_subset(&has)
-        });
-        let damaged: Vec<bool> = complete.map(|(host, _)| host.data().is_damaged()).collect();
-        !damaged.is_empty() && damaged.into_iter().all(|damaged| damaged)
+        let held = members.map(|(host, _)| (host.holds().1, host.data().is_damaged()));
+        let held: Vec<((u32, u64), bool)> = held.collect();
+        let most = held.iter().map(|(end, _)| *end).max();
+        let mut with_the_most = held.iter().filter(|(end, _)| Some(*end) == most);
+        !held.is_empty() && with_the_most.all(|(_, damaged)| *damaged)
     }
 
     /// Whether a majority could serve under one of `quorum` as it is: each hears
@@ -671,14 +686,18 @@ impl World {
 
 /// How soon a quorum that can talk has to serve, from the timers it waits for.
 fn service_bound(timings: Timings) -> Duration {
-    let election = Duration::from_millis(timings.election_ms);
     // A connection the faults left dead is given up.
     PEER_TIMEOUT
-        // The lost leader's lease runs out, and the winner's hold-down after it.
-        + DEFAULT_LEASE_DURATION * 2
-        // Openraft draws a timeout of one to two of these; two split votes.
-        + election * 2 * 3
+        + leader_change(timings)
         // The standby that has to hold each write rewinds and streams.
         + PEER_TIMEOUT
         + RECEIVER_RETRY
+}
+
+fn leader_change(timings: Timings) -> Duration {
+    let election = Duration::from_millis(timings.election_ms);
+    // The lost leader's lease runs out, and the winner's hold-down after it.
+    DEFAULT_LEASE_DURATION * 2
+        // Openraft draws a timeout of one to two of these; two split votes.
+        + election * 2 * 3
 }

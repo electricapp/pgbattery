@@ -355,9 +355,6 @@ enum Effect {
     LookForSuccessor(Succession),
     /// Ask the members where their WAL ends under this leader.
     AskSettled(AskSettled),
-    /// Hand leadership to a voter with WAL this leader lacks, before anything
-    /// here opened: there is nothing to drain.
-    HandOver(NodeId),
 }
 
 /// What one pass leaves for the loop.
@@ -747,18 +744,13 @@ impl NodeReconciler {
         if let Some(Judgement::Waiting { ahead, to_hear }) = judgement
             && !(to_hear && held)
         {
-            match *ahead {
-                [] => {}
-                [target] => {
-                    warn!(target, "Voter holds WAL this leader lacks; handing over");
-                    metrics::counter!("pgbattery_leadership_handed_to_more_wal").increment(1);
-                    out.effects.push(Effect::HandOver(target));
-                }
-                // Not each of them could win, or be followed.
-                _ => out.effects.push(Effect::LookForSuccessor(Succession {
+            // Not each of them could win, or be followed: this one may lead
+            // because the one ahead could not serve.
+            if !ahead.is_empty() {
+                out.effects.push(Effect::LookForSuccessor(Succession {
                     others: ahead,
                     ..self.succession_from(pg, view, None).await
-                })),
+                }));
             }
         }
         false
@@ -1310,10 +1302,7 @@ impl<P: PgControl, M: Management> Driver<P, M> {
                         .map(str::to_string),
                 })
             }
-            Effect::ReportLsn { .. }
-            | Effect::LookForSuccessor(_)
-            | Effect::AskSettled(_)
-            | Effect::HandOver(_) => None,
+            Effect::ReportLsn { .. } | Effect::LookForSuccessor(_) | Effect::AskSettled(_) => None,
         }
     }
 
@@ -1392,11 +1381,6 @@ impl<P: PgControl, M: Management> Driver<P, M> {
                 }
             }
             Effect::AskSettled(ask) => self.ask_settled(ask),
-            Effect::HandOver(target) => {
-                if let Err(e) = self.raft.trigger().transfer_leader(target).await {
-                    warn!(error = %e, target, "Could not hand leadership over; retrying");
-                }
-            }
         }
         false
     }
@@ -2166,7 +2150,8 @@ mod tests {
         };
         node.clearance.hear(3, 2, Answer::Settled(Some(more)));
         let out = node.pass(&mut pg, &view).await;
-        assert_eq!(out.effects, vec![Effect::HandOver(2), asks(false)]);
+        assert_eq!(looks_among(&out), Some([2].as_slice()));
+        assert!(out.effects.contains(&asks(false)));
 
         node.clearance
             .hear(3, 3, Answer::Settled(Some(MODEL_WAL_END)));
@@ -2366,8 +2351,8 @@ mod tests {
         node.clearance.hear(3, 2, Answer::Settled(Some(less)));
         node.clearance.hear(3, 3, Answer::Silent);
         let out = node.pass(&mut pg, &view).await;
-        let asks = Effect::AskSettled(ask);
-        assert_eq!(out.effects, vec![Effect::HandOver(2), asks]);
+        assert_eq!(looks_among(&out), Some([2].as_slice()));
+        assert!(out.effects.contains(&Effect::AskSettled(ask)));
     }
 
     /// Its clone was cut short, and nothing says how much it had.
@@ -2385,11 +2370,7 @@ mod tests {
         node.clearance
             .hear(3, 3, Answer::Settled(Some(MODEL_WAL_END)));
         let out = node.pass(&mut pg, &view).await;
-        assert!(
-            out.effects.contains(&Effect::HandOver(3)),
-            "{:?}",
-            out.effects
-        );
+        assert_eq!(looks_among(&out), Some([3].as_slice()));
     }
 
     /// Its server may replay for minutes yet, or wait for WAL that a disk lost.
@@ -2408,8 +2389,7 @@ mod tests {
         let settled = Answer::Settled(Some(MODEL_WAL_END));
         node.clearance.hear(3, 3, settled);
         let out = node.pass(&mut pg, &view).await;
-        let hands_over = out.effects.contains(&Effect::HandOver(3));
-        assert!(hands_over, "{:?}", out.effects);
+        assert_eq!(looks_among(&out), Some([3].as_slice()));
 
         view.role = Role::Follower {
             leader: 2,
@@ -2441,14 +2421,13 @@ mod tests {
             ..MODEL_WAL_END
         };
         node.clearance.hear(3, 3, Answer::Silent);
-        for (answer, hands_over) in [
-            (Answer::GaveUp(more), false),
-            (Answer::Settled(Some(more)), true),
+        for (answer, looks) in [
+            (Answer::GaveUp(more), None),
+            (Answer::Settled(Some(more)), Some([2].as_slice())),
         ] {
             node.clearance.hear(3, 2, answer);
             let out = node.pass(&mut pg, &view).await;
-            let handed = out.effects.contains(&Effect::HandOver(2));
-            assert_eq!(handed, hands_over, "{answer:?}: {:?}", out.effects);
+            assert_eq!(looks_among(&out), looks, "{answer:?}");
         }
     }
 
@@ -2482,11 +2461,18 @@ mod tests {
         }
         node.clearance.hear(4, 2, Answer::Silent);
         let out = node.pass(&mut pg, &view).await;
-        let looks = out.effects.iter().find_map(|effect| match effect {
-            Effect::LookForSuccessor(from) => Some((from.others.clone(), from.streaming.clone())),
+        assert_eq!(looks_among(&out), Some([5, 3, 4].as_slice()));
+    }
+
+    /// Among whom this leader, which has yet to open, looks for a successor.
+    fn looks_among(out: &Outcome) -> Option<&[NodeId]> {
+        out.effects.iter().find_map(|effect| match effect {
+            Effect::LookForSuccessor(from) => {
+                assert_eq!(from.streaming, None);
+                Some(from.others.as_slice())
+            }
             _ => None,
-        });
-        assert_eq!(looks, Some((vec![5, 3, 4], None)), "{:?}", out.effects);
+        })
     }
 
     /// Leads term 3 over a standby, and is asked to take node 3 out. Node 2 was
@@ -2614,8 +2600,7 @@ mod tests {
             }
             let out = node.pass(&mut pg, &view).await;
             assert!(!clears(&out), "{answers:?}");
-            let hands_over = out.effects.contains(&Effect::HandOver(3));
-            assert!(hands_over, "{answers:?}: {:?}", out.effects);
+            assert_eq!(looks_among(&out), Some([3].as_slice()), "{answers:?}");
             assert_eq!(change.given_up_with(3), None, "{answers:?}");
         }
     }

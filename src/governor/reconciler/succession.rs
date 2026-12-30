@@ -20,9 +20,10 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::time::Duration;
 
-use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use tokio::time::sleep;
 use tracing::{debug, warn};
 
@@ -63,6 +64,9 @@ enum Service {
     /// One does as it is.
     AsItIs,
 }
+
+/// What a candidate brings, and whether by itself.
+type Brings = (Service, bool);
 
 /// Where a voter's Raft and its `PostgreSQL` answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +158,7 @@ impl Succession {
     ///
     /// The candidate counts by the best of those it reaches: elected, it hands on
     /// to whoever has more, which this leader may not reach.
-    fn betters(&self, candidate: NodeId, now: &Account) -> Option<(Service, bool)> {
+    fn betters(&self, candidate: NodeId, now: &Account) -> Option<Brings> {
         let here = if self.streaming.is_some() && self.steady {
             self.brings(self.leader, &now.here, now)?
         } else {
@@ -229,54 +233,11 @@ pub(super) struct Attempt<F> {
     pub(super) as_it_is: F,
 }
 
-/// Hand over to the candidate that brings the best service, if it does better.
-/// After attempts in vain this ends only once another may be made.
-pub(super) async fn look_for_one<F: Future<Output = bool>>(
-    peers: RaftRpcClient,
-    succession: Succession,
-    attempts: Vec<Attempt<F>>,
-) {
-    let leader = succession.leader;
-    let Some(own) = succession.voters.get(&leader).copied() else {
-        return;
-    };
-    let others = succession.would_be(leader, own).others;
-    let support = peers.supporters_of(own.postgres, &others);
-    let candidates: Vec<NodeId> = attempts.iter().map(|attempt| attempt.to).collect();
-    let backings = candidates.into_iter().map(async |candidate| {
-        let its = succession.voters.get(&candidate)?;
-        let would_be = succession.would_be(candidate, *its);
-        peers.backing_of(its.raft, &would_be).await
-    });
-    // At once: one that is gone takes its time not to answer.
-    let (support, backings) = tokio::join!(support, join_all(backings));
-    let mut better = Vec::new();
-    for (attempt, backing) in attempts.into_iter().zip(backings) {
-        let candidate = attempt.to;
-        let Some(Backing { holds, voters }) = backing else {
-            continue;
-        };
-        let mut now = Account {
-            lineage: succession.lineage,
-            ..Account::default()
-        };
-        now.says(leader, succession.holds.clone());
-        now.here = now.hear(support.clone());
-        // This leader is among those that a candidate asks. It says anew then what
-        // it holds: no less than the candidate can have from it.
-        now.there = now.hear(voters);
-        now.says(candidate, holds);
-        if let Some(brings) = succession.betters(candidate, &now) {
-            better.push((brings, attempt, now));
-        } else {
-            // Once a second for as long as it lasts.
-            debug!(candidate, ?now, "Would serve no better");
-        }
-    }
-    better.sort_by_key(|(brings, ..)| Reverse(*brings));
-    let tries = !better.is_empty();
-    for ((service, by_itself), attempt, now) in better {
-        let candidate = attempt.to;
+impl<F: Future<Output = bool>> Attempt<F> {
+    /// Make it, by what the voters just said. Whether it took over.
+    async fn make(self, succession: &Succession, brings: Brings, now: &Account) -> bool {
+        let candidate = self.to;
+        let (service, by_itself) = brings;
         warn!(
             candidate,
             ?service,
@@ -287,16 +248,94 @@ pub(super) async fn look_for_one<F: Future<Output = bool>>(
              yielding leadership"
         );
         metrics::counter!("pgbattery_leadership_yields_attempted").increment(1);
-        let took_over = if succession.streams(candidate, &now) {
-            attempt.drained.await
+        if succession.streams(candidate, now) {
+            self.drained.await
         } else {
-            attempt.as_it_is.await
-        };
-        if took_over {
-            return;
+            self.as_it_is.await
         }
     }
-    if tries {
+}
+
+/// Hand over to the candidate that brings the best service, if it does better.
+/// After attempts in vain this ends only once another may be made.
+///
+/// Every voter is asked at once, and one that is gone or on a slow link takes its
+/// time not to answer. So what nobody can better is tried as soon as one brings
+/// it, and what is better than this leader waits for the others no longer than
+/// one round trip takes.
+pub(super) async fn look_for_one<F: Future<Output = bool>>(
+    peers: RaftRpcClient,
+    succession: Succession,
+    attempts: Vec<Attempt<F>>,
+) {
+    let leader = succession.leader;
+    let Some(own) = succession.voters.get(&leader).copied() else {
+        return;
+    };
+    let others = succession.would_be(leader, own).others;
+    let support = async {
+        // Nobody could follow a leader without a primary.
+        match succession.streaming {
+            Some(_) => peers.supporters_of(own.postgres, &others).await,
+            None => BTreeMap::new(),
+        }
+    };
+    let mut support = pin!(support);
+    let asked = attempts.into_iter().map(async |attempt| {
+        let its = succession.voters.get(&attempt.to)?;
+        let would_be = succession.would_be(attempt.to, *its);
+        Some((attempt, peers.backing_of(its.raft, &would_be).await?))
+    });
+    let mut asked: FuturesUnordered<_> = asked.collect();
+    let (mut here, mut answers) = (None, Vec::new());
+    let mut better: BTreeMap<(Reverse<Brings>, NodeId), (Attempt<F>, Account)> = BTreeMap::new();
+    let mut no_longer = pin!(sleep(Duration::MAX));
+    let mut tried = false;
+    loop {
+        if let Some(((Reverse(brings), _), _)) = better.first_key_value()
+            && (brings.0 == Service::AsItIs || no_longer.is_elapsed() || asked.is_empty())
+            && let Some(((Reverse(brings), _), (attempt, now))) = better.pop_first()
+        {
+            tried = true;
+            if attempt.make(&succession, brings, &now).await {
+                return;
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            support = &mut support, if here.is_none() => here = Some(support),
+            Some(answer) = asked.next() => answers.extend(answer),
+            () = &mut no_longer, if !better.is_empty() => {}
+            else => break,
+        }
+        let Some(support) = &here else {
+            continue;
+        };
+        for (attempt, Backing { holds, voters }) in std::mem::take(&mut answers) {
+            let candidate = attempt.to;
+            let mut now = Account {
+                lineage: succession.lineage,
+                ..Account::default()
+            };
+            now.says(leader, succession.holds.clone());
+            now.here = now.hear(support.clone());
+            // This leader is among those that a candidate asks. It says anew then
+            // what it holds: no less than the candidate can have from it.
+            now.there = now.hear(voters);
+            now.says(candidate, holds);
+            if let Some(brings) = succession.betters(candidate, &now) {
+                if better.is_empty() && !tried {
+                    no_longer.set(sleep(peers.round_trip()));
+                }
+                better.insert((Reverse(brings), candidate), (attempt, now));
+            } else {
+                // Once a second for as long as it lasts.
+                debug!(candidate, ?now, "Would serve no better");
+            }
+        }
+    }
+    if tried {
         sleep(PAUSE).await;
     }
 }
@@ -484,6 +523,18 @@ mod tests {
         assert_eq!(three.betters(2, &now), None, "it is about to clone");
         now.says(2, Some(on_2_from(80)));
         assert_eq!(three.betters(2, &now), None, "it did");
+    }
+
+    /// Node 2 led, and wrote on after nobody reached its server any more. Node 1
+    /// took over with less, and has yet to hear from node 3.
+    #[test]
+    fn whoever_could_not_serve_is_not_handed_the_lead_back_for_having_more() {
+        let mut three = led_by_1(3, None);
+        three.others = vec![2];
+        three.holds = Some(on_1(90));
+        let one = Some(on_1(90));
+        assert!(!does_better(&three, 2, &[3], &[]));
+        assert!(does_better(&three, 2, &[3], &[(1, one)]), "it is reached");
     }
 
     /// Node 1 was upgraded to another `PostgreSQL`, and the others wait to be

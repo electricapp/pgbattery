@@ -243,9 +243,10 @@ database. That takes as long as the database is large, and until it is done the
 node can acknowledge nothing. One that streams from the leader, and is rebuilt
 for a damaged page, goes on acknowledging meanwhile.
 
-And if every running node that has all acknowledged writes has a damaged page, a
-node that has to be copied cannot be. Which of them to give up is an operator's
-to say (`docs/RUNBOOK.md` §11).
+And if every running node that has the most WAL has a damaged page, a node that
+has to be copied cannot be, and one that has less cannot know that nothing of the
+rest was acknowledged. Which of them to give up is an operator's to say
+(`docs/RUNBOOK.md` §11).
 
 A leader can also be cut off from the standbys its commits wait for, or from the
 port of every other PostgreSQL, and keep its lease by a voter that streams

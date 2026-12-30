@@ -1,0 +1,6 @@
+{
+  "broke": "V1: node 5 leads with a damaged page, so node 1 cannot be cloned from it, and node 4 could lead without one. Every search for a successor waited 11 s for node 2, which is suspended, though node 4 had answered. The first answer that nobody can better is acted on (look_for_one in reconciler/succession.rs).",
+  "commit": "39b83f3",
+  "seed": 583701751449,
+  "schedule": {"nodes":5,"over_ms":4000,"pause_ms":30,"quorum":[1,4,5],"strikes":[[1000,{"Storage":[1,"StallData"]},2000],[1000,{"Storage":[3,{"SpoiltWal":{"lost":5}}]},5000],[2900,{"Storage":[5,{"SpoiltPage":{"back":8}}]},0],[2900,{"Storage":[1,{"SpoiltWal":{"lost":1}}]},2000],[4000,{"Suspend":2},1]],"timings":{"copy_ms":30000,"disconnect_ms":null,"election_ms":1104,"heartbeat_ms":184}}
+}
