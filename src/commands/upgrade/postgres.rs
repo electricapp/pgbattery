@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use pgbattery_core::constants::OLDEST_PG_MAJOR;
 use tokio::process::Command;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::cluster::ClusterClient;
 use crate::commands::doctor::{AFTER_UPGRADE, BEFORE_UPGRADE, await_doctor_strict};
 use crate::config::Config;
-use crate::config::constants::OLDEST_PG_MAJOR;
 use crate::governor::state_machine::PgUpgradeState;
 use crate::observability::management_api::{PostgresUpgradeRejoinRequest, UpgradeRecordStep};
 use crate::supervisor::{Deposal, LineageTerm, ServerAt};
@@ -1160,18 +1160,23 @@ fn regex_lite_major(s: &str) -> Option<u32> {
     None
 }
 
-/// Refuse the programs in `bin_dir` if they are of an older major than a node
-/// runs.
+/// Refuse the programs in `bin_dir` if they say that they are of an older major
+/// than a node runs. While they do not run, no server does either, and the node
+/// goes on without: it votes, and says what it lacks.
 ///
 /// # Errors
-/// They are, or do not say what they are.
-pub(crate) fn require_supported_major(bin_dir: &Path) -> Result<()> {
-    let major = postgres_major_from_bin(&bin_dir.join("postgres"))?;
-    if major < OLDEST_PG_MAJOR {
-        bail!(
+/// They are too old.
+pub(crate) fn refuse_old_major(bin_dir: &Path) -> Result<()> {
+    match postgres_major_from_bin(&bin_dir.join("postgres")) {
+        Ok(major) if major < OLDEST_PG_MAJOR => bail!(
             "{} is PostgreSQL {major}, and pgbattery runs on {OLDEST_PG_MAJOR} and newer",
             bin_dir.display()
-        );
+        ),
+        Ok(_) => {}
+        Err(e) => warn!(
+            error = format!("{e:#}"),
+            "Could not ask PostgreSQL for its version"
+        ),
     }
     Ok(())
 }

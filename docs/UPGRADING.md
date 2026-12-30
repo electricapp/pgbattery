@@ -56,7 +56,7 @@ not by the command.
 
 ## PostgreSQL majors
 
-pgbattery runs on PostgreSQL 15 and newer, and refuses to start on an older one:
+pgbattery runs on PostgreSQL 15 and newer, and refuses to start an older one:
 its `pg_waldump` does not say where the WAL of a crashed server ends, and a node
 could claim writes that its disk lost. What is tested differs by major:
 

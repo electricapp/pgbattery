@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use crate::commands::upgrade::postgres::require_supported_major;
+use crate::commands::upgrade::postgres::refuse_old_major;
 use crate::config::constants;
 use crate::config::{Config, PgAuthMode};
 use crate::gateway::Gateway;
@@ -485,7 +485,7 @@ impl App {
     /// too old, or without a password it will need: for its own server, and for
     /// each it may have to follow.
     async fn check_postgres(&self) -> Result<()> {
-        require_supported_major(&self.config.pg_bin_dir)?;
+        refuse_old_major(&self.config.pg_bin_dir)?;
         if self.config.pg_auth_mode == PgAuthMode::Trust {
             return Ok(());
         }
@@ -1176,6 +1176,8 @@ pub(crate) mod tests {
     async fn a_node_refuses_a_postgresql_that_is_too_old() {
         let dir = tempfile::tempdir().unwrap();
         let app = app_in(dir.path());
+        let nothing_there = app.check_postgres().await;
+        assert!(nothing_there.is_ok(), "it still votes: {nothing_there:?}");
         for (version, runs) in [("14.19", false), ("15.0", true), ("19.1", true)] {
             let says = format!("echo \"postgres (PostgreSQL) {version}\"");
             stand_in(&dir.path().join("postgres"), &says);

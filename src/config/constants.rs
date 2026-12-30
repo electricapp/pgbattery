@@ -24,11 +24,6 @@ pub const DEFAULT_METRICS_PORT: u16 = 9090;
 /// `PeerConfig::get_mgmt_addr` fallback when `mgmt_addr` is unset.
 pub const DEFAULT_MGMT_PORT: u16 = 9091;
 
-/// The oldest `PostgreSQL` major a node runs. From there on `pg_waldump` says
-/// how far the WAL of a crashed server goes, and a node that cannot tell could
-/// claim writes that its disk lost.
-pub const OLDEST_PG_MAJOR: u32 = 15;
-
 /// `PostgreSQL` major whose grammar the gateway's embedded SQL parser
 /// (`pg_query`, see Cargo.toml) carries.
 ///

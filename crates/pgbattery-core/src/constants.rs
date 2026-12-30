@@ -10,6 +10,11 @@ pub const SYNC_WAIT_TIMEOUT_MS: u64 = 5_000;
 /// Sync check interval in milliseconds.
 pub const SYNC_CHECK_INTERVAL_MS: u64 = 100;
 
+/// The oldest `PostgreSQL` major a node runs. From there on `pg_waldump` says
+/// how far the WAL of a crashed server goes, and a node that cannot tell could
+/// claim writes that its disk lost.
+pub const OLDEST_PG_MAJOR: u32 = 15;
+
 /// Hard wall-clock budget for `pg_ctl stop -m fast -w`.
 ///
 /// `pg_ctl stop -m fast -w` sends SIGINT and waits for the postmaster to

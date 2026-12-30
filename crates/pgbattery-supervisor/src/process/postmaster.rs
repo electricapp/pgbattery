@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use pgbattery_core::constants::{PG_CTL_RELOAD_TIMEOUT_MS, PG_CTL_STOP_TIMEOUT_MS};
+use pgbattery_core::constants::{
+    OLDEST_PG_MAJOR, PG_CTL_RELOAD_TIMEOUT_MS, PG_CTL_STOP_TIMEOUT_MS,
+};
 use pgbattery_core::{Error, PgAuthMode, Result};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -270,6 +272,15 @@ impl Supervisor {
         if !data_dir::holds_database(&self.config.pg_data_dir)? {
             return Err(Error::PostgresRefusedToOpen(format!(
                 "no PostgreSQL database at {}",
+                self.config.pg_data_dir.display()
+            )));
+        }
+        if let Some(major) = data_dir::major(&self.config.pg_data_dir)
+            && major < OLDEST_PG_MAJOR
+        {
+            return Err(Error::Postgres(format!(
+                "the database at {} is PostgreSQL {major}'s, and pgbattery runs on \
+                 {OLDEST_PG_MAJOR} and newer",
                 self.config.pg_data_dir.display()
             )));
         }
@@ -982,6 +993,32 @@ mod tests {
         assert!(wal_was_recycled(&format!("{received}{removed}")));
         assert!(!wal_was_recycled(&format!("ERROR:  {removed}")));
         assert!(!wal_was_recycled(&format!("{received}canceling statement")));
+    }
+
+    /// Whatever programs there are by then: 14 cannot say where the WAL of a
+    /// crashed server ends. It is no fault of the directory, which nobody is to
+    /// clone over.
+    #[tokio::test]
+    async fn no_server_is_started_on_a_database_that_is_too_old() {
+        for (version, starts) in [("14\n", false), ("15\n", true), ("", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let programs = [
+                ("postgres", "touch \"$(dirname \"$0\")/ran\"; exit 1"),
+                ("pg_isready", "exit 2"),
+                ("pg_controldata", "exit 1"),
+            ];
+            let mut supervisor = super::super::fakes::supervisor_running(dir.path(), &programs);
+            let data = dir.path().join("data");
+            std::fs::create_dir(data.join("global")).unwrap();
+            for name in ["global/pg_control", "standby.signal", "postgresql.conf"] {
+                std::fs::write(data.join(name), "").unwrap();
+            }
+            std::fs::write(data.join("pg_hba.conf"), "").unwrap();
+            std::fs::write(data.join("PG_VERSION"), version).unwrap();
+            let started = supervisor.start().await;
+            assert!(matches!(started, Err(ref e) if !matches!(e, Error::PostgresRefusedToOpen(_))));
+            assert_eq!(dir.path().join("ran").exists(), starts, "{version:?}");
+        }
     }
 
     /// H3: only a new cluster's bootstrap runs `initdb`. A start that finds

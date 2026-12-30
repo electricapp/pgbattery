@@ -38,6 +38,12 @@ pub fn holds_database(dir: &Path) -> io::Result<bool> {
     Ok(dir.join(VERSION).try_exists()? || is_committed(dir)?)
 }
 
+/// The major of the `PostgreSQL` that the database in `dir` is of, if it says.
+pub(super) fn major(dir: &Path) -> Option<u32> {
+    let version = fs::read_to_string(dir.join(VERSION)).ok()?;
+    version.trim().parse().ok()
+}
+
 /// Whether a new database is whole in `dir` and has yet to be put in place.
 ///
 /// # Errors
