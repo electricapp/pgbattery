@@ -181,7 +181,6 @@ fn an_answer_is_for_the_term_that_asks() {
         settled: kani::any::<bool>().then_some((term, answer)),
         unsettled: Unsettled::Attached,
         cleared: kani::any(),
-        serves: kani::any(),
     };
     let ask = AskSettled {
         term: kani::any(),
