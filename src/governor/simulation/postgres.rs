@@ -445,6 +445,7 @@ impl DataDirectory {
         let pg = self.0.lock();
         let says = pg.given_up.is_none() && (pg.server.is_some() || pg.shut_down);
         says.then(|| Holds {
+            lineage: MODEL_LINEAGE,
             history: pg.wal.history(),
             crashed: pg.crashed,
             recovered_from: pg.recovered_from,

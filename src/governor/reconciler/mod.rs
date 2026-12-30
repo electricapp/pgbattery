@@ -568,7 +568,9 @@ impl NodeReconciler {
         };
         let opens = primary == Some(true);
         let without = !opens && (out.start_failed || held_for >= WITHOUT_PRIMARY);
-        if view.is_leader() && (without || unsteady_for >= UNSTEADY) {
+        let wanting = without || unsteady_for >= UNSTEADY;
+        // An upgrade has the servers stopped for as long as it is frozen.
+        if view.is_leader() && wanting && !view.pg_upgrade.frozen {
             let streaming = opens.then(|| self.replicas.streamed_within(WITHOUT_STANDBYS, now));
             let from = self.succession_from(pg, view, streaming).await;
             out.effects.push(Effect::LookForSuccessor(from));
@@ -782,6 +784,7 @@ impl NodeReconciler {
         });
         let others = view.raft_voters.iter().copied();
         Succession {
+            lineage: state.lineage,
             leader: self.node_id,
             voter_sets: view.voter_sets.clone(),
             voters: voters.collect(),
@@ -880,8 +883,9 @@ impl NodeReconciler {
         metrics::gauge!("pgbattery_replication_sync").set(if listed { 1.0 } else { 0.0 });
         #[allow(clippy::cast_precision_loss, reason = "small voter count")]
         metrics::gauge!("pgbattery_sync_standbys").set(if listed { streaming as f64 } else { 0.0 });
-        // A new leader's followers have yet to re-point.
-        if held_for >= WITHOUT_STANDBYS {
+        // A new leader's followers have yet to re-point, and an upgrade has them
+        // stopped for as long as it is frozen.
+        if held_for >= WITHOUT_STANDBYS && !view.pg_upgrade.frozen {
             let streaming = self.replicas.streamed_within(WITHOUT_STANDBYS, now);
             let confirm = streaming.iter().filter(|id| counted.contains(id)).count();
             let waits = plan == SyncPlan::FullList && !committed_async && confirm < required;
@@ -2863,6 +2867,38 @@ mod tests {
         let out = node.pass(&mut pg, &leading()).await;
         let looks = Effect::LookForSuccessor(node.succession_from(&pg, &leading(), None).await);
         assert!(out.effects.contains(&looks), "{:?}", out.effects);
+    }
+
+    /// They are down on purpose, for as long as a large database takes to be
+    /// upgraded, and each standby has what the others have.
+    #[tokio::test(start_paused = true)]
+    async fn nobody_takes_over_while_an_upgrade_has_the_servers_stopped() {
+        for frozen in [false, true] {
+            for down in [false, true] {
+                let mut node = reconciler(Duration::from_hours(1));
+                (node.lease, _) = crate::governor::lease::tests::promising_leader();
+                let mut pg = ModelPg {
+                    has_postmaster: !down,
+                    in_recovery: down,
+                    ..ModelPg::default()
+                };
+                let mut view = leading();
+                view.pg_upgrade.frozen = frozen;
+                node.pass(&mut pg, &view).await;
+                pg.fails = Some(ModelOp::Start);
+                pg.has_postmaster = !down;
+                for _ in 0..=WITHOUT_PRIMARY.as_secs() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let mut lease = node.lease.write();
+                    let now = lease.now();
+                    lease.update_from_raft(Some(leading().term), Some(now));
+                }
+                let out = node.pass(&mut pg, &view).await;
+                let is_one = |effect: &Effect| matches!(effect, Effect::LookForSuccessor(_));
+                let looks = out.effects.iter().any(is_one);
+                assert_eq!(looks, !frozen, "down {down}: {:?}", out.effects);
+            }
+        }
     }
 
     /// It is answered too late for its lease most of the time, and has no quorum

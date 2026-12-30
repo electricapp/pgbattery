@@ -74,6 +74,8 @@ pub(super) struct Voter {
 /// What a leader knows as it looks for a successor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Succession {
+    /// The cluster's database, once the log names it.
+    pub(super) lineage: Option<u64>,
     pub(super) leader: NodeId,
     /// Every set of voters that may elect.
     pub(super) voter_sets: Vec<BTreeSet<NodeId>>,
@@ -185,6 +187,8 @@ impl Succession {
 /// of them would be measured by it.
 #[derive(Debug, Default)]
 struct Account {
+    /// The cluster's database, once the log names it.
+    lineage: Option<u64>,
     /// The newest word of each that could say.
     holds: BTreeMap<NodeId, Holds>,
     /// Who could follow this leader.
@@ -194,7 +198,11 @@ struct Account {
 }
 
 impl Account {
+    /// What is held of another database than the cluster's counts for nothing: it
+    /// takes a copy to follow with that, and nobody leads with it.
     fn says(&mut self, voter: NodeId, holds: Option<Holds>) {
+        let ours = |it: &Holds| self.lineage.is_none_or(|lineage| it.lineage == lineage);
+        let holds = holds.filter(ours);
         self.holds.remove(&voter);
         self.holds.extend(holds.map(|holds| (voter, holds)));
     }
@@ -248,7 +256,10 @@ pub(super) async fn look_for_one<F: Future<Output = bool>>(
         let Some(Backing { holds, voters }) = backing else {
             continue;
         };
-        let mut now = Account::default();
+        let mut now = Account {
+            lineage: succession.lineage,
+            ..Account::default()
+        };
         now.says(leader, succession.holds.clone());
         now.here = now.hear(support.clone());
         // This leader is among those that a candidate asks. It says anew then what
@@ -310,6 +321,7 @@ mod tests {
     /// Node 1 leads `voters`, of which some stream from it.
     fn led_by_1(voters: u64, streaming: Option<&[NodeId]>) -> Succession {
         Succession {
+            lineage: None,
             leader: LEADER,
             voter_sets: vec![(1..=voters).collect()],
             voters: (1..=voters).map(|id| (id, NOWHERE)).collect(),
@@ -323,6 +335,7 @@ mod tests {
     /// All WAL of timeline 1 up to `lsn`.
     fn on_1(lsn: u64) -> Holds {
         Holds {
+            lineage: 7_000,
             history: WalHistory {
                 left: Vec::new(),
                 end: WalEnd { timeline: 1, lsn },
@@ -471,6 +484,33 @@ mod tests {
         assert_eq!(three.betters(2, &now), None, "it is about to clone");
         now.says(2, Some(on_2_from(80)));
         assert_eq!(three.betters(2, &now), None, "it did");
+    }
+
+    /// Node 1 was upgraded to another `PostgreSQL`, and the others wait to be
+    /// cloned. By its positions each could follow the other as it is.
+    #[test]
+    fn what_is_held_of_another_database_counts_for_nothing() {
+        let upgraded = |lsn| Holds {
+            lineage: 8_000,
+            ..on_1(lsn)
+        };
+        let mut three = led_by_1(3, Some(&[]));
+        three.holds = Some(upgraded(170));
+        let mut now = Account {
+            lineage: Some(8_000),
+            here: BTreeSet::from([2, 3]),
+            there: BTreeSet::from([1, 3]),
+            ..Account::default()
+        };
+        now.says(1, three.holds.clone());
+        now.says(2, Some(on_1(100)));
+        now.says(3, Some(on_1(100)));
+        assert_eq!(three.betters(2, &now), None);
+        three.streaming = None;
+        assert_eq!(three.betters(2, &now), None, "nor without a primary");
+        now.says(2, Some(upgraded(170)));
+        let cloned = Some((Service::AsItIs, true));
+        assert_eq!(three.betters(2, &now), cloned, "node 1 could follow it");
     }
 
     /// Node 3 streams from it over a slow link, and node 2 is out of its reach.

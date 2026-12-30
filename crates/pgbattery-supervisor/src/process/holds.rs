@@ -10,7 +10,7 @@ use std::sync::Arc;
 use pgbattery_core::{GaveWayTo, GivenUp, WalEnd};
 use serde::{Deserialize, Serialize};
 
-use super::controldata::read_stopped_wal_end;
+use super::controldata::{read_stopped_wal_end, read_system_identifier};
 use super::former_primary::is_marked_crashed;
 use super::given_up::{GivenUpStore, load};
 use super::standing::{WalHistory, WalStanding};
@@ -21,6 +21,9 @@ use crate::session::SqlSession;
 /// What a node's directory holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holds {
+    /// Of which database it is (`read_system_identifier`). An upgrade of
+    /// `PostgreSQL` makes another one, whose positions mean something else.
+    pub lineage: u64,
     pub history: WalHistory,
     /// Whether it crashed as a primary, and has followed nobody since.
     pub crashed: bool,
@@ -106,10 +109,12 @@ impl Holdings {
             Ok(answer) => answer.trim() == "t",
             Err(_) => damage::is_marked(&place.data_dir),
         };
+        let lineage = read_system_identifier(&place.programs, &place.data_dir).await;
         let history = WalHistory::to(end, &place.data_dir).await?;
         let pg_wal = place.data_dir.join("pg_wal");
         let since = tokio::task::spawn_blocking(move || oldest(&pg_wal));
         Some(Holds {
+            lineage: lineage.ok()??,
             history,
             crashed: is_marked_crashed(&place.data_dir).await,
             recovered_from,
@@ -145,6 +150,7 @@ mod tests {
 
     fn holds(left: &[WalEnd], end: WalEnd) -> Holds {
         Holds {
+            lineage: 7_000,
             history: WalHistory {
                 left: left.to_vec(),
                 end,
