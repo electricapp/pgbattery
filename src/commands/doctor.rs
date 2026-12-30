@@ -820,11 +820,10 @@ fn check_configuration(probes: &[NodeProbe]) -> Vec<CheckResult> {
 
 /// Check each node's `PostgreSQL` version (from the
 /// `pgbattery_pg_server_version_num` gauge the startup probe publishes)
-/// against the supported window. An absent gauge means the node has not yet
+/// against the embedded SQL parser's: a node starts on none that is too old for
+/// it. An absent gauge means the node has not yet
 /// completed a successful health probe — reported as a skip, not a failure.
 fn check_pg_versions(probes: &[NodeProbe]) -> Vec<CheckResult> {
-    use pgbattery_core::{PgVersionSupport, classify_pg_version, constants};
-
     let mut results = Vec::new();
     for probe in probes {
         let Ok(data) = &probe.result else {
@@ -851,43 +850,30 @@ fn check_pg_versions(probes: &[NodeProbe]) -> Vec<CheckResult> {
         };
         let major = version_num / 10_000;
         let parser_major = crate::config::constants::EMBEDDED_PARSER_PG_MAJOR;
-        let (status, message, details) =
-            match classify_pg_version(version_num, constants::MIN_SUPPORTED_PG_MAJOR, parser_major)
-            {
-                PgVersionSupport::Supported => (
-                    CheckStatus::Pass,
-                    format!(
-                        "Node {} runs PostgreSQL {major} ({version_num})",
-                        probe.addr
-                    ),
-                    None,
-                ),
-                PgVersionSupport::BelowMinimum => (
-                    CheckStatus::Fail,
-                    format!(
-                        "Node {} runs PostgreSQL {major}, below the supported floor {}",
-                        probe.addr,
-                        constants::MIN_SUPPORTED_PG_MAJOR
-                    ),
-                    Some(
-                        "Managed settings (wal_keep_size, max_slot_wal_keep_size) require it"
-                            .to_string(),
-                    ),
-                ),
-                PgVersionSupport::AheadOfParser => (
-                    CheckStatus::Warn,
-                    format!(
-                        "Node {} runs PostgreSQL {major}, ahead of the embedded SQL parser \
+        let (status, message, details) = if major > parser_major {
+            (
+                CheckStatus::Warn,
+                format!(
+                    "Node {} runs PostgreSQL {major}, ahead of the embedded SQL parser \
                      (PostgreSQL {parser_major})",
-                        probe.addr
-                    ),
-                    Some(
-                        "Statements in newer grammar sever on failover instead of migrating; \
-                     bump pg_query when a release for this major ships"
-                            .to_string(),
-                    ),
+                    probe.addr
                 ),
-            };
+                Some(
+                    "Statements in newer grammar sever on failover instead of migrating; \
+                     bump pg_query when a release for this major ships"
+                        .to_string(),
+                ),
+            )
+        } else {
+            (
+                CheckStatus::Pass,
+                format!(
+                    "Node {} runs PostgreSQL {major} ({version_num})",
+                    probe.addr
+                ),
+                None,
+            )
+        };
         results.push(CheckResult {
             name: format!("pg-version:{}", probe.addr),
             status,

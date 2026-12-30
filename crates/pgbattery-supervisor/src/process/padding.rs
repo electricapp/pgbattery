@@ -103,16 +103,12 @@ mod tests {
     use pgbattery_core::constants::PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
     use pgbattery_core::{Error, PgAuthMode, WalEnd, WalLevel};
 
-    use super::super::fakes::supervisor_running;
+    use super::super::fakes::{LAYOUT, supervisor_running};
     use super::super::standing::{Divergence, WalStanding};
     use super::super::{Deposal, FollowTerms, InMemory, LineageTerm, SupervisorConfig};
     use super::*;
 
-    const SEGMENT: u64 = 16 * 1024 * 1024;
-    const LAYOUT: Layout = Layout {
-        segment: SEGMENT,
-        page: 8_192,
-    };
+    const SEGMENT: u64 = LAYOUT.segment;
 
     /// A segment with WAL on its first `used` pages.
     fn write_segment(path: PathBuf, used: usize) {

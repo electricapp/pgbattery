@@ -237,7 +237,9 @@ mod tests {
                     "pg_controldata",
                     "printf 'Database cluster state:               in production\\n\
                      Latest checkpoint'\\''s REDO location:    0/8300028\\n\
-                     Latest checkpoint'\\''s TimeLineID:       6\\n'",
+                     Latest checkpoint'\\''s TimeLineID:       6\\n\
+                     WAL block size:                       8192\\n\
+                     Bytes per WAL segment:                16777216\\n'",
                 ),
             ],
         );

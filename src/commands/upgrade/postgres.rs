@@ -21,6 +21,7 @@ use tracing::info;
 use crate::cluster::ClusterClient;
 use crate::commands::doctor::{AFTER_UPGRADE, BEFORE_UPGRADE, await_doctor_strict};
 use crate::config::Config;
+use crate::config::constants::OLDEST_PG_MAJOR;
 use crate::governor::state_machine::PgUpgradeState;
 use crate::observability::management_api::{PostgresUpgradeRejoinRequest, UpgradeRecordStep};
 use crate::supervisor::{Deposal, LineageTerm, ServerAt};
@@ -1157,6 +1158,22 @@ fn regex_lite_major(s: &str) -> Option<u32> {
         }
     }
     None
+}
+
+/// Refuse the programs in `bin_dir` if they are of an older major than a node
+/// runs.
+///
+/// # Errors
+/// They are, or do not say what they are.
+pub(crate) fn require_supported_major(bin_dir: &Path) -> Result<()> {
+    let major = postgres_major_from_bin(&bin_dir.join("postgres"))?;
+    if major < OLDEST_PG_MAJOR {
+        bail!(
+            "{} is PostgreSQL {major}, and pgbattery runs on {OLDEST_PG_MAJOR} and newer",
+            bin_dir.display()
+        );
+    }
+    Ok(())
 }
 
 fn postgres_major_from_bin(postgres: &Path) -> Result<u32> {

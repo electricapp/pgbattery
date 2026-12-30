@@ -6,7 +6,21 @@ use std::sync::Arc;
 
 use pgbattery_core::{PgAuthMode, WalLevel};
 
+use super::padding::Layout;
 use super::{InMemory, Supervisor, SupervisorConfig};
+
+/// What every stand-in for `pg_controldata` says of the WAL files.
+pub(super) const LAYOUT: Layout = Layout {
+    segment: 16 * 1_024 * 1_024,
+    page: 8_192,
+};
+
+/// WAL file `number` of `timeline` in `data`, of full size and with nothing in it.
+pub(crate) fn wal_file(data: &Path, timeline: u32, number: u64) {
+    let path = data.join("pg_wal").join(LAYOUT.file_name(timeline, number));
+    let file = std::fs::File::create(path).unwrap();
+    file.set_len(LAYOUT.segment).unwrap();
+}
 
 /// Write `script` as `program`, by a process of its own: a file this one has
 /// open for writing cannot run while another test's child still holds a copy.

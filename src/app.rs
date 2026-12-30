@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+use crate::commands::upgrade::postgres::require_supported_major;
 use crate::config::constants;
 use crate::config::{Config, PgAuthMode};
 use crate::gateway::Gateway;
@@ -146,7 +147,7 @@ impl App {
         // Initialize observability
         crate::observability::logging::init_logging(self.config.log_json);
         crate::observability::metrics::init_metrics(self.config.metrics_addr)?;
-        self.check_passwords().await?;
+        self.check_postgres().await?;
 
         self.run_data_node(if bootstrap {
             Start::Bootstrap
@@ -480,9 +481,11 @@ impl App {
     }
 
     /// The configured peers' management APIs.
-    /// Refuse to run without a password this node will need, before it does
-    /// anything: for its own server, and for each it may have to follow.
-    async fn check_passwords(&self) -> Result<()> {
+    /// Refuse to run, before this node does anything, on a `PostgreSQL` that is
+    /// too old, or without a password it will need: for its own server, and for
+    /// each it may have to follow.
+    async fn check_postgres(&self) -> Result<()> {
+        require_supported_major(&self.config.pg_bin_dir)?;
         if self.config.pg_auth_mode == PgAuthMode::Trust {
             return Ok(());
         }
@@ -1056,7 +1059,7 @@ impl App {
     pub async fn run_join_flow(self, told: JoinOptions) -> Result<()> {
         crate::observability::logging::init_logging(self.config.log_json);
         crate::observability::metrics::init_metrics(self.config.metrics_addr)?;
-        self.check_passwords().await?;
+        self.check_postgres().await?;
         let (peers, others) = (HttpPeers::new(&self.config)?, self.peer_addrs());
         let node_id = self.config.node_id;
         let start = startup::join(&peers, &self, node_id, &told, &others).await?;
@@ -1181,6 +1184,20 @@ pub(crate) mod tests {
             .arg(script)
             .status();
         assert!(written.unwrap().success());
+    }
+
+    /// Before it touches anything: 14 cannot say where a crashed server's WAL
+    /// ends.
+    #[tokio::test]
+    async fn a_node_refuses_a_postgresql_that_is_too_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_in(dir.path());
+        for (version, runs) in [("14.19", false), ("15.0", true), ("19.1", true)] {
+            let says = format!("echo \"postgres (PostgreSQL) {version}\"");
+            stand_in(&dir.path().join("postgres"), &says);
+            let checked = app.check_postgres().await;
+            assert_eq!(checked.is_ok(), runs, "{version}: {checked:?}");
+        }
     }
 
     /// What has the supervisor may never return, and then nobody stops it.

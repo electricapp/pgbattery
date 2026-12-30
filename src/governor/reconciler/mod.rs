@@ -1416,9 +1416,9 @@ impl<P: PgControl, M: Management> Driver<P, M> {
         false
     }
 
-    /// Report the server's version against the supported window once PG
-    /// first answers: `doctor` checks the gauge, and a major ahead of the
-    /// embedded parser severs newer-grammar statements on failover.
+    /// Report the server's version once PG first answers, for `doctor` to check:
+    /// a major ahead of the embedded parser severs newer-grammar statements on
+    /// failover.
     async fn report_server_version(&self) -> bool {
         let version = { self.postgres.lock().await.server_version_num().await };
         let version_num = match version {
@@ -1429,33 +1429,16 @@ impl<P: PgControl, M: Management> Driver<P, M> {
             }
         };
         metrics::gauge!("pgbattery_pg_server_version_num").set(f64::from(version_num));
-        let major = version_num / 10_000;
-        match pgbattery_core::classify_pg_version(
-            version_num,
-            pgbattery_core::constants::MIN_SUPPORTED_PG_MAJOR,
-            crate::config::constants::EMBEDDED_PARSER_PG_MAJOR,
-        ) {
-            pgbattery_core::PgVersionSupport::Supported => {
-                info!(
-                    server_version_num = version_num,
-                    major, "PostgreSQL version supported"
-                );
-            }
-            pgbattery_core::PgVersionSupport::BelowMinimum => error!(
+        info!(server_version_num = version_num, "PostgreSQL answers");
+        let parser_major = crate::config::constants::EMBEDDED_PARSER_PG_MAJOR;
+        if version_num / 10_000 > parser_major {
+            warn!(
                 server_version_num = version_num,
-                major,
-                min_major = pgbattery_core::constants::MIN_SUPPORTED_PG_MAJOR,
-                "PostgreSQL major below the supported floor; managed settings \
-                 (wal_keep_size, max_slot_wal_keep_size) require it"
-            ),
-            pgbattery_core::PgVersionSupport::AheadOfParser => warn!(
-                server_version_num = version_num,
-                major,
-                parser_major = crate::config::constants::EMBEDDED_PARSER_PG_MAJOR,
+                parser_major,
                 "PostgreSQL major is ahead of the embedded SQL parser; statements in \
                  newer grammar sever on failover instead of migrating — bump pg_query \
                  when a release for this major ships"
-            ),
+            );
         }
         true
     }

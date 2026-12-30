@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use pgbattery_core::constants::PG_CTL_PROMOTE_TIMEOUT_MS;
-use pgbattery_core::{Error, ReplicationSlot, Result, parse_hex32, parse_lsn};
+use pgbattery_core::{Error, ReplicationSlot, Result, format_lsn, parse_hex32, parse_lsn};
 use tokio::fs;
 use tokio::process::Command;
 
@@ -645,7 +645,7 @@ impl Supervisor {
         // One past replay: on a boundary itself, PostgreSQL before 17 names the
         // segment that ends there.
         let next = parse_lsn(&replay)? + 1;
-        let next = format!("'{:X}/{:X}'::pg_lsn", next >> 32, next & 0xFFFF_FFFF);
+        let next = format!("'{}'::pg_lsn", format_lsn(next));
         let answer = self
             .query_peer(
                 leader_addr,
@@ -762,9 +762,8 @@ impl Supervisor {
                 return Ok(Followed::Deferred);
             }
             StandbyAction::Repoint(timeline) => {
-                // `primary_conninfo` and `primary_slot_name` reload from
-                // PostgreSQL 13: the walreceiver reconnects to the new leader
-                // with no restart.
+                // `primary_conninfo` and `primary_slot_name` take a reload: the
+                // walreceiver reconnects to the new leader with no restart.
                 tracing::info!(new_leader = %new_leader_addr, timeline, "Re-pointing standby to new primary");
                 self.follow_by_name(new_leader_addr, timeline).await?;
             }
@@ -1382,7 +1381,9 @@ touch "$2/global/pg_control" "$2/standby.signal""#;
                 "pg_controldata",
                 "echo 'Database cluster state: in production'\n\
                  echo \"Latest checkpoint's REDO location: 0/3000088\"\n\
-                 echo \"Latest checkpoint's TimeLineID: 1\"",
+                 echo \"Latest checkpoint's TimeLineID: 1\"\n\
+                 echo 'WAL block size: 8192'\n\
+                 echo 'Bytes per WAL segment: 16777216'",
             ),
         ];
         let mut supervisor = supervisor_running(dir.path(), &programs);

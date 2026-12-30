@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use pgbattery_core::{Error, NodeId, ReplicationSlot, Result, parse_lsn};
+use pgbattery_core::{Error, NodeId, ReplicationSlot, Result, format_lsn, parse_lsn};
 use tokio::time::sleep;
 
 use super::sync_name::{self, WRITTEN_TIMELINE};
@@ -402,9 +402,8 @@ impl Supervisor {
         let count = self
             .execute_sql(&format!(
                 "SELECT count(*) FROM pg_stat_replication \
-                 WHERE sync_state = 'sync' AND flush_lsn >= '{:X}/{:X}'::pg_lsn",
-                end >> 32,
-                end & 0xFFFF_FFFF
+                 WHERE sync_state = 'sync' AND flush_lsn >= '{}'::pg_lsn",
+                format_lsn(end)
             ))
             .await?;
         count

@@ -9,7 +9,7 @@
     ([In a container](#in-a-container)).
   - The `pgbattery` binary from the
     [releases](https://github.com/electricapp/pgbattery/releases), and the
-    programs of PostgreSQL 13 or newer.
+    programs of PostgreSQL 15 or newer.
     [UPGRADING.md](UPGRADING.md#postgresql-majors) says which majors are tested.
 - On PostgreSQL 19, some sessions reconnect after a failover that would stay
   open on 18. The gateway's SQL parser (`pg_query` in `Cargo.toml`) knows the

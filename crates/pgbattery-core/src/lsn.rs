@@ -11,6 +11,12 @@ pub fn parse_lsn(text: &str) -> Option<u64> {
     exact_lsn(text.trim().as_bytes())
 }
 
+/// An LSN as `PostgreSQL` and its programs take it.
+#[must_use]
+pub fn format_lsn(lsn: u64) -> String {
+    format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF)
+}
+
 fn exact_lsn(text: &[u8]) -> Option<u64> {
     let mut halves = text.split(|byte| *byte == b'/');
     let (Some(high), Some(low), None) = (halves.next(), halves.next(), halves.next()) else {
@@ -48,6 +54,14 @@ mod tests {
         assert_eq!(parse_lsn("  0/16B3C90\n"), Some(0x016B_3C90));
         for malformed in ["", "0", "0/", "/0", "invalid", "0/0/0", "zz/1", "0 / 1"] {
             assert_eq!(parse_lsn(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn a_formatted_lsn_reads_back() {
+        assert_eq!(format_lsn(0x016B_3C90), "0/16B3C90");
+        for lsn in [0, 0x1_0000_0000, 0xFF_0000_0001, u64::MAX] {
+            assert_eq!(parse_lsn(&format_lsn(lsn)), Some(lsn));
         }
     }
 

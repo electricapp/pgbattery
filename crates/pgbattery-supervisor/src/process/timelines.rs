@@ -167,7 +167,7 @@ impl Supervisor {
         let Some(last) = read_last_checkpoint(bin, data).await? else {
             return Ok(());
         };
-        let own: u32 = last.timeline.parse().unwrap_or(u32::MAX);
+        let own = last.timeline;
         for timeline in (own.saturating_add(1)..=self.newest_timeline_history().await?).rev() {
             let path = data.join("pg_wal").join(history_file_name(timeline));
             let history = match fs::read_to_string(&path).await {
@@ -208,34 +208,28 @@ impl Supervisor {
 
     /// Where the WAL here, read from the `last` checkpoint on, first parts from
     /// `way` at one of its `points`: greater if it goes past where `way` left
-    /// that timeline, less if it ends before. `None` if that cannot be told:
-    /// before `PostgreSQL` 15 `pg_waldump` does not say, nor where a promotion
-    /// renamed the old timeline's last file to archive it.
+    /// that timeline, less if it ends before. `None` if it could not be read.
     async fn parts_from(
         &self,
         last: &Checkpoint,
         points: &[WalEnd],
         way: &WalHistory,
     ) -> Option<Ordering> {
-        let own: u32 = last.timeline.parse().ok()?;
-        let mut start = last.redo.clone();
+        let own = last.timeline;
+        let mut start = last.redo;
         let timelines = points.iter().map(|point| point.timeline);
         let on_the_way: Vec<u32> = timelines.filter(|timeline| *timeline >= own).collect();
         if !on_the_way.contains(&own) {
             return Some(Ordering::Greater);
         }
-        let mut forked = None;
         for timeline in on_the_way {
-            let ends = self.wal_ends(&timeline.to_string(), &start).await;
-            // With nothing to read past a fork, it ends there.
-            let ends = ends.or(forked)?;
+            let ends = self.wal_ends(last.layout, timeline, start).await?;
             let left = way.until(timeline)?;
             if ends != left.lsn {
                 return Some(ends.cmp(&left.lsn));
             }
             // It went on to the next one there, if it did.
-            start = format!("{:X}/{:X}", ends >> 32, ends & 0xFFFF_FFFF);
-            forked = Some(ends);
+            start = ends;
         }
         Some(Ordering::Equal)
     }
@@ -322,7 +316,9 @@ mod tests {
                     "pg_controldata",
                     "echo 'Database cluster state: in archive recovery'\n\
                      echo \"Latest checkpoint's REDO location: 0/3000028\"\n\
-                     echo \"Latest checkpoint's TimeLineID: 1\"",
+                     echo \"Latest checkpoint's TimeLineID: 1\"\n\
+                     echo 'WAL block size: 8192'\n\
+                     echo 'Bytes per WAL segment: 16777216'",
                 ),
                 (
                     "pg_waldump",
@@ -333,8 +329,12 @@ mod tests {
                 ),
             ];
             let supervisor = super::super::fakes::supervisor_running(dir.path(), &programs);
-            let pg_wal = dir.path().join("data/pg_wal");
+            let data = dir.path().join("data");
+            let pg_wal = data.join("pg_wal");
             std::fs::create_dir(&pg_wal).unwrap();
+            for (timeline, number) in [(1, 3), (1, 4), (2, 5)] {
+                super::super::fakes::wal_file(&data, timeline, number);
+            }
             for (timeline, history) in (2..).zip(histories) {
                 std::fs::write(pg_wal.join(history_file_name(timeline)), history).unwrap();
             }

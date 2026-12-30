@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pgbattery_core::constants::PG_REWIND_DIVERGENCE_THRESHOLD_BYTES;
-use pgbattery_core::{Error, Result, WalEnd};
+use pgbattery_core::{Error, Result, WalEnd, format_lsn};
 use tokio::process::Command;
 
 use super::clone::run_for_a_copy;
@@ -188,11 +188,7 @@ impl Supervisor {
         rewind.arg("--source-server");
         rewind.arg(bounded_peer_conninfo(source, &self.config.pg_user));
         run_for_a_copy(source, &mut rewind, deposed).await?;
-        let since = format!(
-            "pg_walfile_name('{:X}/{:X}')",
-            had.lsn >> 32,
-            had.lsn & 0xFFFF_FFFF
-        );
+        let since = format!("pg_walfile_name('{}')", format_lsn(had.lsn));
         tokio::select! {
             biased;
             fetched = self.fetch_wal_since(&since, source, &copy) => fetched?,

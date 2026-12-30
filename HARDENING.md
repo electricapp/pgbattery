@@ -347,16 +347,8 @@ Rules that apply to every task, so they are not repeated per line:
   where the account of the work goes.
 
 Tasks carry no size estimate: every one of them is in scope now. The first
-seven are contracts that can be broken today or are not shown to hold, and go
+six are contracts that can be broken today or are not shown to hold, and go
 before all others.
-
-- [ ] **Tell where a node's WAL ends whenever a decision rests on it** (L3, V2).
-      `pg_waldump` says it from PostgreSQL 15 on, and 13 is supported. It does not
-      where a promotion renamed the old timeline's last file to archive it. A
-      crashed primary can then claim more than it holds, and a standby whose disk
-      lost WAL waits for an operator, who cannot tell either.
-      **Done when** the end is read on every supported version and past a renamed
-      file, or the versions that cannot are refused, with a test for each.
 
 - [ ] **Destroy no confirmed copy before another exists** (W1). A clone and a
       rewound copy are made beside what a node holds. Two paths still ask nobody.

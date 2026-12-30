@@ -11,6 +11,7 @@ use pgbattery_core::constants::PG_CONTROLDATA_TIMEOUT_MS;
 use pgbattery_core::{Error, Result, WalEnd, parse_lsn};
 use tokio::process::Command;
 
+use super::padding::Layout;
 use super::{Supervisor, TimelineInfo, data_dir};
 use crate::program;
 
@@ -107,12 +108,13 @@ fn pages_end(fields: &HashMap<&str, &str>) -> Option<WalEnd> {
     Some(replayed.map_or(checkpoint, |replayed| checkpoint.max(replayed)))
 }
 
-/// Where a recovery would begin, as `pg_waldump` takes it.
+/// Where a recovery would begin, and in what files.
 pub(super) struct Checkpoint {
     /// The server wrote it as it stopped, and nothing after it.
     pub shut_down: bool,
-    pub redo: String,
-    pub timeline: String,
+    pub redo: u64,
+    pub timeline: u32,
+    pub layout: Layout,
 }
 
 /// The last checkpoint in the control file; `None` for a file that names none.
@@ -131,8 +133,9 @@ pub(super) async fn read_last_checkpoint(
     let last = || {
         Some(Checkpoint {
             shut_down: field("Database cluster state")? == "shut down",
-            redo: field("Latest checkpoint's REDO location")?,
-            timeline: field("Latest checkpoint's TimeLineID")?,
+            redo: parse_lsn(&field("Latest checkpoint's REDO location")?)?,
+            timeline: field("Latest checkpoint's TimeLineID")?.parse().ok()?,
+            layout: Layout::parse(&stdout)?,
         })
     };
     let last = output.status.success().then(last).flatten();

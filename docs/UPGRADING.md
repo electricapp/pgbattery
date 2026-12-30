@@ -56,14 +56,16 @@ not by the command.
 
 ## PostgreSQL majors
 
-pgbattery runs on PostgreSQL 13 and newer. What is tested differs by major:
+pgbattery runs on PostgreSQL 15 and newer, and refuses to start on an older one:
+its `pg_waldump` does not say where the WAL of a crashed server ends, and a node
+could claim writes that its disk lost. What is tested differs by major:
 
-| Major    | What CI runs on it                                                                       |
-| -------- | ---------------------------------------------------------------------------------------- |
-| 18       | Every suite on every push. The bundled image ships it                                    |
-| 19       | The supervisor's tests and the upgrades to it on every push, the HA suites every night   |
-| 17       | The supervisor's tests and the upgrades from it on every push                            |
-| 13 to 16 | Nothing. 13 is the oldest that knows every setting pgbattery writes to `postgresql.conf` |
+| Major    | What CI runs on it                                                                     |
+| -------- | -------------------------------------------------------------------------------------- |
+| 18       | Every suite on every push. The bundled image ships it                                  |
+| 19       | The supervisor's tests and the upgrades to it on every push, the HA suites every night |
+| 17       | The supervisor's tests and the upgrades from it on every push                          |
+| 15 to 16 | Nothing                                                                                |
 
 These upgrades are tested, with a client writing throughout:
 

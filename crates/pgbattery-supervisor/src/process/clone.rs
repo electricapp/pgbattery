@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 
-use pgbattery_core::{Error, ReplicationSlot, Result, WalEnd, parse_lsn};
+use pgbattery_core::{Error, ReplicationSlot, Result, WalEnd};
 use tokio::process::Command;
 
 use super::controldata::read_last_checkpoint;
@@ -265,11 +265,9 @@ impl Supervisor {
         spaces::all_beside(&incoming.dir)?;
         damage::unmark(&incoming.dir).await?;
         let last = read_last_checkpoint(programs, &incoming.dir).await?;
-        let begins = last.and_then(|last| {
-            Some(WalEnd {
-                timeline: last.timeline.parse().ok()?,
-                lsn: parse_lsn(&last.redo)?,
-            })
+        let begins = last.map(|last| WalEnd {
+            timeline: last.timeline,
+            lsn: last.redo,
         });
         if begins.is_none_or(|begins| begins < had.end) {
             return Err(Error::Postgres(format!(
@@ -438,7 +436,9 @@ mod tests {
     const CONTROL: &str = "bin=$(dirname \"$0\")\n\
         echo 'Database cluster state: in production'\n\
         echo \"Latest checkpoint's REDO location: $(cat \"$bin/redo\")\"\n\
-        echo \"Latest checkpoint's TimeLineID: 2\"";
+        echo \"Latest checkpoint's TimeLineID: 2\"\n\
+        echo 'WAL block size: 8192'\n\
+        echo 'Bytes per WAL segment: 16777216'";
 
     /// Copies a database. After half of it, it hangs or fails if there is a file
     /// that says so. A file may also say where it has a tablespace.

@@ -47,6 +47,7 @@ mod standing;
 pub(crate) mod sync_name;
 mod timelines;
 mod upstream;
+mod waldump;
 mod whereabouts;
 
 pub use clone::Deposal;

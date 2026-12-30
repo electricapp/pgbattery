@@ -8,9 +8,8 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
 
-use pgbattery_core::{Error, GaveWayTo, GivenUp, ReplicationSlot, Result, WalEnd, parse_lsn};
+use pgbattery_core::{Error, GaveWayTo, GivenUp, ReplicationSlot, Result};
 use tokio::fs;
 use tokio::process::Command;
 
@@ -18,10 +17,8 @@ use super::Supervisor;
 use super::config_files::without_upstream;
 use super::controldata::{Checkpoint, read_last_checkpoint};
 use super::postmaster::data_directory_fault;
+use super::waldump::{RECOVERY_BUDGET, WalFiles};
 use crate::program;
-
-/// How long recovery may take, and whatever else reads the same WAL.
-const RECOVERY_BUDGET: Duration = Duration::from_mins(10);
 
 /// What `standby.signal` holds while this node has followed nobody since it
 /// crashed as a primary. `PostgreSQL` only looks whether the file exists.
@@ -81,27 +78,6 @@ impl Supervisor {
         tracing::warn!("This primary did not stop cleanly: starting it as a standby");
         self.rewrite_auto_conf(without_upstream).await?;
         self.write_file_durably(&signal, CRASHED_AS_PRIMARY).await
-    }
-
-    /// Where recovery will find that the WAL ends, as `pg_waldump` finds it
-    /// from 15 on; `None` if it cannot say. Past a promotion that no checkpoint
-    /// followed, the WAL goes on in another timeline's files.
-    async fn end_of_wal(&self, last: &Checkpoint) -> Option<WalEnd> {
-        let timeline = last.timeline.parse().ok()?;
-        if self.newest_timeline_history().await.ok()? > timeline {
-            return None;
-        }
-        let lsn = self.wal_ends(&last.timeline, &last.redo).await?;
-        Some(WalEnd { timeline, lsn })
-    }
-
-    /// Where the WAL ends that is here on `timeline`, read from `start` on;
-    /// `None` if `pg_waldump` cannot say.
-    pub(super) async fn wal_ends(&self, timeline: &str, start: &str) -> Option<u64> {
-        let (bin, data) = (&self.config.pg_bin_dir, &self.config.pg_data_dir);
-        let dumped = waldump_from(bin, data, (timeline, start), &["--stats"]);
-        let dumped = tokio::time::timeout(RECOVERY_BUDGET, dumped).await;
-        dumped.ok()??.lines().find_map(end_of_stats)
     }
 
     /// Drop the slots of this node's standbys. Each reconnects by itself, asks
@@ -206,36 +182,10 @@ async fn running_lists(
     limit: &[&str],
 ) -> Option<Vec<bool>> {
     let options = [&["-r", "Standby"], limit].concat();
-    let start = (last.timeline.as_str(), last.redo.as_str());
-    let records = waldump_from(bin, data, start, &options).await?;
+    let files = WalFiles::of(last.timeline, data).ok()?;
+    let dumped = files.dump(bin, last.redo, &options).await.ok()?;
+    let records = String::from_utf8_lossy(&dumped.stdout);
     Some(records.lines().filter_map(lists_all_running).collect())
-}
-
-/// What `pg_waldump` prints of a timeline's WAL from a position on; `None` if
-/// it did not run. It ends with an error every time, where the WAL does.
-async fn waldump_from(
-    bin: &Path,
-    data: &Path,
-    (timeline, start): (&str, &str),
-    options: &[&str],
-) -> Option<String> {
-    let mut waldump = Command::new(bin.join("pg_waldump"));
-    waldump
-        .env("LC_ALL", "C")
-        .args(["-t", timeline, "-s", start])
-        .args(options)
-        .arg("-p")
-        .arg(data.join("pg_wal"));
-    let output = program::output(&mut waldump).await.ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// The end of the WAL, from the line in which `pg_waldump --stats` says what it
-/// read: "WAL statistics between 0/1772778 and 0/178DFB8:".
-fn end_of_stats(line: &str) -> Option<u64> {
-    let range = line.strip_prefix("WAL statistics between ")?;
-    let (_, end) = range.strip_suffix(':')?.split_once(" and ")?;
-    parse_lsn(end)
 }
 
 /// Whether a line of `pg_waldump` lists every running transaction; `None` for
@@ -253,8 +203,10 @@ fn lists_all_running(record: &str) -> Option<bool> {
     reason = "test code asserts on known-good values and panics are the failure signal"
 )]
 mod tests {
+    use pgbattery_core::WalEnd;
+
     use super::*;
-    use crate::process::fakes::{stand_in, supervisor_running};
+    use crate::process::fakes::{LAYOUT, stand_in, supervisor_running, wal_file};
 
     const COMPLETE: &str = "rmgr: Standby     len (rec/tot):     50/    50, tx:          0, \
         lsn: 0/017B4690, prev 0/017B4618, desc: RUNNING_XACTS nextXid 794 \
@@ -274,12 +226,14 @@ mod tests {
     fn left_in(dir: &Path, state: &str, records: &[&str]) -> Supervisor {
         let control = "printf 'Database cluster state:               %s\\n' \
              \"$(cat \"$(dirname \"$0\")/state\")\"\n\
-             echo \"Latest checkpoint's REDO location:    0/3000028\"\n\
-             echo \"Latest checkpoint's TimeLineID:       1\"";
+             echo \"Latest checkpoint's REDO location:    0/1000028\"\n\
+             echo \"Latest checkpoint's TimeLineID:       1\"\n\
+             echo 'WAL block size:                       8192'\n\
+             echo 'Bytes per WAL segment:                16777216'";
         // Asked for one record it prints the first.
         let waldump = format!(
             "case \"$*\" in\n\
-             *--stats*) echo 'WAL statistics between 0/3000028 and 0/17971A8:' ;;\n\
+             *--stats*) echo 'WAL statistics between 0/1000028 and 0/17971A8:' ;;\n\
              *'-n 1'*) printf '{records}\\n' | head -n 1 ;;\n\
              *) printf '{records}\\n' ;;\n\
              esac; exit 1",
@@ -295,6 +249,7 @@ mod tests {
         let supervisor = supervisor_running(dir, &programs);
         std::fs::write(dir.join("state"), state).unwrap();
         std::fs::create_dir(dir.join("data/pg_wal")).unwrap();
+        wal_file(&dir.join("data"), 1, 1);
         let upstream = "primary_conninfo = 'host=10.0.0.2 port=5434 '\n";
         std::fs::write(supervisor.auto_conf_path(), upstream).unwrap();
         supervisor
@@ -401,19 +356,6 @@ mod tests {
         assert_eq!(recoveries(dir.path()), 1);
     }
 
-    /// The files of the timeline before end where it was left, long before the
-    /// WAL does.
-    #[tokio::test]
-    async fn the_end_is_not_told_past_a_promotion() {
-        let dir = tempfile::tempdir().unwrap();
-        let supervisor = left_in(dir.path(), "in production", &[OVERFLOWED]);
-        let last = read_last_checkpoint(dir.path(), &supervisor.config.pg_data_dir);
-        let last = last.await.unwrap().unwrap();
-        assert_eq!(supervisor.end_of_wal(&last).await, Some(END));
-        std::fs::write(dir.path().join("data/pg_wal/00000002.history"), "").unwrap();
-        assert_eq!(supervisor.end_of_wal(&last).await, None);
-    }
-
     /// Nothing says that it would not serve, and a standby claims no more than
     /// it holds.
     #[tokio::test]
@@ -421,8 +363,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let last = Checkpoint {
             shut_down: false,
-            redo: "0/3000028".to_string(),
-            timeline: "1".to_string(),
+            redo: 0x0300_0028,
+            timeline: 1,
+            layout: LAYOUT,
         };
         assert!(standby_would_serve(dir.path(), dir.path(), &last).await);
     }

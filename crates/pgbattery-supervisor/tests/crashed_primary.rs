@@ -775,6 +775,92 @@ fn checkpoint_timeline(config: &SupervisorConfig) -> u32 {
     timeline.unwrap().trim().parse().unwrap()
 }
 
+/// Its checkpointer is held for good, so its control file goes on naming the
+/// timeline it leaves. It takes writes then.
+async fn promoted_without_a_checkpoint(standby: &mut Supervisor) {
+    let checkpointer = "SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'";
+    signal("STOP", count(standby, checkpointer).await);
+    standby.promote("").await.unwrap();
+    standby.set_readonly(false).await.unwrap();
+}
+
+/// Node 2 crashes before its first checkpoint since it was promoted, and has to
+/// recover in place. Its WAL goes over to the new timeline. With archiving the
+/// old one's last file has another name by then, and where the fork is between
+/// two files none follows it.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server; see the top of this file"]
+async fn a_new_primary_that_recovers_in_place_claims_what_it_held() {
+    for (archives, between_files, damaged) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, mut second] = [config(dir.path(), 1), config(dir.path(), 2)];
+        if archives {
+            let archive = dir.path().join("archive");
+            std::fs::create_dir(&archive).unwrap();
+            second.wal_archive_dir = Some(archive);
+        }
+        let server = primary(&first).await;
+        server.create_replication_slot(2).await.unwrap();
+        let mut successor = supervisor(second.clone());
+        let follows = successor.demote(address(&first), TERMS, Deposal::never());
+        follows.await.unwrap();
+        successor.set_sync_standby_names("").await.unwrap();
+        opens_many_subtransactions(&server, &first).await;
+        let replayed = "SELECT count(*) FROM pg_stat_replication \
+                        WHERE state = 'streaming' AND replay_lsn >= pg_current_wal_lsn()";
+        until_one(&server, replayed).await;
+        successor.execute_sql("CHECKPOINT").await.unwrap();
+        if between_files {
+            for unasked in ["checkpointer", "background writer"] {
+                let pid =
+                    format!("SELECT pid FROM pg_stat_activity WHERE backend_type = '{unasked}'");
+                signal("STOP", count(&server, &pid).await);
+            }
+            server.execute_sql("SELECT pg_switch_wal()").await.unwrap();
+            until_one(&server, replayed).await;
+        }
+        promoted_without_a_checkpoint(&mut successor).await;
+        let history = second.pg_data_dir.join("pg_wal/00000002.history");
+        let history = std::fs::read_to_string(history).unwrap();
+        let fork = history.split_whitespace().nth(1).unwrap();
+        assert_eq!(fork.ends_with("000000"), between_files, "{fork}");
+        insert(&successor, 1_000..1_100).await;
+        let confirmed = wal_end(&successor).await;
+        assert_eq!(confirmed.timeline, 2);
+        let segment = segment(&successor).await;
+        crash(successor, &second);
+        assert_eq!(checkpoint_timeline(&second), 1, "it had its checkpoint");
+        if damaged {
+            damage_commit(&second, &segment, 0);
+        }
+
+        let what = format!("archives {archives}, between {between_files}, damaged {damaged}");
+        let mut successor = supervisor(second);
+        let started = tokio::time::timeout(Duration::from_secs(60), successor.start()).await;
+        assert!(started.is_ok(), "never took a session: {what}");
+        started.unwrap().unwrap();
+        let count = count(&successor, "SELECT count(*) FROM t").await;
+        assert_eq!(count, 100 - u32::from(damaged), "{what}");
+        successor.set_sync_standby_names(NO_STANDBY).await.unwrap();
+        for claimed in [settles(&successor).await, wal_end(&successor).await] {
+            if damaged {
+                assert!(claimed < confirmed, "{what}: {claimed:?} of {confirmed:?}");
+            } else {
+                assert_eq!(claimed, confirmed, "{what}");
+            }
+        }
+        successor.stop().await.unwrap();
+        crash(server, &first);
+    }
+}
+
 /// Node 2 is promoted and takes a write, and crashes before its first
 /// checkpoint since. Its control file names the timeline it left, so the newest
 /// one it has a history of is its own.
@@ -827,14 +913,7 @@ async fn keeps_its_promotion(last: LastWal, archives: bool) {
         }
     }
 
-    let checkpointer = "SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'";
-    let checkpointer = count(&successor, checkpointer).await;
-    let held = Command::new("sh")
-        .args(["-c", &format!("kill -STOP {checkpointer}")])
-        .status();
-    assert!(held.unwrap().success());
-    successor.promote("").await.unwrap();
-    successor.set_readonly(false).await.unwrap();
+    promoted_without_a_checkpoint(&mut successor).await;
     insert(&successor, 10..11).await;
     crash(successor, &second);
     assert_eq!(checkpoint_timeline(&second), 1, "it had its checkpoint");
