@@ -1,0 +1,6 @@
+{
+  "broke": "V1, as the judge had it: a voter told the new leader that it has more WAL, and its disk lost that. Only node 3 may have it, which is cut off. No node can know that nothing of it was acknowledged, so the leader waits for node 3 or an operator (lost_what_it_told in simulation/schedule.rs).",
+  "commit": "0802812",
+  "seed": 80016140,
+  "schedule": {"over_ms":4900,"strikes":[[300,{"Transfer":{"to":3}},0],[1600,{"Cut":{"inbound":true,"node":3,"outbound":true}},1200],[1600,{"Transfer":{"to":2}},0],[4000,{"Cut":{"inbound":true,"node":3,"outbound":true}},1000],[4900,{"Storage":[1,{"SpoiltWal":{"lost":8}}]},1]]}
+}

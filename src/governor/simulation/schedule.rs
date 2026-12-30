@@ -269,7 +269,7 @@ impl World {
     /// Unless one of it holds less than it gave up, on a backup: that may be the
     /// last copy of a write but for one outside, which the others wait for. Nor
     /// is it owed by a quorum one of whose Raft stores is bad, or without a good
-    /// copy ([`Self::has_no_good_copy`]).
+    /// copy ([`Self::has_no_good_copy`], [`Self::lost_what_it_told`]).
     fn quorum_serves(&mut self) {
         let bad = self.spoilt();
         // A deposed leader acknowledges nothing past its lease.
@@ -312,7 +312,8 @@ impl World {
             return;
         }
         let held: Vec<_> = quorum.iter().map(|id| self.host(*id).holds()).collect();
-        if !gave_up(self) && !self.has_no_good_copy(&quorum) {
+        let excused = self.has_no_good_copy(&quorum) || self.lost_what_it_told(&quorum);
+        if !gave_up(self) && !excused {
             let bound = (bound + waived).as_secs();
             self.verdict(
                 "V1",
@@ -349,6 +350,24 @@ impl World {
         !held.is_empty() && with_the_most.all(|(_, damaged)| *damaged)
     }
 
+    /// Whether one of `nodes` told who leads now of WAL that a disk has lost since
+    /// and none of them has. It may have confirmed what was in it, and somebody
+    /// else may have that: the leader waits for them, or for an operator.
+    fn lost_what_it_told(&self, nodes: &[NodeId]) -> bool {
+        let members = self.hosts.iter().zip(self.members());
+        let members = members.filter(|(_, id)| nodes.contains(id));
+        let members: Vec<&Host> = members.map(|(host, _)| host).collect();
+        let most = members.iter().map(|host| host.holds().1).max();
+        let mut lost = members.iter().filter_map(|it| it.data().no_longer_has());
+        lost.any(|(told, end)| self.newest_leader() == Some(told) && Some(end) > most)
+    }
+
+    fn newest_leader(&self) -> Option<NodeId> {
+        let members = self.members().zip(&self.hosts);
+        let led = members.filter_map(|(id, host)| Some((host.leads_in()?, id)));
+        led.max().map(|(_, leader)| leader)
+    }
+
     /// Whether a majority could serve under one of `quorum` as it is: each hears
     /// that one, and has WAL that is on its history.
     fn could_serve_without_a_copy(&self, quorum: &[NodeId]) -> bool {
@@ -373,9 +392,7 @@ impl World {
             return false;
         }
         let needed = required_sync_standbys(self.hosts.len() - 1);
-        let members = self.members().zip(&self.hosts);
-        let led = members.filter_map(|(id, host)| Some((host.leads_in()?, id)));
-        led.max().is_some_and(|(_, leader)| {
+        self.newest_leader().is_some_and(|leader| {
             let clones = self.history.cloning(leader);
             let others = quorum.iter().filter(|id| **id != leader);
             let heard = others.filter(|id| self.net.connects(leader, **id));

@@ -248,6 +248,11 @@ has to be copied cannot be, and one that has less cannot know that nothing of th
 rest was acknowledged. Which of them to give up is an operator's to say
 (`docs/RUNBOOK.md` §11).
 
+The same goes for WAL that a voter told the leader of and that its disk has lost
+since. The voter may have confirmed what was in it. The leader opens once
+somebody else turns out to have it, or an operator says to go on without
+(`cluster remove --accept-write-loss`).
+
 A leader can also be cut off from the standbys its commits wait for, or from the
 port of every other PostgreSQL, and keep its lease by a voter that streams
 nothing. A connection that died, or whose standby has a disk that hangs, is given

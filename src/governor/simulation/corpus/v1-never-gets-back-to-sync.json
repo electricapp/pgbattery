@@ -1,0 +1,6 @@
+{
+  "broke": "V1: a leader without standbys went over to async, and two came back. So commits waited for both, and one has a disk that hangs: sync was never committed again, and the leader looked for no successor, since the log said async. Whether commits wait goes by the list (lead in governor/reconciler).",
+  "commit": "0802812",
+  "seed": 80076588,
+  "schedule": {"nodes":5,"over_ms":19,"quorum":[1,2,3],"strikes":[[19,{"Storage":[1,{"LostBackend":{"lost":0}}]},0],[19,{"CutPair":[3,4]},1],[19,{"Storage":[5,"StallData"]},1],[19,{"CutPair":[4,1]},1]],"timings":{"copy_ms":1500,"disconnect_ms":2000,"election_ms":300,"heartbeat_ms":100}}
+}

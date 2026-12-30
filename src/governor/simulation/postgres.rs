@@ -150,7 +150,9 @@ pub(super) struct Postgres {
     promotions: u32,
     /// Whom it told where its WAL ends, and what, until it attaches or opens:
     /// it may take nothing from anyone else meanwhile, nor confirm a commit.
-    said: Option<(SocketAddr, WalEnd)>,
+    pub(super) said: Option<(SocketAddr, WalEnd)>,
+    /// The same, if a disk lost some of what it said that it holds.
+    pub(super) no_longer_has: Option<(SocketAddr, WalEnd)>,
     /// What it has on record as given up.
     given_up: Option<WalEnd>,
     /// Whether it crashed as a primary, and has followed nobody since.
@@ -347,6 +349,7 @@ impl DataDirectory {
             releases: 0,
             promotions: 0,
             said: None,
+            no_longer_has: None,
             given_up: None,
             crashed: false,
             recovered_from: None,

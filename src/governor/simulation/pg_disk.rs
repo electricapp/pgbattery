@@ -15,8 +15,10 @@ use tokio::time::sleep;
 use super::Sabotage;
 use super::coverage::Situation;
 use super::history::History;
+use super::net::node_at;
 use super::postgres::{DataDirectory, Key, Pg, Postgres, Refusal, Reply, Row, Statement};
 use crate::governor::disk_watch::Disks;
+use crate::governor::state_machine::NodeId;
 
 /// How long the disk is asked again whether it writes yet.
 const STALL_POLL: Duration = Duration::from_millis(5);
@@ -113,7 +115,18 @@ impl DataDirectory {
 
     /// The record that starts at `lsn` is damaged. Recovery ends there.
     pub(super) fn lose_wal_from(&self, lsn: u64) {
-        self.0.lock().wal.truncate(lsn);
+        let mut pg = self.0.lock();
+        pg.wal.truncate(lsn);
+        if let Some((leader, end)) = pg.said.filter(|(_, end)| end.lsn > lsn) {
+            pg.no_longer_has = Some((leader, end));
+        }
+    }
+
+    /// Whom it told that its WAL goes to an end, as `(timeline, lsn)`, before a
+    /// disk lost some of that.
+    pub(super) fn no_longer_has(&self) -> Option<(NodeId, (u32, u64))> {
+        let (leader, end) = self.0.lock().no_longer_has?;
+        Some((node_at(leader), (end.timeline, end.lsn)))
     }
 
     /// Damage the page that `row` is on.

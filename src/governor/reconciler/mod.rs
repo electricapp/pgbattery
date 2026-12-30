@@ -896,7 +896,9 @@ impl NodeReconciler {
         if held_for >= WITHOUT_STANDBYS && !view.pg_upgrade.frozen {
             let streaming = self.replicas.streamed_within(WITHOUT_STANDBYS, now);
             let confirm = streaming.iter().filter(|id| counted.contains(id)).count();
-            let waits = plan == SyncPlan::FullList && !committed_async && confirm < required;
+            // By the list and not by the log: on the way back to sync commits wait
+            // for it, though async is what was committed last.
+            let waits = active && confirm < required;
             // Clients are refused what is on a damaged page, and only a copy of a
             // good one mends it: another has to lead for that.
             let damaged = within_budget("Asking for damaged pages", pg.is_damaged()).await;
@@ -2960,6 +2962,45 @@ mod tests {
             let looks = out.effects.iter().any(is_one);
             assert_eq!(looks, damaged, "{:?}", out.effects);
             assert_eq!(node.succession.is_none(), !damaged);
+        }
+    }
+
+    /// Of the two standbys that a commit waits for one is back, so the log still
+    /// says async, and that lasts for as long as the other stays away.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_that_cannot_return_to_sync_looks_for_another() {
+        let five = || (1..=5).collect();
+        let view = || View {
+            raft_voters: vec![1, 2, 3, 4, 5],
+            voter_sets: vec![(1..=5).collect()],
+            voters: five(),
+            members: five(),
+            committed_sync: Some(false),
+            ..leading()
+        };
+        for (back, looks) in [(vec![2], true), (vec![2, 3], false)] {
+            let mut node = reconciler(Duration::from_secs(1));
+            (node.lease, _) = crate::governor::lease::tests::promising_leader();
+            let stat = |id: &NodeId| ReplicationStat {
+                application_name: format!("pgbattery_node_{id}"),
+                ..node_2_has_it_all()
+            };
+            let mut pg = ModelPg {
+                replication_stats: back.iter().map(stat).collect(),
+                sync_standbys: back.len(),
+                ..ModelPg::default()
+            };
+            node.pass(&mut pg, &view()).await;
+            for _ in 0..WITHOUT_STANDBYS.as_millis() / 500 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut lease = node.lease.write();
+                let now = lease.now();
+                lease.update_from_raft(Some(leading().term), Some(now));
+            }
+            let out = node.pass(&mut pg, &view()).await;
+            let is_one = |effect: &Effect| matches!(effect, Effect::LookForSuccessor(_));
+            let found = out.effects.iter().any(is_one);
+            assert_eq!(found, looks, "{back:?}: {:?}", out.effects);
         }
     }
 
