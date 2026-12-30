@@ -48,6 +48,7 @@ cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 proofs/run.sh            # what every push runs
 proofs/run.sh slow       # what is too slow for that
 proofs/run.sh nightly    # everything
+proofs/run.sh build      # compiles them and proves nothing; scripts/preflight.sh runs it
 proofs/run.sh lint       # the two tables alone; needs no Kani
 ```
 

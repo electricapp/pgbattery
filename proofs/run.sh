@@ -4,9 +4,10 @@
 #   proofs/run.sh [push]     the proofs every push runs
 #   proofs/run.sh slow       those that only the nightly run has time for
 #   proofs/run.sh nightly    all of them
+#   proofs/run.sh build      compile them all, and prove nothing
 #   proofs/run.sh lint       check the two tables against the code; no Kani
 #
-# All but `lint` take crate names after them, to prove those alone.
+# All but `lint` take crate names after them, to do that for those alone.
 #
 # One solver at a time, each under a time limit and a memory limit on its
 # process tree. What a proof set off by either limit says is not a verdict, so
@@ -16,6 +17,7 @@ cd "$(dirname "$0")/.."
 
 readonly SUITE=proofs/suite.tsv LEDGER=proofs/ledger.tsv GREEN=proofs/green.tsv
 readonly CRATES="pgbattery-core pgbattery-supervisor pgbattery"
+readonly KANI=(-Z unstable-options -Z stubbing -Z c-ffi)
 readonly PUSH_SECONDS=60 NIGHTLY_SECONDS=600
 # Of the 16 GiB a runner has. Two of the slow proofs need more than 4.
 readonly PUSH_GIB=4 NIGHTLY_GIB=10
@@ -184,6 +186,16 @@ own_build_folder() {
   echo "  from $PWD, built in $folder"
 }
 
+# Compile crate $1 as Kani does. Nothing else reads the proofs, so code that they
+# use can change under them unseen.
+build_crate() {
+  local log="$2/$1.build.log"
+  if ! cargo kani -p "$1" --lib "${KANI[@]}" --only-codegen >"$log" 2>&1; then
+    grep -A 12 '^error' "$log" | head -n 60
+    error "$1: its proofs do not compile; the log is $log"
+  fi
+}
+
 # Run crate $1's proofs of the tiers in $2 and print what is wrong with them.
 run_crate() {
   local crate="$1" tiers="$2" seconds="$3" dir="$4" file name
@@ -192,7 +204,7 @@ run_crate() {
     '$1 == crate && index(tiers, $4) { print $2 "\t" $3 }' >"$expected"
   [ -s "$expected" ] || return 0
 
-  local command=(cargo kani -p "$crate" --lib -Z unstable-options -Z stubbing -Z c-ffi -j 1)
+  local command=(cargo kani -p "$crate" --lib "${KANI[@]}" -j 1)
   command+=(--output-format terse --harness-timeout "${seconds}s" --export-json "$json" --exact)
   for file in proofs/c/*.c; do command+=(--c-lib "$file"); done
   while IFS=$'\t' read -r name _; do command+=(--harness "$name"); done <"$expected"
@@ -241,10 +253,18 @@ main() {
   local mode="${1:-push}" crates="${*:2}" tiers seconds gib crate dir
   case "$mode" in
     lint) ;;
+    build)
+      dir="${CARGO_TARGET_DIR:-target}/proofs"
+      mkdir -p "$dir"
+      own_build_folder
+      for crate in ${crates:-$CRATES}; do build_crate "$crate" "$dir"; done
+      [ "$errors" -eq 0 ] || exit 1
+      echo "proofs: every one compiles"
+      return ;;
     push) tiers="push" seconds=$PUSH_SECONDS gib=$PUSH_GIB ;;
     slow) tiers="nightly" seconds=$NIGHTLY_SECONDS gib=$NIGHTLY_GIB ;;
     nightly) tiers="push nightly" seconds=$NIGHTLY_SECONDS gib=$NIGHTLY_GIB ;;
-    *) echo "usage: proofs/run.sh [push|slow|nightly|lint] [crate...]" >&2; exit 2 ;;
+    *) echo "usage: proofs/run.sh [push|slow|nightly|build|lint] [crate...]" >&2; exit 2 ;;
   esac
 
   lint

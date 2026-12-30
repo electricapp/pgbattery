@@ -119,6 +119,9 @@ if [ "$QUICK" -eq 0 ]; then
   gate "simulation" cargo test --profile simulation --locked --lib governor::simulation -- --nocapture
   # mirrors: ci.yml:doc
   gate "cargo doc" env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+  # proofs.yml proves them, which takes minutes. A type that they use changes in
+  # seconds, and only Kani compiles them.
+  gate "proofs compile" proofs/run.sh build
 fi
 
 echo
